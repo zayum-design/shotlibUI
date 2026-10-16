@@ -1121,7 +1121,8 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
               }));
             };
 
-            try {
+            /** 单轮探测：episode 服务端 videoTaskId 或 Bull job-by-episode，命中即恢复并返回 true */
+            const probeOnce = async (): Promise<boolean> => {
               // 反查前置：提交成功后 videoTaskId 随分集数据持久化到服务端——刷新落在
               // 「提交返回后、本地 metadata 写入前」的窗口时，本地任务无 id 但服务端 episode 有，
               // 直接用服务端 videoTaskId 恢复 Phase 2 轮询（优先于 Bull job 反查）
@@ -1139,7 +1140,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
                   ),
                 }));
                 get().pollVideoTaskStatus(taskEpisodeId, matchedEp.videoTaskId, task.id);
-                return;
+                return true;
               }
 
               const token = document.cookie.match(/(?:^| )member_token=([^;]+)/)?.[1];
@@ -1164,11 +1165,28 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
                     ),
                   }));
                   get().resumeBullVideoPolling(task.id, String(foundJobId), taskEpisodeId);
-                  return;
+                  return true;
                 }
               }
+              return false;
+            };
+
+            try {
+              // 刷新发生在「提交返回前」的窗口时，后端提交请求仍在继续（Bull job / videoTaskId
+              // 会晚几秒才落库），单次即时反查必然落空——指数退避多轮探测（约 70s），
+              // 全部落空才判不可恢复
+              const PROBE_DELAYS_MS = [0, 8000, 20000, 40000, 70000];
+              for (let i = 0; i < PROBE_DELAYS_MS.length; i++) {
+                if (i > 0) {
+                  await new Promise((r) => setTimeout(r, PROBE_DELAYS_MS[i] - PROBE_DELAYS_MS[i - 1]));
+                }
+                // 任务已被其他恢复路径接管（pendingEpisodes 分支/用户重新生成）则停止探测
+                const fresh = useTaskQueueStore.getState().tasks.find((t) => t.id === task.id);
+                if (!fresh || fresh.status === 'polling' || fresh.status === 'completed') return;
+                if (await probeOnce()) return;
+              }
             } catch {
-              // 反查失败按不可恢复处理
+              // 探测过程出错按不可恢复处理
             }
             markUnrecoverable();
           })();
