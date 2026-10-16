@@ -1093,6 +1093,13 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
 
           void (async () => {
             const markUnrecoverable = () => {
+              // 该 episode 可能已被其他恢复路径接管（pendingEpisodes 分支用服务端持久化的
+              // videoTaskId 恢复了轮询）——此时不得覆盖，否则会把正在恢复的生成状态打回失败
+              const currentEp = get().episodes.find((e) => e.id === taskEpisodeId);
+              if (currentEp?.videoTaskId) {
+                console.log(`[checkPendingVideoTasks] 反查未命中但 episode=${taskEpisodeId} 已被服务端 videoTaskId 接管，跳过 markUnrecoverable`);
+                return;
+              }
               // 改写 error，使其不再匹配 interruptedVideoTasks 的过滤条件（避免下次刷新重复进入），
               // 但保留可反查的语义文案；同时复位 episode 生成状态
               taskQueueState.updateTask(task.id, {
@@ -1115,6 +1122,26 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             };
 
             try {
+              // 反查前置：提交成功后 videoTaskId 随分集数据持久化到服务端——刷新落在
+              // 「提交返回后、本地 metadata 写入前」的窗口时，本地任务无 id 但服务端 episode 有，
+              // 直接用服务端 videoTaskId 恢复 Phase 2 轮询（优先于 Bull job 反查）
+              const matchedEp = get().episodes.find((e) => e.id === taskEpisodeId);
+              if (matchedEp?.videoTaskId && !matchedEp.generatedVideoUrl) {
+                console.log(`[checkPendingVideoTasks] 反查前置命中: episode=${taskEpisodeId} 服务端存有 videoTaskId=${matchedEp.videoTaskId}，恢复 Phase 2 轮询`);
+                taskQueueState.updateTask(task.id, {
+                  status: 'polling',
+                  error: undefined,
+                  metadata: { ...task.metadata, episodeId: taskEpisodeId, videoTaskId: matchedEp.videoTaskId },
+                });
+                set((state) => ({
+                  episodes: state.episodes.map((e) =>
+                    e.id === taskEpisodeId ? { ...e, isGenerating: true } : e
+                  ),
+                }));
+                get().pollVideoTaskStatus(taskEpisodeId, matchedEp.videoTaskId, task.id);
+                return;
+              }
+
               const token = document.cookie.match(/(?:^| )member_token=([^;]+)/)?.[1];
               const resp = await fetch(
                 buildUrl(`/api/creator/queue/job-by-episode/${taskEpisodeId}`),
