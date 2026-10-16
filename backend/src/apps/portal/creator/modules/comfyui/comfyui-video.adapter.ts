@@ -139,9 +139,23 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
       this.config.variants,
       request.modelId,
     );
-    const prompt = (request.input.text || '').trim();
+    let prompt = (request.input.text || '').trim();
     if (!prompt) {
       throw new ModelException('缺少提示词', 'NO_PROMPT', 400, false);
+    }
+    // 参考视频(衍生片段接续/附件视频):H3 节点约定用 <Video N> 标签引用参考视频
+    // (N 按 ref_videos 连接顺序编号),前端统一产出 [视频N] 写法,提交前转换对齐;
+    // 参考图同理用 <Picture N>(N 与 ref_images 连接顺序对应),未显式引用时参考媒体
+    // 仍注入采样条件,转换仅为让文本端描述与媒体对应
+    const referenceVideoUrls = (request.input.referenceVideoUrls || []).filter(
+      (u) => !!u,
+    );
+    if (template['r2v']) {
+      prompt = prompt
+        .replace(/\[视频(\d+)\]/g, '<Video $1>')
+        .replace(/\[图(\d+)\]/g, '<Picture $1>');
+    } else if (referenceVideoUrls.length > 0) {
+      prompt = prompt.replace(/\[视频(\d+)\]/g, '<Video $1>');
     }
     // 变体配置声明了 resolutions 列表时(自建 ComfyUI 算力有限,只支持 480p),
     // 按配置锁定分辨率,忽略业务侧传入的其他档位(如前端遗留的 720p)
@@ -248,10 +262,10 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     // MiniMaxH3ReferenceToVideo 最多 9 张 ref_image;未提供参考图时退化为文生视频。
     const needRefImages = !!template['r2v'];
     if (needRefImages) {
-      const refUrls = (request.input.referenceImageUrls || []).filter((u) => !!u);
       const r2vNode = workflow['r2v'] as
         | { inputs: Record<string, unknown> }
         | undefined;
+      const refUrls = (request.input.referenceImageUrls || []).filter((u) => !!u);
       if (r2vNode && refUrls.length > 0) {
         const stamp = Date.now();
         for (let i = 0; i < Math.min(refUrls.length, 9); i++) {
@@ -265,6 +279,41 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
           workflow[nodeId] = { class_type: 'LoadImage', inputs: { image: name } };
           // 点分键:ref_images.ref_image_0/ref_image_1/... 对应 <Picture 1>/<Picture 2>/...
           r2vNode.inputs[`ref_images.ref_image_${i}`] = [nodeId, 0];
+        }
+      }
+
+      // 参考视频(衍生片段接续时即上一片段视频):上传后注入 ref_videos autogrow 槽位。
+      // ref_video 槽位是 io.Image 帧输入("Reference video frames at 24 fps, 2-15s"),
+      // 而核心 LoadVideo 输出 VIDEO——API 格式链路校验拒绝 VIDEO→IMAGE 直连
+      // (实测 return_type_mismatch),必须经核心 GetVideoComponents 拆帧(VIDEO→images)。
+      // 视频文件走与图片相同的 /upload/image 端点(前端视频上传同此端点),扩展名保持
+      // .mp4 以通过 LoadVideo 的 video 类型过滤。最多 3 个,点分键 ref_videos.ref_video_N
+      // 按连接顺序对应提示词 <Video N+1>(上方已把 [视频N] 转为 <Video N>)。
+      if (r2vNode && referenceVideoUrls.length > 0) {
+        if (!(await hasClassNode(fetcher, baseUrl, 'GetVideoComponents'))) {
+          throw new ModelException(
+            'ComfyUI 服务器缺少核心节点 GetVideoComponents（参考视频拆帧依赖，需 ComfyUI ≥ 0.3x）',
+            'COMFYUI_MISSING_NODE',
+            400,
+            false,
+          );
+        }
+        const stamp = Date.now();
+        for (let i = 0; i < Math.min(referenceVideoUrls.length, 3); i++) {
+          const name = await uploadImage(
+            fetcher,
+            baseUrl,
+            await fetchVideoBlob(referenceVideoUrls[i]),
+            `shotlib_refvideo_${stamp}_${i}.mp4`,
+          );
+          const loadId = `load_refvideo_${i + 1}`;
+          workflow[loadId] = { class_type: 'LoadVideo', inputs: { file: name } };
+          const compId = `refvideo_components_${i + 1}`;
+          workflow[compId] = {
+            class_type: 'GetVideoComponents',
+            inputs: { video: [loadId, 0] },
+          };
+          r2vNode.inputs[`ref_videos.ref_video_${i}`] = [compId, 0];
         }
       }
     }
@@ -442,5 +491,18 @@ async function fetchImageBlob(url: string): Promise<Blob> {
     return new Blob([await resp.arrayBuffer()]);
   } catch (e) {
     throw new Error(`获取参考图失败: ${(e as Error).message}`);
+  }
+}
+
+/** 远程视频 URL → Blob(参考视频上传前的取料步骤;分段视频体积较大,放宽超时) */
+async function fetchVideoBlob(url: string): Promise<Blob> {
+  try {
+    const resp = await fetch(url, { signal: AbortSignal.timeout(300000) });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    return new Blob([await resp.arrayBuffer()]);
+  } catch (e) {
+    throw new Error(`获取参考视频失败: ${(e as Error).message}`);
   }
 }

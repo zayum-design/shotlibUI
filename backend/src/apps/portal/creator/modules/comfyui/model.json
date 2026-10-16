@@ -135,6 +135,8 @@
         "text_to_video": true,
         "reference_image": true,
         "reference_image_max_count": 9,
+        "reference_video": true,
+        "reference_video_max_count": 3,
         "seed": true,
         "size_preset": false,
         "size_custom": true,

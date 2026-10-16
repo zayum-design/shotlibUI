@@ -40,11 +40,15 @@ export class AliyunPromptTransformer implements IPromptTransformer {
     from: string;
     to: string;
   }> = [
+    // 前端已统一为 [图N]/[音频N] 引用体系（与 seedance 对齐），旧 [ref:xxx:N] 规则保留兼容存量
     { from: '[ref:face:{i}]', to: '[Image {i}]' },
     { from: '[ref:costume:{i}]', to: '[Image {i}]' },
     { from: '[ref:audio:{i}]', to: '' },
     { from: '[ref:scene:{i}]', to: '[Image {i}]' },
     { from: '[ref:shot:{i}]', to: '[Image {i}]' },
+    { from: '[图片{i}]', to: '[Image {i}]' },
+    { from: '[图{i}]', to: '[Image {i}]' },
+    { from: '[音频{i}]', to: '' },
   ];
 
   /**

@@ -892,28 +892,29 @@ export function buildUniversalReferenceRequest(
         (_match, pCharId, _pIdx, pName) => {
           const pNum = charIdToPortraitImageNum.get(pCharId);
           if (pNum) {
-            return `穿衣穿搭造型、装束样式严格遵守 [ref:portrait:${pNum}]`;
+            return `穿衣穿搭造型、装束样式严格遵守 [图${pNum}]`;
           }
           return pName;
         }
       );
       parts.push(processedParenContent);
     }
-    if (faceNum) parts.push(`[ref:face:${faceNum}]`);
+    if (faceNum) parts.push(`[图${faceNum}]`);
     if (portraitNum && portraitNum !== faceNum) {
-      parts.push(`[ref:portrait:${portraitNum}]`);
+      parts.push(`[图${portraitNum}]`);
     } else if (costumeNum && costumeNum !== faceNum) {
-      parts.push(`[ref:costume:${costumeNum}]`);
+      parts.push(`[图${costumeNum}]`);
     }
     const char = characters.find((c) => c.id === charId);
     // 音色提示词只要存在就输出（纯文本描述，不依赖是否选择音色）；
-    // [ref:audio:N] 引用仍要求已选择音色且模型支持音频参考
+    // [音频N] 引用仍要求已选择音色且模型支持音频参考
     if (char?.voicePrompt) {
       let voiceDesc = char.voicePrompt;
       const audioNum = charIdToAudioNum.get(charId);
-      if (audioNum) { voiceDesc += `，[ref:audio:${audioNum}]`; }
+      if (audioNum) { voiceDesc += `，发音音色必须严格参考 [音频${audioNum}]`; }
       parts.push(voiceDesc);
     }
+    if (parts.length === 0) return name;
     return `${name}（${parts.join('，')}）`;
   };
 
@@ -927,28 +928,28 @@ export function buildUniversalReferenceRequest(
 
     processedPrompt = processedPrompt
       .replace(/@<role\s+character-id="([^"]+)">([^<]*)<img[^>]*><\/role>(?:（([^）]*)）)?/g, (_match: any, charId: string, name: string, parenContent: string) => buildCharRef(charId, name, parenContent))
-      .replace(/#<scene\s+scene-id="([^"]+)">([^<]*)<img[^>]*><\/scene>/g, (_match: any, sId: string, name: string) => { const imgNum = sceneIdToImageNum.get(sId); return imgNum ? `[ref:scene:${imgNum}]${name}` : name; })
+      .replace(/#<scene\s+scene-id="([^"]+)">([^<]*)<img[^>]*><\/scene>/g, (_match: any, sId: string, name: string) => { const imgNum = sceneIdToImageNum.get(sId); return imgNum ? `[图${imgNum}]${name}` : name; })
       .replace(/@<role\s+character-id="([^"]+)">([^<]*)<\/role>(?:（([^）]*)）)?/g, (_match: any, charId: string, name: string, parenContent: string) => buildCharRef(charId, name, parenContent))
-      .replace(/#<scene\s+scene-id="([^"]+)">([^<]*)<\/scene>/g, (_match: any, sId: string, name: string) => { const imgNum = sceneIdToImageNum.get(sId); return imgNum ? `[ref:scene:${imgNum}]${name}` : name; })
+      .replace(/#<scene\s+scene-id="([^"]+)">([^<]*)<\/scene>/g, (_match: any, sId: string, name: string) => { const imgNum = sceneIdToImageNum.get(sId); return imgNum ? `[图${imgNum}]${name}` : name; })
       .replace(/@<role>([^<]*)<img[^>]*><\/role>(?:（([^）]*)）)?/g, (_match: any, name: string, parenContent: string) => { const char = characters.find((c) => c.name === name.trim()); if (!char) return parenContent ? `${name.trim()}（${parenContent}）` : name.trim(); return buildCharRef(char.id, name.trim(), parenContent); })
       .replace(/@<role>([^<]*)<\/role>(?:（([^）]*)）)?/g, (_match: any, name: string, parenContent: string) => { const char = characters.find((c) => c.name === name.trim()); if (!char) return parenContent ? `${name.trim()}（${parenContent}）` : name.trim(); return buildCharRef(char.id, name.trim(), parenContent); })
-      .replace(/[@#]<scene>([^<]*)<img[^>]*><\/scene>/g, (_match: any, name: string) => { const scene = scenes.find((s) => s.name === name.trim()); const imgNum = scene ? sceneIdToImageNum.get(scene.id) : undefined; return imgNum ? `[ref:scene:${imgNum}]${name.trim()}` : name.trim(); })
-      .replace(/[@#]<scene>([^<]*)<\/scene>/g, (_match: any, name: string) => { const scene = scenes.find((s) => s.name === name.trim()); const imgNum = scene ? sceneIdToImageNum.get(scene.id) : undefined; return imgNum ? `[ref:scene:${imgNum}]${name.trim()}` : name.trim(); });
+      .replace(/[@#]<scene>([^<]*)<img[^>]*><\/scene>/g, (_match: any, name: string) => { const scene = scenes.find((s) => s.name === name.trim()); const imgNum = scene ? sceneIdToImageNum.get(scene.id) : undefined; return imgNum ? `[图${imgNum}]${name.trim()}` : name.trim(); })
+      .replace(/[@#]<scene>([^<]*)<\/scene>/g, (_match: any, name: string) => { const scene = scenes.find((s) => s.name === name.trim()); const imgNum = scene ? sceneIdToImageNum.get(scene.id) : undefined; return imgNum ? `[图${imgNum}]${name.trim()}` : name.trim(); });
 
     const charEntries = characters.filter((c) => charIdToFaceImageNum.has(c.id) || charIdToCostumeImageNum.has(c.id)).map((c) => ({ charId: c.id, name: c.name })).sort((a, b) => b.name.length - a.name.length);
     for (const entry of charEntries) { processedPrompt = processedPrompt.replace(new RegExp(`@${entry.name}(?:（([^）]*)）)?`, 'g'), (_match: any, parenContent: string) => buildCharRef(entry.charId, entry.name, parenContent)); }
     const sceneEntries = scenes.filter((s) => sceneIdToImageNum.has(s.id)).map((s) => ({ name: s.name, imgNum: sceneIdToImageNum.get(s.id)! })).sort((a, b) => b.name.length - a.name.length);
-    for (const entry of sceneEntries) { processedPrompt = processedPrompt.replace(new RegExp(`[@#]${entry.name}`, 'g'), `[ref:scene:${entry.imgNum}]${entry.name}`); }
+    for (const entry of sceneEntries) { processedPrompt = processedPrompt.replace(new RegExp(`[@#]${entry.name}`, 'g'), `[图${entry.imgNum}]${entry.name}`); }
     processedPrompt = processedPrompt
       .replace(/@<portrait\s+[^>]*character-id="([^"]+)"[^>]*portrait-index="(\d+)"[^>]*>([^<]*)(?:<img[^>]*>)?<\/portrait>/g, (_match, pCharId, _pIdx, pName) => {
         const pNum = charIdToPortraitImageNum.get(pCharId);
         if (pNum) {
-          return `穿衣穿搭造型、装束样式严格遵守 [ref:portrait:${pNum}]`;
+          return `穿衣穿搭造型、装束样式严格遵守 [图${pNum}]`;
         }
         return pName;
       })
       .replace(/<img[^>]*>/gi, '').replace(/<\/?[a-z][^>]*>/gi, '').trim().replace(/#([一-龥])/g, '$1').replace(/@([一-龥])/g, '$1');
-    for (const [shotIndex, imgNum] of shotFirstFrameMap) { processedPrompt = processedPrompt.replace(new RegExp(`【分镜${shotIndex + 1}\\|`, 'i'), `文字首帧为图片${imgNum}，【分镜${shotIndex + 1}|`); }
+    for (const [shotIndex, imgNum] of shotFirstFrameMap) { processedPrompt = processedPrompt.replace(new RegExp(`【分镜${shotIndex + 1}\\|`, 'i'), `首帧严格参考 [图${imgNum}]，【分镜${shotIndex + 1}|`); }
   }
 
   const actingPrefix = buildActingPrefix(characters, episode);
@@ -969,5 +970,46 @@ export function buildUniversalReferenceRequest(
     // formatter 输出的最终视频提示词同样统一追加约束后缀（剥离旧后缀防重复）
     return { processedPrompt: withVideoPromptSuffix(`${actingPrefix}\n\n${formatter(shots, characters, scenes, charIdToFaceImageNum, charIdToCostumeImageNum, charIdToAudioNum, sceneIdToImageNum, shotFirstFrameMap, charIdToPortraitImageNum)}`), referenceImages: imageUrls, referenceVideos, referenceAudios, referenceAudioMap, referenceModel, originalModel: episode.model || '', totalDuration, firstShotReferenceImageUrl: shots[0]?.referenceImageUrl, lastShotReferenceImageUrl: shots[shots.length - 1]?.referenceImageUrl };
   }
-  return { processedPrompt: withVideoPromptSuffix(`${actingPrefix}\n\n${processedPrompt}`), referenceImages: imageUrls, referenceVideos, referenceAudios, referenceAudioMap, referenceModel, originalModel: episode.model || '', totalDuration, firstShotReferenceImageUrl: shots[0]?.referenceImageUrl, lastShotReferenceImageUrl: shots[shots.length - 1]?.referenceImageUrl };
+  // 无 formatter 的兜底路径（minimaxi/aliyun/comfyui 等）：正文仍是内联 [图N] 引用风格，
+  // 提交前仿 seedance formatter 前置「参考锁定」块——先声明角色/场景参考，再进入分镜正文，
+  // 与 formatter 路径的提示词结构对齐（角色锁定行 + 场景行，编号与参考图数组一致）
+  const refBlockLines: string[] = [];
+  const refBlockCharIds = new Set<string>([
+    ...charIdToFaceImageNum.keys(),
+    ...charIdToCostumeImageNum.keys(),
+    ...charIdToPortraitImageNum.keys(),
+    ...charIdToAudioNum.keys(),
+  ]);
+  for (const charId of refBlockCharIds) {
+    const char = characters.find((c) => c.id === charId);
+    if (!char) continue;
+    const faceNum = charIdToFaceImageNum.get(charId);
+    const costumeNum = charIdToCostumeImageNum.get(charId);
+    const portraitNum = charIdToPortraitImageNum.get(charId);
+    const audioNum = charIdToAudioNum.get(charId);
+    const gender = char.gender || '';
+    const genderLabel = gender.includes('女') ? '女' : gender.includes('男') ? '男' : '';
+    let line = `- ${char.name}`;
+    if (genderLabel) line += `（${genderLabel}）`;
+    line += '：';
+    const parts: string[] = [];
+    if (faceNum) parts.push(`专属面部五官长相全程锁定完美复刻 [图${faceNum}]，绝对不能改动`);
+    if (portraitNum) parts.push(`穿衣穿搭造型、装束样式严格遵守 [图${portraitNum}]`);
+    else if (costumeNum) parts.push(`穿衣穿搭造型、装束样式严格遵守 [图${costumeNum}]`);
+    if (audioNum) parts.push(`发音音色必须严格参考 [音频${audioNum}]`);
+    if (char.voicePrompt) parts.push(char.voicePrompt.replace(/。+\s*$/, ''));
+    if (parts.length === 0) continue;
+    refBlockLines.push(line + parts.join('；') + '。');
+  }
+  for (const [sceneId, imgNum] of sceneIdToImageNum) {
+    const scene = scenes.find((s) => s.id === sceneId);
+    if (!scene) continue;
+    refBlockLines.push(`- 场景：参考 [图${imgNum}]（${scene.name}），图片仅做风格参考，实际场景要按剧情描述和需要进行调整`);
+  }
+  // 清理 LLM 原文遗留的空括号（如「【角色:凌父（）】」剥标后的「凌父（）」）
+  const cleanedPrompt = processedPrompt.replace(/（\s*）/g, '').replace(/\(\s*\)/g, '');
+  const fallbackPrompt = refBlockLines.length > 0
+    ? `${refBlockLines.join('\n')}\n\n${cleanedPrompt}`
+    : cleanedPrompt;
+  return { processedPrompt: withVideoPromptSuffix(`${actingPrefix}\n\n${fallbackPrompt}`), referenceImages: imageUrls, referenceVideos, referenceAudios, referenceAudioMap, referenceModel, originalModel: episode.model || '', totalDuration, firstShotReferenceImageUrl: shots[0]?.referenceImageUrl, lastShotReferenceImageUrl: shots[shots.length - 1]?.referenceImageUrl };
 }

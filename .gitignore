@@ -10,6 +10,7 @@ dist/
 
 # 本地上传数据
 backend/uploads/
+backend/workspace/
 
 # 系统与编辑器
 .DS_Store
