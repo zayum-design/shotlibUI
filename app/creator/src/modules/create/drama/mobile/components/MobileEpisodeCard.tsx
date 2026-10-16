@@ -125,8 +125,7 @@ export const MobileEpisodeCard: React.FC<MobileEpisodeCardProps> = ({ episode, e
           src={episode.generatedVideoUrl}
           controls
           playsInline
-          className="w-full rounded-lg bg-black"
-          style={{ maxHeight: 220 }}
+          className="w-full h-auto rounded-lg bg-black"
         />
       ) : (
         <Button
