@@ -1,0 +1,559 @@
+import { Injectable } from '@nestjs/common';
+import * as path from 'path';
+import * as fs from 'fs/promises';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
+import { AssetIoService, MIME_TYPE_TO_EXT } from '../asset-io.service';
+import { CreatorDramaAssetEntity } from '../../project-sync/entities/creator-drama-asset.entity';
+
+/**
+ * DramaAssetProcessorService
+ * 从 asset-processor.service.ts 拆分出来的 DramaAssetProcessorService 部分
+ */
+@Injectable()
+export class DramaAssetProcessorService {
+  constructor(
+    private readonly io: AssetIoService,
+    @InjectRepository(CreatorDramaAssetEntity)
+    private readonly dramaAssetRepo: Repository<CreatorDramaAssetEntity>,
+  ) {}
+
+  /**
+   * 判断 URL 是否已经是已存储地址，不需要再下载
+   *
+   * 包括：内部 asset 协议、workspace 本地路径、OSS/S3/COS 云存储地址、
+   * 以及 AiAssetProxyService.uploadToLocal 生成的本地 uploads 目录地址。
+   */
+  private isCloudUrl(url: string): boolean {
+    if (!url) return false;
+    // 内部 asset 协议
+    if (url.startsWith('asset://')) return true;
+    // workspace 本地路径（已下载到本地的）
+    if (url.startsWith('/api/workspace/')) return true;
+    // OSS/S3/COS 云存储地址（已在云端，无需重新下载）
+    if (url.includes('aliyuncs.com')) return true;
+    if (url.includes('amazonaws.com')) return true;
+    if (url.includes('cos.')) return true;
+    // 本地 uploads 目录 URL（来自 AiAssetProxyService.uploadToLocal）
+    if (url.includes('/uploads/ai-assets/')) return true;
+    return false;
+  }
+
+  /**
+   * 根据 assetId 从 creator_drama_project_assets 解析原始 URL
+   */
+  private async resolveUrlByAssetId(
+    projectId: string,
+    assetId: string,
+  ): Promise<string | null> {
+    if (!assetId) return null;
+    try {
+      const asset = await this.dramaAssetRepo.findOne({
+        where: {
+          project_id: projectId,
+          id: assetId,
+          category: 'image_asset',
+        },
+      });
+      return asset?.data?.original_url || null;
+    } catch (e) {
+      console.warn(`[DramaAssetProcessor] 解析 assetId 失败: ${assetId}`, e);
+      return null;
+    }
+  }
+
+  /**
+   * 获取实际可用的图片 URL：优先用 imageUrl，缺失时通过 assetId 解析
+   */
+  private async getEffectiveImageUrl(
+    item: any,
+    projectId: string,
+  ): Promise<string | null> {
+    if (!item || typeof item !== 'object') return null;
+    if (item.imageUrl) return item.imageUrl;
+    if (item.assetId) {
+      return await this.resolveUrlByAssetId(projectId, item.assetId);
+    }
+    return null;
+  }
+
+  /**
+   * 从 workspace 目录复制文件到目标路径
+   * 解析 /api/workspace/{projectId}/relative/path 格式，从 workspace/data/{memberId}/drama/{projectId}/relative/path 复制
+   */
+  private async copyWorkspaceFile(
+    workspaceUrl: string,
+    projectId: string,
+    targetPath: string,
+  ): Promise<boolean> {
+    try {
+      // 解析 /api/workspace/{projectId}/relative/path
+      const match = workspaceUrl.match(/^\/api\/workspace\/[^/]+\/(.+)$/);
+      if (!match) return false;
+      const relativePath = match[1];
+
+      // 从环境变量或配置获取 workspace 根路径
+      const workspaceRoot = path.join(process.cwd(), 'workspace');
+
+      // 尝试多个可能的路径（data/{memberId}/drama/{projectId} 或 drama/{projectId}）
+      const possiblePaths = [
+        path.join(workspaceRoot, 'data', '6', 'drama', projectId, relativePath),
+        path.join(workspaceRoot, 'data', '5', 'drama', projectId, relativePath),
+        path.join(workspaceRoot, 'drama', projectId, relativePath),
+      ];
+
+      for (const sourcePath of possiblePaths) {
+        try {
+          await fs.access(sourcePath);
+          await fs.copyFile(sourcePath, targetPath);
+          return true;
+        } catch {
+          // 文件不存在，尝试下一个路径
+        }
+      }
+
+      console.warn(
+        `[DramaAssetProcessor] workspace 文件不存在: ${workspaceUrl}`,
+      );
+      return false;
+    } catch (e) {
+      console.warn(
+        `[DramaAssetProcessor] 复制 workspace 文件失败: ${workspaceUrl}`,
+        e,
+      );
+      return false;
+    }
+  }
+
+  /**
+   * 保存图片文件到目标路径
+   *
+   * - 导出模式（useRelativePath=true）：始终下载文件，确保 zip 包含所有图片
+   * - 同步模式（useRelativePath=false）：已存储的 URL（OSS/uploads）跳过下载，保持原 URL 不变
+   */
+  private async saveImageFile(
+    imageUrl: string,
+    projectId: string,
+    targetPath: string,
+    useRelativePath: boolean,
+  ): Promise<boolean> {
+    // workspace 本地路径：从 workspace 目录复制
+    if (imageUrl.startsWith('/api/workspace/')) {
+      return this.copyWorkspaceFile(imageUrl, projectId, targetPath);
+    }
+    // 同步模式：云端 URL 和本地 uploads URL 已可访问，跳过下载
+    if (this.isCloudUrl(imageUrl) && !useRelativePath) {
+      return true;
+    }
+    // 导出模式或普通 HTTP URL：下载文件到目标路径
+    if (imageUrl.startsWith('http://') || imageUrl.startsWith('https://')) {
+      return this.io.downloadFile(imageUrl, targetPath);
+    }
+    // base64 数据
+    if (imageUrl.startsWith('data:')) {
+      return this.io.saveBase64File(imageUrl, targetPath);
+    }
+    return false;
+  }
+
+  // ========== Drama Assets ==========
+
+  async processDramaCharacters(
+    projectId: string,
+    filesPath: string,
+    characters: any[],
+    savedImages: string[],
+    useRelativePath: boolean = false,
+  ): Promise<void> {
+    const charactersAvatarsPath = path.join(filesPath, 'characters', 'avatars');
+    const charactersViewsPath = path.join(filesPath, 'characters', 'views');
+    await this.io.ensureDirectoryExists(charactersAvatarsPath);
+    await this.io.ensureDirectoryExists(charactersViewsPath);
+
+    for (let charIndex = 0; charIndex < characters.length; charIndex++) {
+      const character = characters[charIndex];
+      const charPinyin = this.io.chineseToPinyin(character.name);
+
+      // 处理头像（单字段 avatar）
+      if (character.avatar) {
+        const avatarUrl = character.avatar;
+        const fileName = `${charPinyin}-avatar.png`;
+        const targetPath = path.join(charactersAvatarsPath, fileName);
+        const success = await this.saveImageFile(
+          avatarUrl,
+          projectId,
+          targetPath,
+          useRelativePath,
+        );
+        if (success) {
+          if (useRelativePath) {
+            character.avatar = `./characters/avatars/${fileName}`;
+            savedImages.push(`characters/avatars/${fileName}`);
+          } else if (!this.isCloudUrl(avatarUrl)) {
+            character.avatar = `/api/workspace/${projectId}/characters/avatars/${fileName}`;
+            savedImages.push(`characters/avatars/${fileName}`);
+          }
+        }
+      }
+
+      // 处理头像数组（avatarImages）
+      if (character.avatarImages && character.avatarImages.length > 0) {
+        for (let i = 0; i < character.avatarImages.length; i++) {
+          const avatarImage = character.avatarImages[i];
+          const imageUrl = await this.getEffectiveImageUrl(
+            avatarImage,
+            projectId,
+          );
+          if (!imageUrl) continue;
+          const fileName = `${charPinyin}-avatar-${i}.png`;
+          const targetPath = path.join(charactersAvatarsPath, fileName);
+          const success = await this.saveImageFile(
+            imageUrl,
+            projectId,
+            targetPath,
+            useRelativePath,
+          );
+          if (success) {
+            if (useRelativePath) {
+              avatarImage.imageUrl = `./characters/avatars/${fileName}`;
+              savedImages.push(`characters/avatars/${fileName}`);
+            } else if (!this.isCloudUrl(imageUrl)) {
+              avatarImage.imageUrl = `/api/workspace/${projectId}/characters/avatars/${fileName}`;
+              savedImages.push(`characters/avatars/${fileName}`);
+            }
+          }
+        }
+      }
+
+      // 处理多视图 (multiViewImages)
+      if (character.multiViewImages && character.multiViewImages.length > 0) {
+        for (let i = 0; i < character.multiViewImages.length; i++) {
+          const multiViewImage = character.multiViewImages[i];
+          const imageUrl = await this.getEffectiveImageUrl(
+            multiViewImage,
+            projectId,
+          );
+          if (!imageUrl) continue;
+          const fileName = `${charPinyin}-multiview-${i}.png`;
+          const targetPath = path.join(charactersViewsPath, fileName);
+          const success = await this.saveImageFile(
+            imageUrl,
+            projectId,
+            targetPath,
+            useRelativePath,
+          );
+          if (success) {
+            if (useRelativePath) {
+              multiViewImage.imageUrl = `./characters/views/${fileName}`;
+              savedImages.push(`characters/views/${fileName}`);
+            } else if (!this.isCloudUrl(imageUrl)) {
+              multiViewImage.imageUrl = `/api/workspace/${projectId}/characters/views/${fileName}`;
+              savedImages.push(`characters/views/${fileName}`);
+            }
+          }
+        }
+      }
+
+      // 处理形象照 (fullBodyImages)
+      if (character.fullBodyImages && character.fullBodyImages.length > 0) {
+        for (let i = 0; i < character.fullBodyImages.length; i++) {
+          const fullBodyImage = character.fullBodyImages[i];
+          const imageUrl = await this.getEffectiveImageUrl(
+            fullBodyImage,
+            projectId,
+          );
+          if (!imageUrl) continue;
+          const fileName = `${charPinyin}-fullbody-${i}.png`;
+          const targetPath = path.join(charactersViewsPath, fileName);
+          const success = await this.saveImageFile(
+            imageUrl,
+            projectId,
+            targetPath,
+            useRelativePath,
+          );
+          if (success) {
+            if (useRelativePath) {
+              fullBodyImage.imageUrl = `./characters/views/${fileName}`;
+              savedImages.push(`characters/views/${fileName}`);
+            } else if (!this.isCloudUrl(imageUrl)) {
+              fullBodyImage.imageUrl = `/api/workspace/${projectId}/characters/views/${fileName}`;
+              savedImages.push(`characters/views/${fileName}`);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  async processDramaScenes(
+    projectId: string,
+    filesPath: string,
+    scenes: any[],
+    savedImages: string[],
+    useRelativePath: boolean = false,
+  ): Promise<void> {
+    const scenesPath = path.join(filesPath, 'scenes');
+    await this.io.ensureDirectoryExists(scenesPath);
+
+    for (let sceneIndex = 0; sceneIndex < scenes.length; sceneIndex++) {
+      const scene = scenes[sceneIndex];
+      const scenePinyin = this.io.chineseToPinyin(scene.name);
+
+      // 关键修复：imageUrls 缺失时尝试用 imageAssetIds 解析出 URL
+      const hasImageUrls =
+        Array.isArray(scene.imageUrls) && scene.imageUrls.length > 0;
+      const hasImageAssetIds =
+        Array.isArray(scene.imageAssetIds) && scene.imageAssetIds.length > 0;
+      if (!hasImageUrls && hasImageAssetIds) {
+        const resolvedUrls: string[] = [];
+        for (const assetId of scene.imageAssetIds) {
+          const url = assetId
+            ? await this.resolveUrlByAssetId(projectId, assetId)
+            : null;
+          resolvedUrls.push(url || '');
+        }
+        scene.imageUrls = resolvedUrls;
+      }
+
+      if (scene.imageUrls && scene.imageUrls.length > 0) {
+        for (let i = 0; i < scene.imageUrls.length; i++) {
+          const imageUrl = scene.imageUrls[i];
+          if (!imageUrl) continue;
+          const fileName = `${scenePinyin}-scene-${i}.png`;
+          const targetPath = path.join(scenesPath, fileName);
+          const success = await this.saveImageFile(
+            imageUrl,
+            projectId,
+            targetPath,
+            useRelativePath,
+          );
+          if (success) {
+            if (useRelativePath) {
+              scene.imageUrls[i] = `./scenes/${fileName}`;
+              savedImages.push(`scenes/${fileName}`);
+            } else if (!this.isCloudUrl(imageUrl)) {
+              scene.imageUrls[i] =
+                `/api/workspace/${projectId}/scenes/${fileName}`;
+              savedImages.push(`scenes/${fileName}`);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  async processDramaEpisodes(
+    projectId: string,
+    filesPath: string,
+    episodes: any[],
+    savedImages: string[],
+    useRelativePath: boolean = false,
+    episodeNumber?: number,
+  ): Promise<void> {
+    const framesPath = path.join(filesPath, 'frames');
+    // 分集子目录（如 videos/E01/）：多分集项目的视频按分集归档，
+    // 无分集目录时各分集的 ep_1/ep_2 文件名互相覆盖且无法区分归属
+    const epDirName = episodeNumber
+      ? `E${String(episodeNumber).padStart(2, '0')}`
+      : '';
+    const videosPath = epDirName
+      ? path.join(filesPath, 'videos', epDirName)
+      : path.join(filesPath, 'videos');
+    // videos/{E01} 在 zip/URL 中的相对前缀
+    const videosRelPrefix = epDirName ? `videos/${epDirName}` : 'videos';
+    await this.io.ensureDirectoryExists(framesPath);
+    await this.io.ensureDirectoryExists(videosPath);
+
+    for (let epIndex = 0; epIndex < episodes.length; epIndex++) {
+      const episode = episodes[epIndex];
+      const epId = episode.id || `episode-${epIndex}`;
+
+      // 首帧
+      if (episode.firstFrameImageUrl) {
+        const fileName = `${epId}-first.png`;
+        const targetPath = path.join(framesPath, fileName);
+        const success = await this.saveImageFile(
+          episode.firstFrameImageUrl,
+          projectId,
+          targetPath,
+          useRelativePath,
+        );
+        if (success) {
+          if (useRelativePath) {
+            episode.firstFrameImageUrl = `./frames/${fileName}`;
+            savedImages.push(`frames/${fileName}`);
+          } else if (!this.isCloudUrl(episode.firstFrameImageUrl)) {
+            episode.firstFrameImageUrl = `/api/workspace/${projectId}/frames/${fileName}`;
+            savedImages.push(`frames/${fileName}`);
+          }
+        }
+      }
+
+      // 尾帧
+      if (episode.lastFrameImageUrl) {
+        const fileName = `${epId}-last.png`;
+        const targetPath = path.join(framesPath, fileName);
+        const success = await this.saveImageFile(
+          episode.lastFrameImageUrl,
+          projectId,
+          targetPath,
+          useRelativePath,
+        );
+        if (success) {
+          if (useRelativePath) {
+            episode.lastFrameImageUrl = `./frames/${fileName}`;
+            savedImages.push(`frames/${fileName}`);
+          } else if (!this.isCloudUrl(episode.lastFrameImageUrl)) {
+            episode.lastFrameImageUrl = `/api/workspace/${projectId}/frames/${fileName}`;
+            savedImages.push(`frames/${fileName}`);
+          }
+        }
+      }
+
+      // 生成的视频
+      if (episode.generatedVideoUrl) {
+        const epPinyin = this.io.chineseToPinyin(episode.title || epId);
+        const urlPath =
+          this.isCloudUrl(episode.generatedVideoUrl) && !useRelativePath
+            ? path.basename(episode.generatedVideoUrl)
+            : new URL(episode.generatedVideoUrl).pathname;
+        const ext = path.extname(urlPath) || '.mp4';
+        const fileName = `ep_${epIndex + 1}_${epPinyin}${ext}`;
+        const targetPath = path.join(videosPath, fileName);
+        const success = await this.saveImageFile(
+          episode.generatedVideoUrl,
+          projectId,
+          targetPath,
+          useRelativePath,
+        );
+        if (success) {
+          if (useRelativePath) {
+            episode.generatedVideoUrl = `./${videosRelPrefix}/${fileName}`;
+            savedImages.push(`${videosRelPrefix}/${fileName}`);
+          } else if (!this.isCloudUrl(episode.generatedVideoUrl)) {
+            episode.generatedVideoUrl = `/api/workspace/${projectId}/${videosRelPrefix}/${fileName}`;
+            savedImages.push(`${videosRelPrefix}/${fileName}`);
+          }
+        }
+      }
+
+      // 历史生成的视频
+      if (episode.generatedVideos && Array.isArray(episode.generatedVideos)) {
+        for (let vIdx = 0; vIdx < episode.generatedVideos.length; vIdx++) {
+          const video = episode.generatedVideos[vIdx];
+          if (!video?.url) continue;
+          const epPinyin = this.io.chineseToPinyin(episode.title || epId);
+          const urlPath =
+            this.isCloudUrl(video.url) && !useRelativePath
+              ? path.basename(video.url)
+              : new URL(video.url).pathname;
+          const ext = path.extname(urlPath) || '.mp4';
+          const fileName = `ep_${epIndex + 1}_${epPinyin}-history-${vIdx}${ext}`;
+          const targetPath = path.join(videosPath, fileName);
+          const success = await this.saveImageFile(
+            video.url,
+            projectId,
+            targetPath,
+            useRelativePath,
+          );
+          if (success) {
+            if (useRelativePath) {
+              video.url = `./${videosRelPrefix}/${fileName}`;
+              savedImages.push(`${videosRelPrefix}/${fileName}`);
+            } else if (!this.isCloudUrl(video.url)) {
+              video.url = `/api/workspace/${projectId}/${videosRelPrefix}/${fileName}`;
+              savedImages.push(`${videosRelPrefix}/${fileName}`);
+            }
+          }
+        }
+      }
+
+      // 分镜参考图
+      if (episode.shots && Array.isArray(episode.shots)) {
+        const shotsPath = path.join(filesPath, 'shots');
+        await this.io.ensureDirectoryExists(shotsPath);
+        for (let shotIndex = 0; shotIndex < episode.shots.length; shotIndex++) {
+          const shot = episode.shots[shotIndex];
+          if (!shot?.referenceImageUrl) continue;
+          const fileName = `${epId}-shot-${shotIndex}.png`;
+          const targetPath = path.join(shotsPath, fileName);
+          const success = await this.saveImageFile(
+            shot.referenceImageUrl,
+            projectId,
+            targetPath,
+            useRelativePath,
+          );
+          if (success) {
+            if (useRelativePath) {
+              shot.referenceImageUrl = `./shots/${fileName}`;
+              savedImages.push(`shots/${fileName}`);
+            } else if (!this.isCloudUrl(shot.referenceImageUrl)) {
+              shot.referenceImageUrl = `/api/workspace/${projectId}/shots/${fileName}`;
+              savedImages.push(`shots/${fileName}`);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  async processDramaAudioAssets(
+    projectId: string,
+    filesPath: string,
+    audioAssets: any[],
+    savedImages: string[],
+    useRelativePath: boolean = false,
+  ): Promise<void> {
+    const audiosPath = path.join(filesPath, 'audios');
+    await this.io.ensureDirectoryExists(audiosPath);
+
+    for (let i = 0; i < audioAssets.length; i++) {
+      const asset = audioAssets[i];
+      if (!asset) continue;
+
+      // 处理音频文件
+      if (asset.audioUrl) {
+        const audioUrl = asset.audioUrl;
+        const fileName = `audio-${i}.mp3`;
+        const targetPath = path.join(audiosPath, fileName);
+        const success = await this.saveImageFile(
+          audioUrl,
+          projectId,
+          targetPath,
+          useRelativePath,
+        );
+        if (success) {
+          if (useRelativePath) {
+            asset.audioUrl = `./audios/${fileName}`;
+            savedImages.push(`audios/${fileName}`);
+          } else if (!this.isCloudUrl(audioUrl)) {
+            asset.audioUrl = `/api/workspace/${projectId}/audios/${fileName}`;
+            savedImages.push(`audios/${fileName}`);
+          }
+        }
+      }
+
+      // 处理封面图
+      if (asset.coverUrl) {
+        const coverUrl = asset.coverUrl;
+        const fileName = `audio-cover-${i}.png`;
+        const targetPath = path.join(audiosPath, fileName);
+        const success = await this.saveImageFile(
+          coverUrl,
+          projectId,
+          targetPath,
+          useRelativePath,
+        );
+        if (success) {
+          if (useRelativePath) {
+            asset.coverUrl = `./audios/${fileName}`;
+            savedImages.push(`audios/${fileName}`);
+          } else if (!this.isCloudUrl(coverUrl)) {
+            asset.coverUrl = `/api/workspace/${projectId}/audios/${fileName}`;
+            savedImages.push(`audios/${fileName}`);
+          }
+        }
+      }
+    }
+  }
+}

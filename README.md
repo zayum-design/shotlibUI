@@ -1,0 +1,89 @@
+# shotlib 开源版(剧本生成短剧)
+
+从 [shotlib](https://shotlib.com) 商业版派生的开源版本:**剧本 → 分集 → 场景/分镜 → AI 视频** 全流程短剧创作工具。
+
+- ✅ **完全无登录**:零用户体系,数据全部挂固定 `member_id`,打开即用
+- ✅ **无积分/支付/订阅**:所有生成调用零门槛放行
+- ✅ **技术架构与商业版一致**:NestJS 11 + React 19 + Vite + Zustand + PostgreSQL
+- ✅ **Docker Compose 一键启动**
+
+> 本仓库由商业版仓库机械派生(见下文「与商业版的关系」),不是独立维护的 fork。
+
+## 功能
+
+| 模块 | 说明 |
+|------|------|
+| 剧本工作流 | 粘贴剧本 → AI 解析分集/场景 → 角色形象 → 分镜提示词 → 逐镜头生成图片/视频 |
+| 即时创作 | 无剧本快速模式,场景卡片式编辑与生成 |
+| 多供应商 AI | DeepSeek / Moonshot / MiniMax / 火山引擎 / 阿里百炼 等,模型清单由后端 `model.json` 配置驱动 |
+| 资产管理 | 项目资产库、参考图、角色一致性(形象照 + 三视图) |
+| 任务面板 | 生成任务悬浮球,进度与失败重试 |
+
+不包含:后台管理、会员/订阅、积分/支付、素材库、平台发布、音乐/MV/广告等其它创作形态。
+
+## 快速开始(Docker Compose)
+
+前置要求:Docker 20.10+。
+
+```bash
+git clone https://github.com/<your-org>/shotlibUI.git
+cd shotlibUI
+cp .env.example .env          # 填写至少一个 AI 供应商 Key
+docker compose up -d --build
+```
+
+打开 http://localhost:8080 即可开始创作。
+
+服务构成:
+
+| 服务 | 说明 |
+|------|------|
+| `db` | PostgreSQL 16,数据卷 `db-data` 持久化;后端默认自动建表(`DB_SYNCHRONIZE=true`),无需迁移 |
+| `backend` | NestJS 后端(:3000);本地上传存卷 `uploads/` |
+| `creator` | 前端 nginx(:8080),静态资源 + `/api`、`/uploads` 反代 |
+
+停止/清理:`docker compose down`;连数据卷一起清理:`docker compose down -v`。
+
+### 本地开发(不用 Docker)
+
+```bash
+# 后端(需本机 PostgreSQL,默认库名 shotlib_oss,自动建表)
+cd backend && npm install && npm run start:dev
+
+# 前端(:5175,/api 代理到 localhost:3000)
+cd app/creator && npm install && npm run dev
+```
+
+## 配置
+
+全部配置经根目录 `.env` 注入(模板见 `.env.example`):
+
+- **AI Key**:`DEEPSEEK_API_KEY` / `MOONSHOT_API_KEY` / `MINIMAX_API_KEY` / `VOLCENGINE_API_KEY` / `ALIYUN_DASHSCOPE_API_KEY` / `NANO_BANANA_API_KEY` / `APIYI_API_KEY` / `SUNO_API_KEY`,按所用模型填写,留空则对应模型不可用
+- **上传**:`UPLOAD_MODE=local`(默认,容器卷)或 `oss`(阿里云 OSS,填 `OSS_*` 变量)
+- **队列**:`REDIS_ENABLED=false`(默认,同步调用);异步队列需自行扩展 compose 增加 Redis
+
+模型清单(供应商、模型 ID、计费描述)由各供应商目录下的 `model.json` 单一配置源驱动,新增供应商只需加目录 + 配置,不改业务代码。
+
+## 目录结构
+
+```
+backend/            NestJS 后端
+  src/apps/portal/creator/   短剧创作应用(drama / workspace / shared)
+  src/core/                  基础设施(数据库、通用过滤器/拦截器)
+app/creator/        React 19 + Vite 前端
+  src/modules/create/drama/  短剧工作流 + 即时创作
+  src/shared/                共享组件/状态/API
+docker-compose.yml  编排入口
+```
+
+## 与商业版的关系
+
+本仓库是商业版(私有仓库)的**可重复派生物**:
+
+- 商业版是唯一事实源;本仓库代码由 `oss-sync` 机制机械派生(白名单拷贝 + 接缝文件替换 + `OSS-REMOVE` 块剥离),派生过程不做任何理解式改写
+- 无登录/无计费通过统一接缝实现:后端鉴权守卫恒通过、计费策略为 Noop;前端 authStore 为本地桩
+- 因此**请勿在本仓库直接修 bug 或加功能**——改动应提交到商业版,再重新派生;否则下次同步会被覆盖
+
+## License
+
+[Apache-2.0](LICENSE)

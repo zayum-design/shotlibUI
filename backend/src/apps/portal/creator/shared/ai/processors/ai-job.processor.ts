@@ -1,0 +1,1539 @@
+import { Processor, Process } from '@nestjs/bull';
+import { Logger } from '@nestjs/common';
+import type { Job } from 'bull';
+import { AIModelService } from '../application/ai-model.service';
+import { CharactersService } from '@/modules/drama/application/services/characters.service';
+import { EpisodesService } from '@/modules/drama/application/services/episodes.service';
+import { ImageProcessingService } from '@/shared/processing/image/image-processing.service';
+import { VideoProcessingService } from '@/shared/processing/video/video-processing.service';
+import { TextProcessingService } from '@/shared/processing/text/text-processing.service';
+import { MusicProcessingService } from '@/shared/processing/music/music-processing.service';
+import {
+  MusicGenerationTask,
+  MusicGenerationStatus,
+} from '@/shared/processing/dto/music-processing.dto';
+import { CostPolicy } from '@/shared/billing/cost-policy';
+import { VariantConcurrencyGuard } from '../application/variant-concurrency.guard';
+
+interface GenerateScriptJobData {
+  modelId: string;
+  topic: string;
+  agentType?: string;
+  subStyleHint?: string;
+  skills?: string[];
+  isEnding?: boolean;
+  genre?: string;
+  genreGuide?: string;
+  genreHooks?: string;
+  creationMode?: string;
+}
+
+interface ParseScriptJobData {
+  modelId: string;
+  script: string;
+  /** 前面分集角色清单（name+age），跨集年龄桶拆分判定依据 */
+  previousCharacters?: Array<{ name: string; age?: string }>;
+}
+
+interface ReviewScriptJobData {
+  modelId: string;
+  mode: 'review' | 'modify' | 'audience-review';
+  script: string;
+  summary?: string;
+  requirement?: string;
+  /** mode=audience-review 时的目标受众群体（构建观众 agent 的画像依据） */
+  audiences?: string[];
+}
+
+interface ReviewAssetsJobData {
+  modelId: string;
+  mode: 'review' | 'modify';
+  script: string;
+  characters: any[];
+  scenes: any[];
+  requirement?: string;
+}
+
+interface ReviewEpisodesJobData {
+  modelId: string;
+  mode: 'review' | 'modify';
+  script: string;
+  episodes: any[];
+  characters?: any[];
+  requirement?: string;
+}
+
+interface GenerateAvatarJobData {
+  characterId: string;
+  avatarPrompt: string;
+  referenceAvatarUrl?: string;
+  model?: string;
+  globalPrompt?: string;
+  width?: number;
+  height?: number;
+  memberId?: number;
+  projectType?: string;
+  projectId?: string;
+}
+
+interface GenerateViewsJobData {
+  characterId: string;
+  model?: string;
+  referenceAvatarUrl?: string;
+  globalPrompt?: string;
+  imagePrompt?: string;
+  aspectRatio?: string;
+  memberId?: number;
+  projectType?: string;
+  projectId?: string;
+}
+
+interface GeneratePortraitJobData {
+  characterId: string;
+  avatarUrl: string;
+  portraitPrompt: string;
+  model?: string;
+  count?: number;
+  aspectRatio?: string;
+  globalPrompt?: string;
+  memberId?: number;
+  projectType?: string;
+  projectId?: string;
+}
+
+interface RegenerateViewJobData {
+  characterId: string;
+  index: string;
+  model?: string;
+  globalPrompt?: string;
+  aspectRatio?: string;
+  memberId?: number;
+  projectType?: string;
+  projectId?: string;
+}
+
+interface ExpandViewJobData {
+  characterId: string;
+  model?: string;
+  referenceImageUrl: string;
+  globalPrompt?: string;
+  expandPrompt?: string;
+  aspectRatio?: string;
+  baseUrl?: string;
+  memberId?: number;
+  projectType?: string;
+  projectId?: string;
+}
+
+interface GenerateImageJobData {
+  modelId: string;
+  type: any;
+  data: any;
+  preview?: boolean;
+  memberId?: number;
+  projectType?: string;
+  projectId?: string;
+}
+
+interface GenerateEpisodeJobData {
+  script: string;
+  characters?: any[];
+  scenes?: any[];
+  /** 道具列表（分镜提示词通过【道具:名】标记引用） */
+  props?: any[];
+  model?: string;
+  memberId?: number;
+  projectType?: string;
+  projectId?: string;
+  /** 当前分集号（>1 时注入上集结尾状态） */
+  episodeNumber?: number;
+  /** 本集事件分桶文本（来自剧本分解的分集纲要） */
+  episodeOutline?: string;
+  /** 片段时长上限（秒）:15 或 30,默认 15 */
+  maxEpisodeDuration?: number;
+}
+
+interface GenerateVideoJobData {
+  episodeId: string;
+  videoPrompt: string;
+  model?: string;
+  duration?: number;
+  resolution?: string;
+  memberId?: number;
+  projectType?: string;
+  projectId?: string;
+}
+
+interface GenerateVideoWithFramesJobData {
+  episodeId: string;
+  videoPrompt: string;
+  firstFrameUrl: string;
+  lastFrameUrl?: string;
+  model?: string;
+  generateAudio?: boolean;
+  ratio?: string;
+  duration?: number;
+  resolution?: string;
+  memberId?: number;
+  projectType?: string;
+  projectId?: string;
+}
+
+interface GenerateVideoWithReferencesJobData {
+  episodeId: string;
+  videoPrompt: string;
+  referenceImageUrls: string[];
+  referenceVideos?: string[];
+  referenceAudios?: string[];
+  referenceAudioMap?: Record<string, string>;
+  firstFrameUrl?: string;
+  lastFrameUrl?: string;
+  model?: string;
+  ratio?: string;
+  duration?: number;
+  resolution?: string;
+  memberId?: number;
+  projectType?: string;
+  projectId?: string;
+}
+
+interface GenerateFirstFrameJobData {
+  episodeId: string;
+  prompt: string;
+  model?: string;
+  globalPrompt?: string;
+  referenceImageUrls?: string[];
+  referenceImageUrl?: string;
+  aspectRatio?: string;
+  memberId?: number;
+  projectType?: string;
+  projectId?: string;
+  episodeNumber?: number;
+}
+
+interface GenerateLastFrameJobData {
+  episodeId: string;
+  prompt: string;
+  model?: string;
+  globalPrompt?: string;
+  referenceImageUrls?: string[];
+  referenceImageUrl?: string;
+  aspectRatio?: string;
+  memberId?: number;
+  projectType?: string;
+  projectId?: string;
+  episodeNumber?: number;
+}
+
+interface GenerateSceneShotsJobData {
+  modelId: string;
+  type: string;
+  input: string;
+  parameters?: Record<string, any>;
+  systemPrompt?: string;
+  promptType?: string;
+  /** 通用文本处理（text-processing 端点）入队时携带，供失败退款 */
+  memberId?: number;
+  credits?: {
+    provider: string;
+    variantId: string;
+    taskType: string;
+  };
+}
+
+interface GenerateMusicJobData {
+  memberId?: number;
+  projectId?: string;
+  prompt: string;
+  style?: string;
+  mood?: string;
+  model?: string;
+  instrumental?: boolean;
+  duration?: number;
+  lyrics?: string;
+  customMode?: boolean;
+  title?: string;
+  negativeTags?: string;
+  vocalGender?: string;
+  styleWeight?: number;
+  weirdnessConstraint?: number;
+  audioWeight?: number;
+  personaId?: string;
+  personaModel?: string;
+  /// Suno 真实任务 ID（submit 后由 processor 写入，供前端轮询进度时使用）
+  sunoTaskId?: string;
+}
+
+interface GenerateLyricsJobData {
+  model: string;
+  prompt: string;
+  style?: string;
+  mood?: string;
+  /** music lyrics 端点入队时携带，供失败退款 */
+  memberId?: number;
+  credits?: {
+    provider: string;
+    variantId: string;
+    taskType: string;
+  };
+}
+
+@Processor('creator-ai-generation')
+export class AiJobProcessor {
+  private readonly logger = new Logger(AiJobProcessor.name);
+
+  constructor(
+    private readonly aiModelService: AIModelService,
+    private readonly charactersService: CharactersService,
+    private readonly episodesService: EpisodesService,
+    private readonly imageProcessingService: ImageProcessingService,
+    private readonly videoProcessingService: VideoProcessingService,
+    private readonly textProcessingService: TextProcessingService,
+    private readonly musicProcessingService: MusicProcessingService,
+    private readonly costPolicy: CostPolicy,
+    private readonly concurrencyGuard: VariantConcurrencyGuard,
+  ) {}
+
+  /**
+   * 任务失败时尝试返还积分
+   */
+  private async refundOnJobFailure(job: Job<any>): Promise<void> {
+    if (job.data?.memberId && job.data?.credits) {
+      try {
+        await this.costPolicy.refund(
+          job.data.memberId,
+          job.id as string,
+          `${job.data.credits.taskType || 'AI任务'} 异步任务失败，返还积分`,
+        );
+      } catch (refundError: any) {
+        this.logger.warn(
+          `[Job ${job.id}] 积分返还失败: ${refundError.message}`,
+        );
+      }
+    }
+  }
+
+  @Process('generate-script')
+  async handleGenerateScript(job: Job<GenerateScriptJobData>) {
+    const {
+      modelId,
+      topic,
+      agentType,
+      subStyleHint,
+      skills,
+      isEnding,
+      genre,
+      genreGuide,
+      genreHooks,
+      creationMode,
+    } = job.data;
+    this.logger.log(
+      `[Job ${job.id}] Starting script generation, model: ${modelId}, isEnding: ${isEnding ? 'yes' : 'no'}, topic: ${topic.substring(0, 50)}...`,
+    );
+    const startTime = Date.now();
+    try {
+      const { script, summary } = await this.aiModelService.generateScript(
+        modelId,
+        {
+          topic,
+          agentType,
+          subStyleHint,
+          skills,
+          isEnding,
+          genre,
+          genreGuide,
+          genreHooks,
+          creationMode,
+        },
+      );
+      const duration = Date.now() - startTime;
+      this.logger.log(
+        `[Job ${job.id}] Script generation completed in ${duration}ms, script length: ${script.length}, summary length: ${summary.length}`,
+      );
+      return { success: true, data: { script, summary }, duration };
+    } catch (error: any) {
+      this.logger.error(
+        `[Job ${job.id}] Script generation failed: ${error.message}`,
+      );
+      throw error;
+    }
+  }
+
+  @Process('parse-script')
+  async handleParseScript(job: Job<ParseScriptJobData>) {
+    const { modelId, script, previousCharacters } = job.data;
+    this.logger.log(`[Job ${job.id}] Starting parse-script`);
+    const startTime = Date.now();
+    try {
+      const result = await this.aiModelService.parseScript(modelId, {
+        script,
+        previousCharacters,
+      });
+      const duration = Date.now() - startTime;
+      this.logger.log(
+        `[Job ${job.id}] parse-script completed in ${duration}ms`,
+      );
+      return { success: true, data: result, duration };
+    } catch (error: any) {
+      this.logger.error(
+        `[Job ${job.id}] parse-script failed: ${error.message}`,
+      );
+      throw error;
+    }
+  }
+
+  @Process('review-script')
+  async handleReviewScript(job: Job<ReviewScriptJobData>) {
+    const { modelId, mode, script, summary, requirement, audiences } = job.data;
+    this.logger.log(`[Job ${job.id}] Starting review-script, mode: ${mode}`);
+    const startTime = Date.now();
+    try {
+      if (mode === 'modify') {
+        const modified = await this.aiModelService.modifyScript(modelId, {
+          script,
+          summary,
+          requirement: requirement || '',
+        });
+        const duration = Date.now() - startTime;
+        this.logger.log(
+          `[Job ${job.id}] review-script(modify) completed in ${duration}ms`,
+        );
+        // 剧本与故事梗概同步修改：summary 一并返回
+        return {
+          success: true,
+          data: { mode, script: modified.script, summary: modified.summary },
+          duration,
+        };
+      }
+      // audience-review：观众审阅（构建观众 agent 审阅，不提取角色清单建议）
+      const isAudienceReview = mode === 'audience-review';
+      const { report, characterSuggestions } =
+        await this.aiModelService.reviewScript(modelId, {
+          mode: isAudienceReview ? 'audience-review' : 'review',
+          script,
+          summary,
+          audiences,
+        });
+      const duration = Date.now() - startTime;
+      this.logger.log(
+        `[Job ${job.id}] review-script(${mode}) completed in ${duration}ms`,
+      );
+      return {
+        success: true,
+        data: {
+          mode,
+          report,
+          characterSuggestions: isAudienceReview ? undefined : characterSuggestions,
+        },
+        duration,
+      };
+    } catch (error: any) {
+      this.logger.error(
+        `[Job ${job.id}] review-script failed: ${error.message}`,
+      );
+      await this.refundOnJobFailure(job);
+      throw error;
+    }
+  }
+
+  @Process('review-assets')
+  async handleReviewAssets(job: Job<ReviewAssetsJobData>) {
+    const { modelId, mode, script, characters, scenes, requirement } = job.data;
+    this.logger.log(`[Job ${job.id}] Starting review-assets, mode: ${mode}`);
+    const startTime = Date.now();
+    try {
+      if (mode === 'modify') {
+        const changes = await this.aiModelService.modifyAssetPrompts(modelId, {
+          script,
+          characters: characters || [],
+          scenes: scenes || [],
+          requirement: requirement || '',
+        });
+        const duration = Date.now() - startTime;
+        this.logger.log(
+          `[Job ${job.id}] review-assets(modify) completed in ${duration}ms`,
+        );
+        return { success: true, data: { mode, changes }, duration };
+      }
+      const report = await this.aiModelService.reviewAssetPrompts(modelId, {
+        script,
+        characters: characters || [],
+        scenes: scenes || [],
+      });
+      const duration = Date.now() - startTime;
+      this.logger.log(
+        `[Job ${job.id}] review-assets(review) completed in ${duration}ms`,
+      );
+      return { success: true, data: { mode, report }, duration };
+    } catch (error: any) {
+      this.logger.error(
+        `[Job ${job.id}] review-assets failed: ${error.message}`,
+      );
+      await this.refundOnJobFailure(job);
+      throw error;
+    }
+  }
+
+  @Process('review-episodes')
+  async handleReviewEpisodes(job: Job<ReviewEpisodesJobData>) {
+    const { modelId, mode, script, episodes, characters, requirement } =
+      job.data;
+    this.logger.log(`[Job ${job.id}] Starting review-episodes, mode: ${mode}`);
+    const startTime = Date.now();
+    try {
+      if (mode === 'modify') {
+        const changes = await this.aiModelService.modifyEpisodePrompts(
+          modelId,
+          {
+            script,
+            episodes: episodes || [],
+            characters,
+            requirement: requirement || '',
+          },
+        );
+        const duration = Date.now() - startTime;
+        this.logger.log(
+          `[Job ${job.id}] review-episodes(modify) completed in ${duration}ms`,
+        );
+        return { success: true, data: { mode, changes }, duration };
+      }
+      const report = await this.aiModelService.reviewEpisodePrompts(modelId, {
+        script,
+        episodes: episodes || [],
+        characters,
+      });
+      const duration = Date.now() - startTime;
+      this.logger.log(
+        `[Job ${job.id}] review-episodes(review) completed in ${duration}ms`,
+      );
+      return { success: true, data: { mode, report }, duration };
+    } catch (error: any) {
+      this.logger.error(
+        `[Job ${job.id}] review-episodes failed: ${error.message}`,
+      );
+      await this.refundOnJobFailure(job);
+      throw error;
+    }
+  }
+
+  @Process('generate-avatar')
+  async handleGenerateAvatar(job: Job<GenerateAvatarJobData>) {
+    const {
+      characterId,
+      avatarPrompt,
+      referenceAvatarUrl,
+      model,
+      globalPrompt,
+      width,
+      height,
+      memberId,
+      projectId,
+    } = job.data;
+    this.logger.log(
+      `[Job ${job.id}] Starting generate-avatar for ${characterId}`,
+    );
+    const startTime = Date.now();
+    try {
+      const result = await this.charactersService.generateAvatar(
+        characterId,
+        {
+          avatarPrompt,
+          referenceAvatarUrl,
+          model,
+          globalPrompt,
+          width,
+          height,
+        },
+        memberId,
+        projectId,
+      );
+      const duration = Date.now() - startTime;
+      this.logger.log(
+        `[Job ${job.id}] generate-avatar completed in ${duration}ms`,
+      );
+      return { success: true, data: result.data, duration };
+    } catch (error: any) {
+      this.logger.error(
+        `[Job ${job.id}] generate-avatar failed: ${error.message}`,
+      );
+      throw error;
+    }
+  }
+
+  @Process('generate-views')
+  async handleGenerateViews(job: Job<GenerateViewsJobData>) {
+    const {
+      characterId,
+      model,
+      referenceAvatarUrl,
+      globalPrompt,
+      imagePrompt,
+      aspectRatio,
+      memberId,
+      projectId,
+    } = job.data;
+    this.logger.log(
+      `[Job ${job.id}] Starting generate-views for ${characterId}`,
+    );
+    const startTime = Date.now();
+    try {
+      const result = await this.charactersService.generateViews(
+        characterId,
+        {
+          model,
+          referenceAvatarUrl,
+          globalPrompt,
+          imagePrompt,
+          aspectRatio,
+        },
+        memberId,
+        projectId,
+      );
+      const duration = Date.now() - startTime;
+      this.logger.log(
+        `[Job ${job.id}] generate-views completed in ${duration}ms`,
+      );
+      return { success: true, data: result.data, duration };
+    } catch (error: any) {
+      this.logger.error(
+        `[Job ${job.id}] generate-views failed: ${error.message}`,
+      );
+      throw error;
+    }
+  }
+
+  @Process('generate-portrait')
+  async handleGeneratePortrait(job: Job<GeneratePortraitJobData>) {
+    const {
+      characterId,
+      avatarUrl,
+      portraitPrompt,
+      model,
+      count,
+      aspectRatio,
+      globalPrompt,
+      memberId,
+      projectId,
+    } = job.data;
+    this.logger.log(
+      `[Job ${job.id}] Starting generate-portrait for ${characterId}`,
+    );
+    const startTime = Date.now();
+    try {
+      const result = await this.charactersService.generatePortrait(
+        characterId,
+        {
+          avatarUrl,
+          portraitPrompt,
+          model,
+          count,
+          aspectRatio,
+          globalPrompt,
+        },
+        memberId,
+        projectId,
+      );
+      const duration = Date.now() - startTime;
+      this.logger.log(
+        `[Job ${job.id}] generate-portrait completed in ${duration}ms`,
+      );
+      return { success: true, data: result.data, duration };
+    } catch (error: any) {
+      this.logger.error(
+        `[Job ${job.id}] generate-portrait failed: ${error.message}`,
+      );
+      throw error;
+    }
+  }
+
+  @Process('regenerate-view')
+  async handleRegenerateView(job: Job<RegenerateViewJobData>) {
+    const {
+      characterId,
+      index,
+      model,
+      globalPrompt,
+      aspectRatio,
+      memberId,
+      projectId,
+    } = job.data;
+    this.logger.log(
+      `[Job ${job.id}] Starting regenerate-view for ${characterId} index ${index}`,
+    );
+    const startTime = Date.now();
+    try {
+      const result = await this.charactersService.regenerateView(
+        characterId,
+        index,
+        {
+          model,
+          globalPrompt,
+          aspectRatio,
+        },
+        memberId,
+        projectId,
+      );
+      const duration = Date.now() - startTime;
+      this.logger.log(
+        `[Job ${job.id}] regenerate-view completed in ${duration}ms`,
+      );
+      return { success: true, data: result.data, duration };
+    } catch (error: any) {
+      this.logger.error(
+        `[Job ${job.id}] regenerate-view failed: ${error.message}`,
+      );
+      throw error;
+    }
+  }
+
+  @Process('expand-view')
+  async handleExpandView(job: Job<ExpandViewJobData>) {
+    const {
+      characterId,
+      model,
+      referenceImageUrl,
+      globalPrompt,
+      expandPrompt,
+      aspectRatio,
+      baseUrl,
+      memberId,
+      projectId,
+    } = job.data;
+    this.logger.log(`[Job ${job.id}] Starting expand-view for ${characterId}`);
+    const startTime = Date.now();
+    try {
+      const mockReq = this.createMockRequest(baseUrl);
+      const result = await this.charactersService.expandView(
+        characterId,
+        {
+          model,
+          referenceImageUrl,
+          globalPrompt,
+          expandPrompt,
+          aspectRatio,
+        },
+        mockReq,
+      );
+      const duration = Date.now() - startTime;
+      this.logger.log(`[Job ${job.id}] expand-view completed in ${duration}ms`);
+      return { success: true, data: result.data, duration };
+    } catch (error: any) {
+      this.logger.error(`[Job ${job.id}] expand-view failed: ${error.message}`);
+      throw error;
+    }
+  }
+
+  private createMockRequest(baseUrl?: string): any {
+    const protocol = 'https';
+    const host = baseUrl || 'localhost';
+    return {
+      protocol,
+      headers: {
+        'x-forwarded-proto': protocol,
+        'x-forwarded-host': host,
+      },
+      get: (header: string) => {
+        if (header === 'host') return host;
+        return undefined;
+      },
+    };
+  }
+
+  @Process('generate-image')
+  async handleGenerateImage(job: Job<GenerateImageJobData>) {
+    const { modelId, type, data, preview, memberId, projectType, projectId } =
+      job.data;
+    this.logger.log(`[Job ${job.id}] Starting generate-image`);
+    const startTime = Date.now();
+    try {
+      const result = await this.imageProcessingService.generate({
+        modelId,
+        type,
+        data,
+        preview,
+        memberId,
+        projectType,
+        projectId,
+      } as any);
+      const duration = Date.now() - startTime;
+      this.logger.log(
+        `[Job ${job.id}] generate-image completed in ${duration}ms`,
+      );
+      return { success: true, data: result, duration };
+    } catch (error: any) {
+      this.logger.error(
+        `[Job ${job.id}] generate-image failed: ${error.message}`,
+      );
+      throw error;
+    }
+  }
+
+  @Process('generate-episode')
+  async handleGenerateEpisode(job: Job<GenerateEpisodeJobData>) {
+    const {
+      script,
+      characters,
+      scenes,
+      props,
+      model,
+      memberId,
+      projectId,
+      episodeNumber,
+      episodeOutline,
+      maxEpisodeDuration,
+    } = job.data;
+    this.logger.log(`[Job ${job.id}] Starting generate-episode`);
+    const startTime = Date.now();
+    try {
+      const result = await this.episodesService.generateEpisode(
+        {
+          script,
+          characters,
+          scenes,
+          props,
+          model,
+          projectId,
+          episodeNumber,
+          episodeOutline,
+          maxEpisodeDuration,
+        },
+        memberId,
+      );
+      const duration = Date.now() - startTime;
+      this.logger.log(
+        `[Job ${job.id}] generate-episode completed in ${duration}ms`,
+      );
+
+      // 【升级数据保护】后端兜底:片段生成完成即直接落库该集 episode_data,
+      // 不依赖前端保存(前端保存失败+页面刷新曾连续丢失三集片段 ep4/5/6)。
+      // 失败仅告警不阻塞任务返回(前端正常保存路径仍在)。
+      try {
+        const episodes = (result.data as any)?.episodes;
+        if (Array.isArray(episodes) && episodes.length > 0 && projectId && episodeNumber) {
+          const persisted = await this.episodesService.persistGeneratedEpisodesFallback(
+            projectId,
+            episodeNumber!,
+            memberId,
+            episodes,
+          );
+          this.logger.log(
+            `[Job ${job.id}] 片段后端兜底落库: ${persisted ? '成功' : '跳过/失败'}(${episodes.length} 片段)`,
+          );
+        }
+      } catch (persistErr: any) {
+        this.logger.warn(
+          `[Job ${job.id}] 片段后端兜底落库异常: ${persistErr?.message}`,
+        );
+      }
+
+      return { success: true, data: result.data, duration };
+    } catch (error: any) {
+      this.logger.error(
+        `[Job ${job.id}] generate-episode failed: ${error.message}`,
+      );
+      throw error;
+    }
+  }
+
+  @Process({ name: 'generate-video', concurrency: 50 })
+  async handleGenerateVideo(job: Job<GenerateVideoJobData>) {
+    const { episodeId, videoPrompt, model, duration, resolution, memberId, projectId } =
+      job.data;
+    const release = await this.concurrencyGuard.acquire(
+      model || 'default-video',
+      'video',
+      { jobId: job.id as string, memberId: job.data.memberId },
+    );
+    // 取消检查点：job 在守卫排队期间被用户取消时，立即释放并中止（不提交模型、不计费）
+    if (this.concurrencyGuard.consumeCancellation(job.id as string)) {
+      release();
+      throw new Error('任务已被用户取消');
+    }
+    this.logger.log(`[Job ${job.id}] Starting generate-video for ${episodeId}`);
+    const startTime = Date.now();
+    try {
+      const result = await this.episodesService.generateVideo(
+        episodeId,
+        {
+          videoPrompt,
+          model,
+          duration,
+          resolution,
+        },
+        memberId,
+        projectId,
+      );
+
+      // SERVER_SIDE 轮询已完成，记录 tokens
+      if (result.data?.videoUrl) {
+        await this.recordTokenUsage(
+          job.id as string,
+          model,
+          result.data.tokens,
+        );
+      }
+
+      const durationMs = Date.now() - startTime;
+      this.logger.log(
+        `[Job ${job.id}] generate-video completed in ${durationMs}ms`,
+      );
+      return { success: true, data: result.data, duration: durationMs };
+    } catch (error: any) {
+      this.logger.error(
+        `[Job ${job.id}] generate-video failed: ${error.message}`,
+      );
+      await this.refundOnJobFailure(job);
+      throw error;
+    } finally {
+      release();
+    }
+  }
+
+  @Process('generate-first-frame')
+  async handleGenerateFirstFrame(job: Job<GenerateFirstFrameJobData>) {
+    const {
+      episodeId,
+      prompt,
+      model,
+      globalPrompt,
+      referenceImageUrls,
+      referenceImageUrl,
+      aspectRatio,
+      memberId,
+      projectId,
+      episodeNumber,
+    } = job.data;
+    this.logger.log(
+      `[Job ${job.id}] Starting generate-first-frame for ${episodeId}`,
+    );
+    const startTime = Date.now();
+    try {
+      const result = await this.episodesService.generateFirstFrame(
+        episodeId,
+        {
+          prompt,
+          model,
+          globalPrompt,
+          referenceImageUrls,
+          referenceImageUrl,
+          aspectRatio,
+          episodeNumber,
+        },
+        memberId,
+        projectId,
+      );
+      const duration = Date.now() - startTime;
+      if (!result.success) {
+        throw new Error(result.message || '首帧图片生成失败');
+      }
+      this.logger.log(
+        `[Job ${job.id}] generate-first-frame completed in ${duration}ms`,
+      );
+      return { success: true, data: result.data, duration };
+    } catch (error: any) {
+      this.logger.error(
+        `[Job ${job.id}] generate-first-frame failed: ${error.message}`,
+      );
+      throw error;
+    }
+  }
+
+  @Process('generate-last-frame')
+  async handleGenerateLastFrame(job: Job<GenerateLastFrameJobData>) {
+    const {
+      episodeId,
+      prompt,
+      model,
+      globalPrompt,
+      referenceImageUrls,
+      referenceImageUrl,
+      aspectRatio,
+      memberId,
+      projectId,
+      episodeNumber,
+    } = job.data;
+    this.logger.log(
+      `[Job ${job.id}] Starting generate-last-frame for ${episodeId}`,
+    );
+    const startTime = Date.now();
+    try {
+      const result = await this.episodesService.generateLastFrame(
+        episodeId,
+        {
+          prompt,
+          model,
+          globalPrompt,
+          referenceImageUrls,
+          referenceImageUrl,
+          aspectRatio,
+          episodeNumber,
+        },
+        memberId,
+        projectId,
+      );
+      const duration = Date.now() - startTime;
+      if (!result.success) {
+        throw new Error(result.message || '尾帧图片生成失败');
+      }
+      this.logger.log(
+        `[Job ${job.id}] generate-last-frame completed in ${duration}ms`,
+      );
+      return { success: true, data: result.data, duration };
+    } catch (error: any) {
+      this.logger.error(
+        `[Job ${job.id}] generate-last-frame failed: ${error.message}`,
+      );
+      throw error;
+    }
+  }
+
+  @Process({ name: 'generate-video-with-frames', concurrency: 50 })
+  async handleGenerateVideoWithFrames(
+    job: Job<GenerateVideoWithFramesJobData>,
+  ) {
+    const {
+      episodeId,
+      videoPrompt,
+      firstFrameUrl,
+      lastFrameUrl,
+      model,
+      generateAudio,
+      ratio,
+      duration,
+      resolution,
+      memberId,
+      projectId,
+    } = job.data;
+    const release = await this.concurrencyGuard.acquire(
+      model || 'default-video',
+      'video',
+      { jobId: job.id as string, memberId: job.data.memberId },
+    );
+    // 取消检查点：job 在守卫排队期间被用户取消时，立即释放并中止（不提交模型、不计费）
+    if (this.concurrencyGuard.consumeCancellation(job.id as string)) {
+      release();
+      throw new Error('任务已被用户取消');
+    }
+    this.logger.log(
+      `[Job ${job.id}] Starting generate-video-with-frames for ${episodeId}`,
+    );
+    const startTime = Date.now();
+    try {
+      const result = await this.episodesService.generateVideoWithFrames(
+        episodeId,
+        {
+          videoPrompt,
+          firstFrameUrl,
+          lastFrameUrl,
+          model,
+          generateAudio,
+          ratio,
+          duration,
+          resolution,
+        },
+        memberId,
+        projectId,
+      );
+
+      if (!result.success) {
+        throw new Error(result.message || '视频生成服务调用失败');
+      }
+
+      // 视频服务是异步的，如果返回了 taskId 但 videoUrl 为空，需要轮询等待视频完成
+      if (result.data?.taskId && !result.data?.videoUrl) {
+        const videoUrl = await this.pollVideoTask(
+          job.id as string,
+          result.data.taskId,
+          model,
+          memberId,
+          job.data.projectType,
+          job.data.projectId,
+        );
+        const durationMs = Date.now() - startTime;
+        this.logger.log(
+          `[Job ${job.id}] generate-video-with-frames completed after polling in ${durationMs}ms`,
+        );
+        return {
+          success: true,
+          data: { videoUrl, taskId: result.data.taskId },
+          duration: durationMs,
+        };
+      }
+
+      // SERVER_SIDE 轮询已完成，直接记录 tokens
+      if (result.data?.videoUrl) {
+        await this.recordTokenUsage(
+          job.id as string,
+          model,
+          result.data.tokens,
+        );
+      }
+
+      const durationMs = Date.now() - startTime;
+      this.logger.log(
+        `[Job ${job.id}] generate-video-with-frames completed in ${durationMs}ms`,
+      );
+      return { success: true, data: result.data, duration: durationMs };
+    } catch (error: any) {
+      this.logger.error(
+        `[Job ${job.id}] generate-video-with-frames failed: ${error.message}`,
+      );
+      await this.refundOnJobFailure(job);
+      throw error;
+    } finally {
+      release();
+    }
+  }
+
+  @Process({ name: 'generate-video-with-references', concurrency: 50 })
+  async handleGenerateVideoWithReferences(
+    job: Job<GenerateVideoWithReferencesJobData>,
+  ) {
+    const {
+      episodeId,
+      videoPrompt,
+      referenceImageUrls,
+      referenceVideos,
+      referenceAudios,
+      referenceAudioMap,
+      firstFrameUrl,
+      lastFrameUrl,
+      model,
+      ratio,
+      duration,
+      resolution,
+      memberId,
+      projectId,
+    } = job.data;
+    const release = await this.concurrencyGuard.acquire(
+      model || 'default-video',
+      'video',
+      { jobId: job.id as string, memberId: job.data.memberId },
+    );
+    // 取消检查点：job 在守卫排队期间被用户取消时，立即释放并中止（不提交模型、不计费）
+    if (this.concurrencyGuard.consumeCancellation(job.id as string)) {
+      release();
+      throw new Error('任务已被用户取消');
+    }
+    console.log(
+      `[AiJobProcessor] generate-video-with-references START jobId=${job.id} episodeId=${episodeId} model=${model} ratio=${ratio} duration=${duration} refImages=${referenceImageUrls?.length ?? 0} refAudios=${referenceAudios?.length ?? 0}`,
+    );
+    console.log(
+      `[AiJobProcessor] jobId=${job.id} videoPrompt(first 200):`,
+      (videoPrompt || '').substring(0, 200),
+    );
+    if (referenceImageUrls && referenceImageUrls.length > 0) {
+      console.log(
+        `[AiJobProcessor] jobId=${job.id} referenceImageUrls:`,
+        referenceImageUrls,
+      );
+    }
+    this.logger.log(
+      `[Job ${job.id}] Starting generate-video-with-references for ${episodeId}`,
+    );
+    const startTime = Date.now();
+    try {
+      const result = await this.episodesService.generateVideoWithReferences(
+        episodeId,
+        {
+          videoPrompt,
+          referenceImageUrls,
+          referenceVideos,
+          referenceAudios,
+          referenceAudioMap,
+          firstFrameUrl,
+          lastFrameUrl,
+          model,
+          ratio,
+          duration,
+          resolution,
+        },
+        memberId,
+        projectId,
+      );
+
+      if (!result.success) {
+        throw new Error(result.message || '视频生成服务调用失败');
+      }
+
+      // 视频服务是异步的，如果返回了 taskId 但 videoUrl 为空，需要轮询等待视频完成
+      if (result.data?.taskId && !result.data?.videoUrl) {
+        const videoUrl = await this.pollVideoTask(
+          job.id as string,
+          result.data.taskId,
+          model,
+          memberId,
+          job.data.projectType,
+          job.data.projectId,
+        );
+        const durationMs = Date.now() - startTime;
+        this.logger.log(
+          `[Job ${job.id}] generate-video-with-references completed after polling in ${durationMs}ms`,
+        );
+        return {
+          success: true,
+          data: { videoUrl, taskId: result.data.taskId },
+          duration: durationMs,
+        };
+      }
+
+      // SERVER_SIDE 轮询已完成，直接记录 tokens
+      if (result.data?.videoUrl) {
+        await this.recordTokenUsage(
+          job.id as string,
+          model,
+          result.data.tokens,
+        );
+      }
+
+      const durationMs = Date.now() - startTime;
+      this.logger.log(
+        `[Job ${job.id}] generate-video-with-references completed in ${durationMs}ms`,
+      );
+      return { success: true, data: result.data, duration: durationMs };
+    } catch (error: any) {
+      console.error(
+        `[AiJobProcessor] generate-video-with-references FAILED jobId=${job.id} episodeId=${episodeId} model=${model}`,
+      );
+      console.error(`[AiJobProcessor] error message:`, error?.message);
+      console.error(`[AiJobProcessor] error stack:`, error?.stack);
+      console.error(
+        `[AiJobProcessor] error response (if any):`,
+        error?.response?.data || error?.response || '(no response)',
+      );
+      this.logger.error(
+        `[Job ${job.id}] generate-video-with-references failed: ${error.message}`,
+      );
+      await this.refundOnJobFailure(job);
+      throw error;
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * 轮询视频生成任务状态，直到视频完成或失败
+   */
+  private async pollVideoTask(
+    jobId: string,
+    taskId: string,
+    modelId?: string,
+    memberId?: number,
+    projectType?: string,
+    projectId?: string,
+  ): Promise<string> {
+    const maxAttempts = 120; // 最多轮询 120 次（10 分钟，每 5 秒一次）
+    const interval = 5000;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, interval));
+
+      let status;
+      try {
+        status = await this.videoProcessingService.queryTaskStatus(
+          taskId,
+          modelId,
+          memberId,
+          projectType,
+          projectId,
+        );
+      } catch (error: any) {
+        this.logger.warn(
+          `[Job ${jobId}] pollVideoTask attempt ${attempt} query error: ${error.message}`,
+        );
+        continue;
+      }
+
+      this.logger.log(
+        `[Job ${jobId}] pollVideoTask attempt ${attempt}/${maxAttempts}: status=${status.status}`,
+      );
+
+      if (status.videoUrl) {
+        await this.recordTokenUsage(jobId, modelId, status.tokens);
+        return status.videoUrl;
+      }
+
+      if (status.status === 'failed' || status.error) {
+        const errorMessage =
+          typeof status.error === 'string'
+            ? status.error
+            : status.error?.message;
+        throw new Error(errorMessage || '视频生成失败');
+      }
+    }
+
+    throw new Error('视频生成轮询超时');
+  }
+
+  /**
+   * 记录任务实际消耗的 tokens
+   * 通过 CreditProcessorFactory 获取厂商处理器，由厂商决定是否记录
+   */
+  private async recordTokenUsage(
+    jobId: string,
+    modelId: string | undefined,
+    tokens: any,
+  ): Promise<void> {
+    if (!modelId || !tokens) {
+      return;
+    }
+
+    try {
+      await this.costPolicy.recordTokenUsage(jobId, modelId, tokens);
+    } catch (error: any) {
+      this.logger.warn(`[Job ${jobId}] 记录 tokens 失败: ${error.message}`);
+    }
+  }
+
+  @Process('generate-scene-shots')
+  async handleGenerateSceneShots(job: Job<GenerateSceneShotsJobData>) {
+    const { modelId, type, input, parameters, systemPrompt, promptType } =
+      job.data;
+    this.logger.log(`[Job ${job.id}] Starting generate-scene-shots`);
+    const startTime = Date.now();
+    try {
+      const result = await this.textProcessingService.process({
+        modelId,
+        type: type as any,
+        input,
+        parameters,
+        systemPrompt,
+        promptType,
+      });
+      const duration = Date.now() - startTime;
+      this.logger.log(
+        `[Job ${job.id}] generate-scene-shots completed in ${duration}ms`,
+      );
+      return { success: true, data: result, duration };
+    } catch (error: any) {
+      this.logger.error(
+        `[Job ${job.id}] generate-scene-shots failed: ${error.message}`,
+      );
+      // text-processing 入队时已预扣积分（jobId 幂等），失败自动退还
+      await this.refundOnJobFailure(job);
+      throw error;
+    }
+  }
+
+  @Process({ name: 'generate-music', concurrency: 50 })
+  async handleGenerateMusic(job: Job<GenerateMusicJobData>) {
+    const {
+      prompt,
+      style,
+      mood,
+      model,
+      instrumental,
+      duration,
+      lyrics,
+      customMode,
+      title,
+      negativeTags,
+      vocalGender,
+      styleWeight,
+      weirdnessConstraint,
+      audioWeight,
+      personaId,
+      personaModel,
+    } = job.data;
+    const release = await this.concurrencyGuard.acquire(
+      model || 'V4_5',
+      'music',
+      { jobId: job.id as string },
+    );
+    // 取消检查点：job 在守卫排队期间被用户取消时，立即释放并中止（不提交模型、不计费）
+    if (this.concurrencyGuard.consumeCancellation(job.id as string)) {
+      release();
+      throw new Error('任务已被用户取消');
+    }
+    this.logger.log(`[Job ${job.id}] Starting generate-music`);
+    const startTime = Date.now();
+    try {
+      const result = await this.musicProcessingService.generate({
+        prompt,
+        style: style as any,
+        mood: mood as any,
+        model: model as any,
+        instrumental,
+        duration,
+        lyrics,
+        customMode,
+        title,
+        negativeTags,
+        vocalGender: vocalGender as any,
+        styleWeight,
+        weirdnessConstraint,
+        audioWeight,
+        personaId,
+        personaModel: personaModel as any,
+      });
+
+      // Suno 采用 CLIENT_SIDE 轮询模式：submit 只返回 taskId，需要轮询等待实际完成
+      if ((!result.result || result.result.length === 0) && result.id) {
+        this.logger.log(
+          `[Job ${job.id}] 音乐已提交 Suno，taskId=${result.id}，开始轮询等待完成...`,
+        );
+        // 把 Suno taskId 存到 Bull job data，供前端 /api/creator/ai/queue/job/:id 查询
+        // Bull 0.x 的 job.update 要求完整对象，用 Object.assign 合并
+        await job.update({ ...job.data, sunoTaskId: result.id });
+        // 初始进度：已提交 Suno 但还没拉到状态
+        await job.progress(10);
+
+        const completedTask = await this.pollMusicTask(
+          job,
+          job.id as string,
+          result.id,
+        );
+        // 完成时强制 100
+        await job.progress(100);
+        const durationMs = Date.now() - startTime;
+        this.logger.log(
+          `[Job ${job.id}] generate-music 轮询完成后共耗时 ${durationMs}ms`,
+        );
+        // 持久化音频与封面到本地/OSS，替换 Suno 原始临时地址
+        const persistedResult =
+          await this.musicProcessingService.persistMusicArray(
+            completedTask.result || [],
+            job.data.memberId,
+            job.data.projectId,
+          );
+        return {
+          success: true,
+          data: { ...completedTask, result: persistedResult },
+          duration: durationMs,
+        };
+      }
+
+      // 同步路径（已有 result）：直接完成，progress=100
+      await job.progress(100);
+      const durationMs = Date.now() - startTime;
+      this.logger.log(
+        `[Job ${job.id}] generate-music completed in ${durationMs}ms`,
+      );
+      const persistedResult =
+        await this.musicProcessingService.persistMusicArray(
+          result.result || [],
+          job.data.memberId,
+          job.data.projectId,
+        );
+      return {
+        success: true,
+        data: { ...result, result: persistedResult },
+        duration: durationMs,
+      };
+    } catch (error: any) {
+      await this.refundOnJobFailure(job);
+      this.logger.error(
+        `[Job ${job.id}] generate-music failed: ${error.message}`,
+      );
+      throw error;
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * 轮询音乐生成任务状态，直到音乐完成或失败
+   * 同步更新 Bull job 的 progress 字段，让前端能看到 10/40/70/100 真实进度
+   */
+  private async pollMusicTask(
+    job: Job<GenerateMusicJobData>,
+    jobId: string,
+    taskId: string,
+  ): Promise<MusicGenerationTask> {
+    const maxAttempts = 200; // 最多轮询 200 次（10 分钟，每 3 秒一次）
+    const interval = 3000;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      let task: MusicGenerationTask | null;
+      try {
+        task = await this.musicProcessingService.getTaskStatus(taskId);
+      } catch (error: any) {
+        this.logger.warn(
+          `[Job ${jobId}] pollMusicTask attempt ${attempt} query error: ${error.message}`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, interval));
+        continue;
+      }
+
+      if (task) {
+        this.logger.log(
+          `[Job ${jobId}] pollMusicTask attempt ${attempt}/${maxAttempts}: status=${task.status}`,
+        );
+
+        // 同步更新 Bull job 进度
+        // Suno 状态机：PENDING→TEXT_SUCCESS(歌词完成)→FIRST_SUCCESS(第一首完成)→SUCCESS(全部完成)
+        // 映射到前端 0-100：GENERATING=10, COMPLETED 但未满 2 首=70, 满 2 首=100
+        try {
+          let progressValue: number | null = null;
+          if (task.status === MusicGenerationStatus.GENERATING) {
+            progressValue = 10;
+          } else if (
+            task.status === MusicGenerationStatus.COMPLETED &&
+            task.result &&
+            task.result.length > 0
+          ) {
+            progressValue = task.result.length >= 2 ? 100 : 70;
+          }
+          if (progressValue !== null) {
+            // 递增更新（取较大值）—— 防止 Suno 状态回退时进度倒退
+            const current = job.progress();
+            if (progressValue > current) {
+              await job.progress(progressValue);
+            }
+          }
+        } catch (progressErr: any) {
+          this.logger.warn(
+            `[Job ${jobId}] 更新 progress 失败: ${progressErr.message}`,
+          );
+        }
+
+        if (task.status === MusicGenerationStatus.COMPLETED) {
+          if (task.result && task.result.length > 0) {
+            return task;
+          }
+          // 状态为 completed 但暂无 result，可能是 Suno 回调尚未写入，继续等待
+        }
+
+        if (task.status === MusicGenerationStatus.FAILED) {
+          throw new Error(task.error || '音乐生成失败');
+        }
+      }
+
+      // 除第一次外，每次检查完后等待间隔
+      if (attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, interval));
+      }
+    }
+
+    throw new Error('音乐生成轮询超时');
+  }
+
+  @Process('generate-lyrics')
+  async handleGenerateLyrics(job: Job<GenerateLyricsJobData>) {
+    const { model, prompt, style, mood } = job.data;
+    this.logger.log(
+      `[Job ${job.id}] Starting generate-lyrics (model=${model})`,
+    );
+    const startTime = Date.now();
+    try {
+      // model 已由 controller 经 ModelConfigService.resolveVariantId 解析为有效变体 ID
+      const lyrics = await this.aiModelService.generateLyrics(model || '', {
+        prompt,
+        style,
+        mood,
+      });
+      const durationMs = Date.now() - startTime;
+      this.logger.log(
+        `[Job ${job.id}] generate-lyrics completed in ${durationMs}ms`,
+      );
+      return { success: true, data: { lyrics }, duration: durationMs };
+    } catch (error: any) {
+      this.logger.error(
+        `[Job ${job.id}] generate-lyrics failed: ${error.message}`,
+      );
+      // music lyrics 入队时已预扣积分（jobId 幂等），失败自动退还
+      await this.refundOnJobFailure(job);
+      throw error;
+    }
+  }
+}

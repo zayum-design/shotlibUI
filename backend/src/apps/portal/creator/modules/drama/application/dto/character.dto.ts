@@ -1,0 +1,612 @@
+import { ApiProperty } from '@nestjs/swagger';
+import {
+  IsString,
+  IsOptional,
+  IsArray,
+  IsNumber,
+  IsBoolean,
+  ValidateNested,
+  IsNotEmpty,
+} from 'class-validator';
+import { Type } from 'class-transformer';
+
+export class GenerateAvatarRequest {
+  @ApiProperty({
+    example: '年轻女性面部特写，清晨柔光，正面视角，高质量摄影',
+    description: '头像生成提示词',
+  })
+  @IsString()
+  avatarPrompt: string;
+
+  @ApiProperty({
+    example: 'https://example.com/avatar.png',
+    description:
+      '参考头像URL（可选）。传入后头像生成走图生图，用于保持与主头像的面部一致性（如生成年龄变体头像）',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  referenceAvatarUrl?: string;
+
+  @ApiProperty({
+    example: 'SDXL',
+    description: '使用的图片模型',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  model?: string;
+
+  @ApiProperty({
+    example: '现代写实人物，现代都市装束，现代建筑，精英面孔，写实风格',
+    description: '故事全局风格提示词，用于保持整体风格一致',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  globalPrompt?: string;
+
+  @ApiProperty({
+    example: '年轻女性，长发，穿着白色连衣裙，站在花园里',
+    description: '全身照生成提示词',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  imagePrompt?: string;
+
+  @ApiProperty({ example: 2560, description: '图片宽度', required: false })
+  @IsNumber()
+  @IsOptional()
+  width?: number;
+
+  @ApiProperty({ example: 1440, description: '图片高度', required: false })
+  @IsNumber()
+  @IsOptional()
+  height?: number;
+
+  @ApiProperty({
+    example: '16:9',
+    description:
+      '画面比例（业务语义，如 16:9/9:16/1:1/21:9）。厂商层据此解析 size',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  aspectRatio?: string;
+
+  @ApiProperty({
+    example: false,
+    description: '是否仅返回预览信息',
+    required: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  preview?: boolean;
+
+  @ApiProperty({
+    example: false,
+    description: '是否异步执行（返回 jobId）',
+    required: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  async?: boolean;
+
+  @ApiProperty({
+    example: 1,
+    description: '分集序号（用于按分集隔离图片资产）',
+    required: false,
+  })
+  @IsNumber()
+  @IsOptional()
+  episodeNumber?: number;
+
+  @ApiProperty({
+    example: 'a1b2c3d4',
+    description: '项目ID（用于AI资产目录隔离）',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  projectId?: string;
+}
+
+export class GenerateAvatarResponse {
+  @ApiProperty({ example: true, description: '请求是否成功' })
+  success: boolean;
+
+  @ApiProperty({
+    example: {
+      avatarUrls: [
+        'https://picsum.photos/seed/1234/400/400',
+        'https://picsum.photos/seed/5678/400/400',
+      ],
+    },
+    description: '生成的头像图片URL列表',
+    type: Object,
+  })
+  data: {
+    avatarUrls: string[];
+    avatarAssetIds?: string[];
+  };
+}
+
+export class ViewConfig {
+  @ApiProperty({
+    example: 'fullbody',
+    description: '视图类型（已废弃，保留兼容性）',
+  })
+  @IsString()
+  @IsOptional()
+  type?: string;
+
+  @ApiProperty({
+    example: '全身照提示词',
+    description: '视图生成提示词（已废弃，保留兼容性）',
+  })
+  @IsString()
+  @IsOptional()
+  prompt?: string;
+}
+
+export class GenerateViewsRequest {
+  @ApiProperty({
+    example: [],
+    description: '视图生成配置（已废弃，保留兼容性）',
+    type: ViewConfig,
+    isArray: true,
+    required: false,
+  })
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => ViewConfig)
+  @IsOptional()
+  views?: ViewConfig[];
+
+  @ApiProperty({
+    example: 'SDXL',
+    description: '使用的图片模型',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  model?: string;
+
+  @ApiProperty({
+    example: 'https://example.com/avatar.jpg',
+    description: '参考头像图片URL',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  referenceAvatarUrl?: string;
+
+  @ApiProperty({
+    example: '现代写实人物，现代都市装束，现代建筑，精英面孔，写实风格',
+    description: '故事全局风格提示词，用于保持整体风格一致',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  globalPrompt?: string;
+
+  @ApiProperty({
+    example: '年轻女性，长发，穿着白色连衣裙，站在花园里',
+    description: '全身照生成提示词',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  imagePrompt?: string;
+
+  @ApiProperty({ example: 2560, description: '图片宽度', required: false })
+  @IsNumber()
+  @IsOptional()
+  width?: number;
+
+  @ApiProperty({ example: 1440, description: '图片高度', required: false })
+  @IsNumber()
+  @IsOptional()
+  height?: number;
+
+  @ApiProperty({
+    example: '16:9',
+    description:
+      '画面比例（业务语义，如 16:9/9:16/1:1/21:9）。厂商层据此解析 size',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  aspectRatio?: string;
+
+  @ApiProperty({
+    example: false,
+    description: '是否仅返回预览信息',
+    required: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  preview?: boolean;
+
+  @ApiProperty({
+    example: false,
+    description: '是否异步执行（返回 jobId）',
+    required: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  async?: boolean;
+
+  @ApiProperty({
+    example: 1,
+    description: '分集序号（用于按分集隔离图片资产）',
+    required: false,
+  })
+  @IsNumber()
+  @IsOptional()
+  episodeNumber?: number;
+
+  @ApiProperty({
+    example: 'a1b2c3d4',
+    description: '项目ID（用于AI资产目录隔离）',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  projectId?: string;
+}
+
+export class GenerateViewsResponse {
+  @ApiProperty({ example: true, description: '请求是否成功' })
+  success: boolean;
+
+  @ApiProperty({
+    example: {
+      fullBodyUrls: [
+        'https://picsum.photos/seed/body1/400/400',
+        'https://picsum.photos/seed/body2/400/400',
+        'https://picsum.photos/seed/body3/400/400',
+        'https://picsum.photos/seed/body4/400/400',
+      ],
+    },
+    description: '生成的4张全身照URL（每张包含4视角）',
+    type: Object,
+  })
+  data: {
+    fullBodyUrls: string[];
+    fullBodyAssetIds?: string[];
+  };
+}
+
+export class RegenerateViewRequest {
+  @ApiProperty({
+    example: '全身照提示词',
+    description: '视图生成提示词（已废弃）',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  prompt?: string;
+
+  @ApiProperty({
+    example: 'SDXL',
+    description: '使用的图片模型',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  model?: string;
+
+  @ApiProperty({
+    example: 0,
+    description: '要重新生成的全身照索引(0-3)',
+    required: false,
+  })
+  @IsOptional()
+  index?: number;
+
+  @ApiProperty({
+    example: '年轻女性，长发，穿着白色连衣裙，站在花园里',
+    description: '全身照生成提示词',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  imagePrompt?: string;
+
+  @ApiProperty({
+    example: '现代写实人物，现代都市装束，现代建筑，精英面孔，写实风格',
+    description: '故事全局风格提示词，用于保持整体风格一致',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  globalPrompt?: string;
+
+  @ApiProperty({ example: 2560, description: '图片宽度', required: false })
+  @IsNumber()
+  @IsOptional()
+  width?: number;
+
+  @ApiProperty({ example: 1440, description: '图片高度', required: false })
+  @IsNumber()
+  @IsOptional()
+  height?: number;
+
+  @ApiProperty({
+    example: '16:9',
+    description:
+      '画面比例（业务语义，如 16:9/9:16/1:1/21:9）。厂商层据此解析 size',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  aspectRatio?: string;
+
+  @ApiProperty({
+    example: false,
+    description: '是否仅返回预览信息',
+    required: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  preview?: boolean;
+
+  @ApiProperty({
+    example: false,
+    description: '是否异步执行（返回 jobId）',
+    required: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  async?: boolean;
+
+  @ApiProperty({
+    example: 1,
+    description: '分集序号（用于按分集隔离图片资产）',
+    required: false,
+  })
+  @IsNumber()
+  @IsOptional()
+  episodeNumber?: number;
+
+  @ApiProperty({
+    example: 'a1b2c3d4',
+    description: '项目ID（用于AI资产目录隔离）',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  projectId?: string;
+}
+
+export class RegenerateViewResponse {
+  @ApiProperty({ example: true, description: '请求是否成功' })
+  success: boolean;
+
+  @ApiProperty({
+    example: {
+      imageUrl: 'https://picsum.photos/seed/1234/400/400',
+      index: 0,
+    },
+    description: '重新生成的图片URL和索引',
+    type: Object,
+  })
+  data: {
+    imageUrl: string;
+    imageAssetId?: string;
+    index: number;
+  };
+}
+
+export class ExpandViewRequest {
+  @ApiProperty({
+    example: 'SDXL',
+    description: '使用的图片模型',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  model?: string;
+
+  @ApiProperty({
+    example: 'https://example.com/fullbody.jpg',
+    description: '参考的三视图图片URL',
+  })
+  @IsString()
+  referenceImageUrl: string;
+
+  @ApiProperty({
+    example: '现代写实人物，现代都市装束，现代建筑，精英面孔，写实风格',
+    description: '故事全局风格提示词，用于保持整体风格一致',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  globalPrompt?: string;
+
+  @ApiProperty({
+    example: '基于参考图片进行智能扩图，保持角色一致性',
+    description: '自定义扩图提示词，传入后将优先使用此提示词而非默认提示词',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  expandPrompt?: string;
+
+  @ApiProperty({ example: 2560, description: '图片宽度', required: false })
+  @IsNumber()
+  @IsOptional()
+  width?: number;
+
+  @ApiProperty({ example: 1440, description: '图片高度', required: false })
+  @IsNumber()
+  @IsOptional()
+  height?: number;
+
+  @ApiProperty({
+    example: '16:9',
+    description:
+      '画面比例（业务语义，如 16:9/9:16/1:1/21:9）。厂商层据此解析 size',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  aspectRatio?: string;
+
+  @ApiProperty({
+    example: false,
+    description: '是否仅返回预览信息',
+    required: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  preview?: boolean;
+
+  @ApiProperty({
+    example: false,
+    description: '是否异步执行（返回 jobId）',
+    required: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  async?: boolean;
+
+  @ApiProperty({
+    example: 1,
+    description: '分集序号（用于按分集隔离图片资产）',
+    required: false,
+  })
+  @IsNumber()
+  @IsOptional()
+  episodeNumber?: number;
+
+  @ApiProperty({
+    example: 'a1b2c3d4',
+    description: '项目ID（用于AI资产目录隔离）',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  projectId?: string;
+}
+
+export class ExpandViewResponse {
+  @ApiProperty({ example: true, description: '请求是否成功' })
+  success: boolean;
+
+  @ApiProperty({
+    example: { imageUrl: 'https://picsum.photos/seed/expand/400/400' },
+    description: '扩图后的图片URL',
+    type: Object,
+  })
+  data: {
+    imageUrl: string;
+    imageAssetId?: string;
+  };
+}
+
+export class GenerateCharacterPortraitRequest {
+  @ApiProperty({
+    example: 'https://example.com/avatar.jpg',
+    description: '角色头像URL',
+  })
+  @IsString()
+  @IsNotEmpty()
+  avatarUrl: string;
+
+  @ApiProperty({
+    example: '白底形象照，专业摄影风格',
+    description: '形象图生成提示词',
+  })
+  @IsString()
+  @IsNotEmpty()
+  portraitPrompt: string;
+
+  @ApiProperty({
+    example: 'SDXL',
+    description: '使用的图片模型',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  model?: string;
+
+  @ApiProperty({ example: 1, description: '生成数量', required: false })
+  @IsNumber()
+  @IsOptional()
+  count?: number;
+
+  @ApiProperty({
+    example: '现代写实人物，现代都市装束，现代建筑，精英面孔，写实风格',
+    description: '故事全局风格提示词，用于保持整体风格一致',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  globalPrompt?: string;
+
+  @ApiProperty({ example: '3:4', description: '画面比例', required: false })
+  @IsString()
+  @IsOptional()
+  aspectRatio?: string;
+
+  @ApiProperty({
+    example: false,
+    description: '是否仅返回预览信息',
+    required: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  preview?: boolean;
+
+  @ApiProperty({
+    example: false,
+    description: '是否异步执行（返回 jobId）',
+    required: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  async?: boolean;
+
+  @ApiProperty({
+    example: 1,
+    description: '分集序号（用于按分集隔离图片资产）',
+    required: false,
+  })
+  @IsNumber()
+  @IsOptional()
+  episodeNumber?: number;
+
+  @ApiProperty({
+    example: 'a1b2c3d4',
+    description: '项目ID（用于AI资产目录隔离）',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  projectId?: string;
+}
+
+export class GenerateCharacterPortraitResponse {
+  @ApiProperty({ example: true, description: '请求是否成功' })
+  success: boolean;
+
+  @ApiProperty({
+    example: { portraitUrls: ['https://example.com/portrait1.jpg'] },
+    description: '生成的形象图URL列表',
+    type: Object,
+  })
+  data: {
+    portraitUrls: string[];
+    portraitAssetIds?: string[];
+  };
+
+  @ApiProperty({
+    example: '错误信息',
+    description: '错误信息',
+    required: false,
+  })
+  message?: string;
+}

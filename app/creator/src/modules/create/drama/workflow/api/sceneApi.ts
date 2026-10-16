@@ -1,0 +1,414 @@
+/**
+ * 场景图像生成 API
+ */
+import { buildUrl, apiRequest, API_ENDPOINTS } from '@/shared/config/api';
+import type { ApiResponse } from './types';
+import { useWorkflowStore } from '../stores/workflowStore';
+import { useProjectStore } from '@/shared/stores/projectStore';
+
+function getProjectId(): string | undefined {
+  // workflow 页面取 workflowStore；instant 页面不设置 workflowStore，
+  // 回退到共享 projectStore 的当前项目（避免上传路径 projectId 段落为 unknown）
+  return (
+    useWorkflowStore.getState().currentProjectId ??
+    useProjectStore.getState().currentProjectId ??
+    undefined
+  );
+}
+
+function getEpisodeNumber(): number {
+  return useWorkflowStore.getState().currentEpisodeNumber ?? 1;
+}
+
+/**
+ * 关键修复：场景图属于项目级资产（episode_number=0），
+ * 跨集统一。任何调用 scene 图像 API 的地方都应使用 0。
+ * 这里直接覆盖默认的当前分集号。
+ */
+function getProjectLevelEpisodeNumber(): number {
+  return 0;
+}
+
+export interface GenerateSceneImageRequest {
+  prompt: string;
+  model?: string;
+  numImages?: number;
+}
+
+// 与后端ImageProcessingResponse保持一致
+export interface GenerateSceneImageResponse {
+  images: string[];
+  assetIds?: string[];
+  modelId: string;
+  type: string;
+  processingTime: number;
+  prompt?: string;
+  metadata?: Record<string, any>;
+}
+
+// 场景视角配置
+export const SCENE_VIEWS = [
+  { name: '正面', angle: 'front', description: '正前方视角，展示场景的正面全貌' },
+  { name: '左侧', angle: 'left', description: '正左方视角，从场景左侧90度角展示' },
+  { name: '右侧', angle: 'right', description: '正右方视角，从场景右侧90度角展示' },
+  { name: '背面', angle: 'back', description: '正后方视角，从场景背面180度展示' },
+];
+
+/**
+ * 构建场景完整提示词：imagePrompt + 画风提示词 + 纯场景后缀。
+ * scene slice（regenerateSceneImage / generateSceneImages）与 batch slice（batchGenerateScenes）共用，
+ * 保证批量预览 prompt 与单张提交 prompt 一致。
+ */
+export function buildSceneFullPrompt(
+  scene: { imagePrompt?: string },
+  artStylePromptHint?: string,
+): string {
+  let fullPrompt = scene.imagePrompt || '';
+  if (artStylePromptHint) {
+    fullPrompt = fullPrompt ? `${fullPrompt},${artStylePromptHint}` : artStylePromptHint;
+  }
+  return `${fullPrompt},纯场景画面,无人物,无角色,空镜头,环境特写。画风仅作为整体色调/光影/质感参考，不改变场景本身的结构、空间关系与物体形态，严禁出现融化的时钟、漂浮的物体、不可能几何等艺术家标志性符号`;
+}
+
+/**
+ * 构建场景图生成请求体（业务语义 body，零厂商参数）。
+ * generateSceneImageApi 与预览 triggerPreview 共用此函数，保证预览 local = 真实提交。
+ * 厂商参数（size/seed/steps/cfgScale/negativePrompt 等）全部由后端厂商 adapter 构造。
+ */
+export function buildGenerateSceneImageRequestBody(
+  prompt: string,
+  model: string,
+  numImages: number,
+  globalPrompt?: string,
+  aspectRatio?: string,
+  referenceImages?: string[],
+  sceneMultiView?: boolean,
+  preview?: boolean,
+): any {
+  const finalPrompt = globalPrompt ? `${globalPrompt}，${prompt}` : prompt;
+  return {
+    modelId: model,
+    type: 'generation',
+    data: {
+      modelId: model,
+      prompt: finalPrompt,
+      promptType: 'scene',
+      aspectRatio,
+      numImages,
+      sceneMultiView: !!sceneMultiView,
+      referenceImages,
+    },
+    preview,
+    projectType: 'drama',
+    projectId: getProjectId(),
+    assetType: 'scene_image',
+    episodeNumber: getProjectLevelEpisodeNumber(),
+  };
+}
+
+/**
+ * 构建场景视角图请求体（业务语义 body，零厂商参数）。
+ * generateSceneViewApi 与预览 triggerPreview 共用此函数。
+ */
+export function buildGenerateSceneViewRequestBody(
+  prompt: string,
+  model: string,
+  viewIndex: number,
+  referenceImageUrl?: string,
+  globalPrompt?: string,
+  aspectRatio?: string,
+  preview?: boolean,
+): any {
+  const view = SCENE_VIEWS[viewIndex];
+  const basePrompt = globalPrompt ? `${globalPrompt}，${prompt}` : prompt;
+  const viewPrompt = `【${view?.name ?? ''}视角】${view?.description ?? ''}。${referenceImageUrl ? '必须严格保持与参考图片一致的场景元素、风格、光照、色调。' : ''}\n\n${basePrompt}`;
+  return {
+    modelId: model,
+    type: 'generation',
+    data: {
+      modelId: model,
+      prompt: viewPrompt,
+      promptType: 'scene',
+      aspectRatio,
+      numImages: 1,
+      referenceImage: referenceImageUrl,
+      viewAngle: view?.angle,
+      viewIndex,
+    },
+    preview,
+    projectType: 'drama',
+    projectId: getProjectId(),
+    assetType: 'scene_image',
+    episodeNumber: getProjectLevelEpisodeNumber(),
+  };
+}
+
+/**
+ * POST /api/image-processing/generate
+ * 生成场景图片（支持多视角链式生成）
+ */
+export async function generateSceneImageApi(
+  prompt: string,
+  model: string,
+  numImages: number,
+  globalPrompt?: string,
+  aspectRatio?: string,
+  timeout?: number,
+  preview?: boolean,
+  async?: false,
+  referenceImages?: string[],
+  sceneMultiView?: boolean,
+): Promise<GenerateSceneImageResponse>;
+export async function generateSceneImageApi(
+  prompt: string,
+  model: string,
+  numImages: number,
+  globalPrompt?: string,
+  aspectRatio?: string,
+  timeout?: number,
+  preview?: boolean,
+  async?: true,
+  referenceImages?: string[],
+  sceneMultiView?: boolean,
+): Promise<ApiResponse<{ jobId: string; status: string }>>;
+export async function generateSceneImageApi(
+  prompt: string,
+  model: string = 'SDXL',
+  numImages: number = 4,
+  globalPrompt?: string,
+  aspectRatio?: string,
+  timeout?: number,
+  preview?: boolean,
+  async?: boolean,
+  referenceImages?: string[],
+  sceneMultiView?: boolean,
+): Promise<GenerateSceneImageResponse | ApiResponse<{ jobId: string; status: string }>> {
+  const url = buildUrl(API_ENDPOINTS.SCENE_IMAGE_GENERATE);
+
+  // 多视角生成模式：由调用方根据模型配置中的 sequential_image_generation 能力传入
+  const isMultiViewMode = numImages > 1 && !!sceneMultiView;
+
+  // 业务语义 body（零厂商参数），与预览 triggerPreview 共用同一构造
+  const requestBody = buildGenerateSceneImageRequestBody(
+    prompt,
+    model,
+    numImages,
+    globalPrompt,
+    aspectRatio,
+    referenceImages,
+    sceneMultiView,
+    preview,
+  );
+
+  console.log('[generateSceneImageApi] 发送请求体:', JSON.stringify(requestBody, null, 2));
+  console.log(`[generateSceneImageApi] 多视角生成模式: ${isMultiViewMode ? '启用' : '禁用'}`);
+
+  void async; // async 仅用于 TypeScript 重载类型区分
+
+  const response = await apiRequest<any>(url, {
+    method: 'POST',
+    body: requestBody,
+    timeout,
+  });
+
+  // 处理后端 ResponseInterceptor 包装格式 { code, message, data }
+  let data = response;
+  if (response && typeof response === 'object' && 'code' in response && response.data !== undefined) {
+    data = response.data;
+  }
+
+  // image-processing 控制器同步返回图片数据，包装为统一响应格式
+  if (data && typeof data === 'object' && 'images' in data) {
+    return { success: true, data } as any;
+  }
+
+  return data as any;
+}
+
+/**
+ * 生成单个场景视角图片（用于重新生成特定视角）
+ */
+export async function generateSceneViewApi(
+  prompt: string,
+  model: string,
+  viewIndex: number,
+  referenceImageUrl?: string,
+  globalPrompt?: string,
+  aspectRatio?: string,
+  preview?: boolean,
+  async?: false,
+): Promise<GenerateSceneImageResponse>;
+export async function generateSceneViewApi(
+  prompt: string,
+  model: string,
+  viewIndex: number,
+  referenceImageUrl?: string,
+  globalPrompt?: string,
+  aspectRatio?: string,
+  preview?: boolean,
+  async?: true,
+): Promise<ApiResponse<{ jobId: string; status: string }>>;
+export async function generateSceneViewApi(
+  prompt: string,
+  model: string,
+  viewIndex: number,
+  referenceImageUrl?: string,
+  globalPrompt?: string,
+  aspectRatio?: string,
+  preview?: boolean,
+  async?: boolean,
+): Promise<GenerateSceneImageResponse | ApiResponse<{ jobId: string; status: string }>> {
+  const url = buildUrl(API_ENDPOINTS.SCENE_IMAGE_GENERATE);
+
+  const view = SCENE_VIEWS[viewIndex];
+  if (!view) {
+    throw new Error(`无效的视角索引: ${viewIndex}`);
+  }
+
+  // 业务语义 body（零厂商参数），与预览 triggerPreview 共用同一构造
+  const requestBody = buildGenerateSceneViewRequestBody(
+    prompt,
+    model,
+    viewIndex,
+    referenceImageUrl,
+    globalPrompt,
+    aspectRatio,
+    preview,
+  );
+
+  console.log(`[generateSceneViewApi] 生成${view.name}视角，使用参考图: ${referenceImageUrl ? '是' : '否'}`);
+
+  void async; // async 仅用于 TypeScript 重载类型区分
+
+  const response = await apiRequest<any>(url, {
+    method: 'POST',
+    body: requestBody,
+  });
+
+  // 处理后端 ResponseInterceptor 包装格式 { code, message, data }
+  let data = response;
+  if (response && typeof response === 'object' && 'code' in response && response.data !== undefined) {
+    data = response.data;
+  }
+
+  // image-processing 控制器同步返回图片数据，包装为统一响应格式
+  if (data && typeof data === 'object' && 'images' in data) {
+    return { success: true, data } as any;
+  }
+
+  return data as any;
+}
+
+// ============ 场景预制数据（instant）============
+// 数据源：backend/src/assets/presets/drama/instant/scene-presets.json
+
+// 属性向导单步选项
+export interface SceneStepOption {
+  title: string;
+  options: string[];
+}
+
+// 场景预制项：名称 + 提示词
+export interface ScenePresetItem {
+  name: string;
+  prompt: string;
+}
+
+// 冲突规则：[触发步骤索引, 触发值, 被影响步骤索引, 被排除值]
+export type SceneConflictRule = [number, string, number, string];
+
+// 场景属性向导配置
+export interface ScenePresetConfig {
+  stepOptions: SceneStepOption[];
+  optionsByType: Record<string, Record<string, string[]>>;
+  conflictRules: SceneConflictRule[];
+}
+
+/**
+ * GET /api/creator/scene-preset/config
+ * 获取场景属性向导配置（步骤选项 / 按类型选项 / 冲突规则）
+ */
+export async function getScenePresetConfig(): Promise<{
+  success: boolean;
+  data: ScenePresetConfig;
+  message?: string;
+}> {
+  return apiRequest<{
+    success: boolean;
+    data: ScenePresetConfig;
+    message?: string;
+  }>(buildUrl('/api/creator/scene-preset/config'), { method: 'GET' });
+}
+
+/**
+ * GET /api/creator/scene-preset/random
+ * 随机获取一条场景预制（名称 + 提示词），可按场景类型过滤
+ */
+export async function getRandomScenePreset(
+  type?: string,
+): Promise<{ success: boolean; data: ScenePresetItem; message?: string }> {
+  const query = type ? `?type=${encodeURIComponent(type)}` : '';
+  return apiRequest<{
+    success: boolean;
+    data: ScenePresetItem;
+    message?: string;
+  }>(buildUrl(`/api/creator/scene-preset/random${query}`), { method: 'GET' });
+}
+
+/**
+ * POST /api/creator/scene-preset/generate-prompt
+ * 根据场景名称，使用文本模型生成 ≤ 30 字的画面提示词
+ */
+export async function generateScenePromptApi(
+  model: string,
+  sceneName: string,
+): Promise<{ success: boolean; data: { prompt: string }; message?: string }> {
+  return apiRequest<{
+    success: boolean;
+    data: { prompt: string };
+    message?: string;
+  }>(buildUrl('/api/creator/scene-preset/generate-prompt'), {
+    method: 'POST',
+    body: { model, sceneName },
+  });
+}
+
+/**
+ * POST /api/creator/scene-preset/generate-portrait-prompt
+ * 根据形象标题，使用文本模型生成角色形象提示词
+ */
+export async function generatePortraitPromptApi(
+  model: string,
+  portraitTitle: string,
+): Promise<{ success: boolean; data: { prompt: string }; message?: string }> {
+  return apiRequest<{
+    success: boolean;
+    data: { prompt: string };
+    message?: string;
+  }>(buildUrl('/api/creator/scene-preset/generate-portrait-prompt'), {
+    method: 'POST',
+    body: { model, portraitTitle },
+  });
+}
+
+/**
+ * POST /api/creator/scene-preset/generate-segment-prompt
+ * AI 创意：根据角色 + 场景 + 创意描述，使用文本模型生成片段提示词
+ */
+export async function generateSegmentPromptApi(
+  model: string,
+  prompt: string,
+  sceneName?: string,
+  characterNames?: string[],
+): Promise<{ success: boolean; data: { prompt: string }; message?: string }> {
+  return apiRequest<{
+    success: boolean;
+    data: { prompt: string };
+    message?: string;
+  }>(buildUrl('/api/creator/scene-preset/generate-segment-prompt'), {
+    method: 'POST',
+    body: { model, prompt, sceneName, characterNames },
+  });
+}
+
+// ============ 工作区同步 API ============

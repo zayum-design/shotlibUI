@@ -1,0 +1,563 @@
+/**
+ * 片段生成、视频生成、首帧/尾帧 API
+ */
+import type { Character, Scene, Episode, Prop } from '@/shared/types/index';
+import { buildUrl, apiRequest, loggedFetch, API_ENDPOINTS } from '@/shared/config/api';
+import type { ApiResponse } from './types';
+import { consumeSseStream } from './scriptApi';
+import { filterCharacterPortraitsByEpisode } from '../utils/workflowUtils';
+import { useWorkflowStore } from '../stores/workflowStore';
+import { useProjectStore } from '@/shared/stores/projectStore';
+
+function getProjectId(): string | undefined {
+  // workflow 页面取 workflowStore；instant 页面不设置 workflowStore，
+  // 回退到共享 projectStore 的当前项目（避免上传路径 projectId 段落为 unknown）
+  return (
+    useWorkflowStore.getState().currentProjectId ??
+    useProjectStore.getState().currentProjectId ??
+    undefined
+  );
+}
+
+export interface GenerateEpisodesRequest {
+  script: string;
+  characters: Character[];
+  scenes: Scene[];
+  model?: string;
+}
+
+export interface GenerateEpisodesResponse {
+  episodes: Episode[];
+}
+
+/**
+ * 从 workflowStore 提取当前分集的事件分桶文本（事件密度防火墙）。
+ * 无纲要数据时返回 undefined，后端模板条件块自动移除。
+ */
+function buildEpisodeOutlineText(episodeNumber?: number): string | undefined {
+  const outlines = useWorkflowStore.getState().episodeOutlines;
+  if (!Array.isArray(outlines) || outlines.length === 0) return undefined;
+  const outline =
+    outlines.find((o) => o.episodeNumber === episodeNumber) ?? outlines[0];
+  const buckets = outline?.eventBuckets;
+  if (!buckets) return undefined;
+  const lines: string[] = [];
+  const push = (label: string, items?: string[]) => {
+    if (Array.isArray(items) && items.length > 0) {
+      lines.push(`${label}:`);
+      items.forEach((e) => lines.push(`- ${e}`));
+    }
+  };
+  push('thisEpisode（本集可演事件）', buckets.thisEpisode);
+  push('reservedForLater（留待后续集，只可埋伏笔不得揭晓）', buckets.reservedForLater);
+  push('doNotShowYet（连暗示都不允许）', buckets.doNotShowYet);
+  return lines.length > 0 ? lines.join('\n') : undefined;
+}
+
+/**
+ * 构建片段生成请求体（队列/同步与流式深度思考端点共用）：
+ * 分集过滤形象照、字段过滤（对齐后端 DTO）、事件分桶、时长上限
+ */
+function buildGenerateEpisodesBody(
+  script: string,
+  characters: Character[],
+  scenes: Scene[],
+  model: string,
+  preview: boolean | undefined,
+  asyncMode: boolean | undefined,
+  episodeNumber: number | undefined,
+  maxEpisodeDuration: number | undefined,
+  props: Prop[] | undefined,
+) {
+  // 按分集过滤形象照，避免片段生成时引用其他分集的形象照
+  const episodeCharacters = episodeNumber !== undefined
+    ? filterCharacterPortraitsByEpisode(characters, episodeNumber)
+    : characters;
+
+  // 过滤字段，只保留后端 DTO 中定义的属性，避免 400 Bad Request
+  const filteredCharacters = episodeCharacters.map((c) => {
+    // 收集角色的形象照名称，附加到 description 中供 AI 参考；
+    // 无形象照的角色回退「多视图」托底照——凡出镜角色必须有照可标，
+    // LLM 按清单名标注【形象照:多视图】，解析层按名字回退 multiViewImages
+    const portraitNames = (c.fullBodyImages || [])
+      .filter((img: any) => img?.name && img?.imageUrl)
+      .map((img: any) => img.name);
+    const hasPortrait = portraitNames.length > 0;
+    if (!hasPortrait && (c.multiViewImages || []).some((img: any) => img?.imageUrl)) {
+      portraitNames.push('多视图');
+    }
+    const portraitInfo = portraitNames.length > 0
+      ? `\n可用形象照: ${portraitNames.join('、')}${hasPortrait ? '' : '(多视图托底)'}`
+      : '';
+    return {
+      id: c.id,
+      name: c.name,
+      description: (c.description || '') + portraitInfo,
+      // 年龄信息：帮助片段生成区分年龄阶段拆分角色（如「李丝丝-童年」4岁 vs「李丝丝-成年」25岁）
+      age: c.age != null ? String(c.age) : undefined,
+      avatarUrl: c.avatarImages?.[c.currentAvatarIndex || 0]?.imageUrl,
+      fullBodyUrl: c.multiViewImages?.[0]?.imageUrl,
+    };
+  });
+
+  const filteredScenes = scenes.map((s) => ({
+    id: s.id,
+    name: s.name,
+    description: s.description,
+    imageUrl: s.imageUrls?.[0],
+  }));
+
+  // 道具清单：分镜提示词通过【道具:名】标记引用，图片 URL 供参考图关联
+  const filteredProps = (props || []).map((p) => ({
+    id: p.id,
+    name: p.name,
+    description: p.description,
+    imageUrl: p.resolvedImageUrls?.[0] || p.imageUrls?.[0],
+  }));
+
+  return {
+    script,
+    characters: filteredCharacters,
+    scenes: filteredScenes,
+    props: filteredProps,
+    model,
+    preview,
+    async: asyncMode,
+    projectId: getProjectId(),
+    // 分集号：后端据此注入上集结尾状态（连续性锚点）
+    episodeNumber,
+    // 事件分桶：事件密度防火墙，防止提前表演未来情节
+    episodeOutline: buildEpisodeOutlineText(episodeNumber),
+    // 片段时长上限(秒):15 或 30,30s 仅长片段模型(如 seedance2.5)支持
+    maxEpisodeDuration,
+  };
+}
+
+/**
+ * POST /api/creator/episode/generate
+ * 根据剧本和角色生成片段
+ */
+export async function generateEpisodesApi(
+  script: string,
+  characters: Character[],
+  scenes: Scene[],
+  model: string = 'deepseek',
+  preview?: boolean,
+  async?: boolean,
+  episodeNumber?: number,
+  maxEpisodeDuration?: number,
+  props?: Prop[],
+): Promise<ApiResponse<GenerateEpisodesResponse>> {
+  const url = buildUrl(API_ENDPOINTS.EPISODE_GENERATE);
+
+  return apiRequest<ApiResponse<GenerateEpisodesResponse>>(url, {
+    method: 'POST',
+    body: buildGenerateEpisodesBody(script, characters, scenes, model, preview, async, episodeNumber, maxEpisodeDuration, props),
+  });
+}
+
+// ============ 流式生成片段 API（深度思考模型专用，SSE） ============
+
+/** 片段生成流事件：done 携带解析补全好的 episodes 数组 */
+export type EpisodeStreamEvent =
+  | { type: 'reasoning'; delta: string }
+  | { type: 'content'; delta: string }
+  | { type: 'done'; episodes: any[] }
+  | { type: 'error'; message: string };
+
+/**
+ * POST /api/creator/episode/generate-stream（SSE）
+ * 深度思考模型流式生成片段：思考过程（节拍覆盖/提示词一致性/资产引用/时长自检）逐事件下发
+ */
+export async function generateEpisodesStreamApi(
+  script: string,
+  characters: Character[],
+  scenes: Scene[],
+  model: string,
+  episodeNumber: number | undefined,
+  maxEpisodeDuration: number | undefined,
+  props: Prop[] | undefined,
+  handlers: { onEvent: (ev: EpisodeStreamEvent) => void; onDone?: () => void; onError?: (err: Error) => void },
+): Promise<void> {
+  try {
+    const body = buildGenerateEpisodesBody(script, characters, scenes, model, undefined, undefined, episodeNumber, maxEpisodeDuration, props);
+    const res = await loggedFetch('/api/creator/episode/generate-stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      source: 'episode-generate-stream',
+      skipResponseBody: true,
+    });
+    await consumeSseStream(res, (ev) => handlers.onEvent(ev as EpisodeStreamEvent), handlers.onDone);
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      handlers.onDone?.();
+      return;
+    }
+    handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
+  }
+}
+
+// ============ 片段视频生成 API ============
+
+export interface GenerateEpisodeVideoRequest {
+  videoPrompt: string;
+  model?: string;
+}
+
+export interface GenerateEpisodeVideoResponse {
+  videoUrl: string;
+  videoUrls?: string[];
+  taskId?: string;
+}
+
+export interface GenerateEpisodeVideoWithFramesRequest {
+  videoPrompt: string;
+  firstFrameUrl: string;
+  lastFrameUrl: string;
+  model?: string;
+  generateAudio?: boolean;
+  ratio?: string;
+  duration?: number;
+  resolution?: string;
+  frames?: number;
+  seed?: number;
+  cameraFixed?: boolean;
+  serviceTier?: string;
+  executionExpiresAfter?: number;
+  returnLastFrame?: boolean;
+  callbackUrl?: string;
+  safetyIdentifier?: string;
+  draft?: boolean;
+  draftTaskId?: string;
+  tools?: Array<{ type: string; [key: string]: any }>;
+  referenceVideos?: string[];
+  referenceAudios?: string[];
+}
+
+export interface GenerateEpisodeVideoWithFramesResponse {
+  videoUrl: string;
+  videoUrls?: string[];
+  taskId?: string;
+}
+
+export interface GenerateEpisodeVideoWithReferencesRequest {
+  videoPrompt: string;
+  referenceImageUrls: string[];
+  model?: string;
+  ratio?: string;
+  duration?: number;
+  resolution?: string;
+  frames?: number;
+  seed?: number;
+  cameraFixed?: boolean;
+  serviceTier?: string;
+  executionExpiresAfter?: number;
+  returnLastFrame?: boolean;
+  callbackUrl?: string;
+  safetyIdentifier?: string;
+  draft?: boolean;
+  draftTaskId?: string;
+  tools?: Array<{ type: string; [key: string]: any }>;
+  referenceVideos?: string[];
+  referenceAudios?: string[];
+  /** 音频与图片的映射关系：key 为图片URL，value 为对应音频URL（供 Aliyun wan2.7-r2v 绑定 reference_voice 用） */
+  referenceAudioMap?: Record<string, string>;
+  /** 第一个分镜的参考图URL（供 VolcEngine 全能参考模式首帧引导语用） */
+  firstFrameUrl?: string;
+  /** 最后一个分镜的参考图URL（供 VolcEngine 全能参考模式尾帧引导语用） */
+  lastFrameUrl?: string;
+}
+
+export interface GenerateEpisodeVideoWithReferencesResponse {
+  videoUrl: string;
+  videoUrls?: string[];
+  taskId?: string;
+}
+
+// ============ 首帧/尾帧图片生成 API ============
+
+export interface GenerateFrameImageRequest {
+  prompt: string;
+  model?: string;
+  globalPrompt?: string;
+  referenceImageUrl?: string;
+  referenceImageUrls?: string[];
+}
+
+export interface GenerateFrameImageResponse {
+  imageUrl: string;
+  imageAssetId?: string;
+  // 图片生成参数（prompt/type/modelId/steps/cfgScale/seed 等），落盘到 asset.data.metadata
+  metadata?: Record<string, any>;
+}
+
+/**
+ * POST /api/creator/episode/{id}/video
+ * 生成片段视频
+ */
+export async function generateEpisodeVideoApi(
+  episodeId: string,
+  videoPrompt: string,
+  model: string = 'SVD',
+  duration: number = 5,
+  preview?: boolean,
+  async?: boolean,
+  timeout?: number,
+  ratio?: string,
+  resolution?: string,
+): Promise<ApiResponse<GenerateEpisodeVideoResponse>> {
+  const url = buildUrl(API_ENDPOINTS.EPISODE_VIDEO, { id: episodeId });
+
+  return apiRequest<ApiResponse<GenerateEpisodeVideoResponse>>(url, {
+    method: 'POST',
+    body: { videoPrompt, model, duration, ratio, resolution, preview, async, projectId: getProjectId() },
+    timeout,
+  });
+}
+
+/**
+ * POST /api/creator/episode/{id}/video-with-frames
+ * 使用首尾帧生成片段视频
+ */
+export async function generateEpisodeVideoWithFramesApi(
+  episodeId: string,
+  videoPrompt: string,
+  firstFrameUrl: string,
+  lastFrameUrl?: string,
+  model: string = '', // 空字符串由后端按 model.json 配置解析默认视频模型，禁止硬编码模型 ID
+  generateAudio: boolean = true,
+  ratio: string = 'adaptive',
+  duration: number = 15,
+  extraParams?: Omit<GenerateEpisodeVideoWithFramesRequest, 'videoPrompt' | 'firstFrameUrl' | 'lastFrameUrl' | 'model' | 'generateAudio' | 'ratio' | 'duration'>,
+  async?: boolean,
+  timeout?: number,
+): Promise<ApiResponse<GenerateEpisodeVideoWithFramesResponse>> {
+  const url = buildUrl(API_ENDPOINTS.EPISODE_VIDEO_WITH_FRAMES, { id: episodeId });
+
+  const body: any = {
+    videoPrompt,
+    firstFrameUrl,
+    model,
+    generateAudio,
+    ratio,
+    duration,
+    ...extraParams,
+    async,
+    projectId: getProjectId(),
+  };
+  if (lastFrameUrl) {
+    body.lastFrameUrl = lastFrameUrl;
+  }
+
+  return apiRequest<ApiResponse<GenerateEpisodeVideoWithFramesResponse>>(url, {
+    method: 'POST',
+    body,
+    timeout,
+  });
+}
+
+/**
+ * POST /api/creator/episode/{id}/video-with-references
+ * 使用全能参考生成片段视频
+ */
+export async function generateEpisodeVideoWithReferencesApi(
+  episodeId: string,
+  videoPrompt: string,
+  referenceImageUrls: string[],
+  model: string = '', // 空字符串由后端按 model.json 配置解析默认视频模型，禁止硬编码模型 ID
+  ratio: string = '16:9',
+  duration: number = 15,
+  extraParams?: Omit<GenerateEpisodeVideoWithReferencesRequest, 'videoPrompt' | 'referenceImageUrls' | 'model' | 'ratio' | 'duration'>,
+  async?: boolean,
+  timeout?: number,
+): Promise<ApiResponse<GenerateEpisodeVideoWithReferencesResponse>> {
+  const url = buildUrl(API_ENDPOINTS.EPISODE_VIDEO_WITH_REFERENCES, { id: episodeId });
+
+  return apiRequest<ApiResponse<GenerateEpisodeVideoWithReferencesResponse>>(url, {
+    method: 'POST',
+    body: {
+      videoPrompt,
+      referenceImageUrls,
+      model,
+      ratio,
+      duration,
+      ...extraParams,
+      async,
+      projectId: getProjectId(),
+    },
+    timeout,
+  });
+}
+
+// ============ 视频任务查询 API ============
+
+export interface QueryVideoTaskResponse {
+  videoUrl: string;
+  videoUrls?: string[];
+  taskId: string;
+  lastFrameUrl?: string;
+  status?: string;
+  error?: { code?: string; message?: string };
+  createdAt?: number;
+  updatedAt?: number;
+  seed?: number;
+  resolution?: string;
+  ratio?: string;
+  duration?: number;
+  frames?: number;
+  framesPerSecond?: number;
+  generateAudio?: boolean;
+  draft?: boolean;
+  draftTaskId?: string;
+  serviceTier?: string;
+  executionExpiresAfter?: number;
+  usage?: {
+    completionTokens?: number;
+    totalTokens?: number;
+    toolUsage?: { webSearch?: number };
+  };
+}
+
+/**
+ * GET /api/creator/episode/{id}/video-task/{taskId}
+ * 查询视频生成任务状态
+ */
+export async function queryVideoTaskStatusApi(
+  episodeId: string,
+  taskId: string,
+  modelId?: string,
+  projectId?: string
+): Promise<ApiResponse<QueryVideoTaskResponse>> {
+  let url = buildUrl(API_ENDPOINTS.EPISODE_VIDEO_TASK, { id: episodeId, taskId });
+  
+  // 拼接 query 参数：modelId / projectId
+  // projectId 用于后端把视频转存到正确的 OSS 目录（uploads/ai-assets/{uid}/drama/{projectId}/video）
+  const params = new URLSearchParams();
+  if (modelId) params.set('modelId', modelId);
+  if (projectId) params.set('projectId', projectId);
+  const qs = params.toString();
+  if (qs) url = `${url}?${qs}`;
+
+  return apiRequest<ApiResponse<QueryVideoTaskResponse>>(url, {
+    method: 'GET',
+  });
+}
+
+/**
+ * 构建首帧生成请求体（业务语义 body）。尺寸由 aspectRatio 派生。
+ * generateFirstFrameApi 与预览 triggerPreview 共用此函数。
+ */
+export function buildGenerateFirstFrameRequestBody(
+  prompt: string,
+  model: string,
+  globalPrompt?: string,
+  referenceImageUrls?: string[],
+  aspectRatio?: string,
+  preview?: boolean,
+  async?: boolean,
+  episodeNumber?: number,
+): any {
+  return {
+    prompt,
+    model,
+    globalPrompt,
+    referenceImageUrls,
+    aspectRatio,
+    preview,
+    async,
+    projectId: getProjectId(),
+    episodeNumber,
+  };
+}
+
+/**
+ * POST /api/creator/episode/{id}/first-frame
+ * 生成片段首帧图片
+ */
+export async function generateFirstFrameApi(
+  episodeId: string,
+  prompt: string,
+  model: string,
+  globalPrompt?: string,
+  referenceImageUrls?: string[],
+  aspectRatio?: string,
+  preview?: boolean,
+  async?: boolean,
+  episodeNumber?: number,
+): Promise<ApiResponse<GenerateFrameImageResponse>> {
+  const url = buildUrl(API_ENDPOINTS.EPISODE_FIRST_FRAME, { id: episodeId });
+  return apiRequest<ApiResponse<GenerateFrameImageResponse>>(url, {
+    method: 'POST',
+    body: buildGenerateFirstFrameRequestBody(prompt, model, globalPrompt, referenceImageUrls, aspectRatio, preview, async, episodeNumber),
+  });
+}
+
+/**
+ * 构建尾帧生成请求体（业务语义 body）。尺寸由 aspectRatio 派生。
+ * generateLastFrameApi 与预览 triggerPreview 共用此函数。
+ */
+export function buildGenerateLastFrameRequestBody(
+  prompt: string,
+  model: string,
+  globalPrompt?: string,
+  referenceImageUrls?: string[],
+  aspectRatio?: string,
+  preview?: boolean,
+  async?: boolean,
+  episodeNumber?: number,
+): any {
+  return {
+    prompt,
+    model,
+    globalPrompt,
+    referenceImageUrls,
+    aspectRatio,
+    preview,
+    async,
+    projectId: getProjectId(),
+    episodeNumber,
+  };
+}
+
+/**
+ * POST /api/creator/episode/{id}/last-frame
+ * 生成片段尾帧图片
+ */
+export async function generateLastFrameApi(
+  episodeId: string,
+  prompt: string,
+  model: string,
+  globalPrompt?: string,
+  referenceImageUrls?: string[],
+  aspectRatio?: string,
+  preview?: boolean,
+  async?: boolean,
+  episodeNumber?: number,
+): Promise<ApiResponse<GenerateFrameImageResponse>> {
+  const url = buildUrl(API_ENDPOINTS.EPISODE_LAST_FRAME, { id: episodeId });
+  return apiRequest<ApiResponse<GenerateFrameImageResponse>>(url, {
+    method: 'POST',
+    body: buildGenerateLastFrameRequestBody(prompt, model, globalPrompt, referenceImageUrls, aspectRatio, preview, async, episodeNumber),
+  });
+}
+
+// ============ 模型列表 API ============
+
+
+/**
+ * POST /api/creator/episode/compose
+ * [Step5] 合并当前分集已生成的片段视频为完整短片
+ */
+export async function composeEpisodeVideosApi(
+  segments: Array<{ videoUrl?: string }>,
+  projectId?: string,
+): Promise<ApiResponse<{ videoUrl: string }>> {
+  const url = buildUrl(API_ENDPOINTS.EPISODE_COMPOSE);
+  return apiRequest<ApiResponse<{ videoUrl: string }>>(url, {
+    method: 'POST',
+    body: { segments, projectId },
+    // 合成涉及下载多个片段 + ffmpeg 转码，耗时较长
+    timeout: 5 * 60 * 1000,
+  });
+}

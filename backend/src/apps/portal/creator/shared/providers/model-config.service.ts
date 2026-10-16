@@ -1,0 +1,419 @@
+import { Injectable } from '@nestjs/common';
+import * as fs from 'fs';
+import * as path from 'path';
+
+export interface DurationConfig {
+  min: number;
+  max: number;
+  default: number;
+  allowAuto: boolean;
+}
+
+export interface VariantConfig {
+  id: string;
+  name: string;
+  type: 'text' | 'image' | 'video' | 'music' | 'voice';
+  baseUrl: string;
+  description?: string;
+  enabled: boolean;
+  duration?: DurationConfig;
+  supports?: Record<string, any>;
+  credit_price?: number;
+  credit_price_1080p?: number;
+  // 按输出分辨率区分的单价（元/秒、积分/秒），存在时优先于 credit_price
+  resolution_prices?: Record<
+    string,
+    { price?: number; credit_price?: number }
+  >;
+  price?: number;
+  priceType?: string;
+  apiDocUrl?: string;
+  rpm?: number; // 每分钟请求数限制（文档/展示用途）
+  concurrent_limit?: number; // 同时运行任务数限制（视频/音乐模型）
+  ipm?: number; // 每分钟图片数限制（图片模型）
+  record_tokens?: boolean; // 是否记录厂商实际消耗的 tokens
+}
+
+/** 速率限制配置（带默认值） */
+export interface VariantRateLimits {
+  rpm: number;
+  concurrentLimit?: number;
+  ipm?: number;
+}
+
+/**
+ * 厂商账户余额查询配置（配置驱动，禁止在业务代码中硬编码厂商接口）
+ * 配置在各 provider 的 model.json 顶层 balance 字段
+ */
+export interface ProviderBalanceConfig {
+  url: string;
+  method?: string; // 默认 GET
+  currency?: string; // 静态币种/单位（如 CNY、积分），响应中有币种字段时优先用 extract.currency
+  extract: {
+    // 响应 JSON 的 dot 路径，支持 [0] 数组下标（如 balance_infos[0].total_balance）
+    available: string; // 可用余额/积分
+    currency?: string; // 币种字段路径
+    granted?: string; // 赠送余额
+    toppedUp?: string; // 充值余额
+    cash?: string; // 现金余额
+    voucher?: string; // 代金券余额
+  };
+}
+
+export interface ModelConfig {
+  id: string;
+  name: string;
+  description: string;
+  variants?: VariantConfig[];
+  config?: {
+    apiKeyEnv?: string;
+  };
+  balance?: ProviderBalanceConfig;
+  apiDocUrl?: string;
+}
+
+@Injectable()
+export class ModelConfigService {
+  private modelsDir: string;
+
+  constructor() {
+    this.modelsDir = path.resolve(__dirname);
+  }
+
+  getAllModelConfigs(): ModelConfig[] {
+    const configs: ModelConfig[] = [];
+
+    if (!fs.existsSync(this.modelsDir)) {
+      return configs;
+    }
+
+    const modelDirs = fs
+      .readdirSync(this.modelsDir, { withFileTypes: true })
+      .filter((dirent) => dirent.isDirectory())
+      .map((dirent) => dirent.name);
+
+    for (const modelDir of modelDirs) {
+      const configFile = path.join(this.modelsDir, modelDir, 'model.json');
+      if (fs.existsSync(configFile)) {
+        try {
+          const configContent = fs.readFileSync(configFile, 'utf-8');
+          const modelConfig: ModelConfig = JSON.parse(configContent);
+          configs.push(modelConfig);
+        } catch (error) {
+          console.error(
+            `[ModelConfigService] 读取模型配置 ${modelDir} 失败:`,
+            error,
+          );
+        }
+      }
+    }
+
+    return configs;
+  }
+
+  getEnabledModels() {
+    const configs = this.getAllModelConfigs();
+    const enabledModels: Array<{
+      id: string;
+      name: string;
+      description: string;
+      variants?: Array<{
+        id: string;
+        name: string;
+        type: 'text' | 'image' | 'video' | 'music' | 'voice';
+        baseUrl: string;
+        description?: string;
+        enabled: boolean;
+      }>;
+    }> = [];
+
+    for (const config of configs) {
+      const hasEnabledVariants = config.variants?.some((v) => v.enabled);
+      if (hasEnabledVariants) {
+        enabledModels.push({
+          id: config.id,
+          name: config.name,
+          description: config.description,
+          variants: config.variants,
+        });
+      }
+    }
+
+    return enabledModels;
+  }
+
+  getEnabledVariants() {
+    const configs = this.getAllModelConfigs();
+    const enabledVariants: Array<{
+      id: string;
+      name: string;
+      type: 'text' | 'image' | 'video' | 'music' | 'voice';
+      description: string;
+      enabled: boolean;
+      duration?: DurationConfig;
+      supports?: Record<string, any>;
+      creditPrice?: number;
+      creditPrice1080p?: number;
+      resolutionPrices?: Record<
+        string,
+        { price?: number; credit_price?: number }
+      >;
+      price?: number;
+      priceType?: string;
+      maxDuration?: number;
+      supportsLyrics?: boolean;
+      rpm?: number;
+      concurrentLimit?: number;
+      ipm?: number;
+    }> = [];
+
+    for (const config of configs) {
+      if (config.variants) {
+        for (const variant of config.variants) {
+          if (variant.enabled) {
+            enabledVariants.push({
+              id: variant.id,
+              name: variant.name,
+              type: variant.type,
+              description: variant.description || config.description || '',
+              enabled: variant.enabled,
+              duration: variant.duration,
+              supports: variant.supports,
+              creditPrice: variant.credit_price,
+              creditPrice1080p: variant.credit_price_1080p,
+              resolutionPrices: variant.resolution_prices,
+              price: variant.price,
+              priceType: variant.priceType,
+              maxDuration: (variant as any).maxDuration,
+              supportsLyrics: (variant as any).supportsLyrics,
+              rpm: variant.rpm,
+              concurrentLimit: variant.concurrent_limit,
+              ipm: variant.ipm,
+            });
+          }
+        }
+      }
+    }
+
+    return enabledVariants;
+  }
+
+  getVariantBaseUrl(variantId: string): string | undefined {
+    const configs = this.getAllModelConfigs();
+    for (const config of configs) {
+      const variant = config.variants?.find(
+        (v) => v.id === variantId && v.enabled,
+      );
+      if (variant) {
+        return variant.baseUrl;
+      }
+    }
+    return undefined;
+  }
+
+  getVariantCreditPrice(variantId: string): number | undefined {
+    const configs = this.getAllModelConfigs();
+    for (const config of configs) {
+      const variant = config.variants?.find(
+        (v) => v.id === variantId && v.enabled,
+      );
+      if (variant) {
+        return variant.credit_price || 0;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * 获取指定变体在指定输出分辨率下的积分单价（积分/秒）
+   * model.json 配置了 resolution_prices 且包含该分辨率时返回对应价，
+   * 否则返回 undefined（调用方回退到 credit_price 默认价）
+   */
+  getVariantResolutionCreditPrice(
+    variantId: string,
+    resolution?: string,
+  ): number | undefined {
+    if (!resolution) return undefined;
+    const configs = this.getAllModelConfigs();
+    for (const config of configs) {
+      const variant = config.variants?.find(
+        (v) => v.id === variantId && v.enabled,
+      );
+      if (variant) {
+        const entry = variant.resolution_prices?.[resolution];
+        return entry?.credit_price ?? undefined;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * 获取指定 variant 是否记录厂商实际消耗的 tokens
+   * 从 model.json 的 record_tokens 字段读取，默认不记录
+   */
+  getVariantRecordTokens(variantId: string): boolean {
+    const configs = this.getAllModelConfigs();
+    for (const config of configs) {
+      const variant = config.variants?.find((v) => v.id === variantId);
+      if (variant) {
+        return variant.record_tokens === true;
+      }
+    }
+    return false;
+  }
+
+  getAllVariantsWithPrice(): Array<{
+    variantId: string;
+    provider: string;
+    name: string;
+    creditPrice: number;
+    type: string;
+  }> {
+    const configs = this.getAllModelConfigs();
+    const result: Array<{
+      variantId: string;
+      provider: string;
+      name: string;
+      creditPrice: number;
+      type: string;
+    }> = [];
+
+    for (const config of configs) {
+      if (config.variants) {
+        for (const variant of config.variants) {
+          if (variant.enabled) {
+            result.push({
+              variantId: variant.id,
+              provider: config.id,
+              name: variant.name,
+              creditPrice: variant.credit_price || 0,
+              type: variant.type,
+            });
+          }
+        }
+      }
+    }
+
+    return result;
+  }
+
+  findProviderByVariantId(variantId: string): string | undefined {
+    const configs = this.getAllModelConfigs();
+    for (const config of configs) {
+      const variant = config.variants?.find(
+        (v) => v.id === variantId && v.enabled,
+      );
+      if (variant) {
+        return config.id;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * 解析有效的模型变体 ID：requested 为已启用变体时原样返回（精确匹配，不做字符串前缀推断）；
+   * 否则回退 fallback（由调用方提供，如类型默认模型），仍无法解析时返回原值（由路由层报错）。
+   * 替代业务代码中散落的 modelMap 硬编码映射（模型映射关系的单一配置源入口）。
+   */
+  resolveVariantId(
+    requested: string | undefined,
+    fallback?: string,
+  ): string {
+    const id = (requested || '').trim();
+    if (id && this.findProviderByVariantId(id)) return id;
+    return (fallback || '').trim() || id;
+  }
+
+  /** 获取模型变体的 supports 配置（能力标记） */
+  getVariantSupports(variantId: string): Record<string, any> | undefined {
+    const configs = this.getAllModelConfigs();
+    for (const config of configs) {
+      const variant = config.variants?.find(
+        (v) => v.id === variantId && v.enabled,
+      );
+      if (variant) {
+        return variant.supports;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * 判断模型变体是否支持深度思考（推理模型）。
+   * 单一配置源：各 provider model.json 变体的 reasoning: true 字段，
+   * 禁止在业务代码用模型名 includes() 推断。
+   */
+  isReasoningVariant(variantId: string): boolean {
+    const configs = this.getAllModelConfigs();
+    for (const config of configs) {
+      const variant = config.variants?.find(
+        (v) => v.id === variantId && v.enabled,
+      );
+      if (variant) {
+        return (variant as any).reasoning === true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * 获取模型变体所属供应商的参考图提示词风格。
+   * 多参考图生成时提示词如何引用各张图（如「图1」「图2」序号式，或自然语言式），
+   * 属于供应商级规范，配置在各 model.json 顶层 referenceNoteStyle 字段
+   * （variant 级同名字段可覆盖）。未配置默认 natural（自然语言描述，任何模型可读）。
+   */
+  getVariantReferenceNoteStyle(variantId: string): 'indexed' | 'natural' {
+    const configs = this.getAllModelConfigs();
+    for (const config of configs) {
+      const variant = config.variants?.find(
+        (v) => v.id === variantId && v.enabled,
+      );
+      if (variant) {
+        const v = (variant as any).referenceNoteStyle;
+        if (v === 'indexed' || v === 'natural') return v;
+        const p = (config as any).referenceNoteStyle;
+        if (p === 'indexed' || p === 'natural') return p;
+        return 'natural';
+      }
+    }
+    return 'natural';
+  }
+
+  getProviderConfig(providerId: string): ModelConfig | undefined {
+    const configs = this.getAllModelConfigs();
+    return configs.find((c) => c.id === providerId);
+  }
+
+  getVariantApiDocUrl(variantId: string): string | undefined {
+    const configs = this.getAllModelConfigs();
+    for (const config of configs) {
+      const variant = config.variants?.find((v) => v.id === variantId);
+      if (variant?.apiDocUrl) {
+        return variant.apiDocUrl;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * 获取指定 variant 的速率限制配置
+   * 返回值中的字段都有合理默认值，调用方无需处理 undefined
+   */
+  getVariantRateLimits(variantId: string): VariantRateLimits {
+    const defaults: VariantRateLimits = { rpm: 100 };
+    const configs = this.getAllModelConfigs();
+    for (const config of configs) {
+      const variant = config.variants?.find(
+        (v) => v.id === variantId && v.enabled,
+      );
+      if (variant) {
+        return {
+          rpm: variant.rpm ?? defaults.rpm,
+          concurrentLimit: variant.concurrent_limit,
+          ipm: variant.ipm,
+        };
+      }
+    }
+    return defaults;
+  }
+}

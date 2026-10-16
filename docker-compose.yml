@@ -1,0 +1,89 @@
+# =============================================================================
+# shotlib 开源版 — 一键启动
+#   docker compose up -d --build
+#
+# 服务:
+#   db      PostgreSQL 16(数据卷持久化;后端默认自动建表,无需迁移)
+#   backend NestJS 后端(端口 3000)
+#   creator 前端(端口 8080,nginx 托管静态资源并反代 /api → backend)
+#
+# 使用前: cp .env.example .env 并按需填写 AI 供应商 Key
+# =============================================================================
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USERNAME:-shotlib}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-shotlib_oss_password}
+      POSTGRES_DB: ${DB_DATABASE:-shotlib_oss}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - shotlib
+
+  backend:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      # 数据库(db 服务主机名)
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USERNAME: ${DB_USERNAME:-shotlib}
+      DB_PASSWORD: ${DB_PASSWORD:-shotlib_oss_password}
+      DB_DATABASE: ${DB_DATABASE:-shotlib_oss}
+      # 开源版默认自动建表(synchronize);如需关闭改 false 并自行维护表结构
+      DB_SYNCHRONIZE: ${DB_SYNCHRONIZE:-true}
+      # 无登录模式:所有数据挂到该固定 member_id(需与前端 authStore stub 一致,默认 1)
+      OSS_LOCAL_MEMBER_ID: ${OSS_LOCAL_MEMBER_ID:-1}
+      # Redis 队列(默认关闭,AI 生成走同步调用;如需异步队列请自行扩展 compose)
+      REDIS_ENABLED: ${REDIS_ENABLED:-false}
+      # 上传:local = 容器内 uploads/ 目录(local 模式必须配 UPLOAD_BASE_URL 供前端回显)
+      UPLOAD_MODE: ${UPLOAD_MODE:-local}
+      UPLOAD_BASE_URL: ${UPLOAD_BASE_URL:-}
+      # AI 供应商 Key(留空则对应模型不可用,见 .env.example)
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      MOONSHOT_API_KEY: ${MOONSHOT_API_KEY:-}
+      MINIMAX_API_KEY: ${MINIMAX_API_KEY:-}
+      VOLCENGINE_API_KEY: ${VOLCENGINE_API_KEY:-}
+      ALIYUN_DASHSCOPE_API_KEY: ${ALIYUN_DASHSCOPE_API_KEY:-}
+      APIYI_API_KEY: ${APIYI_API_KEY:-}
+      NANO_BANANA_API_KEY: ${NANO_BANANA_API_KEY:-}
+      SUNO_API_KEY: ${SUNO_API_KEY:-}
+    volumes:
+      - uploads:/app/uploads
+    ports:
+      # 可选:直接访问后端(如 Swagger /uploads 直链);前端反代不依赖此端口
+      - '${BACKEND_PORT:-3000}:3000'
+    networks:
+      - shotlib
+
+  creator:
+    build:
+      context: ./app/creator
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - '${CREATOR_PORT:-8080}:80'
+    networks:
+      - shotlib
+
+volumes:
+  db-data:
+  uploads:
+
+networks:
+  shotlib:

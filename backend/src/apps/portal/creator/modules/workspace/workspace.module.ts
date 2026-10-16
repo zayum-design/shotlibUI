@@ -1,0 +1,43 @@
+import { Module } from '@nestjs/common';
+import { TypeOrmModule } from '@nestjs/typeorm';
+import { AppConfigModule } from '@/shared/config/config.module';
+import { WorkspaceController } from './workspace.controller';
+import { WorkspaceService } from './workspace.service';
+import { CloudStorageService } from './cloud-storage.service';
+import { CloudUrlReplacerService } from './cloud-url-replacer.service';
+import { AssetProcessorService } from './services/asset-processor.service';
+import { AssetIoService } from './services/asset-io.service';
+import { InstantAssetProcessorService } from './services/asset-processors/instant-asset-processor.service';
+import { DramaAssetProcessorService } from './services/asset-processors/drama-asset-processor.service';
+import { WorkflowExportService } from './services/workflow-export.service';
+import { CreatorDramaAssetEntity } from './project-sync/entities/creator-drama-asset.entity';
+
+/**
+ * Workspace 模块（开源版，由 oss-sync 整文件替换）
+ * 仅注册 drama / instant 资产处理器，已剔除 mv2 / music（商业版创作形态）
+ */
+@Module({
+  imports: [
+    AppConfigModule,
+    TypeOrmModule.forFeature([CreatorDramaAssetEntity]),
+  ],
+  controllers: [WorkspaceController],
+  providers: [
+    WorkspaceService,
+    CloudStorageService,
+    CloudUrlReplacerService,
+    AssetIoService,
+    InstantAssetProcessorService,
+    DramaAssetProcessorService,
+    AssetProcessorService,
+    WorkflowExportService,
+  ],
+  exports: [
+    WorkspaceService,
+    CloudStorageService,
+    CloudUrlReplacerService,
+    AssetProcessorService,
+    WorkflowExportService,
+  ],
+})
+export class WorkspaceModule {}

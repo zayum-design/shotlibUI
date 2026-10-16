@@ -1,0 +1,1651 @@
+import {
+  Body,
+  Controller,
+  Post,
+  Get,
+  Query,
+  Inject,
+  Param,
+  Optional,
+  HttpException,
+  HttpStatus,
+  Res,
+} from '@nestjs/common';
+import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
+import type { Response } from 'express';
+import { CurrentUser } from '@core/common/decorators/current-user.decorator';
+import { randomUUID } from 'crypto';
+import type { Queue } from 'bull';
+import { InjectQueue } from '@nestjs/bull';
+import {
+  GenerateScriptRequest,
+  GenerateScriptResponse,
+  ParseScriptRequest,
+  ParseScriptResponse,
+  ReviewScriptRequest,
+  CompleteCharactersRequest,
+  ReviewAssetsRequest,
+  ReviewEpisodesRequest,
+  GenerateVoicePromptsRequest,
+  HotScriptsResponse,
+  AgentTypesResponse,
+  SkillsResponse,
+} from '../../application/dto/script.dto';
+import { AIModelService } from '@/shared/ai/application/ai-model.service';
+import { ModelRouterService } from '@/shared/ai/application/model-router.service';
+import { sanitizeErrorMessage } from '@core/common/utils/sanitize-error.util';
+import { ModelConfigService } from '@/shared/providers/model-config.service';
+import { ModelMetadataService } from '@/shared/ai/application/model-metadata.service';
+import { PromptLoaderService } from '@/shared/ai/application/services/prompt-loader.service';
+import { MODE_CRAFT_GUIDES } from '@/shared/ai/prompt-type.registry';
+import { CostPolicy } from '@/shared/billing/cost-policy';
+import { AiGenerationUtilsService } from '@/shared/application/services/ai-generation-utils.service';
+import { PresetService } from '@/shared/application/services/preset.service';
+import * as fs from 'fs';
+import * as path from 'path';
+
+@Controller('api/creator/script')
+@ApiTags('scripts')
+export class ScriptsController {
+  private cachedAgentTypes: any[] | null = null;
+  private cachedSkills: any[] | null = null;
+  private cachedGenres: any[] | null = null;
+  private cachedCraftGuides: Map<string, string> = new Map();
+
+  constructor(
+    private readonly aiModelService: AIModelService,
+    private readonly modelRouterService: ModelRouterService,
+    private readonly modelConfigService: ModelConfigService,
+    private readonly modelMetadataService: ModelMetadataService,
+    private readonly costPolicy: CostPolicy,
+    private readonly utilsService: AiGenerationUtilsService,
+    private readonly presetService: PresetService,
+    private readonly promptLoaderService: PromptLoaderService,
+    @Optional()
+    @InjectQueue('creator-ai-generation')
+    private readonly aiQueue?: Queue,
+  ) {}
+
+  /**
+   * 从内存缓存获取 agent-types（首次加载后缓存）
+   */
+  private getAgentTypesFromCache(): any[] {
+    if (this.cachedAgentTypes) return this.cachedAgentTypes;
+    const distPath = path.join(
+      process.cwd(),
+      'dist',
+      'assets',
+      'presets',
+      'drama',
+      'workflow',
+      'agent-types.json',
+    );
+    const srcPath = path.join(
+      process.cwd(),
+      'src',
+      'assets',
+      'presets',
+      'drama',
+      'workflow',
+      'agent-types.json',
+    );
+    const assetsPath = fs.existsSync(distPath) ? distPath : srcPath;
+    try {
+      const fileContent = fs.readFileSync(assetsPath, 'utf-8');
+      this.cachedAgentTypes = JSON.parse(fileContent);
+    } catch (error) {
+      console.error('[API] 读取电影风格文件失败:', error);
+      this.cachedAgentTypes = [
+        {
+          id: 'realism',
+          name: '写实主义',
+          icon: '📷',
+          description: '贴近现实生活，真实细腻的叙事风格',
+          promptHint: '写实风格，真实感强，细腻描写日常生活细节',
+        },
+        {
+          id: 'romanticism',
+          name: '浪漫主义',
+          icon: '🌹',
+          description: '情感丰富，理想化的视觉风格',
+          promptHint: '浪漫主义风格，情感充沛，理想化的画面感',
+        },
+      ];
+    }
+    return this.cachedAgentTypes!;
+  }
+
+  /**
+   * 从内存缓存获取 skills（首次加载后缓存）
+   */
+  private getSkillsFromCache(): any[] {
+    if (this.cachedSkills) return this.cachedSkills;
+    const distPath = path.join(
+      process.cwd(),
+      'dist',
+      'assets',
+      'presets',
+      'drama',
+      'workflow',
+      'skills.json',
+    );
+    const srcPath = path.join(
+      process.cwd(),
+      'src',
+      'assets',
+      'presets',
+      'drama',
+      'workflow',
+      'skills.json',
+    );
+    const assetsPath = fs.existsSync(distPath) ? distPath : srcPath;
+    try {
+      const fileContent = fs.readFileSync(assetsPath, 'utf-8');
+      this.cachedSkills = JSON.parse(fileContent);
+    } catch (error) {
+      console.error('[API] 读取技能文件失败:', error);
+      this.cachedSkills = [
+        {
+          id: 'character',
+          name: '人物描写',
+          icon: '👤',
+          description: '深入刻画人物性格、外貌和内心世界',
+        },
+        {
+          id: 'dialogue',
+          name: '对白创作',
+          icon: '💬',
+          description: '创作自然流畅、性格鲜明的对话',
+        },
+        {
+          id: 'plot',
+          name: '剧情编排',
+          icon: '📖',
+          description: '设计合理有趣的情节发展',
+        },
+      ];
+    }
+    return this.cachedSkills!;
+  }
+
+  /**
+   * 从内存缓存获取剧本类型 genres（首次加载后缓存）
+   */
+  private getGenresFromCache(): any[] {
+    if (this.cachedGenres) return this.cachedGenres;
+    const distPath = path.join(
+      process.cwd(),
+      'dist',
+      'assets',
+      'presets',
+      'drama',
+      'workflow',
+      'genres.json',
+    );
+    const srcPath = path.join(
+      process.cwd(),
+      'src',
+      'assets',
+      'presets',
+      'drama',
+      'workflow',
+      'genres.json',
+    );
+    const assetsPath = fs.existsSync(distPath) ? distPath : srcPath;
+    try {
+      const fileContent = fs.readFileSync(assetsPath, 'utf-8');
+      this.cachedGenres = JSON.parse(fileContent);
+    } catch (error) {
+      console.error('[API] 读取剧本类型文件失败:', error);
+      this.cachedGenres = [
+        {
+          id: 'urban-sweet',
+          name: '都市甜宠',
+          icon: '💕',
+          description: '高颜值男女从误会到心动的城市爱情',
+          promptGuide: '',
+        },
+      ];
+    }
+    return this.cachedGenres!;
+  }
+
+  /**
+   * 解析剧本类型对应的创作工艺指南（genreHooks）。
+   * 工艺库文件位于 assets/prompts/drama/workflow/drama/，题材可在 genres.json
+   * 中用 craftGuides 字段自定义注入列表，缺省按创作模式取注册表中的 MODE_CRAFT_GUIDES。
+   */
+  private resolveGenreHooks(genre: any, creationMode?: string): string {
+    if (!genre) return '';
+    const modeKey = (
+      creationMode && creationMode in MODE_CRAFT_GUIDES ? creationMode : 'drama'
+    ) as keyof typeof MODE_CRAFT_GUIDES;
+    const guideNames: string[] = Array.isArray(genre.craftGuides)
+      ? genre.craftGuides
+      : MODE_CRAFT_GUIDES[modeKey];
+    const parts: string[] = [];
+    for (const name of guideNames) {
+      if (!this.cachedCraftGuides.has(name)) {
+        this.cachedCraftGuides.set(
+          name,
+          this.promptLoaderService.loadCraftGuide(name),
+        );
+      }
+      const content = this.cachedCraftGuides.get(name);
+      if (content) parts.push(content);
+    }
+    return parts.join('\n\n---\n\n');
+  }
+
+  // 委托给 utilsService 的快捷方法
+  private maskApiKey(value: string): string {
+    return this.utilsService.maskApiKey(value);
+  }
+  private getDefaultTextModelId(): string {
+    return this.modelMetadataService.getDefaultModelId('text') || '';
+  }
+  private resolveModelProvider(modelId: string): string {
+    return this.utilsService.resolveModelProvider(modelId);
+  }
+  private async deductDramaCredits(
+    memberId: number | undefined,
+    modelId: string,
+    taskId: string,
+    taskType: string,
+  ): Promise<void> {
+    return this.utilsService.deductCredits(
+      memberId,
+      modelId,
+      taskId,
+      taskType,
+      'ScriptsController',
+    );
+  }
+
+  @Post('generate')
+  @ApiOperation({
+    summary: '生成剧本',
+    description: '根据话题、模型和智能体类型生成剧本',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '成功生成剧本',
+    type: GenerateScriptResponse,
+  })
+  async generateScript(
+    @Body() body: GenerateScriptRequest,
+    @CurrentUser('id') memberId: number,
+  ): Promise<GenerateScriptResponse> {
+    console.log(
+      `[API] POST /api/creator/script/generate - 模型: ${body.model}, 智能体类型: ${body.agentType}, 子风格: ${body.subStyle || '未选择'}, 剧本类型: ${body.genre || '未选择'}, 技能: ${body.skills?.join(', ') || '未选择'}, 大结局: ${body.isEnding ? '是' : '否'}, 话题: ${body.topic}`,
+    );
+
+    // 获取子风格的 promptHint（如果提供了 subStyle）
+    let subStyleHint = '';
+    if (body.subStyle && body.agentType) {
+      const agentTypes = this.getAgentTypesFromCache();
+      const currentAgentType = agentTypes.find(
+        (t: any) => t.id === body.agentType,
+      );
+      if (currentAgentType?.subStyles) {
+        const subStyle = currentAgentType.subStyles.find(
+          (s: any) => s.id === body.subStyle,
+        );
+        if (subStyle) {
+          subStyleHint = subStyle.promptHint;
+          console.log(
+            `[API] 使用子风格: ${subStyle.name}, promptHint: ${subStyleHint}`,
+          );
+        }
+      }
+    }
+
+    // 解析剧本类型的专属创作指引（genre → promptGuide）
+    let genreGuide = '';
+    let genreHooks = '';
+    if (body.genre) {
+      const genres = this.getGenresFromCache();
+      const genre = genres.find((g: any) => g.id === body.genre);
+      if (genre?.promptGuide) {
+        genreGuide = genre.promptGuide;
+        console.log(`[API] 使用剧本类型: ${genre.name} (${genre.id})`);
+      }
+      // 注入题材创作工艺库（按创作模式分流：钩子类工艺仅付费短剧模式注入）
+      genreHooks = this.resolveGenreHooks(genre, body.creationMode);
+    }
+
+    // Preview 模式：返回请求预览信息
+    if (body.preview) {
+      const modelId = body.model || this.getDefaultTextModelId();
+      const baseUrl = this.modelMetadataService.getBaseUrl(modelId);
+      const apiKeyEnv = this.modelMetadataService.getApiKeyEnv(modelId);
+      const apiKey = process.env[apiKeyEnv] || '';
+
+      // 构建 system prompt（简化版，实际会更复杂）
+      const styleHint = subStyleHint || body.agentType || 'realism';
+      const systemPrompt = `你是一位专业的剧本创作助手。请根据用户提供的话题"${body.topic}"创作一个完整的短剧剧本。
+创作风格：${styleHint}
+技能：${body.skills?.join(', ') || 'character, scene, dialogue, plot'}`;
+
+      return {
+        success: true,
+        data: {
+          preview: {
+            local: {
+              endpoint: '/api/creator/script/generate',
+              body: {
+                topic: body.topic,
+                model: body.model,
+                agentType: body.agentType,
+                subStyle: body.subStyle,
+                skills: body.skills,
+                artStyle: body.artStyle,
+                isEnding: body.isEnding,
+              },
+            },
+            remote: {
+              baseUrl: `${baseUrl}/chat/completions`,
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${this.maskApiKey(apiKey)}`,
+              },
+              body: {
+                model: modelId,
+                messages: [
+                  { role: 'system', content: systemPrompt },
+                  { role: 'user', content: body.topic },
+                ],
+                temperature: 0.7,
+                max_tokens: 4000,
+              },
+            },
+            apiDocUrl: this.modelMetadataService.getApiDocUrl(modelId),
+          },
+        },
+      } as any;
+    }
+
+    // 异步模式：将任务放入队列，返回 jobId
+    if (body.async) {
+      // Redis 未启用时，回退到同步调用
+      if (!this.aiQueue) {
+        const { script, summary } = await this.aiModelService.generateScript(
+          body.model || 'deepseek',
+          {
+            topic: body.topic,
+            agentType: body.agentType,
+            subStyleHint: subStyleHint || undefined,
+            skills: body.skills,
+            isEnding: body.isEnding,
+            genre: body.genre,
+            genreGuide: genreGuide || undefined,
+            genreHooks: genreHooks || undefined,
+            creationMode: body.creationMode,
+          },
+        );
+        return {
+          success: true,
+          data: { script, summary },
+        };
+      }
+
+      const job = await this.aiQueue.add(
+        'generate-script',
+        {
+          memberId,
+          credits: {
+            provider: this.resolveModelProvider(body.model || 'deepseek'),
+            variantId: body.model || 'deepseek',
+            taskType: 'drama-script',
+          },
+          modelId: body.model || 'deepseek',
+          topic: body.topic,
+          agentType: body.agentType,
+          subStyleHint: subStyleHint || undefined,
+          skills: body.skills,
+          isEnding: body.isEnding,
+          genre: body.genre,
+          genreGuide: genreGuide || undefined,
+          genreHooks: genreHooks || undefined,
+          creationMode: body.creationMode,
+        },
+        { jobId: randomUUID() },
+      );
+
+      // 异步模式：job 创建后立即扣减积分
+      if (memberId) {
+        try {
+          await this.costPolicy.deduct({
+            userId: memberId,
+            provider: this.resolveModelProvider(body.model || 'deepseek'),
+            variantId: body.model || 'deepseek',
+            taskId: String(job.id),
+            taskType: 'drama-script',
+          });
+        } catch (creditError: any) {
+          await job.remove();
+          throw new HttpException(
+            creditError.message || '积分不足',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+      }
+
+      return {
+        success: true,
+        data: {
+          jobId: job.id,
+          status: 'queued',
+        },
+      } as any;
+    }
+
+    const { script, summary } = await this.aiModelService.generateScript(
+      body.model || 'deepseek',
+      {
+        topic: body.topic,
+        agentType: body.agentType,
+        subStyleHint: subStyleHint || undefined,
+        skills: body.skills,
+        isEnding: body.isEnding,
+        genre: body.genre,
+        genreGuide: genreGuide || undefined,
+        genreHooks: genreHooks || undefined,
+        creationMode: body.creationMode,
+      },
+    );
+
+    // 同步模式：业务成功后扣减积分
+    const modelId = body.model || 'deepseek';
+    await this.deductDramaCredits(
+      memberId,
+      modelId,
+      `drama-script-${Date.now()}`,
+      'drama-script',
+    );
+
+    return {
+      success: true,
+      data: { script, summary },
+    };
+  }
+
+  @Post('generate-stream')
+  @ApiOperation({
+    summary: '流式生成剧本（深度思考模型专用）',
+    description:
+      'SSE 流式端点，仅支持 model.json 标记 reasoning: true 的深度思考模型：' +
+      '思考过程按剧本铁律/梗概/时代背景/人物关系自检修正，思考（reasoning）与正文（content）' +
+      '增量逐事件下发，结束时下发拆分好的 script/summary。事件格式：' +
+      '{"type":"reasoning","delta":"…"} / {"type":"content","delta":"…"} / {"type":"done","script":"…","summary":"…"} / {"type":"error","message":"…"}，终止符 data: [DONE]',
+  })
+  async generateScriptStream(
+    @Body() body: GenerateScriptRequest,
+    @CurrentUser('id') memberId: number,
+    @Res() res: Response,
+  ): Promise<void> {
+    console.log(
+      `[API] POST /api/creator/script/generate-stream - 模型: ${body.model}, 话题: ${body.topic?.slice(0, 50)}`,
+    );
+    this.writeSseHeaders(res);
+    const emit = (ev: unknown) => res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    try {
+      const modelId = body.model || 'deepseek';
+      // 仅深度思考模型允许走流式（配置源判定，禁止模型名推断）
+      if (!this.modelConfigService.isReasoningVariant(modelId)) {
+        emit({
+          type: 'error',
+          message: `模型 ${modelId} 不支持深度思考，请选择推理模型或使用普通生成`,
+        });
+        return;
+      }
+      const adapter = this.modelRouterService.getAdapter(modelId);
+      if (!adapter?.streamProcess) {
+        emit({ type: 'error', message: '该模型的适配器不支持流式调用' });
+        return;
+      }
+
+      const options = this.buildScriptGenerationOptions(body);
+      const systemPrompt = this.aiModelService.buildScriptGenerationPrompt(
+        modelId,
+        options,
+      );
+      // user 消息 = 话题 + 深度思考自检指令（推理模型的思考阶段承载二次校验）
+      const userText = `${body.topic}\n${this.aiModelService.buildThinkingSelfCheckInstruction()}`;
+
+      // 客户端断开（loading 被关/页面切换）联动中止上游请求
+      const abortController = new AbortController();
+      res.on('close', () => abortController.abort());
+
+      let content = '';
+      for await (const chunk of adapter.streamProcess({
+        modelId,
+        taskType: 'text',
+        operation: 'generate',
+        input: { text: userText },
+        systemPrompt,
+        parameters: { temperature: 0.8, maxTokens: 36000 },
+        options: { timeout: 600000, abortSignal: abortController.signal },
+      })) {
+        if (chunk.type === 'reasoning') {
+          emit({ type: 'reasoning', delta: chunk.delta });
+        } else {
+          content += chunk.delta;
+          emit({ type: 'content', delta: chunk.delta });
+        }
+      }
+
+      if (!content.trim()) {
+        emit({
+          type: 'error',
+          message: '模型返回内容为空（推理链可能耗尽输出预算），请重试或切换其他模型',
+        });
+      } else {
+        const { script, summary } =
+          this.aiModelService.extractScriptAndSummary(content);
+        // 与同步分支同语义：成功后扣减积分
+        await this.deductDramaCredits(
+          memberId,
+          modelId,
+          `drama-script-${Date.now()}`,
+          'drama-script',
+        );
+        emit({ type: 'done', script, summary });
+      }
+    } catch (error: any) {
+      emit({
+        type: 'error',
+        message: sanitizeErrorMessage(error?.message || '生成失败'),
+      });
+    } finally {
+      res.write('data: [DONE]\n\n');
+      res.end();
+    }
+  }
+
+  private writeSseHeaders(res: Response): void {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    // 禁用 nginx 单响应缓冲，保证逐事件下发
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+  }
+
+  @Post('review-stream')
+  @ApiOperation({
+    summary: '流式校验/修改剧本（深度思考模型专用）',
+    description:
+      'SSE 流式端点，仅支持 reasoning: true 的深度思考模型：审阅/修改的思考过程（逐项核对铁律/梗概/背景/' +
+      '人物关系）逐事件下发，结束后下发结果（review 返回报告 report，modify 返回修改稿 script 与同步梗概 summary，' +
+      'audience-review 返回观众审阅报告 report）。事件格式同 generate-stream，终止符 data: [DONE]',
+  })
+  async reviewScriptStream(
+    @Body() body: ReviewScriptRequest,
+    @CurrentUser('id') memberId: number,
+    @Res() res: Response,
+  ): Promise<void> {
+    console.log(
+      `[API] POST /api/creator/script/review-stream - 模式: ${body.mode}, 模型: ${body.model}, 剧本长度: ${body.script?.length || 0}`,
+    );
+    this.writeSseHeaders(res);
+    const emit = (ev: unknown) => res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    try {
+      if (body.mode === 'modify' && !body.requirement?.trim()) {
+        emit({ type: 'error', message: '修改要求不能为空' });
+        return;
+      }
+      if (
+        body.mode === 'audience-review' &&
+        !(body.audiences || []).some((a) => a?.trim())
+      ) {
+        emit({ type: 'error', message: '请至少选择一个目标受众群体' });
+        return;
+      }
+      const modelId = body.model || 'deepseek';
+      if (!this.modelConfigService.isReasoningVariant(modelId)) {
+        emit({
+          type: 'error',
+          message: `模型 ${modelId} 不支持深度思考，请选择推理模型或使用普通校验`,
+        });
+        return;
+      }
+      const adapter = this.modelRouterService.getAdapter(modelId);
+      if (!adapter?.streamProcess) {
+        emit({ type: 'error', message: '该模型的适配器不支持流式调用' });
+        return;
+      }
+
+      const { systemPrompt, userText } = this.aiModelService.buildScriptReviewPrompt(
+        modelId,
+        body.mode,
+        {
+          script: body.script,
+          summary: body.summary,
+          requirement: body.requirement,
+          creationMode: body.creationMode,
+          audiences: body.audiences,
+          characters: body.characters,
+        },
+      );
+      // 深度思考引导仅对推理模型的流式调用附加
+      const fullUserText = `${userText}\n${this.aiModelService.buildReviewThinkingInstruction(body.mode)}`;
+
+      const abortController = new AbortController();
+      res.on('close', () => abortController.abort());
+
+      let content = '';
+      for await (const chunk of adapter.streamProcess({
+        modelId,
+        taskType: 'text',
+        operation: 'generate',
+        input: { text: fullUserText },
+        systemPrompt,
+        parameters: { temperature: 0.5, maxTokens: 12000 },
+        options: { timeout: 600000, abortSignal: abortController.signal },
+      })) {
+        if (chunk.type === 'reasoning') {
+          emit({ type: 'reasoning', delta: chunk.delta });
+        } else {
+          content += chunk.delta;
+          emit({ type: 'content', delta: chunk.delta });
+        }
+      }
+
+      if (!content.trim()) {
+        emit({
+          type: 'error',
+          message: '模型返回内容为空（推理链可能耗尽输出预算），请重试或切换其他模型',
+        });
+      } else if (body.mode === 'review' || body.mode === 'audience-review') {
+        const isAudienceReview = body.mode === 'audience-review';
+        await this.deductDramaCredits(
+          memberId,
+          modelId,
+          `drama-script-review-${Date.now()}`,
+          'drama-script-review',
+        );
+        emit({
+          type: 'done',
+          mode: body.mode,
+          report: content,
+          // 观众审阅报告不含角色清单 JSON 块，不提取角色建议
+          characterSuggestions: isAudienceReview
+            ? undefined
+            : this.aiModelService.extractCharacterSuggestions(content),
+        });
+      } else {
+        const extracted = this.aiModelService.extractScriptAndSummary(content);
+        await this.deductDramaCredits(
+          memberId,
+          modelId,
+          `drama-script-modify-${Date.now()}`,
+          'drama-script-modify',
+        );
+        emit({
+          type: 'done',
+          mode: 'modify',
+          script: extracted.script || content,
+          summary: extracted.summary || body.summary || '',
+        });
+      }
+    } catch (error: any) {
+      emit({
+        type: 'error',
+        message: sanitizeErrorMessage(error?.message || '执行失败'),
+      });
+    } finally {
+      res.write('data: [DONE]\n\n');
+      res.end();
+    }
+  }
+
+  /**
+   * 组装剧本生成的创作参数（子风格 promptHint / 类型指引 / 工艺库），
+   * 与 generate 端点同源逻辑，供流式端点复用
+   */
+  private buildScriptGenerationOptions(body: GenerateScriptRequest) {
+    let subStyleHint = '';
+    if (body.subStyle && body.agentType) {
+      const agentTypes = this.getAgentTypesFromCache();
+      const currentAgentType = agentTypes.find((t: any) => t.id === body.agentType);
+      if (currentAgentType?.subStyles) {
+        const subStyle = currentAgentType.subStyles.find(
+          (s: any) => s.id === body.subStyle,
+        );
+        if (subStyle) subStyleHint = subStyle.promptHint;
+      }
+    }
+
+    let genreGuide = '';
+    let genreHooks = '';
+    if (body.genre) {
+      const genres = this.getGenresFromCache();
+      const genre = genres.find((g: any) => g.id === body.genre);
+      if (genre?.promptGuide) genreGuide = genre.promptGuide;
+      genreHooks = this.resolveGenreHooks(genre, body.creationMode);
+    }
+
+    return {
+      topic: body.topic,
+      agentType: body.agentType,
+      subStyleHint: subStyleHint || undefined,
+      skills: body.skills,
+      isEnding: body.isEnding,
+      genre: body.genre,
+      genreGuide: genreGuide || undefined,
+      genreHooks: genreHooks || undefined,
+      creationMode: body.creationMode,
+    };
+  }
+
+  /**
+   * 查询剧本生成任务状态
+   */
+  @Get('job/:id')
+  @ApiOperation({
+    summary: '查询剧本生成任务状态',
+    description: '查询异步剧本生成任务的状态和结果',
+  })
+  async getScriptJobStatus(@Param('id') jobId: string) {
+    if (!this.aiQueue) {
+      return {
+        success: false,
+        message: 'Redis 队列未启用，无法查询异步任务状态',
+      };
+    }
+
+    const job = await this.aiQueue.getJob(jobId);
+    if (!job) {
+      return { success: false, message: '任务不存在' };
+    }
+
+    const state = await job.getState();
+    const result = job.returnvalue;
+    const failedReason = job.failedReason;
+
+    return {
+      success: true,
+      data: {
+        jobId: job.id,
+        state,
+        result,
+        failedReason,
+        attemptsMade: job.attemptsMade,
+        timestamp: job.timestamp,
+        processedOn: job.processedOn,
+        finishedOn: job.finishedOn,
+      },
+    };
+  }
+
+  @Post('parse')
+  @ApiOperation({
+    summary: '解析剧本',
+    description: '解析剧本生成角色、场景、故事背景和人物关系',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '成功解析剧本',
+    type: ParseScriptResponse,
+  })
+  async parseScript(
+    @Body() body: ParseScriptRequest,
+    @CurrentUser('id') memberId: number,
+  ): Promise<ParseScriptResponse> {
+    console.log(`[API] POST /api/creator/script/parse - 模型: ${body.model}`);
+
+    // Preview 模式：返回请求预览信息
+    if (body.preview) {
+      const modelId = body.model || this.getDefaultTextModelId();
+      const baseUrl = this.modelMetadataService.getBaseUrl(modelId);
+      const apiKeyEnv = this.modelMetadataService.getApiKeyEnv(modelId);
+      const apiKey = process.env[apiKeyEnv] || '';
+
+      // 构建 system prompt
+      const systemPrompt = `你是一位专业的剧本分析助手。请分析以下剧本，提取以下信息并以JSON格式返回：
+1. characters: 角色列表（包含id, name, description, personality, age, appearance等）
+2. scenes: 场景列表（包含id, name, description, location, atmosphere等）
+3. props: 道具列表（包含id, name, description, imagePrompt等）
+4. era: 故事背景（包含id, name, description, timePeriod, location, culturalContext等）
+5. relationshipNetwork: 人物关系网（包含id, name, description, relationships等）
+
+请确保返回的是有效的JSON格式。`;
+
+      return {
+        success: true,
+        data: {
+          preview: {
+            local: {
+              endpoint: '/api/creator/script/parse',
+              body: {
+                script: body.script,
+                model: body.model,
+              },
+            },
+            remote: {
+              baseUrl: `${baseUrl}/chat/completions`,
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${this.maskApiKey(apiKey)}`,
+              },
+              body: {
+                model: modelId,
+                messages: [
+                  { role: 'system', content: systemPrompt },
+                  { role: 'user', content: body.script },
+                ],
+                temperature: 0.3,
+                max_tokens: 4000,
+                response_format: { type: 'json_object' },
+              },
+            },
+            apiDocUrl: this.modelMetadataService.getApiDocUrl(modelId),
+          },
+        },
+      } as any;
+    }
+
+    // 异步模式
+    if (body.async) {
+      if (!this.aiQueue) {
+        const result = await this.aiModelService.parseScript(
+          body.model || 'deepseek',
+          {
+            script: body.script,
+            previousCharacters: body.previousCharacters,
+          },
+        );
+        return {
+          success: true,
+          data: result,
+        };
+      }
+
+      const job = await this.aiQueue.add(
+        'parse-script',
+        {
+          memberId,
+          credits: {
+            provider: this.resolveModelProvider(body.model || 'deepseek'),
+            variantId: body.model || 'deepseek',
+            taskType: 'drama-parse-script',
+          },
+          modelId: body.model || 'deepseek',
+          script: body.script,
+          previousCharacters: body.previousCharacters,
+        },
+        { jobId: randomUUID() },
+      );
+
+      // 异步模式：job 创建后立即扣减积分
+      if (memberId) {
+        try {
+          await this.costPolicy.deduct({
+            userId: memberId,
+            provider: this.resolveModelProvider(body.model || 'deepseek'),
+            variantId: body.model || 'deepseek',
+            taskId: String(job.id),
+            taskType: 'drama-parse-script',
+          });
+        } catch (creditError: any) {
+          await job.remove();
+          throw new HttpException(
+            creditError.message || '积分不足',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+      }
+
+      return {
+        success: true,
+        data: {
+          jobId: job.id,
+          status: 'queued',
+        },
+      } as any;
+    }
+
+    const result = await this.aiModelService.parseScript(
+      body.model || 'deepseek',
+      {
+        script: body.script,
+        previousCharacters: body.previousCharacters,
+      },
+    );
+
+    // 同步模式：业务成功后扣减积分
+    const modelId = body.model || 'deepseek';
+    await this.deductDramaCredits(
+      memberId,
+      modelId,
+      `drama-parse-script-${Date.now()}`,
+      'drama-parse-script',
+    );
+
+    return {
+      success: true,
+      data: result,
+    };
+  }
+
+  @Post('parse-stream')
+  @ApiOperation({
+    summary: '流式解析剧本（深度思考模型专用）',
+    description:
+      'SSE 流式端点，仅支持 model.json 标记 reasoning: true 的深度思考模型：' +
+      '思考过程按角色/场景/道具/故事背景/人物关系逐项自检，思考（reasoning）与正文（content）' +
+      '增量逐事件下发，结束时下发解析好的 { characters, scenes, props, era, relationshipNetwork, episodeOutlines }。' +
+      '事件格式：{"type":"reasoning","delta":"…"} / {"type":"content","delta":"…"} / ' +
+      '{"type":"done","data":{…}} / {"type":"error","message":"…"}，终止符 data: [DONE]',
+  })
+  async parseScriptStream(
+    @Body() body: ParseScriptRequest,
+    @CurrentUser('id') memberId: number,
+    @Res() res: Response,
+  ): Promise<void> {
+    console.log(
+      `[API] POST /api/creator/script/parse-stream - 模型: ${body.model}, 剧本长度: ${body.script?.length || 0}`,
+    );
+    this.writeSseHeaders(res);
+    const emit = (ev: unknown) => res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    try {
+      const modelId = body.model || 'deepseek';
+      if (!this.modelConfigService.isReasoningVariant(modelId)) {
+        emit({
+          type: 'error',
+          message: `模型 ${modelId} 不支持深度思考，请选择推理模型或使用普通解析`,
+        });
+        return;
+      }
+      const adapter = this.modelRouterService.getAdapter(modelId);
+      if (!adapter?.streamProcess) {
+        emit({ type: 'error', message: '该模型的适配器不支持流式调用' });
+        return;
+      }
+
+      const systemPrompt = this.aiModelService.buildScriptParsingPrompt(
+        modelId,
+        { script: body.script, previousCharacters: body.previousCharacters },
+      );
+      const userText = `${body.script}\n${this.aiModelService.buildParseThinkingInstruction()}`;
+
+      const abortController = new AbortController();
+      res.on('close', () => abortController.abort());
+
+      let content = '';
+      for await (const chunk of adapter.streamProcess({
+        modelId,
+        taskType: 'text',
+        operation: 'generate',
+        input: { text: userText },
+        systemPrompt,
+        parameters: { temperature: 0.3, maxTokens: 12000 },
+        options: { timeout: 600000, abortSignal: abortController.signal },
+      })) {
+        if (chunk.type === 'reasoning') {
+          emit({ type: 'reasoning', delta: chunk.delta });
+        } else {
+          content += chunk.delta;
+          emit({ type: 'content', delta: chunk.delta });
+        }
+      }
+
+      if (!content.trim()) {
+        emit({
+          type: 'error',
+          message: '模型返回内容为空（推理链可能耗尽输出预算），请重试或切换其他模型',
+        });
+        return;
+      }
+
+      const result = this.aiModelService.parseScriptContent(content);
+      await this.deductDramaCredits(
+        memberId,
+        modelId,
+        `drama-parse-script-${Date.now()}`,
+        'drama-parse-script',
+      );
+      emit({ type: 'done', data: result });
+    } catch (error: any) {
+      emit({
+        type: 'error',
+        message: sanitizeErrorMessage(error?.message || '解析失败'),
+      });
+    } finally {
+      res.write('data: [DONE]\n\n');
+      res.end();
+    }
+  }
+
+  @Post('review')
+  @ApiOperation({
+    summary: '校验/修改剧本',
+    description:
+      'mode=review 时根据故事梗概对剧本进行合理性二次校验审阅，返回审阅报告；' +
+      'mode=modify 时按修改要求对当前剧本进行修改，返回修改后的完整剧本；' +
+      'mode=audience-review 时按目标受众构建观众 agent 以观众视角审阅，返回观众审阅报告',
+  })
+  async reviewScript(
+    @Body() body: ReviewScriptRequest,
+    @CurrentUser('id') memberId: number,
+  ) {
+    console.log(
+      `[API] POST /api/creator/script/review - 模式: ${body.mode}, 模型: ${body.model}, 剧本长度: ${body.script?.length || 0}`,
+    );
+
+    if (body.mode === 'modify' && !body.requirement?.trim()) {
+      throw new HttpException('修改要求不能为空', HttpStatus.BAD_REQUEST);
+    }
+    if (
+      body.mode === 'audience-review' &&
+      !(body.audiences || []).some((a) => a?.trim())
+    ) {
+      throw new HttpException('请至少选择一个目标受众群体', HttpStatus.BAD_REQUEST);
+    }
+
+    const modelId = body.model || 'deepseek';
+    const taskType =
+      body.mode === 'modify' ? 'drama-script-modify' : 'drama-script-review';
+
+    // 异步模式：将任务放入队列，返回 jobId
+    if (body.async) {
+      // Redis 未启用时，回退到同步调用
+      if (!this.aiQueue) {
+        const result = await this.executeScriptReview(modelId, body);
+        return { success: true, data: result };
+      }
+
+      const job = await this.aiQueue.add(
+        'review-script',
+        {
+          memberId,
+          credits: {
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskType,
+          },
+          modelId,
+          mode: body.mode,
+          script: body.script,
+          summary: body.summary,
+          requirement: body.requirement,
+          audiences: body.audiences,
+        },
+        { jobId: randomUUID() },
+      );
+
+      // 异步模式：job 创建后立即扣减积分
+      if (memberId) {
+        try {
+          await this.costPolicy.deduct({
+            userId: memberId,
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskId: String(job.id),
+            taskType,
+          });
+        } catch (creditError: any) {
+          await job.remove();
+          throw new HttpException(
+            creditError.message || '积分不足',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+      }
+
+      return {
+        success: true,
+        data: {
+          jobId: job.id,
+          status: 'queued',
+        },
+      } as any;
+    }
+
+    const result = await this.executeScriptReview(modelId, body);
+
+    // 同步模式：业务成功后扣减积分
+    await this.deductDramaCredits(
+      memberId,
+      modelId,
+      `${taskType}-${Date.now()}`,
+      taskType,
+    );
+
+    return {
+      success: true,
+      data: result,
+    };
+  }
+
+  @Post('complete-characters')
+  @ApiOperation({
+    summary: '补充缺失角色',
+    description:
+      '按校验审阅产出的缺失角色清单，基于剧本为每个角色生成完整设定' +
+      '（name/gender/age/description/avatarPrompt/imagePrompt，字段规范与剧本解析一致），同步执行',
+  })
+  async completeCharacters(
+    @Body() body: CompleteCharactersRequest,
+    @CurrentUser('id') memberId: number,
+  ) {
+    const modelId = body.model || 'deepseek';
+    console.log(
+      `[API] POST /api/creator/script/complete-characters - 模型: ${modelId}, 缺失角色数: ${body.missing?.length || 0}`,
+    );
+
+    const data = await this.aiModelService.completeMissingCharacters(modelId, {
+      script: body.script,
+      missing: body.missing,
+    });
+
+    // 同步轻量调用：成功后扣减积分
+    await this.deductDramaCredits(
+      memberId,
+      modelId,
+      `drama-character-complete-${Date.now()}`,
+      'drama-character-complete',
+    );
+
+    return {
+      success: true,
+      data,
+    };
+  }
+
+  /**
+   * 执行校验审阅 / 修改剧本（同步路径与队列处理器共用）
+   */
+  private async executeScriptReview(
+    modelId: string,
+    body: ReviewScriptRequest,
+  ): Promise<{
+    mode: 'review' | 'modify' | 'audience-review';
+    report?: string;
+    script?: string;
+    summary?: string;
+    characterSuggestions?: ReturnType<
+      AIModelService['extractCharacterSuggestions']
+    >;
+  }> {
+    if (body.mode === 'modify') {
+      const { script, summary } = await this.aiModelService.modifyScript(
+        modelId,
+        {
+          script: body.script,
+          summary: body.summary,
+          requirement: body.requirement!,
+        },
+      );
+      // 剧本与故事梗概同步修改：summary 一并返回，由前端同时应用
+      return { mode: 'modify', script, summary };
+    }
+    // audience-review：观众审阅（构建观众 agent 审阅，不提取角色清单建议）
+    const isAudienceReview = body.mode === 'audience-review';
+    const { report, characterSuggestions } =
+      await this.aiModelService.reviewScript(modelId, {
+        mode: isAudienceReview ? 'audience-review' : 'review',
+        script: body.script,
+        summary: body.summary,
+        creationMode: body.creationMode,
+        audiences: body.audiences,
+        characters: isAudienceReview ? undefined : body.characters,
+      });
+    return {
+      mode: isAudienceReview ? 'audience-review' : 'review',
+      report,
+      characterSuggestions: isAudienceReview ? undefined : characterSuggestions,
+    };
+  }
+
+  @Post('voice-prompts')
+  @ApiOperation({
+    summary: '为剧本角色生成 TTS 音色提示词与示例台词',
+    description:
+      '将角色设定与剧情梗概交给文本模型，返回每个角色的官方格式声音描述（如「28岁的中青年女声，嗓音硬朗有力，带着疲惫沙哑感」）与不少于 6 字的示例台词（参考音频生成用，同步执行）',
+  })
+  async generateVoicePrompts(
+    @Body() body: GenerateVoicePromptsRequest,
+    @CurrentUser('id') memberId: number,
+  ) {
+    console.log(
+      `[API] POST /api/creator/script/voice-prompts - 模型: ${body.model}, 角色数: ${body.characters?.length || 0}`,
+    );
+
+    const modelId = body.model || 'deepseek';
+    const prompts = await this.aiModelService.generateVoicePrompts(modelId, {
+      summary: body.summary,
+      characters: body.characters,
+    });
+
+    // 同步轻量调用：成功后扣减积分
+    await this.deductDramaCredits(
+      memberId,
+      modelId,
+      `drama-voice-prompt-${Date.now()}`,
+      'drama-voice-prompt',
+    );
+
+    return {
+      success: true,
+      data: { prompts },
+    };
+  }
+
+  @Post('review-assets')
+  @ApiOperation({
+    summary: '校验/修改资产提示词',
+    description:
+      'mode=review 时根据剧本对分解产出的角色/场景提示词进行合理性二次校验审阅，返回审阅报告；' +
+      'mode=modify 时按修改要求修改提示词，返回需要修改的资产和字段（JSON）',
+  })
+  async reviewAssets(
+    @Body() body: ReviewAssetsRequest,
+    @CurrentUser('id') memberId: number,
+  ) {
+    console.log(
+      `[API] POST /api/creator/script/review-assets - 模式: ${body.mode}, 模型: ${body.model}, 角色数: ${body.characters?.length || 0}, 场景数: ${body.scenes?.length || 0}`,
+    );
+
+    if (body.mode === 'modify' && !body.requirement?.trim()) {
+      throw new HttpException('修改要求不能为空', HttpStatus.BAD_REQUEST);
+    }
+
+    const modelId = body.model || 'deepseek';
+    const taskType =
+      body.mode === 'modify' ? 'drama-asset-modify' : 'drama-asset-review';
+
+    // 异步模式：将任务放入队列，返回 jobId
+    if (body.async) {
+      // Redis 未启用时，回退到同步调用
+      if (!this.aiQueue) {
+        const result = await this.executeAssetReview(modelId, body);
+        return { success: true, data: result };
+      }
+
+      const job = await this.aiQueue.add(
+        'review-assets',
+        {
+          memberId,
+          credits: {
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskType,
+          },
+          modelId,
+          mode: body.mode,
+          script: body.script,
+          characters: body.characters,
+          scenes: body.scenes,
+          requirement: body.requirement,
+        },
+        { jobId: randomUUID() },
+      );
+
+      // 异步模式：job 创建后立即扣减积分
+      if (memberId) {
+        try {
+          await this.costPolicy.deduct({
+            userId: memberId,
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskId: String(job.id),
+            taskType,
+          });
+        } catch (creditError: any) {
+          await job.remove();
+          throw new HttpException(
+            creditError.message || '积分不足',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+      }
+
+      return {
+        success: true,
+        data: {
+          jobId: job.id,
+          status: 'queued',
+        },
+      } as any;
+    }
+
+    const result = await this.executeAssetReview(modelId, body);
+
+    // 同步模式：业务成功后扣减积分
+    await this.deductDramaCredits(
+      memberId,
+      modelId,
+      `${taskType}-${Date.now()}`,
+      taskType,
+    );
+
+    return {
+      success: true,
+      data: result,
+    };
+  }
+
+  /**
+   * 执行资产提示词校验审阅 / 修改（同步路径与队列处理器共用）
+   */
+  private async executeAssetReview(
+    modelId: string,
+    body: ReviewAssetsRequest,
+  ): Promise<{
+    mode: 'review' | 'modify';
+    report?: string;
+    changes?: {
+      characters: {
+        name: string;
+        imagePrompt?: string;
+        avatarPrompt?: string;
+        voicePrompt?: string;
+      }[];
+      scenes: { name: string; imagePrompt?: string }[];
+    };
+  }> {
+    if (body.mode === 'modify') {
+      const changes = await this.aiModelService.modifyAssetPrompts(modelId, {
+        script: body.script,
+        characters: body.characters || [],
+        scenes: body.scenes || [],
+        requirement: body.requirement!,
+      });
+      return { mode: 'modify', changes };
+    }
+    const report = await this.aiModelService.reviewAssetPrompts(modelId, {
+      script: body.script,
+      characters: body.characters || [],
+      scenes: body.scenes || [],
+    });
+    return { mode: 'review', report };
+  }
+
+  @Post('review-episodes')
+  @ApiOperation({
+    summary: '校验/修改片段提示词',
+    description:
+      'mode=review 时根据剧本对片段生成产出的片段/分镜提示词进行合理性二次校验审阅，返回审阅报告；' +
+      'mode=modify 时按修改要求修改提示词，返回需要修改的片段/分镜和字段（JSON）',
+  })
+  async reviewEpisodes(
+    @Body() body: ReviewEpisodesRequest,
+    @CurrentUser('id') memberId: number,
+  ) {
+    console.log(
+      `[API] POST /api/creator/script/review-episodes - 模式: ${body.mode}, 模型: ${body.model}, 片段数: ${body.episodes?.length || 0}`,
+    );
+
+    if (body.mode === 'modify' && !body.requirement?.trim()) {
+      throw new HttpException('修改要求不能为空', HttpStatus.BAD_REQUEST);
+    }
+
+    const modelId = body.model || 'deepseek';
+    const taskType =
+      body.mode === 'modify' ? 'drama-episode-modify' : 'drama-episode-review';
+
+    // 异步模式：将任务放入队列，返回 jobId
+    if (body.async) {
+      // Redis 未启用时，回退到同步调用
+      if (!this.aiQueue) {
+        const result = await this.executeEpisodeReview(modelId, body);
+        return { success: true, data: result };
+      }
+
+      const job = await this.aiQueue.add(
+        'review-episodes',
+        {
+          memberId,
+          credits: {
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskType,
+          },
+          modelId,
+          mode: body.mode,
+          script: body.script,
+          episodes: body.episodes,
+          characters: body.characters,
+          requirement: body.requirement,
+        },
+        { jobId: randomUUID() },
+      );
+
+      // 异步模式：job 创建后立即扣减积分
+      if (memberId) {
+        try {
+          await this.costPolicy.deduct({
+            userId: memberId,
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskId: String(job.id),
+            taskType,
+          });
+        } catch (creditError: any) {
+          await job.remove();
+          throw new HttpException(
+            creditError.message || '积分不足',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+      }
+
+      return {
+        success: true,
+        data: {
+          jobId: job.id,
+          status: 'queued',
+        },
+      } as any;
+    }
+
+    const result = await this.executeEpisodeReview(modelId, body);
+
+    // 同步模式：业务成功后扣减积分
+    await this.deductDramaCredits(
+      memberId,
+      modelId,
+      `${taskType}-${Date.now()}`,
+      taskType,
+    );
+
+    return {
+      success: true,
+      data: result,
+    };
+  }
+
+  /**
+   * 执行片段提示词校验审阅 / 修改（同步路径与队列处理器共用）
+   */
+  private async executeEpisodeReview(
+    modelId: string,
+    body: ReviewEpisodesRequest,
+  ): Promise<{
+    mode: 'review' | 'modify';
+    report?: string;
+    changes?: {
+      episodes: {
+        id: string;
+        videoPrompt?: string;
+        firstFramePrompt?: string;
+        lastFramePrompt?: string;
+        firstLastFrameVideoPrompt?: string;
+        shots?: { id: string; prompt?: string; referencePrompt?: string }[];
+      }[];
+    };
+  }> {
+    if (body.mode === 'modify') {
+      const changes = await this.aiModelService.modifyEpisodePrompts(modelId, {
+        script: body.script,
+        episodes: body.episodes || [],
+        characters: body.characters,
+        requirement: body.requirement!,
+      });
+      return { mode: 'modify', changes };
+    }
+    const report = await this.aiModelService.reviewEpisodePrompts(modelId, {
+      script: body.script,
+      episodes: body.episodes || [],
+      characters: body.characters,
+    });
+    return { mode: 'review', report };
+  }
+
+  @Get('hot')
+  @ApiOperation({
+    summary: '获取热门剧本',
+    description: '获取热门剧本列表，用于推荐给用户',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '成功获取热门剧本列表',
+    type: HotScriptsResponse,
+  })
+  async getHotScripts(
+    @Query('subStyle') subStyle?: string,
+  ): Promise<HotScriptsResponse> {
+    console.log(
+      `[API] GET /api/creator/script/hot - 获取热门剧本列表, subStyle: ${subStyle || 'default'}`,
+    );
+
+    // 从 agent-types.json 中读取热门剧本数据（避免与 hot-scripts.json 重复维护）
+    let hotScripts: any[] = [];
+
+    try {
+      const agentTypes: any[] = this.getAgentTypesFromCache();
+
+      // 在所有 agent type 的 subStyles 中查找匹配的 subStyle
+      let found = false;
+      for (const agentType of agentTypes) {
+        if (agentType.subStyles && Array.isArray(agentType.subStyles)) {
+          const matchedSubStyle = agentType.subStyles.find(
+            (s: any) => s.id === subStyle,
+          );
+          if (matchedSubStyle?.hotScripts) {
+            hotScripts = matchedSubStyle.hotScripts;
+            found = true;
+            break;
+          }
+        }
+      }
+
+      // 如果没有匹配到，使用第一个 agent type 的第一个 subStyle 作为默认
+      if (!found) {
+        const firstAgent = agentTypes[0];
+        if (firstAgent?.subStyles?.[0]?.hotScripts) {
+          hotScripts = firstAgent.subStyles[0].hotScripts;
+        }
+      }
+    } catch (error) {
+      console.error('[API] 读取热门剧本文件失败:', error);
+      // 如果读取失败，使用默认数据
+      hotScripts = [
+        {
+          title: '都市悬疑爱情故事',
+          content: '一位年轻女记者与成功企业家之间的悬疑爱情故事...',
+          clicks: 123,
+        },
+        {
+          title: '科幻时空穿越',
+          content: '未来科学家意外穿越到古代，改变历史进程...',
+          clicks: 89,
+        },
+        {
+          title: '校园青春励志',
+          content: '高中生克服困难，最终实现梦想的温馨故事...',
+          clicks: 56,
+        },
+      ];
+    }
+
+    return {
+      success: true,
+      data: { items: hotScripts },
+    };
+  }
+
+  @Get('agent-types')
+  @ApiOperation({
+    summary: '获取电影风格列表',
+    description: '获取可用的电影风格（智能体类型）列表',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '成功获取电影风格列表',
+    type: AgentTypesResponse,
+  })
+  async getAgentTypes(): Promise<AgentTypesResponse> {
+    console.log('[API] GET /api/creator/script/agent-types - 获取电影风格列表');
+
+    const agentTypes = this.getAgentTypesFromCache();
+
+    return {
+      success: true,
+      data: { items: agentTypes },
+    };
+  }
+
+  @Get('skills')
+  @ApiOperation({
+    summary: '获取AI技能列表',
+    description: '获取可用的AI技能列表',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '成功获取AI技能列表',
+    type: SkillsResponse,
+  })
+  async getSkills(): Promise<SkillsResponse> {
+    console.log('[API] GET /api/creator/script/skills - 获取AI技能列表');
+
+    const skills = this.getSkillsFromCache();
+
+    return {
+      success: true,
+      data: { items: skills },
+    };
+  }
+
+  @Get('genres')
+  @ApiOperation({
+    summary: '获取剧本类型列表',
+    description:
+      '获取可用的剧本类型列表（含各类型专属创作指引），用于步骤1选择剧本类型',
+  })
+  async getGenres() {
+    console.log('[API] GET /api/creator/script/genres - 获取剧本类型列表');
+
+    const genres = this.getGenresFromCache();
+
+    return {
+      success: true,
+      data: { items: genres },
+    };
+  }
+
+  @Get('development-directions')
+  @ApiOperation({
+    summary: '获取分集发展方向预设',
+    description: '获取短剧分集发展方向分类及选项（用于步骤1选择故事方向）',
+  })
+  async getDevelopmentDirections() {
+    console.log(
+      '[API] GET /api/creator/script/development-directions - 获取分集发展方向预设',
+    );
+
+    const data = await this.presetService.readPresetFile(
+      'drama',
+      'development-directions.json',
+    );
+
+    return {
+      success: true,
+      data,
+    };
+  }
+}

@@ -1,0 +1,687 @@
+import { Injectable } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
+import {
+  GenerateEpisodeRequest,
+  GenerateEpisodeResponse,
+  GenerateVideoRequest,
+  GenerateVideoResponse,
+  GenerateFrameImageRequest,
+  GenerateFrameImageResponse,
+  GenerateVideoWithFramesRequest,
+  GenerateVideoWithFramesResponse,
+  GenerateVideoWithReferencesRequest,
+  GenerateVideoWithReferencesResponse,
+} from '../dto/episode.dto';
+import { VideoProcessingService } from '@/shared/processing/video/video-processing.service';
+import {
+  VideoProcessingType,
+  VideoProcessingRequest,
+  VideoGenerationRequest,
+} from '@/shared/processing/dto/video-processing.dto';
+import { AIModelService } from '@/shared/ai/application/ai-model.service';
+import { IMAGE_USER_PRIORITY_NOTE } from '@/shared/ai/application/model-sdk.service';
+import { ImageProcessingService } from '@/shared/processing/image/image-processing.service';
+import { ModelMetadataService } from '@/shared/ai/application/model-metadata.service';
+import {
+  ImageProcessingType,
+  ImageProcessingRequest,
+  ImageGenerationRequest,
+} from '@/shared/processing/dto/image-processing.dto';
+import { CreatorDramaEpisodeEntity } from '../../../workspace/project-sync/entities/creator-drama-episode.entity';
+import { CreatorDramaEpisodeDataEntity } from '../../../workspace/project-sync/entities/creator-drama-episode-data.entity';
+
+@Injectable()
+export class EpisodesService {
+  /**
+   * 【升级数据保护】片段生成后端兜底落库。
+   *
+   * 前端生成完成后依赖浏览器保存;一旦保存失败(409/网络/刷新)且无重试,
+   * 片段即永久丢失(2026-10-05/06 连续三集事故 ep4/5/6 同模式)。
+   * LLM 任务完成时在服务端直接把 episodes 写入该集 episode_data:
+   * 任务响应本就在服务端,不依赖前端保存是否成功。
+   * data 合并保留既有字段(活跃角色等),仅覆盖 episodes 与 currentStep。
+   */
+  async persistGeneratedEpisodesFallback(
+    projectId: string,
+    episodeNumber: number,
+    memberId: number | undefined,
+    episodes: Array<Record<string, any>>,
+  ): Promise<boolean> {
+    if (!projectId || !episodeNumber || !Array.isArray(episodes) || episodes.length === 0) {
+      return false;
+    }
+    try {
+      const episode = await this.dramaEpisodeRepo.findOne({
+        where: { project_id: projectId, episode_number: episodeNumber },
+      });
+      if (!episode) {
+        this.loggerWarn(`persistGeneratedEpisodesFallback: 分集不存在 ${projectId} ep${episodeNumber}`);
+        return false;
+      }
+
+      const existing = await this.dramaEpisodeDataRepo.findOne({
+        where: { episode_id: episode.id },
+      });
+      const baseData =
+        existing?.data && typeof existing.data === 'object' ? { ...existing.data } : {};
+      baseData.episodes = episodes;
+      baseData.currentStep = Math.max(Number(baseData.currentStep) || 0, 4);
+
+      if (existing) {
+        await this.dramaEpisodeDataRepo.update(
+          { id: existing.id, version: existing.version },
+          {
+            data: baseData,
+            version: existing.version + 1,
+            edit_count: existing.edit_count + 1,
+            last_editor_id: memberId,
+            data_size: JSON.stringify(baseData).length,
+            updated_at: new Date(),
+          },
+        );
+      } else {
+        await this.dramaEpisodeDataRepo.save(
+          this.dramaEpisodeDataRepo.create({
+            episode_id: episode.id,
+            project_id: projectId,
+            member_id: memberId,
+            data: baseData,
+            version: 1,
+            edit_count: 1,
+            last_editor_id: memberId,
+            data_size: JSON.stringify(baseData).length,
+          }),
+        );
+      }
+      this.loggerWarn(
+        `persistGeneratedEpisodesFallback: 已兜底落库 ${projectId} ep${episodeNumber}, ${episodes.length} 片段`,
+      );
+      return true;
+    } catch (e: any) {
+      this.loggerWarn(`persistGeneratedEpisodesFallback 失败: ${e?.message}`);
+      return false;
+    }
+  }
+
+  private loggerWarn(msg: string) {
+    console.warn(`[EpisodesService] ${msg}`);
+  }
+
+  constructor(
+    private readonly videoProcessingService: VideoProcessingService,
+    private readonly aiModelService: AIModelService,
+    private readonly imageProcessingService: ImageProcessingService,
+    private readonly modelMetadataService: ModelMetadataService,
+    @InjectRepository(CreatorDramaEpisodeEntity)
+    private readonly dramaEpisodeRepo: Repository<CreatorDramaEpisodeEntity>,
+    @InjectRepository(CreatorDramaEpisodeDataEntity)
+    private readonly dramaEpisodeDataRepo: Repository<CreatorDramaEpisodeDataEntity>,
+  ) {}
+
+  private getDefaultImageModelId(): string {
+    return this.modelMetadataService.getDefaultModelId('image') || '';
+  }
+
+  private getDefaultVideoModelId(): string {
+    return this.modelMetadataService.getDefaultModelId('video') || '';
+  }
+
+  /**
+   * 提取上一集结尾状态（连续性锚点）。
+   * 从分集数据中取上一集最后一个片段的尾帧/末镜头描述，拼接为自然语言状态文本。
+   * 任何异常都降级为空字符串，不阻断分镜生成。
+   */
+  /**
+   * 连续性锚点公共入口（流式生成端点复用）
+   */
+  async getPreviousEndingState(
+    memberId: number | undefined,
+    projectId: string | undefined,
+    episodeNumber: number | undefined,
+  ): Promise<string> {
+    return this.resolvePreviousEndingState(memberId, projectId, episodeNumber);
+  }
+
+  private async resolvePreviousEndingState(
+    memberId: number | undefined,
+    projectId: string | undefined,
+    episodeNumber: number | undefined,
+  ): Promise<string> {
+    if (!memberId || !projectId || !episodeNumber || episodeNumber <= 1) {
+      return '';
+    }
+    try {
+      const prevEpisode = await this.dramaEpisodeRepo.findOne({
+        where: {
+          project_id: projectId,
+          member_id: memberId,
+          episode_number: episodeNumber - 1,
+        },
+      });
+      if (!prevEpisode) return '';
+
+      const prevData = await this.dramaEpisodeDataRepo.findOne({
+        where: { episode_id: prevEpisode.id },
+      });
+      const fragments = prevData?.data?.episodes;
+      if (!Array.isArray(fragments) || fragments.length === 0) return '';
+
+      // 末片段可能是 scene 引用格式（无内联提示词），仅在内联数据可用时提取
+      const last = fragments[fragments.length - 1];
+      if (!last || typeof last !== 'object' || last.scene_id) return '';
+
+      const parts: string[] = [];
+      if (last.title) parts.push(`上集末片段「${last.title}」`);
+      if (last.lastFramePrompt) {
+        parts.push(`结尾定格画面：${last.lastFramePrompt}`);
+      } else if (Array.isArray(last.shots) && last.shots.length > 0) {
+        const lastShot = last.shots[last.shots.length - 1];
+        if (lastShot?.prompt) parts.push(`结尾镜头：${lastShot.prompt}`);
+      }
+      if (parts.length === 0) return '';
+      const state = parts.join('。');
+      console.log(
+        `[EpisodesService] 已注入第 ${episodeNumber - 1} 集结尾状态（${state.length} 字）`,
+      );
+      return state;
+    } catch (error) {
+      console.warn(
+        `[EpisodesService] 提取上集结尾状态失败，降级为空: ${error instanceof Error ? error.message : error}`,
+      );
+      return '';
+    }
+  }
+
+  async generateEpisode(
+    body: GenerateEpisodeRequest,
+    memberId?: number,
+  ): Promise<GenerateEpisodeResponse> {
+    console.log(
+      `[API] POST /api/creator/episode/generate - 模型: ${body.model}`,
+    );
+    console.log(
+      `[API] 角色数量: ${body.characters?.length || 0}, 场景数量: ${body.scenes?.length || 0}`,
+    );
+
+    const { script, characters, scenes, model } = body;
+
+    // 连续性锚点：非首集时注入上集结尾状态（查分集数据，失败降级为空）
+    const previousEndingState = await this.resolvePreviousEndingState(
+      memberId,
+      body.projectId,
+      body.episodeNumber,
+    );
+
+    const episodes = await this.aiModelService.generateEpisodes(
+      model || 'deepseek',
+      {
+        script,
+        characters,
+        scenes,
+        props: body.props,
+        previousEndingState,
+        eventBuckets: body.episodeOutline || '',
+        maxEpisodeDuration: body.maxEpisodeDuration,
+      },
+    );
+
+    console.log(`[API] 成功生成 ${episodes.length} 个片段`);
+    console.log(
+      `[API] 第一个片段字段:`,
+      episodes[0] ? Object.keys(episodes[0]) : '无',
+    );
+    console.log(
+      `[API] 第一个片段 shots 数量:`,
+      episodes[0]?.shots?.length ?? 0,
+    );
+
+    if (!episodes || episodes.length === 0) {
+      throw new Error('AI 未返回任何片段，请重试');
+    }
+
+    return {
+      success: true,
+      data: { episodes },
+    };
+  }
+
+  async generateVideo(
+    id: string,
+    body: GenerateVideoRequest,
+    memberId?: number,
+    projectId?: string,
+  ): Promise<GenerateVideoResponse> {
+    console.log(
+      `[API] POST /api/creator/episode/${id}/video - 模型: ${body.model || 'SVD'}, 片段ID: ${id}`,
+    );
+
+    const modelId = body.model || 'SVD';
+
+    try {
+      const request: VideoProcessingRequest = {
+        modelId,
+        type: VideoProcessingType.GENERATION,
+        data: {
+          modelId,
+          prompt: body.videoPrompt,
+          duration: body.duration || 5,
+          ratio: body.ratio, // 透传项目比例，避免模型使用默认值
+          resolution: body.resolution, // 透传分辨率（480p/720p/1080p），避免模型默认 720p
+          fps: 24,
+          width: 2560,
+          height: 1440,
+          parameters: {
+            steps: 50,
+            cfgScale: 7.0,
+            seed: Math.floor(Math.random() * 1000000),
+          },
+        } as VideoGenerationRequest,
+        memberId,
+        projectType: 'drama',
+        projectId,
+      };
+
+      const result = await this.videoProcessingService.process(request);
+
+      return {
+        success: true,
+        data: {
+          videoUrl: result.videoUrl,
+          videoUrls: result.videoUrls,
+          taskId: (result as any).taskId,
+        } as any,
+      };
+    } catch (error: any) {
+      console.error(`[EpisodesService] 生成视频失败:`, error);
+      return {
+        success: false,
+        message: '系统繁忙，请稍后再试',
+        data: {
+          videoUrl: '',
+          taskId: error?.taskId || '',
+        },
+      };
+    }
+  }
+
+  async generateFirstFrame(
+    id: string,
+    body: GenerateFrameImageRequest,
+    memberId?: number,
+    projectId?: string,
+  ): Promise<GenerateFrameImageResponse> {
+    console.log(
+      `[API] POST /api/creator/episode/${id}/first-frame - 模型: ${body.model || 'SDXL'}, 片段ID: ${id}`,
+    );
+
+    const modelId = body.model || this.getDefaultImageModelId();
+    const prompt = body.prompt;
+    const globalPrompt = body.globalPrompt || '';
+    const referenceImageUrl = body.referenceImageUrl;
+    const referenceImageUrls = body.referenceImageUrls;
+
+    try {
+      const finalPrompt = globalPrompt ? `${globalPrompt}，${prompt}${IMAGE_USER_PRIORITY_NOTE}` : prompt;
+      console.log(`[EpisodesService] 首帧图片生成提示词: ${finalPrompt}`);
+      if (referenceImageUrls && referenceImageUrls.length > 0) {
+        console.log(
+          `[EpisodesService] 首帧使用参考图片: ${referenceImageUrls.join(', ')}`,
+        );
+      } else if (referenceImageUrl) {
+        console.log(`[EpisodesService] 首帧使用参考图片: ${referenceImageUrl}`);
+      }
+
+      const request: ImageProcessingRequest = {
+        modelId,
+        type: ImageProcessingType.GENERATION,
+        data: {
+          modelId,
+          prompt: finalPrompt,
+          negativePrompt: '模糊, 低质量, 变形, 丑陋, 不合理的构图',
+          aspectRatio: body.aspectRatio,
+          numImages: 1,
+          referenceImage: referenceImageUrl,
+          referenceImages: referenceImageUrls,
+          parameters: {
+            steps: 30,
+            cfgScale: 7.5,
+            seed: Math.floor(Math.random() * 1000000),
+          },
+        } as ImageGenerationRequest,
+        memberId,
+        projectType: 'drama',
+        projectId,
+        assetType: 'frame_image',
+        episodeNumber: body.episodeNumber,
+      };
+
+      const result = await this.imageProcessingService.process(request);
+
+      if (result.images && result.images.length > 0) {
+        return {
+          success: true,
+          data: {
+            imageUrl: result.images[0],
+            imageAssetId: result.assetIds?.[0],
+            // 完整生成参数（process 已产生），作为图片元数据回传前端，落盘到 asset.data.metadata
+            metadata: {
+              prompt: result.prompt,
+              type: result.type,
+              modelId: result.modelId,
+              ...result.metadata,
+            },
+          },
+        };
+      } else {
+        throw new Error('图片生成失败，未返回图片');
+      }
+    } catch (error) {
+      console.error(`[EpisodesService] 生成首帧图片失败:`, error);
+      return {
+        success: false,
+        data: {
+          imageUrl: '',
+        },
+      };
+    }
+  }
+
+  async generateLastFrame(
+    id: string,
+    body: GenerateFrameImageRequest,
+    memberId?: number,
+    projectId?: string,
+  ): Promise<GenerateFrameImageResponse> {
+    console.log(
+      `[API] POST /api/creator/episode/${id}/last-frame - 模型: ${body.model || 'SDXL'}, 片段ID: ${id}`,
+    );
+
+    const modelId = body.model || this.getDefaultImageModelId();
+    const prompt = body.prompt;
+    const globalPrompt = body.globalPrompt || '';
+    const referenceImageUrl = body.referenceImageUrl;
+    const referenceImageUrls = body.referenceImageUrls;
+
+    try {
+      const finalPrompt = globalPrompt ? `${globalPrompt}，${prompt}${IMAGE_USER_PRIORITY_NOTE}` : prompt;
+      console.log(`[EpisodesService] 尾帧图片生成提示词: ${finalPrompt}`);
+      if (referenceImageUrls && referenceImageUrls.length > 0) {
+        console.log(
+          `[EpisodesService] 尾帧使用参考图片: ${referenceImageUrls.join(', ')}`,
+        );
+      } else if (referenceImageUrl) {
+        console.log(`[EpisodesService] 尾帧使用参考图片: ${referenceImageUrl}`);
+      }
+
+      const request: ImageProcessingRequest = {
+        modelId,
+        type: ImageProcessingType.GENERATION,
+        data: {
+          modelId,
+          prompt: finalPrompt,
+          negativePrompt: '模糊, 低质量, 变形, 丑陋, 不合理的构图',
+          aspectRatio: body.aspectRatio,
+          numImages: 1,
+          referenceImage: referenceImageUrl,
+          referenceImages: referenceImageUrls,
+          parameters: {
+            steps: 30,
+            cfgScale: 7.5,
+            seed: Math.floor(Math.random() * 1000000),
+          },
+        } as ImageGenerationRequest,
+        memberId,
+        projectType: 'drama',
+        projectId,
+        assetType: 'frame_image',
+        episodeNumber: body.episodeNumber,
+      };
+
+      const result = await this.imageProcessingService.process(request);
+
+      if (result.images && result.images.length > 0) {
+        return {
+          success: true,
+          data: {
+            imageUrl: result.images[0],
+            imageAssetId: result.assetIds?.[0],
+            // 完整生成参数（process 已产生），作为图片元数据回传前端，落盘到 asset.data.metadata
+            metadata: {
+              prompt: result.prompt,
+              type: result.type,
+              modelId: result.modelId,
+              ...result.metadata,
+            },
+          },
+        };
+      } else {
+        throw new Error('图片生成失败，未返回图片');
+      }
+    } catch (error) {
+      console.error(`[EpisodesService] 生成尾帧图片失败:`, error);
+      return {
+        success: false,
+        data: {
+          imageUrl: '',
+        },
+      };
+    }
+  }
+
+  async generateVideoWithFrames(
+    id: string,
+    body: GenerateVideoWithFramesRequest,
+    memberId?: number,
+    projectId?: string,
+  ): Promise<GenerateVideoWithFramesResponse> {
+    console.log(
+      `[API] POST /api/creator/episode/${id}/video-with-frames - 模型: ${body.model || this.getDefaultVideoModelId()}, 片段ID: ${id}`,
+    );
+
+    const modelId = body.model || this.getDefaultVideoModelId();
+
+    try {
+      const result = await this.videoProcessingService.processWithFrames({
+        modelId,
+        firstFrameUrl: body.firstFrameUrl,
+        lastFrameUrl: body.lastFrameUrl,
+        prompt: body.videoPrompt,
+        generateAudio: body.generateAudio ?? true,
+        ratio: body.ratio || 'adaptive',
+        duration: body.duration || 5,
+        resolution: body.resolution,
+        frames: body.frames,
+        seed: body.seed,
+        cameraFixed: body.cameraFixed,
+        serviceTier: body.serviceTier,
+        executionExpiresAfter: body.executionExpiresAfter,
+        returnLastFrame: body.returnLastFrame,
+        callbackUrl: body.callbackUrl,
+        safetyIdentifier: body.safetyIdentifier,
+        draft: body.draft,
+        draftTaskId: body.draftTaskId,
+        tools: body.tools,
+        referenceVideos: body.referenceVideos,
+        referenceAudios: body.referenceAudios,
+        memberId,
+        projectType: 'drama',
+        projectId,
+      } as any);
+
+      return {
+        success: true,
+        data: {
+          videoUrl: result.videoUrl,
+          taskId: result.taskId,
+          tokens: result.tokens,
+        },
+      };
+    } catch (error: any) {
+      console.error(`[EpisodesService] 使用首尾帧生成视频失败:`, error);
+      return {
+        success: false,
+        message: '系统繁忙，请稍后再试',
+        data: {
+          videoUrl: '',
+          taskId: error?.taskId || '',
+        },
+      };
+    }
+  }
+
+  async generateVideoWithReferences(
+    id: string,
+    body: GenerateVideoWithReferencesRequest,
+    memberId?: number,
+    projectId?: string,
+  ): Promise<GenerateVideoWithReferencesResponse> {
+    let modelId = body.model || this.getDefaultVideoModelId();
+    // 全能参考模式（references_to_video）要求模型支持 reference_image 能力。
+    // 通过 model.json 的 supports 能力标志判断，禁止用硬编码模型 ID 列表（CLAUDE.md 约束 #9）。
+    // 若指定模型不支持参考图，回退到默认视频模型。
+    const modelSupports = this.modelMetadataService.getVariantSupports(modelId);
+    if (modelSupports && modelSupports.reference_image === false) {
+      console.log(
+        `[EpisodesService] 模型 ${modelId} 不支持全能参考(reference_image)，回退到默认视频模型`,
+      );
+      modelId = this.getDefaultVideoModelId();
+    }
+    console.log(
+      `[API] POST /api/creator/episode/${id}/video-with-references - 模型: ${modelId}, 片段ID: ${id}`,
+    );
+    console.log(
+      `[EpisodesService] videoPrompt(first 200):`,
+      (body.videoPrompt || '').substring(0, 200),
+    );
+    console.log(
+      `[EpisodesService] referenceImageUrls(${body.referenceImageUrls?.length ?? 0}):`,
+      body.referenceImageUrls,
+    );
+    console.log(
+      `[EpisodesService] ratio=${body.ratio || '16:9'}, duration=${body.duration || 15}`,
+    );
+
+    try {
+      const result = await this.videoProcessingService.processWithReferences({
+        modelId,
+        referenceImageUrls: body.referenceImageUrls,
+        prompt: body.videoPrompt,
+        ratio: body.ratio || '16:9',
+        duration: body.duration || 15,
+        resolution: body.resolution,
+        frames: body.frames,
+        seed: body.seed,
+        cameraFixed: body.cameraFixed,
+        serviceTier: body.serviceTier,
+        executionExpiresAfter: body.executionExpiresAfter,
+        returnLastFrame: body.returnLastFrame,
+        callbackUrl: body.callbackUrl,
+        safetyIdentifier: body.safetyIdentifier,
+        draft: body.draft,
+        memberId,
+        projectType: 'drama',
+        projectId,
+        draftTaskId: body.draftTaskId,
+        tools: body.tools,
+        referenceVideos: body.referenceVideos,
+        referenceAudios: body.referenceAudios,
+        firstFrameUrl: body.firstFrameUrl,
+        lastFrameUrl: body.lastFrameUrl,
+        parameters: {
+          referenceAudioMap: body.referenceAudioMap,
+        },
+      });
+      console.log(
+        `[EpisodesService] processWithReferences OK, videoUrl=${result.videoUrl ? 'YES' : 'NO'}, taskId=${result.taskId || '(none)'}`,
+      );
+
+      return {
+        success: true,
+        data: {
+          videoUrl: result.videoUrl,
+          taskId: result.taskId,
+          tokens: result.tokens,
+        },
+      };
+    } catch (error: any) {
+      console.error(
+        `[EpisodesService] 使用全能参考生成视频失败 episodeId=${id} modelId=${modelId}`,
+      );
+      console.error(`[EpisodesService] error message:`, error?.message);
+      console.error(`[EpisodesService] error stack:`, error?.stack);
+      console.error(
+        `[EpisodesService] error response:`,
+        error?.response?.data || error?.response || '(no axios response)',
+      );
+      return {
+        success: false,
+        message: '系统繁忙，请稍后再试',
+        data: {
+          videoUrl: '',
+          taskId: error?.taskId || '',
+        },
+      };
+    }
+  }
+
+  async queryVideoTaskStatus(
+    id: string,
+    taskId: string,
+    modelId?: string,
+    memberId?: number,
+    projectId?: string,
+  ): Promise<any> {
+    console.log(
+      `[API] GET /api/creator/episode/${id}/video-task/${taskId} - 片段ID: ${id}, 任务ID: ${taskId}, 模型ID: ${modelId || '默认'}`,
+    );
+
+    try {
+      // 透传 memberId/projectType/projectId，确保视频转存到正确的 OSS 目录
+      // （缺失会导致路径回退为 unknown/unknown/unknown）
+      const result = await this.videoProcessingService.queryTaskStatus(
+        taskId,
+        modelId,
+        memberId,
+        'drama',
+        projectId,
+      );
+
+      return {
+        success: true,
+        data: {
+          videoUrl: result.videoUrl || '',
+          videoUrls: result.videoUrls,
+          taskId: taskId,
+          lastFrameUrl: result.lastFrameUrl,
+          status: result.status,
+          error: result.error,
+          createdAt: result.createdAt,
+          updatedAt: result.updatedAt,
+          seed: result.seed,
+          resolution: result.resolution,
+          ratio: result.ratio,
+          duration: result.duration,
+          frames: result.frames,
+          framesPerSecond: result.framesPerSecond,
+          generateAudio: result.generateAudio,
+          draft: result.draft,
+          draftTaskId: result.draftTaskId,
+          serviceTier: result.serviceTier,
+          executionExpiresAfter: result.executionExpiresAfter,
+          usage: result.usage,
+        },
+      };
+    } catch (error: any) {
+      console.error(`[EpisodesService] 查询任务状态失败:`, error);
+      return {
+        success: false,
+        message: '系统繁忙，请稍后再试',
+        data: {
+          videoUrl: '',
+          taskId: taskId,
+        },
+      };
+    }
+  }
+}

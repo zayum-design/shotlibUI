@@ -1,0 +1,1155 @@
+import {
+  Body,
+  Controller,
+  Get,
+  Param,
+  Post,
+  Query,
+  Optional,
+  HttpException,
+  HttpStatus,
+  Res,
+} from '@nestjs/common';
+import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
+import type { Response } from 'express';
+import { CurrentUser } from '@core/common/decorators/current-user.decorator';
+import { randomUUID } from 'crypto';
+import type { Queue } from 'bull';
+import { InjectQueue } from '@nestjs/bull';
+import { ModelRouterService } from '@/shared/ai/application/model-router.service';
+import { AIModelService } from '@/shared/ai/application/ai-model.service';
+import { sanitizeErrorMessage } from '@core/common/utils/sanitize-error.util';
+import {
+  GenerateEpisodeRequest,
+  GenerateEpisodeResponse,
+  GenerateVideoRequest,
+  GenerateVideoResponse,
+  GenerateFrameImageRequest,
+  GenerateFrameImageResponse,
+  GenerateVideoWithFramesRequest,
+  GenerateVideoWithFramesResponse,
+  GenerateVideoWithReferencesRequest,
+  GenerateVideoWithReferencesResponse,
+  ComposeEpisodeVideosRequest,
+} from '../../application/dto/episode.dto';
+import { EpisodesService } from '../../application/services/episodes.service';
+import { VideoComposeService } from '@/shared/video-compose/video-compose.service';
+import { VideoProcessingService } from '@/shared/processing/video/video-processing.service';
+import { ImageProcessingService } from '@/shared/processing/image/image-processing.service';
+import { TextProcessingService } from '@/shared/processing/text/text-processing.service';
+import { ModelMetadataService } from '@/shared/ai/application/model-metadata.service';
+import { ModelConfigService } from '@/shared/providers/model-config.service';
+import { CostPolicy } from '@/shared/billing/cost-policy';
+import { AiGenerationUtilsService } from '@/shared/application/services/ai-generation-utils.service';
+import { CreatorLlmTaskService } from '@/shared/task-history/creator-llm-task.service';
+
+@Controller('api/creator/episode')
+@ApiTags('episodes')
+export class EpisodesController {
+  constructor(
+    private readonly episodesService: EpisodesService,
+    private readonly modelRouterService: ModelRouterService,
+    private readonly aiModelService: AIModelService,
+    private readonly videoProcessingService: VideoProcessingService,
+    private readonly imageProcessingService: ImageProcessingService,
+    private readonly textProcessingService: TextProcessingService,
+    private readonly modelMetadataService: ModelMetadataService,
+    private readonly modelConfigService: ModelConfigService,
+    private readonly costPolicy: CostPolicy,
+    private readonly utilsService: AiGenerationUtilsService,
+    private readonly llmTaskService: CreatorLlmTaskService,
+    private readonly videoComposeService: VideoComposeService,
+    @Optional()
+    @InjectQueue('creator-ai-generation')
+    private readonly aiQueue?: Queue,
+  ) {}
+
+  // 委托给 utilsService 的快捷方法
+  private maskApiKey(value: string): string {
+    return this.utilsService.maskApiKey(value);
+  }
+  private getDefaultTextModelId(): string {
+    return this.modelMetadataService.getDefaultModelId('text') || '';
+  }
+  private getDefaultImageModelId(): string {
+    return this.utilsService.getDefaultImageModelId();
+  }
+  private getDefaultVideoModelId(): string {
+    return this.utilsService.getDefaultVideoModelId();
+  }
+  private resolveModelProvider(modelId: string): string {
+    return this.utilsService.resolveModelProvider(modelId);
+  }
+
+  /**
+   * Drama 任务积分扣减辅助方法（支持 extra 参数）
+   * 注意：同步模式下积分扣减失败会抛出异常，避免任务已执行但积分未扣除
+   */
+  private async deductDramaCredits(
+    memberId: number | undefined,
+    modelId: string,
+    taskId: string,
+    taskType: string,
+    extra?: { duration?: number; resolution?: string },
+  ): Promise<void> {
+    if (!memberId) return;
+    const provider = this.resolveModelProvider(modelId);
+    await this.costPolicy.deduct({
+      userId: memberId,
+      provider,
+      variantId: modelId,
+      taskId,
+      taskType,
+      extra,
+    });
+  }
+
+  /**
+   * 检查同一片段是否已有 running/polling 的视频生成任务
+   */
+  private async checkDuplicateVideoTask(
+    memberId: number,
+    episodeId: string,
+  ): Promise<void> {
+    const existingTask = await this.llmTaskService.findRunningTaskBySubId(
+      memberId,
+      episodeId,
+      'episode-video',
+    );
+    if (existingTask) {
+      throw new HttpException(
+        '该片段已有视频生成任务在运行，请等待完成后再试',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+  }
+
+  @Post('generate')
+  @ApiOperation({
+    summary: '生成片段',
+    description:
+      '根据剧本和角色列表，使用大模型智能生成视频片段。返回的分镜提示词中角色名会替换为带头像的<role>标记，场景名会替换为带图片的<scene>标记。',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '成功生成片段',
+    type: GenerateEpisodeResponse,
+  })
+  async generateEpisode(
+    @Body() body: GenerateEpisodeRequest,
+    @CurrentUser('id') memberId: number,
+  ): Promise<GenerateEpisodeResponse> {
+    // Preview 模式：返回请求预览信息
+    if (body.preview) {
+      const modelId = body.model || this.getDefaultTextModelId();
+
+      // 格式化角色和场景列表，与真实生成逻辑保持一致
+      const charactersText =
+        body.characters && body.characters.length > 0
+          ? body.characters
+              .map((c) => `- ${c.name}: ${c.description || '暂无描述'}`)
+              .join('\n')
+          : '暂无角色信息';
+      const scenesText =
+        body.scenes && body.scenes.length > 0
+          ? body.scenes
+              .map((s) => `- ${s.name}: ${s.description || '暂无描述'}`)
+              .join('\n')
+          : '暂无场景信息';
+      const propsText =
+        body.props && body.props.length > 0
+          ? body.props
+              .map((p) => `- ${p.name}: ${p.description || '暂无描述'}`)
+              .join('\n')
+          : '暂无道具信息';
+
+      // 加载并渲染片段生成提示词模板，使预览与真实请求一致
+      let systemPrompt = this.textProcessingService.loadPromptTemplate(
+        'drama/episode-generation',
+        {
+          script: body.script,
+          characters: charactersText,
+          scenes: scenesText,
+          props: propsText,
+        },
+        modelId,
+      );
+      // 模板加载失败时使用兜底提示词，确保 preview 仍可展示
+      if (!systemPrompt) {
+        systemPrompt =
+          `你是一个专业的短剧分镜编剧。请根据给定剧本、角色和场景信息，将完整故事改编为多个视频片段，并以 JSON 格式返回 episodes 数组。\n\n剧本：\n{{script}}\n\n角色：\n{{characters}}\n\n场景：\n{{scenes}}`
+            .replace('{{script}}', body.script || '')
+            .replace('{{characters}}', charactersText)
+            .replace('{{scenes}}', scenesText);
+      }
+
+      // 构建片段生成的预览请求
+      const preview = this.textProcessingService.buildPreview(modelId, {
+        input: `剧本：\n${body.script}`,
+        systemPrompt,
+        parameters: {
+          temperature: 0.7,
+          maxTokens: 32000,
+        },
+      });
+
+      return {
+        success: true,
+        data: {
+          preview: {
+            local: {
+              endpoint: '/api/creator/episode/generate',
+              body: {
+                script:
+                  body.script?.substring(0, 200) +
+                  (body.script?.length > 200 ? '...' : ''),
+                characters: body.characters?.map((c) => ({
+                  id: c.id,
+                  name: c.name,
+                })),
+                scenes: body.scenes?.map((s) => ({ id: s.id, name: s.name })),
+                model: body.model,
+              },
+            },
+            remote: preview,
+          },
+        },
+      } as any;
+    }
+
+    // 异步模式
+    if (body.async) {
+      if (!this.aiQueue) {
+        return this.episodesService.generateEpisode(body, memberId);
+      }
+      const modelId = body.model || this.getDefaultTextModelId();
+      const job = await this.aiQueue.add(
+        'generate-episode',
+        {
+          memberId,
+          credits: {
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskType: 'drama-episode',
+          },
+          projectType: 'drama',
+          projectId: body.projectId,
+          episodeNumber: body.episodeNumber,
+          episodeOutline: body.episodeOutline,
+          script: body.script,
+          characters: body.characters,
+          scenes: body.scenes,
+          props: body.props,
+          model: body.model,
+          maxEpisodeDuration: body.maxEpisodeDuration,
+        },
+        { jobId: randomUUID() },
+      );
+
+      // 异步模式：job 创建后立即扣减积分
+      if (memberId) {
+        try {
+          await this.costPolicy.deduct({
+            userId: memberId,
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskId: String(job.id),
+            taskType: 'drama-episode',
+          });
+        } catch (creditError: any) {
+          // 尝试移除 job，但如果失败不阻塞流程（job可能已处理完成）
+          try {
+            await job.remove();
+          } catch (removeError) {
+            console.warn(
+              `[EpisodesController] 移除 job ${job.id} 失败: ${removeError.message}`,
+            );
+          }
+          throw new HttpException(
+            creditError.message || '积分不足',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+      }
+
+      return {
+        success: true,
+        data: { jobId: job.id, status: 'queued' },
+      } as any;
+    }
+
+    const result = await this.episodesService.generateEpisode(body, memberId);
+
+    // 同步模式：业务成功后扣减积分
+    const modelId = body.model || this.getDefaultTextModelId();
+    await this.deductDramaCredits(
+      memberId,
+      modelId,
+      `drama-episode-${Date.now()}`,
+      'drama-episode',
+    );
+
+    return result;
+  }
+
+  @Post('generate-stream')
+  @ApiOperation({
+    summary: '流式生成片段（深度思考模型专用）',
+    description:
+      'SSE 流式端点，仅支持 reasoning: true 的深度思考模型：分镜生成的思考过程（节拍覆盖/提示词一致性/' +
+      '资产引用/时长约束自检）逐事件下发，结束后下发解析补全好的 episodes 数组。' +
+      '事件格式：{"type":"reasoning"|"content","delta"} → {"type":"done","episodes":[...]} / {"type":"error","message"}，终止符 data: [DONE]',
+  })
+  async generateEpisodeStream(
+    @Body() body: GenerateEpisodeRequest,
+    @CurrentUser('id') memberId: number,
+    @Res() res: Response,
+  ): Promise<void> {
+    console.log(
+      `[API] POST /api/creator/episode/generate-stream - 模型: ${body.model}, 角色: ${body.characters?.length || 0}, 场景: ${body.scenes?.length || 0}`,
+    );
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+    const emit = (ev: unknown) => res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    try {
+      const modelId = body.model || this.getDefaultTextModelId();
+      // 仅深度思考模型允许走流式（配置源判定）
+      if (!this.modelConfigService.isReasoningVariant(modelId)) {
+        emit({
+          type: 'error',
+          message: `模型 ${modelId} 不支持深度思考，请选择推理模型或关闭深度思考开关`,
+        });
+        return;
+      }
+      const adapter = this.modelRouterService.getAdapter(modelId);
+      if (!adapter?.streamProcess) {
+        emit({ type: 'error', message: '该模型的适配器不支持流式调用' });
+        return;
+      }
+
+      // 连续性锚点：非首集注入上集结尾状态（与队列路径同源）
+      const previousEndingState =
+        await this.episodesService.getPreviousEndingState(
+          memberId,
+          body.projectId,
+          body.episodeNumber,
+        );
+
+      const systemPrompt = this.aiModelService.buildEpisodeGenerationPrompt(
+        modelId,
+        {
+          script: body.script,
+          characters: body.characters as any,
+          scenes: body.scenes as any,
+          props: body.props as any,
+          previousEndingState,
+          eventBuckets: body.episodeOutline || '',
+          maxEpisodeDuration: body.maxEpisodeDuration,
+        },
+      );
+      // 深度思考引导仅对推理模型的流式调用附加
+      const userText = `剧本：\n${body.script}\n${this.aiModelService.buildEpisodeThinkingInstruction()}`;
+
+      const abortController = new AbortController();
+      res.on('close', () => abortController.abort());
+
+      let content = '';
+      for await (const chunk of adapter.streamProcess({
+        modelId,
+        taskType: 'text',
+        operation: 'generate',
+        input: { text: userText },
+        systemPrompt,
+        parameters: { temperature: 0.7, maxTokens: 32000 },
+        options: { timeout: 600000, abortSignal: abortController.signal },
+      })) {
+        if (chunk.type === 'reasoning') {
+          emit({ type: 'reasoning', delta: chunk.delta });
+        } else {
+          content += chunk.delta;
+          emit({ type: 'content', delta: chunk.delta });
+        }
+      }
+
+      if (!content.trim()) {
+        emit({
+          type: 'error',
+          message: '模型返回内容为空（推理链可能耗尽输出预算），请重试或切换其他模型',
+        });
+      } else {
+        const episodes = this.aiModelService.finalizeGeneratedEpisodes(content, {
+          script: body.script,
+          characters: body.characters as any,
+          scenes: body.scenes as any,
+          props: body.props as any,
+          previousEndingState,
+          eventBuckets: body.episodeOutline || '',
+          maxEpisodeDuration: body.maxEpisodeDuration,
+        });
+        // 成功后扣减积分（与同步分支同语义）
+        await this.deductDramaCredits(
+          memberId,
+          modelId,
+          `drama-episode-${Date.now()}`,
+          'drama-episode',
+        );
+        emit({ type: 'done', episodes });
+      }
+    } catch (error: any) {
+      emit({
+        type: 'error',
+        message: sanitizeErrorMessage(error?.message || '生成片段失败'),
+      });
+    } finally {
+      res.write('data: [DONE]\n\n');
+      res.end();
+    }
+  }
+
+  @Post(':id/video')
+  @ApiOperation({ summary: '生成视频', description: '为指定片段生成视频' })
+  @ApiResponse({
+    status: 200,
+    description: '成功生成视频',
+    type: GenerateVideoResponse,
+  })
+  async generateVideo(
+    @Param('id') id: string,
+    @Body() body: GenerateVideoRequest,
+    @CurrentUser('id') memberId: number,
+  ): Promise<GenerateVideoResponse> {
+    if (body.preview) {
+      const modelId = body.model || this.getDefaultVideoModelId();
+      const preview = this.videoProcessingService.buildPreview(
+        modelId,
+        'text_to_video',
+        {
+          prompt: body.videoPrompt,
+          ratio: '16:9',
+          duration: body.duration || 12,
+        },
+      );
+      return {
+        success: true,
+        data: {
+          preview: {
+            local: {
+              endpoint: '/api/creator/episode/:id/video',
+              body: {
+                videoPrompt: body.videoPrompt,
+                model: body.model,
+                duration: body.duration,
+              },
+            },
+            remote: preview,
+            apiDocUrl: this.modelMetadataService.getApiDocUrl(modelId),
+          },
+        },
+      } as any;
+    }
+
+    // 异步模式
+    if (body.async) {
+      // 防重复提交：检查是否已有同一片段的 running/polling 视频任务
+      if (memberId) {
+        await this.checkDuplicateVideoTask(memberId, id);
+      }
+
+      if (!this.aiQueue) {
+        return this.episodesService.generateVideo(
+          id,
+          body,
+          memberId,
+          body.projectId,
+        );
+      }
+      const modelId = body.model || this.getDefaultVideoModelId();
+      const job = await this.aiQueue.add(
+        'generate-video',
+        {
+          memberId,
+          credits: {
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskType: 'drama-video',
+            extra: { duration: body.duration, resolution: body.resolution },
+          },
+          projectType: 'drama',
+          projectId: body.projectId,
+          episodeId: id,
+          videoPrompt: body.videoPrompt,
+          model: body.model,
+          duration: body.duration,
+          resolution: body.resolution,
+        },
+        { jobId: randomUUID() },
+      );
+
+      // 异步模式：job 创建后立即扣减积分
+      if (memberId) {
+        try {
+          await this.costPolicy.deduct({
+            userId: memberId,
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskId: String(job.id),
+            taskType: 'drama-video',
+            extra: { duration: body.duration, resolution: body.resolution },
+          });
+        } catch (creditError: any) {
+          // 尝试移除 job，但如果失败不阻塞流程（job可能已处理完成）
+          try {
+            await job.remove();
+          } catch (removeError) {
+            console.warn(
+              `[EpisodesController] 移除 job ${job.id} 失败: ${removeError.message}`,
+            );
+          }
+          throw new HttpException(
+            creditError.message || '积分不足',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+      }
+
+      return {
+        success: true,
+        data: { jobId: job.id, status: 'queued' },
+      } as any;
+    }
+
+    const result = await this.episodesService.generateVideo(
+      id,
+      body,
+      memberId,
+      body.projectId,
+    );
+
+    // 同步模式：业务成功后扣减积分（视频按秒计费）
+    const modelId = body.model || this.getDefaultVideoModelId();
+    await this.deductDramaCredits(
+      memberId,
+      modelId,
+      `drama-video-${Date.now()}`,
+      'drama-video',
+      { duration: body.duration, resolution: body.resolution },
+    );
+
+    return result;
+  }
+
+  @Post(':id/first-frame')
+  @ApiOperation({
+    summary: '生成首帧图片',
+    description: '为指定片段生成首帧图片',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '成功生成首帧图片',
+    type: GenerateFrameImageResponse,
+  })
+  async generateFirstFrame(
+    @Param('id') id: string,
+    @Body() body: GenerateFrameImageRequest,
+    @CurrentUser('id') memberId: number,
+  ): Promise<GenerateFrameImageResponse> {
+    if (body.preview) {
+      const modelId = body.model || this.getDefaultImageModelId();
+      const preview = this.imageProcessingService.buildPreview(modelId, {
+        prompt: body.prompt || '',
+        aspectRatio: body.aspectRatio,
+        numImages: 1,
+        referenceImages: body.referenceImageUrls,
+      });
+      return {
+        success: true,
+        data: {
+          preview: {
+            local: {
+              endpoint: '/api/creator/episode/:id/first-frame',
+              body: {
+                prompt: body.prompt,
+                model: body.model,
+                globalPrompt: body.globalPrompt,
+                referenceImageUrls: body.referenceImageUrls,
+                aspectRatio: body.aspectRatio,
+                episodeNumber: body.episodeNumber,
+              },
+            },
+            remote: preview,
+            apiDocUrl: this.modelMetadataService.getApiDocUrl(modelId),
+          },
+        },
+      } as any;
+    }
+
+    // 异步模式
+    if (body.async) {
+      if (!this.aiQueue) {
+        return this.episodesService.generateFirstFrame(
+          id,
+          body,
+          memberId,
+          body.projectId,
+        );
+      }
+      const modelId = body.model || this.getDefaultImageModelId();
+      const job = await this.aiQueue.add(
+        'generate-first-frame',
+        {
+          memberId,
+          credits: {
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskType: 'drama-first-frame',
+          },
+          projectType: 'drama',
+          projectId: body.projectId,
+          episodeId: id,
+          episodeNumber: body.episodeNumber,
+          prompt: body.prompt,
+          model: body.model,
+          globalPrompt: body.globalPrompt,
+          referenceImageUrls: body.referenceImageUrls,
+          referenceImageUrl: body.referenceImageUrl,
+          aspectRatio: body.aspectRatio,
+        },
+        { jobId: randomUUID() },
+      );
+
+      // 异步模式：job 创建后立即扣减积分
+      if (memberId) {
+        try {
+          await this.costPolicy.deduct({
+            userId: memberId,
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskId: String(job.id),
+            taskType: 'drama-first-frame',
+          });
+        } catch (creditError: any) {
+          // 尝试移除 job，但如果失败不阻塞流程（job可能已处理完成）
+          try {
+            await job.remove();
+          } catch (removeError) {
+            console.warn(
+              `[EpisodesController] 移除 job ${job.id} 失败: ${removeError.message}`,
+            );
+          }
+          throw new HttpException(
+            creditError.message || '积分不足',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+      }
+
+      return {
+        success: true,
+        data: { jobId: job.id, status: 'queued' },
+      } as any;
+    }
+
+    const result = await this.episodesService.generateFirstFrame(
+      id,
+      body,
+      memberId,
+      body.projectId,
+    );
+
+    // 同步模式：业务成功后扣减积分
+    const modelId = body.model || this.getDefaultImageModelId();
+    await this.deductDramaCredits(
+      memberId,
+      modelId,
+      `drama-first-frame-${Date.now()}`,
+      'drama-first-frame',
+    );
+
+    return result;
+  }
+
+  @Post(':id/last-frame')
+  @ApiOperation({
+    summary: '生成尾帧图片',
+    description: '为指定片段生成尾帧图片',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '成功生成尾帧图片',
+    type: GenerateFrameImageResponse,
+  })
+  async generateLastFrame(
+    @Param('id') id: string,
+    @Body() body: GenerateFrameImageRequest,
+    @CurrentUser('id') memberId: number,
+  ): Promise<GenerateFrameImageResponse> {
+    if (body.preview) {
+      const modelId = body.model || this.getDefaultImageModelId();
+      const preview = this.imageProcessingService.buildPreview(modelId, {
+        prompt: body.prompt || '',
+        aspectRatio: body.aspectRatio,
+        numImages: 1,
+        referenceImages: body.referenceImageUrls,
+      });
+      return {
+        success: true,
+        data: {
+          preview: {
+            local: {
+              endpoint: '/api/creator/episode/:id/last-frame',
+              body: {
+                prompt: body.prompt,
+                model: body.model,
+                globalPrompt: body.globalPrompt,
+                referenceImageUrls: body.referenceImageUrls,
+                aspectRatio: body.aspectRatio,
+                episodeNumber: body.episodeNumber,
+              },
+            },
+            remote: preview,
+            apiDocUrl: this.modelMetadataService.getApiDocUrl(modelId),
+          },
+        },
+      } as any;
+    }
+
+    // 异步模式
+    if (body.async) {
+      if (!this.aiQueue) {
+        return this.episodesService.generateLastFrame(
+          id,
+          body,
+          memberId,
+          body.projectId,
+        );
+      }
+      const modelId = body.model || this.getDefaultImageModelId();
+      const job = await this.aiQueue.add(
+        'generate-last-frame',
+        {
+          memberId,
+          credits: {
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskType: 'drama-last-frame',
+          },
+          projectType: 'drama',
+          projectId: body.projectId,
+          episodeId: id,
+          episodeNumber: body.episodeNumber,
+          prompt: body.prompt,
+          model: body.model,
+          globalPrompt: body.globalPrompt,
+          referenceImageUrls: body.referenceImageUrls,
+          referenceImageUrl: body.referenceImageUrl,
+          aspectRatio: body.aspectRatio,
+        },
+        { jobId: randomUUID() },
+      );
+
+      // 异步模式：job 创建后立即扣减积分
+      if (memberId) {
+        try {
+          await this.costPolicy.deduct({
+            userId: memberId,
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskId: String(job.id),
+            taskType: 'drama-last-frame',
+          });
+        } catch (creditError: any) {
+          // 尝试移除 job，但如果失败不阻塞流程（job可能已处理完成）
+          try {
+            await job.remove();
+          } catch (removeError) {
+            console.warn(
+              `[EpisodesController] 移除 job ${job.id} 失败: ${removeError.message}`,
+            );
+          }
+          throw new HttpException(
+            creditError.message || '积分不足',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+      }
+
+      return {
+        success: true,
+        data: { jobId: job.id, status: 'queued' },
+      } as any;
+    }
+
+    const result = await this.episodesService.generateLastFrame(
+      id,
+      body,
+      memberId,
+      body.projectId,
+    );
+
+    // 同步模式：业务成功后扣减积分
+    const modelId = body.model || this.getDefaultImageModelId();
+    await this.deductDramaCredits(
+      memberId,
+      modelId,
+      `drama-last-frame-${Date.now()}`,
+      'drama-last-frame',
+    );
+
+    return result;
+  }
+
+  @Post(':id/video-with-frames')
+  @ApiOperation({
+    summary: '使用首尾帧生成视频',
+    description:
+      '使用首帧和尾帧图片生成片段视频（支持 Seedance 1.5 Pro / 2.0 等首尾帧模型）',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '成功生成视频',
+    type: GenerateVideoWithFramesResponse,
+  })
+  async generateVideoWithFrames(
+    @Param('id') id: string,
+    @Body() body: GenerateVideoWithFramesRequest,
+    @CurrentUser('id') memberId: number,
+  ): Promise<GenerateVideoWithFramesResponse> {
+    if (body.preview) {
+      const modelId = body.model || this.getDefaultVideoModelId();
+      const preview = this.videoProcessingService.buildPreview(
+        modelId,
+        'frames_to_video',
+        {
+          prompt: body.videoPrompt,
+          firstFrameUrl: body.firstFrameUrl,
+          lastFrameUrl: body.lastFrameUrl,
+          ratio: body.ratio || 'adaptive',
+          duration: body.duration || 5,
+          generateAudio: body.generateAudio ?? true,
+        },
+      );
+      return {
+        success: true,
+        data: {
+          preview: {
+            local: {
+              endpoint: '/api/creator/episode/:id/video-with-frames',
+              body: {
+                videoPrompt: body.videoPrompt,
+                firstFrameUrl: body.firstFrameUrl,
+                lastFrameUrl: body.lastFrameUrl,
+                model: body.model,
+                generateAudio: body.generateAudio,
+                ratio: body.ratio,
+                duration: body.duration,
+              },
+            },
+            remote: preview,
+            apiDocUrl: this.modelMetadataService.getApiDocUrl(modelId),
+          },
+        },
+      } as any;
+    }
+    // 异步模式
+    if (body.async) {
+      // 防重复提交：检查是否已有同一片段的 running/polling 视频任务
+      if (memberId) {
+        await this.checkDuplicateVideoTask(memberId, id);
+      }
+
+      if (!this.aiQueue) {
+        return this.episodesService.generateVideoWithFrames(
+          id,
+          body,
+          memberId,
+          body.projectId,
+        );
+      }
+      const modelId = body.model || this.getDefaultVideoModelId();
+      const job = await this.aiQueue.add(
+        'generate-video-with-frames',
+        {
+          memberId,
+          credits: {
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskType: 'drama-video-with-frames',
+          },
+          projectType: 'drama',
+          projectId: body.projectId,
+          episodeId: id,
+          videoPrompt: body.videoPrompt,
+          firstFrameUrl: body.firstFrameUrl,
+          lastFrameUrl: body.lastFrameUrl,
+          model: body.model,
+          generateAudio: body.generateAudio,
+          ratio: body.ratio,
+          duration: body.duration,
+          resolution: body.resolution,
+        },
+        { jobId: randomUUID() },
+      );
+
+      // 异步模式：job 创建后立即扣减积分
+      if (memberId) {
+        try {
+          await this.costPolicy.deduct({
+            userId: memberId,
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskId: String(job.id),
+            taskType: 'drama-video-with-frames',
+            extra: { duration: body.duration, resolution: body.resolution },
+          });
+        } catch (creditError: any) {
+          // 尝试移除 job，但如果失败不阻塞流程（job可能已处理完成）
+          try {
+            await job.remove();
+          } catch (removeError) {
+            console.warn(
+              `[EpisodesController] 移除 job ${job.id} 失败: ${removeError.message}`,
+            );
+          }
+          throw new HttpException(
+            creditError.message || '积分不足',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+      }
+
+      return {
+        success: true,
+        data: { jobId: job.id, status: 'queued' },
+      } as any;
+    }
+
+    const result = await this.episodesService.generateVideoWithFrames(
+      id,
+      body,
+      memberId,
+      body.projectId,
+    );
+
+    // 同步模式：业务成功后扣减积分（视频按秒计费）
+    const modelId = body.model || this.getDefaultVideoModelId();
+    await this.deductDramaCredits(
+      memberId,
+      modelId,
+      `drama-video-with-frames-${Date.now()}`,
+      'drama-video-with-frames',
+      { duration: body.duration, resolution: body.resolution },
+    );
+
+    return result;
+  }
+
+  @Post(':id/video-with-references')
+  @ApiOperation({
+    summary: '使用全能参考生成视频',
+    description: '使用参考图片生成片段视频（即梦Seedance 1.0 Lite）',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '成功生成视频',
+    type: GenerateVideoWithReferencesResponse,
+  })
+  async generateVideoWithReferences(
+    @Param('id') id: string,
+    @Body() body: GenerateVideoWithReferencesRequest,
+    @CurrentUser('id') memberId: number,
+  ): Promise<GenerateVideoWithReferencesResponse> {
+    if (body.preview) {
+      const modelId = body.model || this.getDefaultVideoModelId();
+      const preview = this.videoProcessingService.buildPreview(
+        modelId,
+        'references_to_video',
+        {
+          prompt: body.videoPrompt,
+          referenceImageUrls: body.referenceImageUrls,
+          referenceVideos: body.referenceVideos,
+          referenceAudios: body.referenceAudios,
+          referenceAudioMap: body.referenceAudioMap,
+          firstFrameUrl: body.firstFrameUrl,
+          lastFrameUrl: body.lastFrameUrl,
+          ratio: body.ratio || '16:9',
+          duration: body.duration || 15,
+        },
+      );
+      return {
+        success: true,
+        data: {
+          preview: {
+            local: {
+              endpoint: '/api/creator/episode/:id/video-with-references',
+              body: {
+                videoPrompt: body.videoPrompt,
+                referenceImageUrls: body.referenceImageUrls,
+                referenceAudios: body.referenceAudios,
+                referenceAudioMap: body.referenceAudioMap,
+                firstFrameUrl: body.firstFrameUrl,
+                lastFrameUrl: body.lastFrameUrl,
+                model: body.model,
+                ratio: body.ratio,
+                duration: body.duration,
+              },
+            },
+            remote: preview,
+            apiDocUrl: this.modelMetadataService.getApiDocUrl(modelId),
+          },
+        },
+      } as any;
+    }
+    // 异步模式
+    if (body.async) {
+      // 防重复提交：检查是否已有同一片段的 running/polling 视频任务
+      if (memberId) {
+        await this.checkDuplicateVideoTask(memberId, id);
+      }
+
+      if (!this.aiQueue) {
+        return this.episodesService.generateVideoWithReferences(
+          id,
+          body,
+          memberId,
+          body.projectId,
+        );
+      }
+      const modelId = body.model || this.getDefaultVideoModelId();
+      const job = await this.aiQueue.add(
+        'generate-video-with-references',
+        {
+          memberId,
+          credits: {
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskType: 'drama-video-with-references',
+          },
+          projectType: 'drama',
+          projectId: body.projectId,
+          episodeId: id,
+          videoPrompt: body.videoPrompt,
+          referenceImageUrls: body.referenceImageUrls,
+          referenceVideos: body.referenceVideos,
+          referenceAudios: body.referenceAudios,
+          referenceAudioMap: body.referenceAudioMap,
+          firstFrameUrl: body.firstFrameUrl,
+          lastFrameUrl: body.lastFrameUrl,
+          model: body.model,
+          ratio: body.ratio,
+          duration: body.duration,
+          resolution: body.resolution,
+        },
+        { jobId: randomUUID() },
+      );
+
+      // 异步模式：job 创建后立即扣减积分
+      if (memberId) {
+        try {
+          await this.costPolicy.deduct({
+            userId: memberId,
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskId: String(job.id),
+            taskType: 'drama-video-with-references',
+            extra: { duration: body.duration, resolution: body.resolution },
+          });
+        } catch (creditError: any) {
+          // 尝试移除 job，但如果失败不阻塞流程（job可能已处理完成）
+          try {
+            await job.remove();
+          } catch (removeError) {
+            console.warn(
+              `[EpisodesController] 移除 job ${job.id} 失败: ${removeError.message}`,
+            );
+          }
+          throw new HttpException(
+            creditError.message || '积分不足',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+      }
+
+      return {
+        success: true,
+        data: { jobId: job.id, status: 'queued' },
+      } as any;
+    }
+
+    const result = await this.episodesService.generateVideoWithReferences(
+      id,
+      body,
+      memberId,
+      body.projectId,
+    );
+
+    // 同步模式：业务成功后扣减积分（视频按秒计费）
+    const modelId = body.model || this.getDefaultVideoModelId();
+    await this.deductDramaCredits(
+      memberId,
+      modelId,
+      `drama-video-with-references-${Date.now()}`,
+      'drama-video-with-references',
+      { duration: body.duration, resolution: body.resolution },
+    );
+
+    return result;
+  }
+
+  @Get(':id/video-task/:taskId')
+  @ApiOperation({
+    summary: '查询视频生成任务状态',
+    description: '查询指定视频生成任务的状态和结果',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '成功查询任务状态',
+    type: GenerateVideoWithFramesResponse,
+  })
+  async queryVideoTaskStatus(
+    @Param('id') id: string,
+    @Param('taskId') taskId: string,
+    @CurrentUser('id') memberId: number,
+    @Query('modelId') modelId?: string,
+    @Query('projectId') projectId?: string,
+  ): Promise<any> {
+    return this.episodesService.queryVideoTaskStatus(
+      id,
+      taskId,
+      modelId,
+      memberId,
+      projectId,
+    );
+  }
+
+  @Post('compose')
+  @ApiOperation({
+    summary: '[Step5] 合并片段视频',
+    description: '使用 FFmpeg 将当前分集已生成的片段视频按顺序拼接为完整短片',
+  })
+  async compose(
+    @CurrentUser('id') memberId: number,
+    @Body() body: ComposeEpisodeVideosRequest,
+  ) {
+    const videoUrls = (body.segments || [])
+      .map((s) => s.videoUrl)
+      .filter((u): u is string => !!u);
+    try {
+      const videoUrl = await this.videoComposeService.compose(
+        videoUrls,
+        memberId,
+        body.projectId || 'unknown',
+        'drama',
+      );
+      return { success: true, data: { videoUrl } };
+    } catch (error) {
+      return {
+        success: false,
+        message: error instanceof Error ? error.message : '视频合并失败',
+        data: { videoUrl: '' },
+      };
+    }
+  }
+}

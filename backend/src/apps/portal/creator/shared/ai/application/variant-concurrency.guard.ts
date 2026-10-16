@@ -1,0 +1,231 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { ModelConfigService } from '../../providers/model-config.service';
+
+interface QueueEntry {
+  jobId?: string;
+  memberId?: number;
+  enqueuedAt: number;
+  resolve: () => void;
+}
+
+export interface JobQueueInfo {
+  state: 'running' | 'queued' | 'unknown';
+  position?: number; // 排队中：第几位（从 1 开始）
+  waitingCount: number;
+  runningCount: number;
+  max: number;
+  avgDurationMs: number;
+}
+
+/**
+ * 按 variant 控制同时运行的任务数
+ * 基于内存信号量，适用于单实例部署
+ * 多实例部署需升级为 Redis 分布式信号量
+ */
+@Injectable()
+export class VariantConcurrencyGuard {
+  private readonly logger = new Logger(VariantConcurrencyGuard.name);
+  /** variantId -> 当前运行中的任务计数 */
+  private readonly runningCounts = new Map<string, number>();
+  /** variantId -> 等待队列（结构化，含 jobId/memberId 供位置查询） */
+  private readonly waitQueues = new Map<string, QueueEntry[]>();
+  /** 全局正在运行的 jobId 集合（跨 variant） */
+  private readonly activeJobs = new Set<string>();
+  /** 已被用户取消、等待处理器唤醒后确认的 jobId 集合 */
+  private readonly cancelledJobs = new Set<string>();
+  /** variantId -> 最近完成时长环形缓冲（ms），用于预估等待 */
+  private readonly durations = new Map<string, number[]>();
+
+  /** 模型类型默认并发数 */
+  private static readonly DEFAULT_LIMITS: Record<string, number> = {
+    video: 5,
+    music: 3,
+  };
+
+  /** 历史时长环形缓冲容量 */
+  private static readonly DURATION_BUFFER = 20;
+
+  /** 无历史数据时的默认单任务时长（ms），用于预估兜底 */
+  private static readonly DEFAULT_AVG_DURATION_MS = 60000;
+
+  constructor(private readonly modelConfigService: ModelConfigService) {}
+
+  /**
+   * 获取 variant 的并发许可（阻塞直到有空位）
+   * @param variantId 模型变体 ID
+   * @param modelType 模型类型（用于获取默认并发数）
+   * @param context 可选 { jobId, memberId }，用于队列位置查询
+   * @returns 释放函数（在 finally 中调用）
+   */
+  async acquire(
+    variantId: string,
+    modelType?: string,
+    context?: { jobId?: string; memberId?: number },
+  ): Promise<() => void> {
+    const maxConcurrent = this.getMax(variantId, modelType);
+    const current = this.runningCounts.get(variantId) ?? 0;
+    const jobId = context?.jobId;
+
+    if (current < maxConcurrent) {
+      this.runningCounts.set(variantId, current + 1);
+      if (jobId) this.activeJobs.add(jobId);
+      const runStartedAt = Date.now();
+      this.logger.log(
+        `[acquire] variant=${variantId} job=${jobId ?? '-'} count=${current + 1}/${maxConcurrent}`,
+      );
+      return () => this.release(variantId, jobId, runStartedAt);
+    }
+
+    // 需要排队
+    return new Promise<() => void>((resolve) => {
+      const queue = this.waitQueues.get(variantId) ?? [];
+      const entry: QueueEntry = {
+        jobId,
+        memberId: context?.memberId,
+        enqueuedAt: Date.now(),
+        resolve: () => {
+          const c = this.runningCounts.get(variantId) ?? 0;
+          this.runningCounts.set(variantId, c + 1);
+          if (entry.jobId) this.activeJobs.add(entry.jobId);
+          const runStartedAt = Date.now();
+          this.logger.log(
+            `[acquire] variant=${variantId} job=${entry.jobId ?? '-'} count=${c + 1}/${maxConcurrent} (wakeup from queue)`,
+          );
+          resolve(() => this.release(variantId, entry.jobId, runStartedAt));
+        },
+      };
+      queue.push(entry);
+      this.waitQueues.set(variantId, queue);
+      this.logger.log(
+        `[acquire] variant=${variantId} job=${jobId ?? '-'} at capacity ${current}/${maxConcurrent}, queuing pos=${queue.length}`,
+      );
+    });
+  }
+
+  private release(
+    variantId: string,
+    jobId?: string,
+    runStartedAt?: number,
+  ): void {
+    const newCount = Math.max(0, (this.runningCounts.get(variantId) ?? 0) - 1);
+    this.runningCounts.set(variantId, newCount);
+    if (jobId) this.activeJobs.delete(jobId);
+
+    if (runStartedAt) {
+      this.recordDuration(variantId, Date.now() - runStartedAt);
+    }
+
+    this.logger.log(
+      `[release] variant=${variantId} job=${jobId ?? '-'} count=${newCount}`,
+    );
+
+    // 唤醒队列中的下一个等待者
+    const queue = this.waitQueues.get(variantId);
+    if (queue && queue.length > 0) {
+      const next = queue.shift()!;
+      if (queue.length === 0) {
+        this.waitQueues.delete(variantId);
+      }
+      next.resolve();
+    }
+  }
+
+  /** 获取当前运行计数（供监控/日志用） */
+  getRunningCount(variantId: string): number {
+    return this.runningCounts.get(variantId) ?? 0;
+  }
+
+  /**
+   * 取消仍在等待队列中的 job（从未提交模型、未计费的任务）。
+   * 将 entry 移出等待队列并唤醒其 acquire Promise；处理器唤醒后
+   * 必须通过 consumeCancellation 检查并中止执行。
+   * @returns true=已在队列中移除；false=不在等待队列（可能正在运行或不存在）
+   */
+  cancelWaiting(jobId: string): boolean {
+    for (const [variantId, queue] of this.waitQueues) {
+      const idx = queue.findIndex((e) => e.jobId === jobId);
+      if (idx < 0) continue;
+      const [entry] = queue.splice(idx, 1);
+      if (queue.length === 0) this.waitQueues.delete(variantId);
+      this.cancelledJobs.add(jobId);
+      this.logger.log(
+        `[cancelWaiting] variant=${variantId} job=${jobId} 已从等待队列移除并标记取消`,
+      );
+      // 唤醒 acquire，让处理器走到取消检查点后自行 release + 中止
+      entry.resolve();
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * 处理器在 acquire 返回后立即调用：检查并一次性消费取消标记。
+   * 返回 true 表示该 job 已被用户取消，处理器应立即 release 并中止。
+   */
+  consumeCancellation(jobId?: string): boolean {
+    if (!jobId || !this.cancelledJobs.has(jobId)) return false;
+    this.cancelledJobs.delete(jobId);
+    return true;
+  }
+
+  /**
+   * 查询某 job 在并发队列中的状态（供前端展示排队位置/预估耗时）
+   * 注意：仅单实例准确；多实例下跨实例排队的 job 可能返回 unknown
+   */
+  getJobQueueInfo(variantId: string, jobId: string): JobQueueInfo {
+    const max = this.getMax(variantId);
+    const runningCount = this.runningCounts.get(variantId) ?? 0;
+    const queue = this.waitQueues.get(variantId) ?? [];
+    const waitingCount = queue.length;
+    const avgDurationMs = this.getAvgDuration(variantId);
+
+    if (jobId && this.activeJobs.has(jobId)) {
+      return {
+        state: 'running',
+        waitingCount,
+        runningCount,
+        max,
+        avgDurationMs,
+      };
+    }
+    const idx = jobId ? queue.findIndex((e) => e.jobId === jobId) : -1;
+    if (idx >= 0) {
+      return {
+        state: 'queued',
+        position: idx + 1,
+        waitingCount,
+        runningCount,
+        max,
+        avgDurationMs,
+      };
+    }
+    return { state: 'unknown', waitingCount, runningCount, max, avgDurationMs };
+  }
+
+  private getMax(variantId: string, modelType?: string): number {
+    const limits = this.modelConfigService.getVariantRateLimits(variantId);
+    const max =
+      limits.concurrentLimit ??
+      VariantConcurrencyGuard.DEFAULT_LIMITS[modelType ?? 'video'] ??
+      5;
+    this.logger.log(
+      `[getMax] variant=${variantId} type=${modelType ?? '-'} concurrentLimit=${limits.concurrentLimit} max=${max}`,
+    );
+    return max;
+  }
+
+  private recordDuration(variantId: string, ms: number): void {
+    const arr = this.durations.get(variantId) ?? [];
+    arr.push(ms);
+    if (arr.length > VariantConcurrencyGuard.DURATION_BUFFER) arr.shift();
+    this.durations.set(variantId, arr);
+  }
+
+  private getAvgDuration(variantId: string): number {
+    const arr = this.durations.get(variantId);
+    if (!arr || arr.length === 0) {
+      return VariantConcurrencyGuard.DEFAULT_AVG_DURATION_MS;
+    }
+    return Math.round(arr.reduce((a, b) => a + b, 0) / arr.length);
+  }
+}

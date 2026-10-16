@@ -1,0 +1,37 @@
+/**
+ * 开源版路由（由 oss-sync 整文件替换）
+ * 仅保留「剧本生成短剧」相关路由：项目入口 / 工作流 / 即时创作
+ */
+import { BrowserRouter, Routes, Route } from 'react-router-dom';
+import { InstantCreatePage } from '@/modules/create/drama/instant/pages/InstantCreatePage';
+import App from './App';
+import { GlobalFloatingButtons } from '@/shared/components/ui/GlobalFloatingButtons';
+import { GlobalLoading } from '@/shared/components/ui/GlobalLoading';
+
+const AppRouter = () => {
+  return (
+    <BrowserRouter>
+      <Routes>
+        {/* 首页 - 短剧项目入口（含新建项目/项目列表） */}
+        <Route path="/" element={<App key="home" />} />
+        <Route path="/create/drama" element={<App key="drama" />} />
+
+        {/* 工作流页面（无 projectId 时回退到入口页） */}
+        <Route path="/workflow" element={<App key="workflow" />} />
+        <Route path="/create/drama/workflow/:projectId" element={<App key="drama-workflow" />} />
+
+        {/* 短剧即时创作页面 */}
+        <Route path="/create/drama/instant" element={<InstantCreatePage key="drama-instant" />} />
+        <Route path="/create/drama/instant/:projectId" element={<InstantCreatePage key="drama-instant-with-id" />} />
+
+        {/* 404 页面 */}
+        <Route path="*" element={<div key="404">页面不存在</div>} />
+      </Routes>
+      {/* 全局挂载，保证 instant 等不经 App 的路由也能展示全屏 loading */}
+      <GlobalLoading />
+      <GlobalFloatingButtons />
+    </BrowserRouter>
+  );
+};
+
+export default AppRouter;

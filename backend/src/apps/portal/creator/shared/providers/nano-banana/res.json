@@ -1,0 +1,220 @@
+{
+"data": [
+{
+"name": "gpt-image-2",
+"displayName": "GPT Image 2",
+"description": "The next generation of native multimodal AI. Experience lightning-fast generation with flawless text rendering and hyper-realistic detail.",
+"creditsCost": 1,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": false
+},
+{
+"name": "nanobanan-2",
+"displayName": "Nano Banan 2",
+"description": null,
+"creditsCost": 3,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": true
+},
+{
+"name": "gpt-image-2-2k",
+"displayName": "GPT Image 2 2K",
+"description": null,
+"creditsCost": 3,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": false
+},
+{
+"name": "nanobanan-2-2k",
+"displayName": "Nano Banan 2 2K",
+"description": null,
+"creditsCost": 4,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": true
+},
+{
+"name": "gpt-image-2-4k",
+"displayName": "GPT Image 2 4K",
+"description": null,
+"creditsCost": 6,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": false
+},
+{
+"name": "nanobanan-2-4k",
+"displayName": "NanoBanan-2 4K",
+"description": null,
+"creditsCost": 5,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": true
+},
+{
+"name": "seedream-5.0-4k",
+"displayName": "SeeDream-5.0 4K",
+"description": null,
+"creditsCost": 5,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": true
+},
+{
+"name": "seedream-5.0-2k",
+"displayName": "SeeDream-5.0 2K",
+"description": "即梦最新模型",
+"creditsCost": 3,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": true
+},
+{
+"name": "nanobanan2&pro",
+"displayName": "Nano Banana Pro",
+"description": "增强版图像生成模型",
+"creditsCost": 3,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": true
+},
+{
+"name": "nanobanan2&pro-2k",
+"displayName": "Nano Banana Pro 2K",
+"description": "2K高分辨率图像生成模型",
+"creditsCost": 4,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": true
+},
+{
+"name": "nanobanan2&pro-4k",
+"displayName": "Nano Banana Pro 4K",
+"description": "4K超高分辨率图像生成模型",
+"creditsCost": 6,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": true
+},
+{
+"name": "nanobanan2&pro-fast",
+"displayName": "Nano Banana Pro Fast",
+"description": "快速版图像生成模型",
+"creditsCost": 10,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": true
+},
+{
+"name": "nanobanan2&pro-fast-2k",
+"displayName": "Nano Banana Pro 2K Fast",
+"description": "2K快速高分辨率图像生成模型",
+"creditsCost": 10,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": true
+},
+{
+"name": "nanobanan2&pro-fast-4k",
+"displayName": "Nano Banana Pro 4K Fast",
+"description": "4K快速超高分辨率图像生成模型",
+"creditsCost": 20,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": true
+},
+{
+"name": "jimeng-video-3.5-pro",
+"displayName": "即梦 Video 3.5 Pro 5s",
+"description": null,
+"creditsCost": 6,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": false
+},
+{
+"name": "jimeng-video-3.5-pro-10s",
+"displayName": "即梦 Video 3.5 Pro 10s",
+"description": null,
+"creditsCost": 9,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": true
+},
+{
+"name": "grok-3-video",
+"displayName": "Grok imagine Video 6s",
+"description": null,
+"creditsCost": 3,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": false
+},
+{
+"name": "imagine_x_1-video-10s",
+"displayName": "Grok imagine Video 10s",
+"description": null,
+"creditsCost": 9,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": false
+},
+{
+"name": "imagine_x_1-pro",
+"displayName": "Grok imagine image Pro",
+"description": null,
+"creditsCost": 3,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": true
+},
+{
+"name": "imagine_x_1",
+"displayName": "Grok imagine image",
+"description": null,
+"creditsCost": 1,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": false
+},
+{
+"name": "z-image-turbo",
+"displayName": "Z Image Turbo (not support image-to-image)",
+"description": null,
+"creditsCost": 1,
+"supportsImageInput": false,
+"supportsAspectRatio": true,
+"requiresPro": false
+},
+{
+"name": "nai-diffusion-4-5-full",
+"displayName": "NovelAI 4.5 Full",
+"description": null,
+"creditsCost": 1,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": false
+},
+{
+"name": "nai-diffusion-4-5-curated",
+"displayName": "NovelAI 4.5 Curated",
+"description": null,
+"creditsCost": 1,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": false
+},
+{
+"name": "gemini-2.5-flash-image",
+"displayName": "Nano Banana",
+"description": "基础图像生成模型",
+"creditsCost": 1,
+"supportsImageInput": true,
+"supportsAspectRatio": true,
+"requiresPro": false
+}
+]
+}

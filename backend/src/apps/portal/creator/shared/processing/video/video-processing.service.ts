@@ -1,0 +1,607 @@
+import { Injectable, Logger } from '@nestjs/common';
+import {
+  VideoProcessingRequest,
+  VideoProcessingResponse,
+} from '@/shared/processing/dto/video-processing.dto';
+import { ModelConfigService } from '@/shared/providers/model-config.service';
+import { ModelSDKService } from '@/shared/ai/application/model-sdk.service';
+import { ModelMetadataService } from '@/shared/ai/application/model-metadata.service';
+import { AiAssetProxyService } from '@/shared/upload/ai-asset-proxy.service';
+import { CostPolicy } from '@/shared/billing/cost-policy';
+import { PromptLoaderService } from '@/shared/ai/application/services/prompt-loader.service';
+import { UnifiedModelRequest } from '@/shared/ai/domain/types/unified-request.type';
+import { PollingMode } from '@/shared/ai/domain/types/task-status.enum';
+
+export type VideoGenerationMode =
+  | 'text_to_video'
+  | 'image_to_video'
+  | 'frames_to_video'
+  | 'references_to_video';
+
+export interface UnifiedVideoRequest {
+  modelId: string;
+  mode: VideoGenerationMode;
+  prompt: string;
+  firstFrameUrl?: string;
+  lastFrameUrl?: string;
+  referenceImageUrls?: string[];
+  referenceVideoUrls?: string[];
+  referenceAudioUrls?: string[];
+  duration?: number;
+  ratio?: string;
+  resolution?: string;
+  seed?: number;
+  generateAudio?: boolean;
+  parameters?: Record<string, any>;
+  /** 轮询模式：SERVER_SIDE（默认，submit 同步等待完成）/ CLIENT_SIDE（立即返回 taskId，前端轮询） */
+  pollingMode?: PollingMode;
+}
+
+export interface VideoWithFramesRequest {
+  modelId: string;
+  firstFrameUrl: string;
+  lastFrameUrl?: string;
+  prompt: string;
+  generateAudio?: boolean;
+  ratio?: string;
+  duration?: number;
+  resolution?: string;
+  frames?: number;
+  seed?: number;
+  cameraFixed?: boolean;
+  serviceTier?: string;
+  executionExpiresAfter?: number;
+  returnLastFrame?: boolean;
+  callbackUrl?: string;
+  safetyIdentifier?: string;
+  draft?: boolean;
+  draftTaskId?: string;
+  tools?: Array<{ type: string; [key: string]: any }>;
+  referenceVideos?: string[];
+  referenceAudios?: string[];
+  memberId?: number;
+  projectType?: string;
+  projectId?: string;
+}
+
+export interface VideoWithReferencesRequest {
+  modelId: string;
+  referenceImageUrls: string[];
+  prompt: string;
+  ratio?: string;
+  duration?: number;
+  resolution?: string;
+  frames?: number;
+  seed?: number;
+  cameraFixed?: boolean;
+  serviceTier?: string;
+  executionExpiresAfter?: number;
+  returnLastFrame?: boolean;
+  callbackUrl?: string;
+  safetyIdentifier?: string;
+  draft?: boolean;
+  draftTaskId?: string;
+  tools?: Array<{ type: string; [key: string]: any }>;
+  referenceVideos?: string[];
+  referenceAudios?: string[];
+  firstFrameUrl?: string;
+  lastFrameUrl?: string;
+  parameters?: Record<string, any>;
+  memberId?: number;
+  projectType?: string;
+  projectId?: string;
+  /** 轮询模式：默认 SERVER_SIDE（submit 同步等待）；MV2 等同步入口传 CLIENT_SIDE 立即返回 taskId */
+  pollingMode?: PollingMode;
+}
+
+@Injectable()
+export class VideoProcessingService {
+  private readonly logger = new Logger(VideoProcessingService.name);
+
+  constructor(
+    private readonly modelConfigService: ModelConfigService,
+    private readonly modelSDK: ModelSDKService,
+    private readonly modelMetadataService: ModelMetadataService,
+    private readonly aiAssetProxyService: AiAssetProxyService,
+    private readonly costPolicy: CostPolicy,
+    private readonly promptLoaderService: PromptLoaderService,
+  ) {}
+
+  /** 反 AI 味指令缓存：undefined=未加载，''=加载失败（优雅降级不追加） */
+  private antiAiDirective?: string;
+  /** 视频禁止项缓存：undefined=未加载，''=加载失败（优雅降级不追加） */
+  private videoNegatives?: string;
+
+  /**
+   * 加载视频生成禁止项（drama/workflow/VIDEO_NEGATIVES.md），
+   * 剥离 Markdown 标题/加粗记号后得到可直接追加的纯文本约束。
+   */
+  private loadVideoNegatives(): string {
+    const raw = this.promptLoaderService
+      .loadPromptTemplate('', 'drama/video-negatives')
+      .trim();
+    if (!raw) return '';
+    return raw
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(
+        (line) =>
+          line &&
+          !line.startsWith('#') && // 去掉 Markdown 标题
+          !/^-{3,}$/.test(line), // 去掉分隔线
+      )
+      .map((line) => line.replace(/\*\*/g, '')) // 去掉加粗记号
+      .join('\n');
+  }
+
+  /**
+   * 为视频生成 prompt 追加反 AI 味系统指令与视频禁止项（全局统一出口统一追加）。
+   * 反 AI 味指令见 src/assets/prompts/video/ANTI_AI_SUFFIX.md；
+   * 禁止项见 src/assets/prompts/drama/workflow/VIDEO_NEGATIVES.md；
+   * 各以指令前 20 字为指纹防重复追加（preview 已追加/重试/上游已拼接时不叠加）。
+   */
+  private withAntiAiDirective(prompt: string): string {
+    if (!prompt) return prompt;
+    if (this.antiAiDirective === undefined) {
+      this.antiAiDirective = this.promptLoaderService
+        .loadPromptTemplate('', 'video/anti-ai-suffix')
+        .trim();
+    }
+    if (this.videoNegatives === undefined) {
+      this.videoNegatives = this.loadVideoNegatives();
+    }
+    let result = prompt;
+    if (this.antiAiDirective) {
+      const marker = this.antiAiDirective.slice(0, 20);
+      if (!result.includes(marker)) {
+        result = `${result}\n${this.antiAiDirective}`;
+      }
+    }
+    if (this.videoNegatives) {
+      const marker = this.videoNegatives.slice(0, 20);
+      if (!result.includes(marker)) {
+        result = `${result}\n${this.videoNegatives}`;
+      }
+    }
+    return result;
+  }
+
+  async generate(
+    request: UnifiedVideoRequest,
+  ): Promise<VideoProcessingResponse & { taskId?: string }> {
+    const { modelId, mode } = request;
+    // 全局统一追加反 AI 味指令（覆盖 4 种 mode 与 processWithFrames/processWithReferences）
+    request.prompt = this.withAntiAiDirective(request.prompt);
+
+    let sdkRequest: UnifiedModelRequest;
+
+    switch (mode) {
+      case 'frames_to_video':
+        sdkRequest = {
+          modelId,
+          taskType: 'video',
+          operation: 'frames_to_video',
+          input: {
+            text: request.prompt,
+            firstFrameUrl: request.firstFrameUrl,
+            lastFrameUrl: request.lastFrameUrl,
+            referenceAudioUrls: request.referenceAudioUrls,
+          },
+          parameters: {
+            duration: request.duration,
+            ratio: request.ratio,
+            resolution: request.resolution,
+            seed: request.seed,
+            generateAudio: request.generateAudio,
+            ...request.parameters,
+          },
+          options: {
+            pollingMode: PollingMode.SERVER_SIDE,
+            pollingConfig: {
+              interval: 10000, // 10秒轮询间隔
+              maxAttempts: 180, // 最多180次
+              timeout: 1800000, // 30分钟超时
+            },
+          },
+        };
+        break;
+
+      case 'references_to_video':
+        sdkRequest = {
+          modelId,
+          taskType: 'video',
+          operation: 'references_to_video',
+          input: {
+            text: request.prompt,
+            referenceImageUrls: request.referenceImageUrls,
+            referenceVideoUrls: request.referenceVideoUrls,
+            referenceAudioUrls: request.referenceAudioUrls,
+            firstFrameUrl: request.firstFrameUrl,
+            lastFrameUrl: request.lastFrameUrl,
+          },
+          parameters: {
+            duration: request.duration,
+            ratio: request.ratio,
+            resolution: request.resolution,
+            seed: request.seed,
+            ...request.parameters,
+          },
+          options: {
+            pollingMode: request.pollingMode || PollingMode.SERVER_SIDE,
+            pollingConfig: {
+              interval: 10000, // 10秒轮询间隔
+              maxAttempts: 180, // 最多180次
+              timeout: 1800000, // 30分钟超时
+            },
+          },
+        };
+        break;
+
+      case 'image_to_video':
+        sdkRequest = {
+          modelId,
+          taskType: 'video',
+          operation: 'image_to_video',
+          input: {
+            text: request.prompt,
+            firstFrameUrl:
+              request.firstFrameUrl || request.referenceImageUrls?.[0],
+          },
+          parameters: {
+            duration: request.duration,
+            ...request.parameters,
+          },
+          options: { pollingMode: PollingMode.CLIENT_SIDE },
+        };
+        break;
+
+      case 'text_to_video':
+      default:
+        sdkRequest = {
+          modelId,
+          taskType: 'video',
+          operation: 'text_to_video',
+          input: { text: request.prompt },
+          parameters: {
+            duration: request.duration,
+            ratio: request.ratio,
+            resolution: request.resolution,
+            ...request.parameters,
+          },
+          options: { pollingMode: PollingMode.CLIENT_SIDE },
+        };
+        break;
+    }
+
+    const response = await this.modelSDK.submit(sdkRequest);
+
+    if (!response.success) {
+      // 保留 taskId，便于前端在视频实际生成中时继续轮询
+      const failedTaskId = (response as any)?.data?.taskId;
+      const err: any = new Error(response.error?.message || '视频生成失败');
+      err.taskId = failedTaskId;
+      throw err;
+    }
+
+    const allUrls = response.data.urls || [];
+    const projectId = (request as any).projectId;
+    const projectType = (request as any).projectType;
+    const memberId = (request as any).memberId;
+    const proxiedUrls = await this.aiAssetProxyService.proxyUrls(
+      allUrls,
+      'video',
+      memberId,
+      projectType,
+      projectId,
+    );
+    return {
+      videoUrl: proxiedUrls[0] || '',
+      videoUrls: proxiedUrls.length > 1 ? proxiedUrls : undefined,
+      taskId: response.data.taskId,
+      modelId: response.metadata.modelId,
+      type: 'generation',
+      processingTime: response.metadata.processingTime,
+      tokens: response.metadata?.tokens,
+      metadata: {
+        ...request.parameters,
+        rawResponse: response.metadata.rawResponse,
+      },
+    };
+  }
+
+  async process(
+    request: VideoProcessingRequest,
+  ): Promise<VideoProcessingResponse> {
+    const modelId = request.modelId;
+    const requestData = (request.data || {}) as {
+      prompt?: string;
+      inputImage?: string;
+      inputVideo?: string;
+      ratio?: string;
+      duration?: number;
+      resolution?: string;
+    };
+    const parameters = {
+      ...request.parameters,
+      // 透传 ratio/duration/resolution 到模型 SDK（火山引擎需要显式指定比例与分辨率）
+      ratio: requestData.ratio,
+      duration: requestData.duration,
+      resolution: requestData.resolution,
+    };
+    const sdkRequest: UnifiedModelRequest = {
+      modelId,
+      taskType: 'video',
+      operation: 'generate',
+      input: {
+        text: this.withAntiAiDirective(requestData.prompt || ''),
+        imageUrl: requestData.inputImage,
+        videoUrl: requestData.inputVideo,
+      },
+      parameters,
+      options: { pollingMode: PollingMode.CLIENT_SIDE },
+    };
+
+    const response = await this.modelSDK.submit(sdkRequest);
+
+    if (!response.success) {
+      // 保留 taskId，便于前端在视频实际生成中时继续轮询
+      const failedTaskId = (response as any)?.data?.taskId;
+      const err: any = new Error(response.error?.message || '视频处理失败');
+      err.taskId = failedTaskId;
+      throw err;
+    }
+
+    const allUrls = response.data.urls || [];
+    const projectId = (request as any).projectId;
+    const projectType = (request as any).projectType;
+    const memberId = (request as any).memberId;
+    const proxiedUrls = await this.aiAssetProxyService.proxyUrls(
+      allUrls,
+      'video',
+      memberId,
+      projectType,
+      projectId,
+    );
+    return {
+      videoUrl: proxiedUrls[0] || '',
+      videoUrls: proxiedUrls.length > 1 ? proxiedUrls : undefined,
+      taskId: response.data.taskId, // 透传 taskId，供客户端继续轮询
+      modelId: response.metadata.modelId,
+      type: request.type,
+      processingTime: response.metadata.processingTime,
+      metadata: request.parameters,
+    };
+  }
+
+  async processWithFrames(
+    request: VideoWithFramesRequest,
+  ): Promise<VideoProcessingResponse & { taskId?: string }> {
+    return this.generate({
+      modelId: request.modelId,
+      mode: 'frames_to_video',
+      prompt: request.prompt,
+      firstFrameUrl: request.firstFrameUrl,
+      lastFrameUrl: request.lastFrameUrl,
+      generateAudio: request.generateAudio,
+      ratio: request.ratio,
+      duration: request.duration,
+      resolution: request.resolution,
+      seed: request.seed,
+      parameters: {
+        referenceVideos: request.referenceVideos,
+        referenceAudios: request.referenceAudios,
+      },
+      memberId: request.memberId,
+      projectType: request.projectType,
+      projectId: request.projectId,
+    } as any);
+  }
+
+  async processWithReferences(
+    request: VideoWithReferencesRequest,
+  ): Promise<VideoProcessingResponse & { taskId?: string }> {
+    return this.generate({
+      modelId: request.modelId,
+      mode: 'references_to_video',
+      prompt: request.prompt,
+      referenceImageUrls: request.referenceImageUrls,
+      referenceVideoUrls: request.referenceVideos,
+      referenceAudioUrls: request.referenceAudios,
+      firstFrameUrl: request.firstFrameUrl,
+      lastFrameUrl: request.lastFrameUrl,
+      ratio: request.ratio,
+      duration: request.duration,
+      resolution: request.resolution,
+      seed: request.seed,
+      parameters: request.parameters,
+      memberId: request.memberId,
+      projectType: request.projectType,
+      projectId: request.projectId,
+      pollingMode: request.pollingMode,
+    } as any);
+  }
+
+  async queryTaskStatus(
+    taskId: string,
+    modelId?: string,
+    memberId?: number,
+    projectType?: string,
+    projectId?: string,
+  ): Promise<any> {
+    const actualModelId =
+      modelId || this.modelMetadataService.getDefaultModelId('video') || '';
+    const response = await this.modelSDK.query(taskId, actualModelId);
+    const allUrls = response.data.urls || [];
+    const [proxiedUrls, lastFrameUrl] = await Promise.all([
+      this.aiAssetProxyService.proxyUrls(
+        allUrls,
+        'video',
+        memberId,
+        projectType,
+        projectId,
+      ),
+      response.data.extra?.lastFrameUrl
+        ? this.aiAssetProxyService.proxyUrl(
+            response.data.extra.lastFrameUrl,
+            'image',
+            memberId,
+            projectType,
+            projectId,
+          )
+        : Promise.resolve(undefined),
+    ]);
+    const rawError = response.data.extra?.error;
+    if (rawError) {
+      // 保留原始错误日志便于排查；对前端统一返回笼统提示，不暴露厂商细节
+      this.logger.warn(
+        `[queryTaskStatus] 任务失败原始错误: ${typeof rawError === 'string' ? rawError : rawError?.message || JSON.stringify(rawError)}`,
+      );
+    }
+    return {
+      videoUrl: proxiedUrls[0],
+      videoUrls: proxiedUrls.length > 1 ? proxiedUrls : undefined,
+      lastFrameUrl,
+      status: response.data.status,
+      tokens: response.metadata?.tokens,
+      ...response.data.extra,
+      error: rawError ? { message: '系统繁忙，请稍后再试' } : undefined,
+    };
+  }
+
+  buildPreview(
+    modelId: string,
+    mode: VideoGenerationMode,
+    params: Record<string, any>,
+  ): any {
+    // 预览同步体现反 AI 味指令，保证 preview 返回的 remote body 与真实提交一致
+    params = { ...params, prompt: this.withAntiAiDirective(params.prompt) };
+    const adapter = this.modelSDK['modelRouter']?.getAdapter?.(modelId);
+    if (adapter?.buildPreviewBody) {
+      const paramsWithModelId = {
+        ...params,
+        modelId,
+      };
+      const body = adapter.buildPreviewBody(mode, paramsWithModelId);
+      const baseUrl = adapter.getApiBaseUrl
+        ? adapter.getApiBaseUrl(modelId)
+        : this.modelMetadataService.getBaseUrl(modelId);
+      const headers = adapter.buildPreviewHeaders
+        ? adapter.buildPreviewHeaders()
+        : this.buildDefaultHeaders(modelId);
+      return {
+        baseUrl,
+        method: 'POST',
+        headers,
+        body,
+        apiDocUrl: adapter.getApiDocUrl
+          ? adapter.getApiDocUrl()
+          : this.modelMetadataService.getApiDocUrl(modelId),
+      };
+    }
+    return this.buildPreviewFallback(modelId, mode, params);
+  }
+
+  async getAvailableModels() {
+    const enabledVariants = this.modelConfigService.getEnabledVariants();
+    return enabledVariants.filter((variant: any) => variant.type === 'video');
+  }
+
+  private buildPreviewFallback(
+    modelId: string,
+    mode: string,
+    params: Record<string, any>,
+  ): any {
+    return {
+      baseUrl: this.modelMetadataService.getBaseUrl(modelId),
+      method: 'POST',
+      headers: this.buildDefaultHeaders(modelId),
+      body: params,
+      apiDocUrl: this.modelMetadataService.getApiDocUrl(modelId),
+    };
+  }
+
+  private buildDefaultHeaders(modelId: string): Record<string, string> {
+    return {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${this.modelMetadataService.getMaskedApiKey(modelId)}`,
+    };
+  }
+
+  /**
+   * 轮询视频生成任务状态，直到视频完成或失败
+   */
+  async pollVideoTask(
+    taskId: string,
+    modelId?: string,
+    onProgress?: (attempt: number, status: string) => void,
+    memberId?: number,
+    projectType?: string,
+    projectId?: string,
+    jobId?: string,
+  ): Promise<string> {
+    const maxAttempts = 120;
+    const interval = 5000;
+    const actualModelId =
+      modelId || this.modelMetadataService.getDefaultModelId('video') || '';
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, interval));
+
+      let status;
+      try {
+        status = await this.queryTaskStatus(
+          taskId,
+          actualModelId,
+          memberId,
+          projectType,
+          projectId,
+        );
+      } catch (error: any) {
+        this.logger.warn(
+          `[pollVideoTask] attempt ${attempt} query error: ${error.message}`,
+        );
+        continue;
+      }
+
+      onProgress?.(attempt, status.status);
+      this.logger.log(
+        `[pollVideoTask] attempt ${attempt}/${maxAttempts}: status=${status.status}`,
+      );
+
+      if (status.videoUrl) {
+        if (jobId && status.tokens) {
+          await this.recordTokenUsage(jobId, actualModelId, status.tokens);
+        }
+        return status.videoUrl;
+      }
+
+      if (status.status === 'failed' || status.error) {
+        const errorMessage =
+          typeof status.error === 'string'
+            ? status.error
+            : status.error?.message;
+        throw new Error(errorMessage || '视频生成失败');
+      }
+    }
+
+    throw new Error('视频生成轮询超时');
+  }
+
+  /**
+   * 记录任务实际消耗的 tokens
+   * 委托计费策略记录，由实现决定是否落库
+   */
+  private async recordTokenUsage(
+    jobId: string,
+    modelId: string,
+    tokens: any,
+  ): Promise<void> {
+    try {
+      await this.costPolicy.recordTokenUsage(jobId, modelId, tokens);
+    } catch (error: any) {
+      this.logger.warn(
+        `[pollVideoTask] 记录任务 ${jobId} tokens 失败: ${error.message}`,
+      );
+    }
+  }
+}
