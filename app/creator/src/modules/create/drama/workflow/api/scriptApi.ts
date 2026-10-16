@@ -46,6 +46,8 @@ export async function generateScriptApi(
 
   return apiRequest<ApiResponse<GenerateScriptResponse>>(url, {
     method: 'POST',
+    // 剧本生成耗时可超过默认 180s（不使用深度思考时无 SSE 保活），放宽到 10 分钟
+    timeout: 10 * 60 * 1000,
     body: { topic, model, agentType, skills, preview, subStyle, artStyle, async, isEnding, genre, creationMode },
   });
 }
@@ -226,6 +228,8 @@ export async function reviewScriptApi(
 
   return apiRequest<ApiResponse<ReviewScriptResponse>>(url, {
     method: 'POST',
+    // 剧本审阅耗时可超过默认 180s（不使用深度思考时无 SSE 保活），放宽到 10 分钟
+    timeout: 10 * 60 * 1000,
     body: { script, summary, mode, requirement, model, async, creationMode, characters, audiences },
   });
 }
@@ -308,6 +312,8 @@ export async function reviewAssetsApi(
 
   return apiRequest<ApiResponse<ReviewAssetsResponse>>(url, {
     method: 'POST',
+    // 资产提示词审阅耗时可超过默认 180s（不使用深度思考时无 SSE 保活），放宽到 10 分钟
+    timeout: 10 * 60 * 1000,
     body: { script, characters, scenes, mode, requirement, model, async },
   });
 }
@@ -376,8 +382,46 @@ export async function reviewEpisodesApi(
 
   return apiRequest<ApiResponse<ReviewEpisodesResponse>>(url, {
     method: 'POST',
+    // 片段提示词审阅耗时可超过默认 180s（不使用深度思考时无 SSE 保活），放宽到 10 分钟
+    timeout: 10 * 60 * 1000,
     body: { script, episodes, characters, mode, requirement, model, async },
   });
+}
+
+// ============ 流式校验/修改片段提示词 API（深度思考模型专用，SSE） ============
+
+/** 片段提示词校验/修改流事件：思考增量 / 正文增量 / 完成 / 失败 */
+export type ReviewEpisodesStreamEvent =
+  | { type: 'reasoning'; delta: string }
+  | { type: 'content'; delta: string }
+  | { type: 'done'; mode: 'review' | 'modify'; report?: string; changes?: EpisodePromptChanges }
+  | { type: 'error'; message: string };
+
+/**
+ * POST /api/creator/script/review-episodes-stream（SSE）
+ * 深度思考模型流式校验/修改片段提示词：思考过程逐事件下发，
+ * 结束时下发结果（review 返回报告 report，modify 返回提示词修改 changes）
+ */
+export async function reviewEpisodesStreamApi(
+  body: { script: string; episodes: unknown[]; characters?: unknown[]; mode: 'review' | 'modify'; requirement?: string; model?: string },
+  handlers: { onEvent: (ev: ReviewEpisodesStreamEvent) => void; onDone?: () => void; onError?: (err: Error) => void },
+): Promise<void> {
+  try {
+    const res = await loggedFetch('/api/creator/script/review-episodes-stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      source: 'script-review-episodes-stream',
+      skipResponseBody: true,
+    });
+    await consumeSseStream(res, (ev) => handlers.onEvent(ev as ReviewEpisodesStreamEvent), handlers.onDone);
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      handlers.onDone?.();
+      return;
+    }
+    handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
+  }
 }
 
 // ============ 热门剧本 API ============

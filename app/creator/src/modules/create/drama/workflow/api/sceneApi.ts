@@ -283,6 +283,8 @@ export async function generateSceneViewApi(
   const response = await apiRequest<any>(url, {
     method: 'POST',
     body: requestBody,
+    // 图像同步生成耗时可超过默认 180s，与角色形象生成一致放宽到 5 分钟
+    timeout: 5 * 60 * 1000,
   });
 
   // 处理后端 ResponseInterceptor 包装格式 { code, message, data }

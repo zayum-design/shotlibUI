@@ -34,6 +34,7 @@ import {
 import { AIModelService } from '@/shared/ai/application/ai-model.service';
 import { ModelRouterService } from '@/shared/ai/application/model-router.service';
 import { sanitizeErrorMessage } from '@core/common/utils/sanitize-error.util';
+import { extractJsonString } from '@/shared/core/utils/json-repair.utils';
 import { ModelConfigService } from '@/shared/providers/model-config.service';
 import { ModelMetadataService } from '@/shared/ai/application/model-metadata.service';
 import { PromptLoaderService } from '@/shared/ai/application/services/prompt-loader.service';
@@ -1457,6 +1458,120 @@ export class ScriptsController {
       success: true,
       data: result,
     };
+  }
+
+  @Post('review-episodes-stream')
+  @ApiOperation({
+    summary: '流式校验/修改片段提示词（深度思考模型专用）',
+    description:
+      'SSE 流式端点，仅支持 reasoning: true 的深度思考模型：审阅/修改的思考过程逐事件下发，' +
+      '结束后下发结果（review 返回报告 report，modify 返回提示词修改 changes JSON）。' +
+      '事件格式同 review-stream，终止符 data: [DONE]',
+  })
+  async reviewEpisodesStream(
+    @Body() body: ReviewEpisodesRequest,
+    @CurrentUser('id') memberId: number,
+    @Res() res: Response,
+  ): Promise<void> {
+    console.log(
+      `[API] POST /api/creator/script/review-episodes-stream - 模式: ${body.mode}, 模型: ${body.model}, 片段数: ${body.episodes?.length || 0}`,
+    );
+    this.writeSseHeaders(res);
+    const emit = (ev: unknown) => res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    try {
+      if (body.mode === 'modify' && !body.requirement?.trim()) {
+        emit({ type: 'error', message: '修改要求不能为空' });
+        return;
+      }
+      const modelId = body.model || 'deepseek';
+      if (!this.modelConfigService.isReasoningVariant(modelId)) {
+        emit({
+          type: 'error',
+          message: `模型 ${modelId} 不支持深度思考，请选择推理模型或使用普通校验`,
+        });
+        return;
+      }
+      const adapter = this.modelRouterService.getAdapter(modelId);
+      if (!adapter?.streamProcess) {
+        emit({ type: 'error', message: '该模型的适配器不支持流式调用' });
+        return;
+      }
+
+      const { systemPrompt, userText } =
+        this.aiModelService.buildEpisodeReviewPrompt(modelId, body.mode, {
+          script: body.script,
+          episodes: body.episodes || [],
+          characters: body.characters,
+          requirement: body.requirement,
+        });
+      // 深度思考引导仅对推理模型的流式调用附加
+      const fullUserText = `${userText}\n${this.aiModelService.buildReviewThinkingInstruction(body.mode === 'modify' ? 'episode-modify' : 'episode-review')}`;
+
+      const abortController = new AbortController();
+      res.on('close', () => abortController.abort());
+
+      let content = '';
+      for await (const chunk of adapter.streamProcess({
+        modelId,
+        taskType: 'text',
+        operation: 'generate',
+        input: { text: fullUserText },
+        systemPrompt,
+        // maxTokens 32000：与同步 modify 路径对齐，「增加片段」类要求需输出完整新片段 JSON
+        parameters: { temperature: 0.5, maxTokens: 32000 },
+        options: { timeout: 600000, abortSignal: abortController.signal },
+      })) {
+        if (chunk.type === 'reasoning') {
+          emit({ type: 'reasoning', delta: chunk.delta });
+        } else {
+          content += chunk.delta;
+          emit({ type: 'content', delta: chunk.delta });
+        }
+      }
+
+      if (!content.trim()) {
+        emit({
+          type: 'error',
+          message: '模型返回内容为空（推理链可能耗尽输出预算），请重试或切换其他模型',
+        });
+      } else if (body.mode === 'review') {
+        await this.deductDramaCredits(
+          memberId,
+          modelId,
+          `drama-episode-review-${Date.now()}`,
+          'drama-episode-review',
+        );
+        emit({ type: 'done', mode: 'review', report: content });
+      } else {
+        const jsonString = extractJsonString(content);
+        if (!jsonString) {
+          emit({ type: 'error', message: '模型未返回有效 JSON' });
+          return;
+        }
+        const parsed = JSON.parse(jsonString);
+        await this.deductDramaCredits(
+          memberId,
+          modelId,
+          `drama-episode-modify-${Date.now()}`,
+          'drama-episode-modify',
+        );
+        emit({
+          type: 'done',
+          mode: 'modify',
+          changes: {
+            episodes: Array.isArray(parsed.episodes) ? parsed.episodes : [],
+          },
+        });
+      }
+    } catch (error: any) {
+      emit({
+        type: 'error',
+        message: sanitizeErrorMessage(error?.message || '执行失败'),
+      });
+    } finally {
+      res.write('data: [DONE]\n\n');
+      res.end();
+    }
   }
 
   /**

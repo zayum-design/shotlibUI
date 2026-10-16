@@ -468,8 +468,27 @@ export class AIModelService {
    * 推理模型在思考阶段先逐项核对再产出结论
    */
   buildReviewThinkingInstruction(
-    mode: 'review' | 'modify' | 'audience-review',
+    mode:
+      | 'review'
+      | 'modify'
+      | 'audience-review'
+      | 'episode-review'
+      | 'episode-modify',
   ): string {
+    if (mode === 'episode-modify') {
+      return [
+        '',
+        '【深度思考与自检要求】',
+        '修改片段提示词前先在思考中自检：1. 修改要求逐条理解到位，无遗漏；2. 每处改动与剧本正文、片段剧情不矛盾；3. 改动保持原提示词字段含义（videoPrompt/firstFramePrompt/lastFramePrompt/分镜prompt），未要求修改的片段/字段不复读原文；4. 输出仍为规定的 JSON 结构（仅含需要修改的片段/分镜和字段）。确认后再输出 JSON。',
+      ].join('\n');
+    }
+    if (mode === 'episode-review') {
+      return [
+        '',
+        '【深度思考与自检要求】',
+        '输出审阅报告前先在思考中逐项核对：1. 每个片段/分镜提示词与剧本正文逐条比对（剧情/角色/形象照归属）；2. @<portrait>/<role> 标签与角色清单的一致性；3. 各片段之间人物、场景、时间线的连续性；4. 提示词与视觉风格/时代背景的一致性。思考中形成的问题清单与报告结论一致后再输出报告。',
+      ].join('\n');
+    }
     if (mode === 'modify') {
       return [
         '',
@@ -908,24 +927,48 @@ export class AIModelService {
   }
 
   /**
+   * 校验/修改片段提示词的提示词构建（同步调用与流式端点共用）：
+   * 返回 { systemPrompt, userText }——userText 为剧本正文；
+   * 深度思考引导（buildReviewThinkingInstruction）仅由流式端点对推理模型附加
+   */
+  buildEpisodeReviewPrompt(
+    modelId: string,
+    mode: 'review' | 'modify',
+    options: {
+      script: string;
+      episodes: any[];
+      characters?: any[];
+      requirement?: string;
+    },
+  ): { systemPrompt: string; userText: string } {
+    const template = this.promptLoader.loadPromptTemplate(
+      modelId,
+      mode === 'modify' ? 'drama/episode-prompt-modify' : 'drama/episode-prompt-review',
+    );
+    const systemPrompt = this.promptLoader.renderTemplate(template, {
+      episodes: this.buildEpisodePromptListText(options.episodes),
+      characters: this.buildCharacterPortraitListText(options.characters),
+      requirement: options.requirement || '',
+    });
+    return { systemPrompt, userText: `剧本正文：\n${options.script}` };
+  }
+
+  /**
    * 校验审阅片段提示词：根据剧本对片段生成产出的片段/分镜提示词进行合理性二次校验，输出审阅报告
    */
   async reviewEpisodePrompts(
     modelId: string,
     options: { script: string; episodes: any[]; characters?: any[] },
   ): Promise<string> {
-    const template = this.promptLoader.loadPromptTemplate(
+    const { systemPrompt, userText } = this.buildEpisodeReviewPrompt(
       modelId,
-      'drama/episode-prompt-review',
+      'review',
+      options,
     );
-    const systemPrompt = this.promptLoader.renderTemplate(template, {
-      episodes: this.buildEpisodePromptListText(options.episodes),
-      characters: this.buildCharacterPortraitListText(options.characters),
-    });
     return this.callTextModel(
       modelId,
       systemPrompt,
-      `剧本正文：\n${options.script}`,
+      userText,
       '校验审阅片段提示词',
     );
   }
@@ -963,15 +1006,11 @@ export class AIModelService {
       [key: string]: any;
     }[];
   }> {
-    const template = this.promptLoader.loadPromptTemplate(
+    const { systemPrompt, userText } = this.buildEpisodeReviewPrompt(
       modelId,
-      'drama/episode-prompt-modify',
+      'modify',
+      options,
     );
-    const systemPrompt = this.promptLoader.renderTemplate(template, {
-      episodes: this.buildEpisodePromptListText(options.episodes),
-      characters: this.buildCharacterPortraitListText(options.characters),
-      requirement: options.requirement,
-    });
 
     const startTime = Date.now();
     const taskLabel = '修改片段提示词';
@@ -994,7 +1033,7 @@ export class AIModelService {
         modelId,
         taskType: 'text',
         operation: 'generate',
-        input: { text: `剧本正文：\n${options.script}` },
+        input: { text: userText },
         systemPrompt,
         parameters,
         options: { timeout: 600000 },

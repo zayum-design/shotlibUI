@@ -1,6 +1,6 @@
 import type { StoreApi } from 'zustand';
 import * as workflowApi from '../api/workflowApi';
-import type { AssetPromptChanges, AssetPromptChangeItem, EpisodePromptChanges, EpisodePromptChangeItem, MissingCharacterInput, ReviewScriptResponse, ReviewStreamEvent } from '../api/scriptApi';
+import type { AssetPromptChanges, AssetPromptChangeItem, EpisodePromptChanges, EpisodePromptChangeItem, MissingCharacterInput, ReviewScriptResponse, ReviewStreamEvent, ReviewEpisodesStreamEvent } from '../api/scriptApi';
 import { completeCharactersApi } from '../api/scriptApi';
 import { saveWorkflowStateToLocal } from '../utils/workflowUtils';
 import { convertPromptToHtml, injectPortraitMarkers, stripPromptToText } from './workflowStore.episode.utils';
@@ -1210,6 +1210,75 @@ reviewEpisodePrompts: async (mode: 'review' | 'modify', requirement?: string) =>
   const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
   const taskId = addTask({ type: 'episode-review', name: taskLabel, status: 'running', prompt: requirement || script.substring(0, 200), modelVariant: textModel });
   try {
+    // ===== 深度思考分流：用户开关开启且模型为 reasoning 变体时走流式校验/修改，
+    // loading 中逐行展示思考过程 =====
+    const isReasoningModel = (get().textModels || []).find(m => m.id === textModel)?.reasoning === true;
+    if (get().episodeDeepThinking === true && isReasoningModel) {
+      loading.show({ title: `深度思考${taskLabel}...`, description: '思考过程将逐行显示...' });
+      const thinking = createThinkingSink(loading.appendThinkingLine);
+      const streamResult: {
+        done?: Extract<ReviewEpisodesStreamEvent, { type: 'done' }>;
+      } = {};
+      let streamError: string | null = null;
+
+      await workflowApi.reviewEpisodesStreamApi(
+        {
+          script,
+          episodes: episodePayload,
+          characters: characterPayload,
+          mode,
+          requirement,
+          model: textModel,
+        },
+        {
+          onEvent: (ev) => {
+            if (ev.type === 'reasoning') {
+              thinking.push(ev.delta);
+            } else if (ev.type === 'done') {
+              streamResult.done = ev;
+            } else if (ev.type === 'error') {
+              streamError = ev.message;
+            }
+          },
+          onError: (e) => {
+            streamError = e.message || '网络异常';
+          },
+        },
+      );
+      thinking.flush();
+
+      if (streamError) {
+        failTask(taskId, streamError);
+        message.error(`${taskLabel}失败: ${streamError}`);
+        return null;
+      }
+
+      // ===== 跨项目切换校验（与队列路径一致）=====
+      const currentProjectId = get().currentProjectId;
+      if (startedProjectId && startedProjectId !== currentProjectId) {
+        console.warn(`[reviewEpisodePrompts] 项目已切换(${startedProjectId} -> ${currentProjectId})，放弃结果`);
+        failTask(taskId, '项目已切换，结果已放弃');
+        message.warning('项目已切换，结果未应用');
+        return null;
+      }
+
+      const done = streamResult.done;
+      if (mode === 'review') {
+        const report = done?.report || '';
+        if (!report) {
+          failTask(taskId, '任务完成但未返回审阅报告');
+          message.error('任务完成但未返回审阅报告');
+          return null;
+        }
+        message.success('校验审阅完成');
+        completeTask(taskId, { text: '校验审阅完成' });
+        return report;
+      }
+      const changes = done?.changes || { episodes: [] };
+      completeTask(taskId, { text: '修改结果已生成' });
+      return changes;
+    }
+
     // 使用异步模式，将任务放入队列
     const enqueueResponse = await workflowApi.reviewEpisodesApi(
       script, episodePayload, characterPayload, mode, requirement, textModel, true,
