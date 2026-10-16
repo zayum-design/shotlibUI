@@ -77,7 +77,8 @@
         "context_ir": true,
         "resolutions": [
           "480p"
-        ]
+        ],
+        "requires_compliance": false
       },
       "priceType": "free",
       "concurrent_limit": 1,
@@ -109,7 +110,8 @@
         "context_ir": true,
         "resolutions": [
           "480p"
-        ]
+        ],
+        "requires_compliance": false
       },
       "priceType": "free",
       "concurrent_limit": 1
@@ -140,7 +142,8 @@
         "context_ir": true,
         "resolutions": [
           "480p"
-        ]
+        ],
+        "requires_compliance": false
       },
       "priceType": "free",
       "concurrent_limit": 1
