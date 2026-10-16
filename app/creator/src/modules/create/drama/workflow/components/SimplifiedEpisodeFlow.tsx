@@ -297,7 +297,6 @@ const SimplifiedEpisodeFlowInner: React.FC<SimplifiedEpisodeFlowProps> = ({
                       size="small" popupMatchSelectWidth={false}
                     />
                     <ModelPriceTag model={textModels.find(m => m.id === textModel)} />
-                    <ScriptDeepThinkingSwitch />
                     {/* 剧本对白预览：不受解析状态限制，任何进度都可试听（与第1集步骤2同一位置） */}
                     <ScriptDialoguePreviewButton />
                     <Button
@@ -322,6 +321,28 @@ const SimplifiedEpisodeFlowInner: React.FC<SimplifiedEpisodeFlowProps> = ({
                 />
 
                 <div className="flex items-center justify-end gap-3 pt-2">
+                  {/* 剧本分解模型选择(解析剧本按钮前;与第1集步骤2共用 textModel,
+                      深度思考开关开启且模型为推理模型时，解析走 SSE 流式并逐行展示思考过程) */}
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs text-text-muted max-md:text-sm">分解模型:</span>
+                    <Select
+                      value={textModel}
+                      onChange={setTextModel}
+                      disabled={isParsingScript}
+                      options={textModels.map((m) => ({
+                        value: m.id,
+                        label: (
+                          <Tooltip title={m.description}>
+                            <span>{m.name}</span>
+                          </Tooltip>
+                        ),
+                        disabled: m.disabled,
+                      }))}
+                      size="small" popupMatchSelectWidth={false}
+                    />
+                    <ModelPriceTag model={textModels.find(m => m.id === textModel)} />
+                    <ScriptDeepThinkingSwitch />
+                  </div>
                   <Button
                     type="primary"
                     size="large"

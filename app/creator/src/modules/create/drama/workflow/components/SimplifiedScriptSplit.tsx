@@ -1,5 +1,5 @@
 import { useState, useMemo } from 'react';
-import { Button, Tabs, Select, Modal, Checkbox } from 'antd';
+import { Button, Tabs, Select, Modal, Checkbox, Tooltip } from 'antd';
 import { Users, MapPin, Globe, ArrowRight, Layers, Network, User, Contact, Image, Eye, RefreshCw, Package } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { useWorkflowStore } from '../stores/workflowStore';
@@ -46,6 +46,9 @@ export const SimplifiedScriptSplit: React.FC<SimplifiedScriptSplitProps> = ({
     episodes,
     parseScript,
     isParsingScript,
+    textModel,
+    textModels,
+    setTextModel,
   } = useWorkflowStore();
 
   const [activeTab, setActiveTab] = useState('characters');
@@ -230,6 +233,24 @@ export const SimplifiedScriptSplit: React.FC<SimplifiedScriptSplitProps> = ({
             </span>
           </div>
           <div className="flex items-center gap-2 flex-shrink-0">
+            {/* 剧本分解模型选择(重新分解剧本按钮前;与步骤2分解共用 textModel) */}
+            <span className="text-xs whitespace-nowrap opacity-80">分解模型:</span>
+            <Select
+              value={textModel}
+              onChange={setTextModel}
+              disabled={isParsingScript}
+              options={(textModels || []).map((m) => ({
+                value: m.id,
+                label: (
+                  <Tooltip title={m.description}>
+                    <span>{m.name}</span>
+                  </Tooltip>
+                ),
+                disabled: m.disabled,
+              }))}
+              size="small" popupMatchSelectWidth={false}
+            />
+            <ModelPriceTag model={(textModels || []).find(m => m.id === textModel)} />
             <ScriptDeepThinkingSwitch />
             <Button
               size="small"

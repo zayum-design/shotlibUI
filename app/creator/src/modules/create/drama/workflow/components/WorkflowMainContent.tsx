@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Modal } from 'antd';
+import { Button, Modal, Select, Tooltip } from 'antd';
 import { FileText, Film, Layers, Clapperboard, Combine, Sparkles, Loader2, type LucideIcon } from 'lucide-react';
 import { WorkflowStep } from '@/modules/create/drama/workflow/components/WorkflowContainer';
 import { ScriptInput } from '@/modules/create/drama/workflow/components/steps/ScriptInput';
@@ -15,6 +15,7 @@ import { AssetPromptReviewButton } from '@/modules/create/drama/workflow/compone
 import { EpisodePromptReviewButton } from '@/modules/create/drama/workflow/components/EpisodePromptReviewButton';
 import { ScriptReviewButton } from '@/modules/create/drama/workflow/components/ScriptReviewButton';
 import { ScriptDeepThinkingSwitch, EpisodeDeepThinkingSwitch } from '@/modules/create/drama/workflow/components/steps/ScriptInput';
+import { ModelPriceTag } from '@/shared/utils/modelPrice';
 import { message } from '@/shared/utils/message';
 
 interface StepDef {
@@ -106,7 +107,7 @@ export const WorkflowMainContent: React.FC<WorkflowMainContentProps> = ({
   setSearchParams,
   isSwitchingEpisode,
 }) => {
-  const { generateScript, resetAfterStep1, topic, artStyle, setCurrentStep } = useWorkflowStore();
+  const { generateScript, resetAfterStep1, topic, artStyle, setCurrentStep, textModel, textModels, setTextModel } = useWorkflowStore();
 
   const handleRegenerateStoryFromHeader = () => {
     if (!topic.trim()) {
@@ -245,8 +246,28 @@ export const WorkflowMainContent: React.FC<WorkflowMainContentProps> = ({
                     {/* 校验修改按钮：对分解后角色/场景的提示词进行校验和修改（已生成片段后锁定禁用） */}
                     <AssetPromptReviewButton disabled={episodesCount > 0 || !hasScriptSplitData} />
 
-                    {/* 剧本分解深度思考开关：开启且模型为推理模型时，重新分解走 SSE 流式并逐行展示思考过程 */}
-                    <ScriptDeepThinkingSwitch />
+                    {/* 剧本分解模型选择(重新分解按钮前;与步骤2分解共用 textModel,
+                        深度思考开关开启且模型为推理模型时，重新分解走 SSE 流式并逐行展示思考过程) */}
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-text-muted whitespace-nowrap">分解模型:</span>
+                      <Select
+                        value={textModel}
+                        onChange={setTextModel}
+                        disabled={isParsingScript}
+                        options={(textModels || []).map((m) => ({
+                          value: m.id,
+                          label: (
+                            <Tooltip title={m.description}>
+                              <span>{m.name}</span>
+                            </Tooltip>
+                          ),
+                          disabled: m.disabled,
+                        }))}
+                        size="small" popupMatchSelectWidth={false}
+                      />
+                      <ModelPriceTag model={(textModels || []).find(m => m.id === textModel)} />
+                      <ScriptDeepThinkingSwitch />
+                    </div>
 
                     {/* 重新解析按钮：已生成片段时点击跳转 step4，否则触发重新分解 */}
                     <Button
