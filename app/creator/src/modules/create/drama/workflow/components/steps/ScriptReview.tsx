@@ -1,9 +1,11 @@
-import { Button, Input, Modal } from 'antd';
+import { Button, Input, Modal, Select, Tooltip } from 'antd';
 import { ArrowRight, RotateCcw, FileText } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { useWorkflowStore } from '../../stores/workflowStore';
 import { ScriptReviewButton } from '../ScriptReviewButton';
 import { ScriptDialoguePreviewButton } from '../ScriptDialoguePreviewButton';
+import { ScriptDeepThinkingSwitch } from './ScriptInput';
+import { ModelPriceTag } from '@/shared/utils/modelPrice';
 import { message } from '../../../../../../shared/utils/message';
 
 const { TextArea } = Input;
@@ -28,6 +30,9 @@ export const ScriptReview: React.FC<ScriptReviewProps> = ({ onStepChange }) => {
     resetAfterStep1,
     activeCharacterIds,
     artStyle,
+    textModel,
+    textModels,
+    setTextModel,
   } = useWorkflowStore();
 
   // 按当前分集活跃ID判断是否已解析
@@ -169,17 +174,41 @@ export const ScriptReview: React.FC<ScriptReviewProps> = ({ onStepChange }) => {
         >
           返回上一步
         </Button>
-        <Button
-          type="primary"
-          size="large"
-          onClick={handleNext}
-          loading={isParsingScript}
-          icon={<ArrowRight size={18} />}
-          iconPlacement="end"
-          className="bg-gradient-to-r from-accent-primary to-accent-secondary border-0"
-        >
-          下一步：剧本分解
-        </Button>
+        <div className="flex items-center gap-3 max-md:flex-wrap max-md:gap-2">
+          {/* 剧本分解模型选择(分解按钮前;与步骤1生成剧本共用 textModel,
+              重新分解/解析剧本走同一模型;深度思考开关与生成剧本共用 scriptDeepThinking) */}
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-text-muted whitespace-nowrap">分解模型:</span>
+            <Select
+              value={textModel}
+              onChange={setTextModel}
+              disabled={isParsingScript}
+              options={(textModels || []).map((m) => ({
+                value: m.id,
+                label: (
+                  <Tooltip title={m.description}>
+                    <span>{m.name}</span>
+                  </Tooltip>
+                ),
+                disabled: m.disabled,
+              }))}
+              size="small" popupMatchSelectWidth={false}
+            />
+            <ModelPriceTag model={(textModels || []).find(m => m.id === textModel)} />
+            <ScriptDeepThinkingSwitch />
+          </div>
+          <Button
+            type="primary"
+            size="large"
+            onClick={handleNext}
+            loading={isParsingScript}
+            icon={<ArrowRight size={18} />}
+            iconPlacement="end"
+            className="bg-gradient-to-r from-accent-primary to-accent-secondary border-0"
+          >
+            下一步：剧本分解
+          </Button>
+        </div>
       </motion.div>
 
     </div>
