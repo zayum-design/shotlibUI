@@ -96,6 +96,15 @@ docker-compose.yml  编排入口
 - 无登录/无计费通过统一接缝实现:后端鉴权守卫恒通过、计费策略为 Noop;前端 authStore 为本地桩
 - 因此**请勿在本仓库直接修 bug 或加功能**——改动应提交到商业版,再重新派生;否则下次同步会被覆盖
 
+### 二次开发铁律(开源版新增功能必读)
+
+1. **禁止修改同步白名单内的任何文件**(清单见商业版 `oss-sync/manifest.json`):后端 `backend/src/{core,mock}`、`creator/{guards,interceptors,shared,modules/drama,modules/workspace}`、`assets/{prompts,presets}/drama`;前端 `src/{app,shared}`、`modules/create/{drama,generate}`;两端构建配置与接缝文件(authStore/billing/guard/AppRouter 等)。这些文件每次同步都会被商业版**整文件覆盖**,`rsync --delete` 还会删除其中的新增文件——没有任何警告。
+2. **新增功能必须另起新文件,且不得复制商业版已有文件再改**。允许区域:
+   - 后端新模块:`backend/src/apps/portal/creator/modules/<新目录>/` —— module-scanner 运行时自动加载,无需改任何聚合文件
+   - 前端新功能:`app/creator/src/modules/<新目录>/`(以挂进现有页面的组件形态交付;AppRouter 是接缝文件不可改,新页面路由需回商业版加)
+   - 根目录脚本/文档/配置任意(如 dev.sh)
+3. **同步是单向的**(商业版 → 开源版)。`sync.sh` 第 0 步守卫会在同步前检查白名单文件的本地修改并中止;确认放弃时才 `FORCE=1` 强制。
+
 ## License
 
 [Apache-2.0](LICENSE)
