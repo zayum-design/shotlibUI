@@ -18,8 +18,32 @@
 | 多供应商 AI | DeepSeek / Moonshot / MiniMax / 火山引擎 / 阿里百炼 等,模型清单由后端 `model.json` 配置驱动 |
 | 资产管理 | 项目资产库、参考图、角色一致性(形象照 + 三视图) |
 | 任务面板 | 生成任务悬浮球,进度与失败重试 |
+| ComfyUI(可选) | 自建 ComfyUI 服务器接入:Qwen-Image-2.1 文生图/图生图、MiniMax H3 文生视频/首尾帧/参考生视频 |
 
 不包含:后台管理、会员/订阅、积分/支付、素材库、平台发布、音乐/MV/广告等其它创作形态。
+
+## ComfyUI 自建服务器(可选)
+
+开源版专属能力:把自建 ComfyUI 服务器接入模型体系,生成任务直接提交到服务器执行,
+产物经统一资产链路转存(回显 OSS/本地上传地址)。
+
+1. 后端环境变量配置(`.env` / `.env.development`):
+
+   ```bash
+   COMFYUI_BASE_URL=http://127.0.0.1:8188   # ComfyUI 服务器地址,留空则不启用
+   ```
+
+2. 重启后端后,模型清单自动出现 `[ComfyUI]` 前缀模型(图片 2 个、视频 3 个),
+   前端模型选择器中与其他厂商模型同等使用,无需任何前端配置。
+3. 工作流模板位于 `backend/src/apps/portal/creator/modules/comfyui/workflows/`
+   (API 格式,从 ComfyUI 网页导出替换即可,不改代码);
+   服务器需安装模板对应的节点与模型文件(如 Qwen-Image GGUF、MiniMax H3)。
+4. 可选——视频提示词云端优化:把 `comfyui-nodes/shotlib-h3-context-ir`
+   复制到 ComfyUI 的 `custom_nodes/` 目录并重启,同时配置 `MINIMAX_API_KEY`;
+   未安装或未配置时自动使用原始提示词,不影响生成。
+
+注意:首尾帧/参考图模式会把图片上传到 ComfyUI 服务器,图片地址需服务器可访问
+(公网 OSS 地址或内网可达地址)。
 
 ## 快速开始(Docker Compose)
 

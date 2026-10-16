@@ -1,5 +1,6 @@
 import { Module, DynamicModule } from '@nestjs/common';
 import { DramaModule } from './modules/drama/drama.module';
+import { ComfyUIModule } from './modules/comfyui/comfyui.module';
 import { ModelRegistryModule } from '@/shared/model-registry/model-registry.module';
 import { ImageProcessingModule } from '@/shared/processing/image/image-processing.module';
 import { TextProcessingModule } from '@/shared/processing/text/text-processing.module';
@@ -16,12 +17,16 @@ import { CreatorLlmTaskModule } from './shared/task-history/creator-llm-task.mod
  * 已剔除（商业版功能）：MV2 / Music / Square / Credits / Subscription /
  * Payment / UserMaterials / RealPerson / MultiAgent / Generate /
  * InfiniteCanvas / Publish
+ *
+ * 开源版专属:ComfyUIModule(自建 ComfyUI 服务器图片/视频生成)仅存在于
+ * 开源版 modules/comfyui/(同步白名单外),商业版无此模块,不影响商业版构建。
  */
 @Module({})
 export class CreatorAppModule {
   static registerAsync(): DynamicModule {
     const modules = [
       DramaModule,
+      ComfyUIModule,
       ModelRegistryModule,
       ImageProcessingModule,
       TextProcessingModule,

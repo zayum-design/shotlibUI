@@ -26,6 +26,16 @@
         "watchAssets": true
       },
       {
+        "include": "apps/portal/creator/modules/**/model.json",
+        "outDir": "dist/src",
+        "watchAssets": true
+      },
+      {
+        "include": "apps/portal/creator/modules/**/workflows/*.json",
+        "outDir": "dist/src",
+        "watchAssets": true
+      },
+      {
         "include": "apps/portal/creator/shared/providers/**/voices.json",
         "outDir": "dist/src",
         "watchAssets": true

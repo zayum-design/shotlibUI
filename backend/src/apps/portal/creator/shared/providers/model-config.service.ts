@@ -75,9 +75,35 @@ export interface ModelConfig {
 @Injectable()
 export class ModelConfigService {
   private modelsDir: string;
+  /** 额外模型配置目录(env CREATOR_EXTRA_MODEL_CONFIG_DIRS 指定),每个目录直接含一个 model.json */
+  private extraModelDirs: string[] = [];
 
   constructor() {
     this.modelsDir = path.resolve(__dirname);
+
+    // 额外模型配置目录:逗号分隔的目录列表,每个目录直接包含一个 model.json(即一个 provider 配置)。
+    // 供派生版/下游部署在不向本目录增删文件的前提下注入模型清单(单一配置源原则);
+    // 路径相对 process.cwd() 解析,并自动回退 dist/ 前缀(生产构建后 src 不在工作目录)。
+    // 未配置时行为与原先完全一致。
+    const raw = process.env.CREATOR_EXTRA_MODEL_CONFIG_DIRS || '';
+    for (const entry of raw.split(',')) {
+      const dir = entry.trim();
+      if (!dir) continue;
+      const candidates = [
+        path.resolve(process.cwd(), dir),
+        path.resolve(process.cwd(), 'dist', dir),
+      ];
+      const hit = candidates.find((c) =>
+        fs.existsSync(path.join(c, 'model.json')),
+      );
+      if (hit) {
+        this.extraModelDirs.push(hit);
+      } else {
+        console.warn(
+          `[ModelConfigService] CREATOR_EXTRA_MODEL_CONFIG_DIRS 目录无 model.json,已忽略: ${dir}`,
+        );
+      }
+    }
   }
 
   getAllModelConfigs(): ModelConfig[] {
@@ -105,6 +131,22 @@ export class ModelConfigService {
             error,
           );
         }
+      }
+    }
+
+    // 额外配置目录(env 注入的 provider,优先级低于内置目录,同 id 时内置优先)
+    for (const extraDir of this.extraModelDirs) {
+      const configFile = path.join(extraDir, 'model.json');
+      try {
+        const configContent = fs.readFileSync(configFile, 'utf-8');
+        const modelConfig: ModelConfig = JSON.parse(configContent);
+        if (configs.some((c) => c.id === modelConfig.id)) continue;
+        configs.push(modelConfig);
+      } catch (error) {
+        console.error(
+          `[ModelConfigService] 读取额外模型配置 ${configFile} 失败:`,
+          error,
+        );
       }
     }
 
