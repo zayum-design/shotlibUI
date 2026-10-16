@@ -161,9 +161,10 @@
       "type": "text",
       "baseUrl": "https://api.minimax.cn/v1",
       "apiDocUrl": "https://platform.minimaxi.com/docs/llms.txt",
-      "description": "MiniMax M3，原生多模态、1M 上下文的 Frontier Coding 模型，输出速度约 100+ TPS，适用于 Agent 推理、工具调用、代码和长上下文任务",
+      "description": "MiniMax M3，原生多模态、1M 上下文的 Frontier Coding 模型，输出速度约 100+ TPS，适用于 Agent 推理、工具调用、代码和长上下文任务；默认低思考深度(reasoning_effort=low)，长文生成时不挤压正文输出预算",
       "enabled": true,
       "reasoning": true,
+      "reasoningEffort": "low",
       "price": 0.15,
       "credit_price": 2,
       "rpm": 100,
@@ -171,7 +172,14 @@
       "maxOutputTokens": 32768,
       "supports": {
         "context_window": 1000000,
-        "multimodal_input": true
+        "multimodal_input": true,
+        "effort_levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
       }
     },
     {

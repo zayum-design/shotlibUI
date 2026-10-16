@@ -47,6 +47,8 @@ export class MiniMaxAdapter extends BaseAdapter {
   private reasoningModelSet = new Set<string>();
   /** 各变体最大输出 token 上限（model.json variant.maxOutputTokens） */
   private variantMaxOutputTokensMap = new Map<string, number>();
+  /** 各变体默认思考深度（model.json variant.reasoningEffort，业务未显式指定时生效） */
+  private variantReasoningEffortMap = new Map<string, string>();
   /** 推理模型追加的输出预算（model.json config.reasoningTokenBuffer） */
   private reasoningTokenBuffer = 0;
 
@@ -77,6 +79,14 @@ export class MiniMaxAdapter extends BaseAdapter {
           this.variantMaxOutputTokensMap.set(
             variant.id,
             (variant as any).maxOutputTokens,
+          );
+        }
+        // 变体默认思考深度（如 MiniMax-M3 默认 low：未约束的推理链会耗尽
+        // 输出预算导致正文为空/JSON 截断，见 model.json variant.reasoningEffort）
+        if (typeof (variant as any).reasoningEffort === 'string') {
+          this.variantReasoningEffortMap.set(
+            variant.id,
+            (variant as any).reasoningEffort,
           );
         }
       }
@@ -220,10 +230,14 @@ export class MiniMaxAdapter extends BaseAdapter {
     }
 
     if (params.stream !== undefined) processedParams.stream = params.stream;
-    // MiniMax M3.1 思考深度调节（OpenAI 兼容协议为 reasoning_effort，
-    // 档位 low/medium/high/xhigh/max，省略时上游默认 max）；仅推理模型透传
+    // MiniMax M 系列思考深度调节（OpenAI 兼容协议为 reasoning_effort，
+    // 档位 low/medium/high/xhigh/max，省略时上游默认 max）；仅推理模型透传。
+    // 优先级：业务显式传参 > model.json 变体默认（variant.reasoningEffort）
     if (this.reasoningModelSet.has(actualModel)) {
-      const effort = params.reasoning_effort ?? params.reasoningEffort;
+      const effort =
+        params.reasoning_effort ??
+        params.reasoningEffort ??
+        this.variantReasoningEffortMap.get(actualModel);
       if (effort !== undefined) processedParams.reasoning_effort = effort;
     }
     if (params.responseFormat !== undefined)
