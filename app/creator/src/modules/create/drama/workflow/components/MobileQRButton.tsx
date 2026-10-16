@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Button, Modal, Tooltip, message } from 'antd';
 import { Smartphone, RefreshCw, Loader2 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
-import { issueMobileTicket } from '../mobile/api/mobileApi';
+import { issueMobileTicket } from '../../mobile/api/mobileApi';
 
 interface MobileQRButtonProps {
   projectId?: string;
