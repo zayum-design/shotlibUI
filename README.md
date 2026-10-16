@@ -46,12 +46,24 @@ docker compose up -d --build
 
 ### 本地开发(不用 Docker)
 
+一键脚本(自动装依赖、建库、拉起前后端;端口被占时强杀重启):
+
 ```bash
-# 后端(需本机 PostgreSQL,默认库名 shotlib_oss,自动建表)
+./dev.sh            # 部署并启动(后端:3001 前端:5175)
+./dev.sh stop       # 停止
+./dev.sh restart    # 强制重启
+./dev.sh status     # 查看状态
+./dev.sh logs       # 跟踪日志
+```
+
+手动方式:
+
+```bash
+# 后端(需本机 PostgreSQL,首次自动建 shotlib_oss 库,自动建表)
 cd backend && npm install && npm run start:dev
 
-# 前端(:5175,/api 代理到 localhost:3000)
-cd app/creator && npm install && npm run dev
+# 前端(:5175,/api 代理到 localhost:3001,勿用默认 3000 会打到商业版)
+cd app/creator && npm install && VITE_API_PROXY_TARGET=http://localhost:3001 npm run dev
 ```
 
 ## 配置
