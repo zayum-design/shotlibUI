@@ -143,7 +143,22 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     if (!prompt) {
       throw new ModelException('缺少提示词', 'NO_PROMPT', 400, false);
     }
-    const { width, height } = resolveSize(request);
+    // 变体配置声明了 resolutions 列表时(自建 ComfyUI 算力有限,只支持 480p),
+    // 按配置锁定分辨率,忽略业务侧传入的其他档位(如前端遗留的 720p)
+    const supports = variant.supports as Record<string, any> | undefined;
+    const allowedResolutions = supports?.resolutions;
+    let sizeRequest = request;
+    if (Array.isArray(allowedResolutions) && allowedResolutions.length > 0) {
+      const locked = String(allowedResolutions[0]);
+      const p = (request.parameters || {}) as Record<string, unknown>;
+      if (p.resolution !== locked) {
+        logger.log(
+          `变体 ${variant.id} 锁定分辨率 ${locked},忽略请求中的 ${p.resolution || '默认档'}`,
+        );
+        sizeRequest = { ...request, parameters: { ...p, resolution: locked } };
+      }
+    }
+    const { width, height } = resolveSize(sizeRequest);
     const durationSec = numberParam(request, 'duration', 5);
 
     // MiniMax H3 提示词优化:统一在 ComfyUI 节点内完成 —— 服务器安装了 shotlib 自定义
@@ -157,7 +172,6 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
       isFl2v: boolean;
       isR2v: boolean;
     } | null = null;
-    const supports = variant.supports as Record<string, any> | undefined;
     const minimaxApiKey = (process.env.MINIMAX_API_KEY || '').trim();
     if (supports?.context_ir && minimaxApiKey) {
       const isFl2v = !!template['load_first'];
@@ -312,15 +326,42 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
   /** 查询任务(history 无记录 = 仍在队列,返回 PENDING) */
   async query(taskId: string, modelId?: string): Promise<UnifiedModelResponse> {
     const startedAt = Date.now();
+    const logger = new Logger('ComfyUIVideoAdapter');
     const baseUrl = getComfyBaseUrl();
     const fetcher = this.fetcher();
-    const entry = await getPromptHistory(fetcher, baseUrl, taskId);
+
+    // history 查询遇到 ComfyUI 网关瞬态错误(502/503/连接重置等)时,任务实际仍在
+    // ComfyUI 侧执行,按排队中返回让轮询方继续等待,而不是把整次查询判为失败
+    let entry: Awaited<ReturnType<typeof getPromptHistory>>;
+    try {
+      entry = await getPromptHistory(fetcher, baseUrl, taskId);
+    } catch (error: any) {
+      logger.warn(
+        `[ComfyUI] 查询历史失败(按执行中处理,任务可能仍在进行): ${error?.message}`,
+      );
+      return this.buildSuccessResponse(
+        {
+          taskId,
+          status: TaskStatus.PENDING,
+          extra: { transientError: error?.message },
+        },
+        { modelId: modelId || this.config.modelId, processingTime: Date.now() - startedAt },
+      );
+    }
 
     // 队列中:history 还没有记录
     if (!entry) {
       // history 无记录有两种可能:仍在队列(刚提交) / 已被取消或删除。
       // 仅在确认队列中也不存在时判为已取消,避免上层无限轮询一个已不存在的任务。
-      const inQueue = await isPromptInQueue(fetcher, baseUrl, taskId);
+      // 队列查询失败(网关瞬态错误)时按仍在队列处理,优先保任务存活
+      let inQueue = true;
+      try {
+        inQueue = await isPromptInQueue(fetcher, baseUrl, taskId);
+      } catch (error: any) {
+        logger.warn(
+          `[ComfyUI] 查询队列失败(按仍在队列处理): ${error?.message}`,
+        );
+      }
       if (!inQueue) {
         return {
           success: false,

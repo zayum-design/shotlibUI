@@ -74,7 +74,10 @@
         "size_preset": false,
         "size_custom": true,
         "max_resolution": "1920x1088",
-        "context_ir": true
+        "context_ir": true,
+        "resolutions": [
+          "480p"
+        ]
       },
       "priceType": "free",
       "concurrent_limit": 1,
@@ -103,7 +106,10 @@
         "size_preset": false,
         "size_custom": true,
         "max_resolution": "1920x1088",
-        "context_ir": true
+        "context_ir": true,
+        "resolutions": [
+          "480p"
+        ]
       },
       "priceType": "free",
       "concurrent_limit": 1
@@ -131,7 +137,10 @@
         "size_preset": false,
         "size_custom": true,
         "max_resolution": "1920x1088",
-        "context_ir": true
+        "context_ir": true,
+        "resolutions": [
+          "480p"
+        ]
       },
       "priceType": "free",
       "concurrent_limit": 1
