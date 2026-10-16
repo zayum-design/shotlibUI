@@ -40,6 +40,23 @@ const ACTIVE_VIDEO_POLLS = new Set<string>();
 const ACTIVE_BULL_POLLS = new Set<string>();
 // 进度算法与常量复用自 @/shared/utils/videoProgress（与 generate 模块视频占位共用同一曲线）
 
+/** 提交遇瞬态错误时的自动重试上限与间隔 */
+const VIDEO_SUBMIT_MAX_RETRY = 2;
+const VIDEO_SUBMIT_RETRY_DELAY_MS = 8000;
+
+/**
+ * 瞬态传输错误判定：HTTP 5xx（含后端重启窗口 vite 代理返回的空 502，浏览器只见
+ * "HTTP 502: Bad Gateway"）、网络层失败。此类错误不代表任务未提交成功——请求可能已到
+ * 后端并创建了远端生成任务、只是响应在网关/代理层丢失；直接判失败会误杀正在生成的任务。
+ */
+const isTransientVideoSubmitError = (errMsg: string): boolean =>
+  /^HTTP 5\d\d/.test(errMsg) ||
+  errMsg.includes('Failed to fetch') ||
+  errMsg.includes('NetworkError') ||
+  errMsg.includes('Network request failed') ||
+  errMsg.includes('Load failed') ||
+  errMsg.includes('fetch failed');
+
 /** 停止指定片段的模拟进度计时器 */
 function stopVideoProgressTimer(episodeId: string) {
   const id = VIDEO_PROGRESS_TIMERS.get(episodeId);
@@ -387,7 +404,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         return buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, finalAssetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl);
       };
 
-      const doGenerate = async () => {
+      const doGenerate = async (submitAttempt = 0) => {
         // 重入守卫：同一 episode 同时只允许一个生成流程，避免重复提交导致后端 llm_task 出现重复记录
         if (GENERATING_EPISODES.has(episodeId)) {
           console.log(`[generateEpisodeVideo/doGenerate] episode ${episodeId} 已有生成流程在进行，跳过重复执行`);
@@ -676,6 +693,19 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             get().pollVideoTaskStatus(episodeId, preservedTaskId, taskId);
             return;
           }
+          // 瞬态传输错误：任务可能实际已提交成功、只是响应在网关/代理层丢失（典型场景：
+          // 生成过程中刷新页面或后端重启，vite 代理在后端不可达窗口返回空 502）。
+          // 延迟自动重试提交（有上限），而不是立即标失败；重试前把任务标记 polling，
+          // 避免 finally 按 running 清理掉条目，重试时复用同一任务（抽屉条目不闪断）。
+          // 代价：若首次请求实际已到达后端，重试会产生一个孤儿远端任务（无服务端索引可回收）。
+          if (submitAttempt < VIDEO_SUBMIT_MAX_RETRY && isTransientVideoSubmitError(errMsg)) {
+            console.warn(
+              `[generateEpisodeVideo] 提交遇瞬态错误（${errMsg}），${VIDEO_SUBMIT_RETRY_DELAY_MS / 1000}s 后自动重试（第 ${submitAttempt + 1}/${VIDEO_SUBMIT_MAX_RETRY} 次）`,
+            );
+            useTaskQueueStore.getState().updateTask(taskId, { status: 'polling' });
+            setTimeout(() => { void doGenerate(submitAttempt + 1); }, VIDEO_SUBMIT_RETRY_DELAY_MS);
+            return;
+          }
           if (errMsg.includes('输入图片可能包含真实人物') || errMsg.includes('敏感内容')) {
             Modal.error({
               title: '生成失败',
@@ -925,7 +955,17 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             && t.metadata?.videoJobId && !t.metadata?.videoTaskId
         );
 
-        if (interruptedVideoTasks.length === 0 && pollingWithVideoTaskId.length === 0 && pollingWithOnlyJobId.length === 0) {
+        // 提交响应丢失的 stuck 任务：polling 但既无 videoTaskId 也无 videoJobId——
+        // 生成中刷新页面/后端重启窗口 vite 代理空 502，自动重试随旧页面销毁而未执行。
+        // 仅处理创建超过 5 分钟的，避免误伤正常提交窗口（秒级）内的任务
+        const STUCK_NO_ID_AGE_MS = 5 * 60 * 1000;
+        const stuckNoIdPolling = taskQueueState.tasks.filter(
+          (t) => t.type === 'episode-video' && t.status === 'polling'
+            && !t.metadata?.videoTaskId && !t.metadata?.videoJobId
+            && Date.now() - t.createdAt > STUCK_NO_ID_AGE_MS
+        );
+
+        if (interruptedVideoTasks.length === 0 && pollingWithVideoTaskId.length === 0 && pollingWithOnlyJobId.length === 0 && stuckNoIdPolling.length === 0) {
           console.log('[checkPendingVideoTasks] 没有未完成的中断任务');
           return;
         }
@@ -1040,11 +1080,13 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         }
 
         // 中断任务缺少 jobId/videoJobId（提交响应返回前页面刷新，jobId 未写入本地），
-        // 先通过 episodeId 反查后端 Bull 任务——job 实际存在（甚至可能已完成），找回 jobId 即可恢复
-        if (noIdTasks.length > 0) {
-          console.log(`[checkPendingVideoTasks] ${noIdTasks.length} 个中断任务缺少 jobId/videoTaskId，尝试按 episodeId 反查后端任务`);
+        // 先通过 episodeId 反查后端 Bull 任务——job 实际存在（甚至可能已完成），找回 jobId 即可恢复；
+        // stuckNoIdPolling 任务（提交响应丢失）走同一反查通道
+        const noIdTasksAll = [...noIdTasks, ...stuckNoIdPolling];
+        if (noIdTasksAll.length > 0) {
+          console.log(`[checkPendingVideoTasks] ${noIdTasksAll.length} 个中断任务缺少 jobId/videoTaskId，尝试按 episodeId 反查后端任务`);
         }
-        for (const task of noIdTasks) {
+        for (const task of noIdTasksAll) {
           const taskEpisodeId = (task.metadata?.episodeId as string | undefined)
             || (task.metadata?.subId as string | undefined);
           if (!taskEpisodeId) continue;
