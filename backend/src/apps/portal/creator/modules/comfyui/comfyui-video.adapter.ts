@@ -174,6 +174,12 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     }
     const { width, height } = resolveSize(sizeRequest);
     const durationSec = numberParam(request, 'duration', 5);
+    {
+      const p = (sizeRequest.parameters || {}) as Record<string, unknown>;
+      logger.log(
+        `提交参数 model=${request.modelId} ratio=${p.ratio || '(未传,将按 16:9)'} resolution=${p.resolution || '(未传)'} 尺寸=${width}x${height}`,
+      );
+    }
 
     // MiniMax H3 提示词优化:统一在 ComfyUI 节点内完成 —— 服务器安装了 shotlib 自定义
     // 节点 MiniMaxH3ContextIR(comfyui-nodes/shotlib-h3-context-ir)时,云端优化作为
