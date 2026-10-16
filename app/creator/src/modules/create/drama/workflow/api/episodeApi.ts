@@ -152,6 +152,8 @@ export async function generateEpisodesApi(
 
   return apiRequest<ApiResponse<GenerateEpisodesResponse>>(url, {
     method: 'POST',
+    // 整集片段生成耗时常超过默认 180s（不使用深度思考时无 SSE 保活），放宽到 10 分钟
+    timeout: 10 * 60 * 1000,
     body: buildGenerateEpisodesBody(script, characters, scenes, model, preview, async, episodeNumber, maxEpisodeDuration, props),
   });
 }

@@ -504,6 +504,8 @@ export async function parseScriptApi(
 
   return apiRequest<ApiResponse<ParseScriptResponse>>(url, {
     method: 'POST',
+    // 剧本解析耗时可超过默认 180s（不使用深度思考时无 SSE 保活），放宽到 10 分钟
+    timeout: 10 * 60 * 1000,
     body: { script, model, preview, async, previousCharacters },
   });
 }
