@@ -9,10 +9,17 @@ import {
   MOBILE_SESSION_ISSUER,
   NoopMobileSessionIssuer,
 } from './application/services/mobile-session-issuer';
+import {
+  MobileHostResolver,
+  MOBILE_HOST_RESOLVER,
+  NoopMobileHostResolver,
+} from './application/services/mobile-host-resolver';
 
 export interface MobileModuleOptions {
   /** 会话签发实现（默认 Noop，商业版注入真实实现） */
   sessionIssuer?: Type<MobileSessionIssuer>;
+  /** 扫码主机地址解析实现（默认 Noop 返回 null，开源版本地运行注入局域网 IP 实现） */
+  hostResolver?: Type<MobileHostResolver>;
   /** 会话签发实现依赖的模块（如提供实体仓储/JWT 的桥接模块） */
   imports?: Array<Type<any> | DynamicModule>;
 }
@@ -51,6 +58,20 @@ export class MobileModule {
               {
                 provide: MOBILE_SESSION_ISSUER,
                 useClass: NoopMobileSessionIssuer,
+              },
+            ]),
+        // 扫码主机地址解析：注入实现直接用 useClass 注册，未注入时回退 Noop
+        ...(options.hostResolver
+          ? [
+              {
+                provide: MOBILE_HOST_RESOLVER,
+                useClass: options.hostResolver,
+              },
+            ]
+          : [
+              {
+                provide: MOBILE_HOST_RESOLVER,
+                useClass: NoopMobileHostResolver,
               },
             ]),
       ],

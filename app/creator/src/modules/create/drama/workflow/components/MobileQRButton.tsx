@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Button, Modal, Tooltip, message } from 'antd';
 import { Smartphone, RefreshCw, Loader2 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
-import { issueMobileTicket } from '../../mobile/api/mobileApi';
+import { issueMobileTicket, fetchMobileQrHost } from '../../mobile/api/mobileApi';
 
 interface MobileQRButtonProps {
   projectId?: string;
@@ -17,6 +17,19 @@ export const MobileQRButton: React.FC<MobileQRButtonProps> = ({ projectId }) => 
   const [loading, setLoading] = useState(false);
   const [ticket, setTicket] = useState<string | null>(null);
   const [expiresAt, setExpiresAt] = useState<number>(0);
+  // 本地开发（localhost 打开）时换成本机局域网 IP，手机才能访问到开发服务器；
+  // 查询失败或未注入实现时保持 origin（生产域名场景）
+  const [qrBase, setQrBase] = useState<string>(window.location.origin);
+
+  useEffect(() => {
+    const hostname = window.location.hostname;
+    if (hostname !== 'localhost' && hostname !== '127.0.0.1' && hostname !== '[::1]') return;
+    fetchMobileQrHost().then((host) => {
+      if (host) {
+        setQrBase(`${window.location.protocol}//${host}:${window.location.port}`);
+      }
+    });
+  }, []);
 
   const refreshTicket = useCallback(async () => {
     if (!projectId) return;
@@ -41,7 +54,7 @@ export const MobileQRButton: React.FC<MobileQRButtonProps> = ({ projectId }) => 
 
   const expired = expiresAt > 0 && Date.now() > expiresAt;
   const qrUrl = ticket
-    ? `${window.location.origin}/m/drama/${projectId}?t=${encodeURIComponent(ticket)}`
+    ? `${qrBase}/m/drama/${projectId}?t=${encodeURIComponent(ticket)}`
     : '';
 
   return (
@@ -80,6 +93,11 @@ export const MobileQRButton: React.FC<MobileQRButtonProps> = ({ projectId }) => 
             <br />
             （有效期 5 分钟，每个二维码仅可扫码一次）
           </p>
+          {qrBase !== window.location.origin && (
+            <p className="text-[11px] text-text-muted text-center leading-4">
+              手机访问地址：{qrBase}
+            </p>
+          )}
           <Button
             icon={<RefreshCw size={14} />}
             onClick={refreshTicket}

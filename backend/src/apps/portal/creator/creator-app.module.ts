@@ -1,4 +1,5 @@
-import { Module, DynamicModule } from '@nestjs/common';
+import { Module, DynamicModule, Injectable } from '@nestjs/common';
+import { networkInterfaces } from 'os';
 import { DramaModule } from './modules/drama/drama.module';
 import { ComfyUIModule } from './modules/comfyui/comfyui.module';
 import { ModelRegistryModule } from '@/shared/model-registry/model-registry.module';
@@ -10,6 +11,25 @@ import { ProjectSyncModule } from '@/modules/workspace/project-sync/project-sync
 import { UploadModule } from './shared/upload/upload.module';
 import { CreatorLlmTaskModule } from './shared/task-history/creator-llm-task.module';
 import { MobileModule } from './modules/mobile/mobile.module';
+import type { MobileHostResolver } from './modules/mobile/application/services/mobile-host-resolver';
+
+/**
+ * 开源版扫码主机解析：枚举本机网卡取第一个非内部 IPv4。
+ * 本地开发（前端以 localhost 打开）时二维码换成 http://局域网IP:端口，
+ * 手机才能访问到 vite 开发服务器；生产部署建议以局域网 IP/域名直接打开页面，
+ * 此时前端不调用 qr-host，本实现返回值不影响。
+ */
+@Injectable()
+class LanMobileHostResolver implements MobileHostResolver {
+  async resolve(): Promise<string | null> {
+    for (const infos of Object.values(networkInterfaces())) {
+      for (const info of infos || []) {
+        if (info.family === 'IPv4' && !info.internal) return info.address;
+      }
+    }
+    return null;
+  }
+}
 
 /**
  * Creator 应用聚合模块（开源版，由 oss-sync 整文件替换）
@@ -40,8 +60,8 @@ export class CreatorAppModule {
       ProjectSyncModule,
       UploadModule,
       CreatorLlmTaskModule,
-      // 手机扫码免登票据(Noop 会话签发,见文件头注释)
-      MobileModule.register(),
+      // 手机扫码免登票据(Noop 会话签发,见文件头注释;扫码主机解析局域网 IP)
+      MobileModule.register({ hostResolver: LanMobileHostResolver }),
     ];
 
     return {

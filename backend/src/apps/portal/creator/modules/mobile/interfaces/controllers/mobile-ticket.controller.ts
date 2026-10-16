@@ -1,8 +1,10 @@
 import {
   Body,
   Controller,
+  Get,
   HttpCode,
   HttpStatus,
+  Inject,
   Post,
   Res,
 } from '@nestjs/common';
@@ -12,12 +14,17 @@ import { Throttle } from '@nestjs/throttler';
 import { Public } from '@core/common/decorators/public.decorator';
 import { CurrentUser } from '@core/common/decorators/current-user.decorator';
 import {
+  MobileQrHostResultDto,
   MobileTicketIssueDto,
   MobileTicketIssueResultDto,
   MobileTicketRedeemDto,
   MobileTicketRedeemResultDto,
 } from '../../application/dto/mobile-ticket.dto';
 import { MobileTicketService } from '../../application/services/mobile-ticket.service';
+import {
+  MOBILE_HOST_RESOLVER,
+} from '../../application/services/mobile-host-resolver';
+import type { MobileHostResolver } from '../../application/services/mobile-host-resolver';
 
 /**
  * 手机扫码免登票据：
@@ -27,7 +34,25 @@ import { MobileTicketService } from '../../application/services/mobile-ticket.se
 @Controller('api/creator/mobile')
 @ApiTags('mobile')
 export class MobileTicketController {
-  constructor(private readonly mobileTicketService: MobileTicketService) {}
+  constructor(
+    private readonly mobileTicketService: MobileTicketService,
+    @Inject(MOBILE_HOST_RESOLVER)
+    private readonly hostResolver: MobileHostResolver,
+  ) {}
+
+  /**
+   * 扫码主机地址：前端以 localhost 打开本地开发环境时，二维码需换成局域网 IP
+   * 手机才能访问；生产部署返回 null，前端回退 location.origin
+   */
+  @Public()
+  @Get('qr-host')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: '查询手机扫码应访问的主机地址（局域网 IP 或 null）' })
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
+  async qrHost(): Promise<{ success: boolean; data: MobileQrHostResultDto }> {
+    const host = await this.hostResolver.resolve();
+    return { success: true, data: { host } };
+  }
 
   /** 签发免登票据（需登录态） */
   @Post('tickets')

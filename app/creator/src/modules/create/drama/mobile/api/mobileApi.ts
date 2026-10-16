@@ -37,3 +37,25 @@ export async function redeemMobileTicket(ticket: string): Promise<MobileTicketRe
     body: { ticket },
   });
 }
+
+/** 扫码主机地址查询响应 */
+export interface MobileQrHostResult {
+  /** 局域网 IP 或域名；null 表示前端回退使用当前 location.origin */
+  host: string | null;
+}
+
+/**
+ * 查询手机扫码应访问的主机地址。
+ * 本地开发（前端以 localhost 打开）时后端返回局域网 IP，手机才能访问到开发服务器；
+ * 生产部署返回 null，二维码沿用当前站点域名。
+ */
+export async function fetchMobileQrHost(): Promise<string | null> {
+  try {
+    const res = await apiRequest<{ success: boolean; data: MobileQrHostResult }>(
+      '/api/creator/mobile/qr-host',
+    );
+    return res.data?.host ?? null;
+  } catch {
+    return null;
+  }
+}

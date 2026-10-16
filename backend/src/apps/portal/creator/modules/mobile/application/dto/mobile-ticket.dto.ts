@@ -47,3 +47,11 @@ export class MobileTicketRedeemResultDto {
   @ApiProperty({ example: '票据已被使用', description: '失败原因（失败时返回）', required: false })
   message?: string;
 }
+
+/**
+ * 扫码主机地址响应（host 为 null 时前端回退 location.origin）
+ */
+export class MobileQrHostResultDto {
+  @ApiProperty({ example: '192.168.1.23', description: '手机应访问的主机地址（局域网 IP 或域名），null 表示用前端当前 origin', required: false, nullable: true })
+  host: string | null;
+}
