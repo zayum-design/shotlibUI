@@ -3,6 +3,7 @@ import { Button, Tooltip } from 'antd';
 import { X, Film, Upload, Download, Loader2, Folder, LayoutGrid } from 'lucide-react';
 import { ThemeToggle } from '@/shared/components/ui/ThemeToggle';
 import { WorkflowProjectAssetDrawer } from './WorkflowProjectAssetDrawer';
+import { MobileQRButton } from './MobileQRButton';
 
 interface WorkflowPageHeaderProps {
   projectName?: string;
@@ -126,6 +127,9 @@ export const WorkflowPageHeader: React.FC<WorkflowPageHeaderProps> = ({
               onClose={() => setAssetDrawerOpen(false)}
               projectId={projectId}
             />
+
+            {/* 手机扫码查看（按钮位于项目资产库右侧） */}
+            <MobileQRButton projectId={projectId} />
 
             {/* 关闭项目（返回项目列表，onBack 内含返回前保存逻辑） */}
             <button

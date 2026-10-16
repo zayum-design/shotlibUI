@@ -4,6 +4,7 @@
  */
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import { InstantCreatePage } from '@/modules/create/drama/instant/pages/InstantCreatePage';
+import { MobileDramaPage } from '@/modules/create/drama/mobile/pages/MobileDramaPage';
 import App from './App';
 import { GlobalFloatingButtons } from '@/shared/components/ui/GlobalFloatingButtons';
 import { GlobalLoading } from '@/shared/components/ui/GlobalLoading';
@@ -23,6 +24,9 @@ const AppRouter = () => {
         {/* 短剧即时创作页面 */}
         <Route path="/create/drama/instant" element={<InstantCreatePage key="drama-instant" />} />
         <Route path="/create/drama/instant/:projectId" element={<InstantCreatePage key="drama-instant-with-id" />} />
+
+        {/* 手机扫码只读页（开源版无免登桥接，票据兑换失败时回退登录页回跳） */}
+        <Route path="/m/drama/:projectId" element={<MobileDramaPage key="mobile-drama" />} />
 
         {/* 404 页面 */}
         <Route path="*" element={<div key="404">页面不存在</div>} />
