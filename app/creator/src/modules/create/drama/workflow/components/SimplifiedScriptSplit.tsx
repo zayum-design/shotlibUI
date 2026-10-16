@@ -14,7 +14,7 @@ import { ImagePreview } from '@/shared/components/ui/ImagePreview';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
 import { useResolvedImageUrls } from '../hooks/useWorkflowImageResolver';
 import { filterEpisodeProps } from '../utils/workflowUtils';
-import { ScriptDeepThinkingSwitch } from './steps/ScriptInput';
+import { ScriptDeepThinkingSwitch, EpisodeDeepThinkingSwitch } from './steps/ScriptInput';
 
 interface SimplifiedScriptSplitProps {
   onNext: () => void;
@@ -50,7 +50,6 @@ export const SimplifiedScriptSplit: React.FC<SimplifiedScriptSplitProps> = ({
     textModels,
     setTextModel,
   } = useWorkflowStore();
-
   const [activeTab, setActiveTab] = useState('characters');
   const [batchModel, setBatchModel] = useState(imageModel);
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -576,17 +575,40 @@ export const SimplifiedScriptSplit: React.FC<SimplifiedScriptSplitProps> = ({
               下一步故事背景确定
             </Button>
           ) : (
-            <Button
-              type="primary"
-              size="large"
-              onClick={handleNext}
-              loading={isGeneratingEpisodes || confirmLoading}
-              icon={<ArrowRight size={18} />}
-              iconPlacement="end"
-              className="bg-gradient-to-r from-accent-primary to-accent-secondary border-0"
-            >
-              {isGeneratingEpisodes ? '正在生成片段...' : '生成片段'}
-            </Button>
+            <>
+              {/* 片段生成模型选择(生成片段按钮前;与第1集步骤3/步骤4共用 textModel) */}
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-text-muted whitespace-nowrap">文本模型:</span>
+                <Select
+                  value={textModel}
+                  onChange={setTextModel}
+                  disabled={isGeneratingEpisodes}
+                  options={(textModels || []).map((m) => ({
+                    value: m.id,
+                    label: (
+                      <Tooltip title={m.description}>
+                        <span>{m.name}</span>
+                      </Tooltip>
+                    ),
+                    disabled: m.disabled,
+                  }))}
+                  size="small" popupMatchSelectWidth={false}
+                />
+                <ModelPriceTag model={(textModels || []).find(m => m.id === textModel)} />
+                <EpisodeDeepThinkingSwitch />
+              </div>
+              <Button
+                type="primary"
+                size="large"
+                onClick={handleNext}
+                loading={isGeneratingEpisodes || confirmLoading}
+                icon={<ArrowRight size={18} />}
+                iconPlacement="end"
+                className="bg-gradient-to-r from-accent-primary to-accent-secondary border-0"
+              >
+                {isGeneratingEpisodes ? '正在生成片段...' : '生成片段'}
+              </Button>
+            </>
           )}
         </div>
       </motion.div>

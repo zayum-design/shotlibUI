@@ -11,6 +11,7 @@ import { EraDisplay } from '@/shared/components/ui/EraDisplay';
 import { RelationshipNetworkDisplay } from '@/shared/components/ui/RelationshipNetworkDisplay';
 import { ImagePreview } from '@/shared/components/ui/ImagePreview';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
+import { EpisodeDeepThinkingSwitch } from './ScriptInput';
 import { useResolvedImageUrls } from '../../hooks/useWorkflowImageResolver';
 import { filterEpisodeProps } from '../../utils/workflowUtils';
 
@@ -46,6 +47,10 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
     videoModels,
     episodeMaxDuration,
     setEpisodeMaxDuration,
+    textModel,
+    textModels,
+    setTextModel,
+    isGeneratingEpisodes,
   } = useWorkflowStore();
 
   const [activeTab, setActiveTab] = useState('characters');
@@ -558,6 +563,28 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
               </Button>
             ) : (
               <>
+                {/* 片段生成模型选择(生成片段按钮前;与步骤4生成片段共用 textModel,
+                    深度思考开关开启且模型为推理模型时，生成片段走流式并逐行展示思考过程) */}
+                <div className="flex items-center gap-2">
+                  <span className="text-xs text-text-muted whitespace-nowrap">文本模型:</span>
+                  <Select
+                    value={textModel}
+                    onChange={setTextModel}
+                    disabled={isGeneratingEpisodes}
+                    options={(textModels || []).map((m) => ({
+                      value: m.id,
+                      label: (
+                        <Tooltip title={m.description}>
+                          <span>{m.name}</span>
+                        </Tooltip>
+                      ),
+                      disabled: m.disabled,
+                    }))}
+                    size="small" popupMatchSelectWidth={false}
+                  />
+                  <ModelPriceTag model={(textModels || []).find(m => m.id === textModel)} />
+                  <EpisodeDeepThinkingSwitch />
+                </div>
                 <Tooltip title="30s 仅支持 seedance2.5 模型" placement="top">
                   <Radio.Group
                     optionType="button"
