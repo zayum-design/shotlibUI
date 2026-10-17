@@ -1173,6 +1173,10 @@ async function applyV2ProjectData(
         isSimplifiedMode: epData.isSimplifiedMode ?? (epNum !== 1),
         activeCharacterIds: epData.activeCharacterIds ?? [],
         activeSceneIds: epData.activeSceneIds ?? [],
+        // 关键修复：必须覆写 activePropIds——漏掉会继承 stateSnapshot（目标分集）的
+        // 道具选择，导致所有分集道具列表错串到目标分集的道具（旧系统导出各集
+        // activePropIds 可能悬空，覆写后为空数组，展示端按剧本道具名回退匹配）
+        activePropIds: epData.activePropIds ?? [],
         episodes: epData.episodes ?? [],
         // 导出数据中每集可能包含 script 字段；旧格式无则回退空字符串，后端已有剧本不会被覆盖
         // 注意：script 可能是 JSON 编码的 {"script":"..."} 字符串，需解析
