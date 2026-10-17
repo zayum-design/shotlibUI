@@ -166,6 +166,12 @@ function cleanEpisodesAndGetRecovery(episodes: any[]): {
     seenIds.add(ep.id);
     return true;
   });
+  // 存量自愈：index 统一重写为数组位置（0 基，后端 scene 落库键）。
+  // 旧数据的 index 多来源混杂（导入/新增片段/LLM 重生成），缺字段或与位置错位，
+  // 不修正会在保存时撞键导致两个片段命中同一 scene 行、视频错串
+  deduped.forEach((ep: any, i: number) => {
+    ep.index = i;
+  });
   // 诊断：历史衍生片段加载状态（排查尾帧图字段缺失 / firstFrameImageUrl 未还原）
   for (const ep of deduped) {
     if (!ep?.firstFrameImageAssetId) continue;

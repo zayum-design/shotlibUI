@@ -33,9 +33,14 @@
    COMFYUI_BASE_URL=http://127.0.0.1:8188   # ComfyUI 服务器地址,留空则不启用
    ```
 
+   支持两种形态:
+   - 纯基址:`http://127.0.0.1:8188`
+   - 携带鉴权 query(算家云等托管网关):`http://host:51500?api_key=sk-xxx`,
+     适配器统一处理路径与 query 的拼接,全部 API(提交/查询/上传/下载)均自动携带 key
+
 2. 重启后端后,模型清单自动出现 `[ComfyUI]` 前缀模型(图片 2 个、视频 3 个),
    前端模型选择器中与其他厂商模型同等使用,无需任何前端配置。
-3. 工作流模板位于 `backend/src/apps/portal/creator/modules/comfyui/workflows/`
+3. 工作流模板位于 `backend/src/apps/portal/creator/shared/providers/comfyui/workflows/`
    (API 格式,从 ComfyUI 网页导出替换即可,不改代码);
    服务器需安装模板对应的节点与模型文件(如 Qwen-Image GGUF、MiniMax H3)。
 4. 可选——视频提示词云端优化:把 `comfyui-nodes/shotlib-h3-context-ir`
@@ -79,6 +84,23 @@ docker compose up -d --build
 ./dev.sh status     # 查看状态
 ./dev.sh logs       # 跟踪日志
 ```
+
+生产构建模式(`build.sh`,与 dev.sh 对应):先把双端编译成产物,
+再以后端 dist + 前端 vite preview 方式运行,适合验证生产构建行为
+(路径别名、assets 拷贝、静态导出等):
+
+```bash
+./build.sh            # 构建并启动(后端:3001 前端:5175),端口被占时强制释放
+./build.sh run        # 跳过构建,直接用已有 dist 启动(首次须先 build 过一次)
+./build.sh stop       # 停止两端
+./build.sh restart    # 重新构建并启动
+./build.sh status     # 查看运行状态
+./build.sh logs       # 跟踪两端日志(Ctrl+C 退出)
+```
+
+前置同 dev.sh(本机 PostgreSQL,首次自动建 `shotlib_oss` 库;后端配置在
+`backend/.env`,首次自动从 `.env.development` 复制)。注意:与 dev.sh 不同,
+修改源码不会自动重编,改了代码需重新执行 `./build.sh restart`。
 
 手动方式:
 
@@ -128,6 +150,17 @@ docker-compose.yml  编排入口
    - 前端新功能:`app/creator/src/modules/<新目录>/`(以挂进现有页面的组件形态交付;AppRouter 是接缝文件不可改,新页面路由需回商业版加)
    - 根目录脚本/文档/配置任意(如 dev.sh)
 3. **同步是单向的**(商业版 → 开源版)。`sync.sh` 第 0 步守卫会在同步前检查白名单文件的本地修改并中止;确认放弃时才 `FORCE=1` 强制。
+
+## 更新记录
+
+`updates/` 目录按日期记录本仓库的修复与待执行计划(含根因、方案、验证清单):
+
+| 日期 | 文件 | 状态 |
+|------|------|------|
+| 2026-10-18 | [comfyui-api_key基址拼接修复](updates/2026-10-18-comfyui-api_key基址拼接修复.md) | 已修复,重启后端生效 |
+| 2026-10-18 | [片段视频错串修复计划](updates/2026-10-18-片段视频错串修复计划.md) | 待执行 |
+
+> 注意:`updates/` 内涉及的代码文件多在 oss-sync 白名单内,按铁律需同步回商业版,否则下次派生会被覆盖。
 
 ## License
 

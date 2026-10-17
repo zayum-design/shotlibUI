@@ -401,7 +401,10 @@ export class EpisodeSyncHelperService {
 
     for (let i = 0; i < scenes.length; i++) {
       const item = scenes[i];
-      const sceneNumber = item.index ?? item.episode_number ?? i + 1;
+      // 数组位置即唯一键（0 基），与 drama-episode.service syncScenesFromEpisodeData 一致：
+      // item.index 来源混杂会撞键，导致两个片段命中同一 scene 行、视频错串
+      const sceneNumber = i;
+      item.index = sceneNumber;
       validNumbers.add(sceneNumber);
 
       // 查找或创建 scene
@@ -425,7 +428,7 @@ export class EpisodeSyncHelperService {
           project_id: projectId,
           member_id: memberId,
           episode_number: sceneNumber,
-          title: item.title || `片段${sceneNumber}`,
+          title: item.title || `片段${sceneNumber + 1}`,
           status,
           script,
           duration,

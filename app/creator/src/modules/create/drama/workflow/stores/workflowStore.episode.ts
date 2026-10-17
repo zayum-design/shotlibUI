@@ -466,7 +466,10 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
         const next = [...state.episodes];
         const [moved] = next.splice(fromIndex, 1);
         next.splice(toIndex, 0, moved);
-        return { episodes: next };
+        // index 与数组位置对齐（0 基，后端 scene 落库键）：重排后旧 index 失序，
+        // 不重写会让后端按位置落库、scene_data 内保存的键不一致
+        const reindexed = next.map((ep, idx) => ({ ...ep, index: idx }));
+        return { episodes: reindexed };
       });
 
       const projectId = get().currentProjectId;

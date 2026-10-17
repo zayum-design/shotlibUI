@@ -341,6 +341,7 @@ export class EpisodeService {
       throw new ForbiddenException('无权操作此项目');
 
     await this.projectRepo.manager.transaction(async (manager) => {
+      // scene 的 episode_number 即数组位置（0 基），与 syncScenesFromEpisodeData 落库键一致
       for (let i = 0; i < dto.episode_ids.length; i++) {
         await manager.update(
           CreatorEpisodeEntity,
@@ -349,7 +350,7 @@ export class EpisodeService {
             project_id: projectId,
             member_id: memberId,
           },
-          { episode_number: i + 1, updated_at: new Date() },
+          { episode_number: i, updated_at: new Date() },
         );
       }
     });

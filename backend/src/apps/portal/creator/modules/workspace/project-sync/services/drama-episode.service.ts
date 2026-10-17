@@ -452,9 +452,11 @@ export class DramaEpisodeService {
 
       if (scenes.length > 0) {
         // 将 episodes 替换为 scene_id 引用数组，减少 episode_data 体积
+        // 键统一为 0 基数组位置（与 syncScenesFromEpisodeData 落库键一致）：
+        // item.index 来源混杂（导入数据/新增片段/LLM 重生成），与回退键 i+1 相撞
+        // 曾导致两个片段命中同一 scene 行、视频互相覆盖错串
         dataToSave.episodes = scenes.map((item, index) => {
-          const sceneNumber = item.index ?? item.episode_number ?? index + 1;
-          return { scene_id: sceneIdMap.get(sceneNumber) };
+          return { scene_id: sceneIdMap.get(index) };
         });
       } else {
         delete dataToSave.episodes;
@@ -599,7 +601,11 @@ export class DramaEpisodeService {
 
       for (let i = 0; i < scenes.length; i++) {
         const item = scenes[i];
-        const sceneNumber = item.index ?? item.episode_number ?? i + 1;
+        // 数组位置即唯一键（0 基）。item.index 多来源混合（导入/「新增片段」/LLM 重生成）
+        // 时会与回退键 i+1 相撞，两个片段命中同一 scene 行导致视频错串；
+        // 写回 item.index 保证 scene_data 内保存的键与落库键一致，下次加载依旧自洽
+        const sceneNumber = i;
+        item.index = sceneNumber;
         validNumbers.add(sceneNumber);
 
         // 查找或创建 scene
@@ -623,7 +629,7 @@ export class DramaEpisodeService {
             project_id: projectId,
             member_id: memberId,
             episode_number: sceneNumber,
-            title: item.title || `片段${sceneNumber}`,
+            title: item.title || `片段${sceneNumber + 1}`,
             status,
             script,
             duration,
