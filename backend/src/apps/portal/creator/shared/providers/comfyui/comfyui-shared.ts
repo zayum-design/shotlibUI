@@ -37,7 +37,11 @@ export function loadWorkflowTemplate(
 
 /**
  * ComfyUI 服务器地址(开源版唯一配置源:环境变量 COMFYUI_BASE_URL)。
- * 不是密钥,是 http(s) 基址,如 http://127.0.0.1:8188
+ * 支持两种形态:
+ *   1. 纯基址,如 http://127.0.0.1:8188
+ *   2. 携带鉴权 query 的基址,如 http://host:51500?api_key=xxx
+ *      (算家云等托管网关要求 api_key;拼接请求路径由 comfyui-api.joinComfyUrl
+ *      统一处理,保证路径插在 query 之前)
  */
 export function getComfyBaseUrl(): string {
   const raw = (process.env.COMFYUI_BASE_URL || '').trim();

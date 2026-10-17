@@ -200,9 +200,9 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
               return {
                 ...shot,
                 duration: Math.min(shot.duration || 1, maxShotDuration),
-                prompt: convertPromptToHtml(rawPromptWithPortrait, characters, scenes, props),
+                prompt: convertPromptToHtml(rawPromptWithPortrait, characters, scenes, props, episodeNumberAtStart),
                 rawPrompt: rawPromptWithPortrait, // 保留原始提示词，供首尾帧回退等下游使用
-                referencePrompt: rawRefWithPortrait ? convertPromptToHtml(rawRefWithPortrait, characters, scenes, props) : '',
+                referencePrompt: rawRefWithPortrait ? convertPromptToHtml(rawRefWithPortrait, characters, scenes, props, episodeNumberAtStart) : '',
                 rawReferencePrompt: rawRefWithPortrait,
               };
             }) || [];
@@ -233,10 +233,10 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
               frameModel: preservedFrameModel,
               videoGenerationMode: preservedVideoGenerationMode,
               shots: processedShots,
-              firstFramePrompt: firstFramePrompt ? convertPromptToHtml(injectPortraitMarkers(firstFramePrompt, characters, episodeNumberAtStart), characters, scenes, props) : '',
-              lastFramePrompt: lastFramePrompt ? convertPromptToHtml(injectPortraitMarkers(lastFramePrompt, characters, episodeNumberAtStart), characters, scenes, props) : '',
+              firstFramePrompt: firstFramePrompt ? convertPromptToHtml(injectPortraitMarkers(firstFramePrompt, characters, episodeNumberAtStart), characters, scenes, props, episodeNumberAtStart) : '',
+              lastFramePrompt: lastFramePrompt ? convertPromptToHtml(injectPortraitMarkers(lastFramePrompt, characters, episodeNumberAtStart), characters, scenes, props, episodeNumberAtStart) : '',
               firstLastFrameVideoPrompt,
-              htmlPrompt: ep.htmlPrompt || convertPromptToHtml(injectPortraitMarkers(ep.videoPrompt || '', characters, episodeNumberAtStart), characters, scenes, props),
+              htmlPrompt: ep.htmlPrompt || convertPromptToHtml(injectPortraitMarkers(ep.videoPrompt || '', characters, episodeNumberAtStart), characters, scenes, props, episodeNumberAtStart),
               index,
             };
           });

@@ -38,6 +38,7 @@ import {
   getPromptHistory,
   hasClassNode,
   isPromptInQueue,
+  joinComfyUrl,
   submitPrompt,
   uploadImage,
 } from './comfyui-api';
@@ -87,10 +88,13 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
   async healthCheck(): Promise<HealthStatus> {
     if (!process.env.COMFYUI_BASE_URL?.trim()) return HealthStatus.UNHEALTHY;
     try {
-      const resp = await this.fetcher()(`${getComfyBaseUrl()}/system_stats`, {
-        method: 'GET',
-        timeout: 5000,
-      });
+      const resp = await this.fetcher()(
+        joinComfyUrl(getComfyBaseUrl(), '/system_stats'),
+        {
+          method: 'GET',
+          timeout: 5000,
+        },
+      );
       return resp.ok ? HealthStatus.HEALTHY : HealthStatus.UNHEALTHY;
     } catch {
       return HealthStatus.UNHEALTHY;

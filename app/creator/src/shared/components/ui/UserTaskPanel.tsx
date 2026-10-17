@@ -473,7 +473,7 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
 type MediaFilter = 'all' | 'text' | 'image' | 'video' | 'audio';
 
 export const UserTaskPanel: React.FC = () => {
-  const { tasks, isUserTaskPanelOpen, setUserTaskPanelOpen, clearCompleted, clearAll } = useTaskQueueStore();
+  const { tasks, isUserTaskPanelOpen, setUserTaskPanelOpen, clearCompleted, clearAll, historyLoading } = useTaskQueueStore();
   const [filter, setFilter] = useState<MediaFilter>('all');
 
   const filteredTasks = useMemo(() => {
@@ -551,19 +551,29 @@ export const UserTaskPanel: React.FC = () => {
         {/* 任务列表 */}
         <div className="flex-1 overflow-auto pr-1">
           {filteredTasks.length === 0 ? (
-            <Empty
-              description={
-                <div className="py-8">
-                  <div className="w-16 h-16 mx-auto mb-4 rounded-full bg-bg-tertiary flex items-center justify-center">
-                    <ListTodo size={32} className="text-text-muted" />
+            historyLoading ? (
+              /* 后端历史任务载入中：本地任务已即时恢复，此处仅覆盖「连本地都没有」的空窗，
+                 用文字进度告知用户任务记录正在拉取，避免误以为任务丢失 */
+              <div className="flex flex-col items-center justify-center gap-3 py-16 text-text-secondary">
+                <Loader2 size={28} className="animate-spin text-accent-primary" />
+                <p className="text-sm">正在载入任务记录…</p>
+                <p className="text-xs text-text-muted">正在从服务器拉取历史任务，首次载入可能需要十几秒</p>
+              </div>
+            ) : (
+              <Empty
+                description={
+                  <div className="py-8">
+                    <div className="w-16 h-16 mx-auto mb-4 rounded-full bg-bg-tertiary flex items-center justify-center">
+                      <ListTodo size={32} className="text-text-muted" />
+                    </div>
+                    <h4 className="text-text-primary mb-2">暂无任务</h4>
+                    <p className="text-text-secondary text-sm">
+                      {tasks.length === 0 ? '尚未记录任何生成任务' : '没有匹配该类型的任务'}
+                    </p>
                   </div>
-                  <h4 className="text-text-primary mb-2">暂无任务</h4>
-                  <p className="text-text-secondary text-sm">
-                    {tasks.length === 0 ? '尚未记录任何生成任务' : '没有匹配该类型的任务'}
-                  </p>
-                </div>
-              }
-            />
+                }
+              />
+            )
           ) : (
             <div className="space-y-1">
               {filteredTasks.map((task) => (
@@ -575,7 +585,15 @@ export const UserTaskPanel: React.FC = () => {
 
         {/* 底部操作栏 */}
         <div className="mt-4 pt-3 border-t border-border flex items-center justify-between">
-          <span className="text-xs text-text-muted">共 {tasks.length} 个任务</span>
+          <span className="text-xs text-text-muted flex items-center gap-2">
+            共 {tasks.length} 个任务
+            {historyLoading && (
+              <span className="flex items-center gap-1 text-accent-primary">
+                <Loader2 size={11} className="animate-spin" />
+                任务载入中…
+              </span>
+            )}
+          </span>
           <div className="flex items-center gap-2">
             <Button
               type="text"

@@ -62,6 +62,8 @@ export interface VideoWithFramesRequest {
   memberId?: number;
   projectType?: string;
   projectId?: string;
+  /** 轮询模式：默认 SERVER_SIDE（submit 同步等待）；无队列环境的同步回退入口传 CLIENT_SIDE 立即返回 taskId */
+  pollingMode?: PollingMode;
 }
 
 export interface VideoWithReferencesRequest {
@@ -106,6 +108,9 @@ export class VideoProcessingService {
     private readonly costPolicy: CostPolicy,
     private readonly promptLoaderService: PromptLoaderService,
   ) {}
+
+  /** queryTaskStatus 专用单例 Logger：避免每次查询新建 Logger（轮询高频路径） */
+  private readonly queryLogger = new Logger('VideoProcessingService');
 
   /** 反 AI 味指令缓存：undefined=未加载，''=加载失败（优雅降级不追加） */
   private antiAiDirective?: string;
@@ -196,7 +201,7 @@ export class VideoProcessingService {
             ...request.parameters,
           },
           options: {
-            pollingMode: PollingMode.SERVER_SIDE,
+            pollingMode: request.pollingMode || PollingMode.SERVER_SIDE,
             pollingConfig: {
               interval: 10000, // 10秒轮询间隔
               maxAttempts: 180, // 最多180次
@@ -394,6 +399,7 @@ export class VideoProcessingService {
       memberId: request.memberId,
       projectType: request.projectType,
       projectId: request.projectId,
+      pollingMode: request.pollingMode,
     } as any);
   }
 
@@ -453,7 +459,7 @@ export class VideoProcessingService {
     const rawError = response.data.extra?.error;
     if (rawError) {
       // 保留原始错误日志便于排查；对前端统一返回笼统提示，不暴露厂商细节
-      this.logger.warn(
+      this.queryLogger.warn(
         `[queryTaskStatus] 任务失败原始错误: ${typeof rawError === 'string' ? rawError : rawError?.message || JSON.stringify(rawError)}`,
       );
     }

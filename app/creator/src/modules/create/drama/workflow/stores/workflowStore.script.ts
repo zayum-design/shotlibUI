@@ -1376,7 +1376,7 @@ applyEpisodePromptChanges: async (items: EpisodePromptChangeItem[]) => {
   const props = state.props || [];
   const episodeNumber = state.currentEpisodeNumber ?? 1;
   const withPortrait = (text: string) => (text ? injectPortraitMarkers(text, characters, episodeNumber) : text);
-  const toHtml = (text: string) => (text ? convertPromptToHtml(withPortrait(text), characters, scenes, props) : '');
+  const toHtml = (text: string) => (text ? convertPromptToHtml(withPortrait(text), characters, scenes, props, episodeNumber) : '');
 
   // 新增/删除片段处理（action=add/delete）
   const addedEpisodes: any[] = [];

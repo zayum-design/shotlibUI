@@ -15,6 +15,19 @@ export type Fetcher = (
   options?: RequestInit & { timeout?: number },
 ) => Promise<Response>;
 
+/**
+ * 在 baseUrl 后拼接请求路径。
+ *
+ * COMFYUI_BASE_URL 允许携带鉴权 query(如算家云等托管网关要求 `?api_key=xxx`),
+ * 此时直接写 `${baseUrl}/prompt` 会把路径拼进 query 串里(`http://host?api_key=.../prompt`),
+ * 导致 404/401——路径必须插在 query 之前。
+ */
+export function joinComfyUrl(baseUrl: string, path: string): string {
+  const qIndex = baseUrl.indexOf('?');
+  if (qIndex === -1) return `${baseUrl}${path}`;
+  return `${baseUrl.slice(0, qIndex)}${path}${baseUrl.slice(qIndex)}`;
+}
+
 export interface ComfyPromptResponse {
   /** 任务 id(即 history 查询键) */
   prompt_id: string;
@@ -58,7 +71,7 @@ export async function submitPrompt(
   baseUrl: string,
   workflow: ComfyWorkflowTemplate,
 ): Promise<ComfyPromptResponse> {
-  const resp = await fetcher(`${baseUrl}/prompt`, {
+  const resp = await fetcher(joinComfyUrl(baseUrl, '/prompt'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ prompt: workflow }),
@@ -84,7 +97,7 @@ export async function getPromptHistory(
   promptId: string,
 ): Promise<ComfyHistoryEntry | undefined> {
   const resp = await fetcher(
-    `${baseUrl}/history/${encodeURIComponent(promptId)}`,
+    joinComfyUrl(baseUrl, `/history/${encodeURIComponent(promptId)}`),
     { method: 'GET', timeout: 30000 },
   );
   if (!resp.ok) {
@@ -107,7 +120,7 @@ export async function hasClassNode(
 ): Promise<boolean> {
   try {
     const resp = await fetcher(
-      `${baseUrl}/object_info/${encodeURIComponent(classType)}`,
+      joinComfyUrl(baseUrl, `/object_info/${encodeURIComponent(classType)}`),
       { method: 'GET', timeout: 10000 },
     );
     if (!resp.ok) return false;
@@ -130,7 +143,7 @@ export async function isPromptInQueue(
   baseUrl: string,
   promptId: string,
 ): Promise<boolean> {
-  const resp = await fetcher(`${baseUrl}/queue`, {
+  const resp = await fetcher(joinComfyUrl(baseUrl, '/queue'), {
     method: 'GET',
     timeout: 30000,
   });
@@ -155,7 +168,7 @@ export async function uploadImage(
   form.append('image', blob, filename);
   form.append('type', 'input');
   form.append('overwrite', 'true');
-  const resp = await fetcher(`${baseUrl}/upload/image`, {
+  const resp = await fetcher(joinComfyUrl(baseUrl, '/upload/image'), {
     method: 'POST',
     body: form,
     timeout: 120000,
@@ -176,7 +189,10 @@ export function buildViewUrl(baseUrl: string, file: ComfyOutputFile): string {
     subfolder: file.subfolder || '',
     type: file.type || 'output',
   });
-  return `${baseUrl}/view?${q.toString()}`;
+  // baseUrl 可能自带鉴权 query(如 ?api_key=xxx),须合并到同一 query 串,而非各拼各的
+  const qIndex = baseUrl.indexOf('?');
+  if (qIndex === -1) return `${baseUrl}/view?${q.toString()}`;
+  return `${baseUrl.slice(0, qIndex)}/view?${baseUrl.slice(qIndex + 1)}&${q.toString()}`;
 }
 
 /** 从 history 记录收集全部产物文件的 /view 地址 */

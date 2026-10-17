@@ -32,6 +32,7 @@ import { createEpisodeSlice } from './workflowStore.episode';
 import { createFrameSlice } from './workflowStore.frame';
 import { createBatchSlice } from './workflowStore.batch';
 import { createModelSlice } from './workflowStore.model';
+import { createBatchVideoQueueSlice, type BatchVideoQueue } from './workflowStore.batchVideoQueue';
 
 // ========== 全局 Preview 回调 ==========
 // Preview 请求回调注册（用于在 zustand store 中触发 React preview modal）
@@ -156,6 +157,9 @@ export interface WorkflowState {
   // 视频合成（Step5）：当前分集片段合并后的成片 URL
   composedVideoUrl: string;
   isComposing: boolean;
+
+  // 批量生成视频任务队列（持久化到 localStorage，刷新后自动恢复）
+  batchVideoQueue: BatchVideoQueue | null;
 
   // 加载状态
   isGeneratingScript: boolean;
@@ -298,6 +302,10 @@ export interface WorkflowState {
   generateEpisodeVideo: (episodeId: string, assetIdMap?: Map<string, string>) => Promise<void>;
   getEpisodeVideoPreviewData: (episodeId: string) => { endpoint: string; body: any } | null;
   pollVideoTaskStatus: (episodeId: string, taskId: string, taskQueueTaskId?: string) => Promise<void>;
+  // 批量生成视频任务队列（见 workflowStore.batchVideoQueue.ts）
+  startBatchVideoQueue: (episodes: Episode[]) => Promise<void>;
+  stopBatchVideoQueue: () => void;
+  resumeBatchVideoQueueIfNeeded: () => void;
   /** [Step5] 合并当前分集已生成的片段视频为完整短片 */
   composeEpisodeVideos: () => Promise<void>;
   checkPendingVideoTasks: () => void;
@@ -759,6 +767,7 @@ export const useWorkflowStore = create<WorkflowState>()(
     ...createFrameSlice(set, get),
     ...createBatchSlice(set, get),
     ...createModelSlice(set, get),
+    ...createBatchVideoQueueSlice(set, get),
   };
 });
 
@@ -805,6 +814,7 @@ export {
 
 // 类型
 export type { BatchSliceActions } from './workflowStore.batch';
+export type { BatchVideoQueueSliceActions, BatchVideoQueue } from './workflowStore.batchVideoQueue';
 export type { ModelSliceActions } from './workflowStore.model';
 
 /**

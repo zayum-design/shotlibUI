@@ -12,6 +12,7 @@ import { AliyunImageAdapter } from '@/shared/providers/aliyun/aliyun-image.adapt
 import { MiniMaxAdapter } from '@/shared/providers/minimaxi/minimaxi.adapter';
 import { MiniMaxVideoAdapter } from '@/shared/providers/minimaxi/minimaxi-video.adapter';
 import { SunoAdapter } from '@/shared/providers/suno/suno.adapter';
+import type { BaseAdapter } from '@/shared/ai/domain/adapters/base.adapter';
 
 /**
  * 适配器初始化服务
@@ -73,9 +74,74 @@ export class AdapterInitService implements OnModuleInit {
       }
     }
 
+    // ComfyUI(自建服务器,开源版专属):经文件系统探测 + 运行时加载注册。
+    // 商业版无 providers/comfyui 目录 → 探测不到即静默跳过,不影响编译与其余适配器;
+    // 开源版存在时经 ts-node(开发)或 dist 编译产物(生产)加载。
+    // 模型清单仍由 model.json(CREATOR_EXTRA_MODEL_CONFIG_DIRS)统一注入 ModelConfigService。
+    await this.registerComfyUIAdapters();
+
     // 启动定时健康检查
     this.modelRouter['healthMonitor']?.startScheduledChecks?.();
 
     this.logger.log('[AdapterInit] 适配器初始化完成');
+  }
+
+  /**
+   * 注册 ComfyUI 适配器(开源版专属,商业版无该目录自动跳过)。
+   * 加载顺序:优先 dist 编译产物(生产),否则 src TS 源码(开发,经 ts-node/register)。
+   * 用文件系统探测是否存在 comfyui 目录,避免商业版因缺目录在编译/运行时报错。
+   */
+  private async registerComfyUIAdapters(): Promise<void> {
+    const fs = await import('fs');
+    const path = await import('path');
+    const cwd = process.cwd();
+    // dist 优先(生产构建),其次 src(开发)
+    const candidates = [
+      path.resolve(cwd, 'dist/src/apps/portal/creator/shared/providers/comfyui'),
+      path.resolve(cwd, 'src/apps/portal/creator/shared/providers/comfyui'),
+    ];
+    const comfyDir = candidates.find((d) =>
+      fs.existsSync(path.join(d, 'comfyui-image.adapter.js')) ||
+      fs.existsSync(path.join(d, 'comfyui-image.adapter.ts')),
+    );
+    if (!comfyDir) {
+      // 商业版/未安装 comfyui:静默跳过
+      return;
+    }
+    const isDist = comfyDir.includes(`${path.sep}dist${path.sep}`);
+    try {
+      if (!isDist) {
+        // 开发模式:dist 无编译产物,需 ts-node/register 加载 TS 源码
+        require('ts-node').register({ transpileOnly: true });
+      }
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const imageModule = require(path.join(comfyDir, 'comfyui-image.adapter'));
+      const ComfyUIImageAdapter = imageModule.ComfyUIImageAdapter;
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const videoModule = require(path.join(comfyDir, 'comfyui-video.adapter'));
+      const ComfyUIVideoAdapter = videoModule.ComfyUIVideoAdapter;
+      const adapters: BaseAdapter[] = [
+        new ComfyUIImageAdapter(),
+        new ComfyUIVideoAdapter(),
+      ];
+      for (const adapter of adapters) {
+        try {
+          await adapter.initialize();
+          this.modelRouter.registerAdapter({ adapter, priority: 1 });
+          this.logger.log(
+            `[AdapterInit] ✓ 注册成功: ${adapter.config.modelId} (${adapter.config.modelType})`,
+          );
+        } catch (error) {
+          this.logger.error(
+            `[AdapterInit] ✗ ComfyUI 注册失败: ${adapter.config?.modelId}`,
+            (error as Error)?.message,
+          );
+        }
+      }
+    } catch (error) {
+      this.logger.warn(
+        `[AdapterInit] ComfyUI 适配器加载跳过: ${(error as Error)?.message}`,
+      );
+    }
   }
 }

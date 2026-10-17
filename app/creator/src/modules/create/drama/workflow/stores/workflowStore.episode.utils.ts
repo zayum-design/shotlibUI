@@ -9,13 +9,13 @@ import { buildUrl } from '@/shared/config/api';
 // ========== 视频提示词统一约束后缀 ==========
 // 提交视频生成时统一追加到提示词末尾，不再要求 LLM 写在 prompt 里、
 // 也不在提示词输入框中显示（存量数据中的旧后缀在显示层剥离）
-// 措辞对齐火山《Seedance 2.0/2.5 提示词指南》约束词模板：
+// 措辞对齐火山《Seedance 2.0/2.5 提示词指南》约束词模板（精简版）:
 // - 无字幕/文字/Logo/水印（2.0 指南第 5 节约束词）
 // - 双胞胎完整约束（2.0 指南常见问题-双胞胎问题：禁止外形着装配饰完全一致的人物、单个对应人物）
 // - 人物正常人眼不发光（2.5 指南常见问题-情绪过度响应：瞳孔发光）
 // - 方言/普通话（短剧业务约束）
 export const VIDEO_PROMPT_SUFFIX =
-  '保持无字幕，不要生成任何文字、Logo 或水印，视频全程禁止出现外形、着装、配饰完全一致的人物，禁止同款分身与双胞胎效果，同一画面中每个角色仅保留单个对应人物，人物为正常人眼、不发光，除非提示词中明确要求方言，全部使用普通话，严禁出现方言';
+  '无字幕、无文字、无 Logo、无水印，禁止分身与双胞胎效果，同一画面每个角色仅一人，人眼正常不发光，除提示词明确要求方言外一律普通话';
 
 // 存量数据中历史后缀的构成短语（任意组合、任意顺序出现在句尾）
 // 新旧短语并列：strip 时新旧后缀都能幂等剥离，避免换版本后旧数据/手贴文本剥不干净
@@ -33,6 +33,12 @@ const LEGACY_SUFFIX_PHRASES = [
   '同一画面中每个角色仅保留单个对应人物',
   '人物为正常人眼、不发光',
   '除非提示词中明确要求方言，全部使用普通话，严禁出现方言',
+  // 精简版短语（2026-10 提示词瘦身后为现行后缀，旧短语继续保留以剥离存量数据）
+  '无字幕、无文字、无 Logo、无水印',
+  '禁止分身与双胞胎效果',
+  '同一画面每个角色仅一人',
+  '人眼正常不发光',
+  '除提示词明确要求方言外一律普通话',
 ];
 
 /**
@@ -112,8 +118,11 @@ export function stripPromptToText(prompt: string): string {
  * 1. 先处理显式标记 `【角色:姓名】` / `【场景:名称】` / `【形象照:名称】` / `【道具:名称】`，直接转换为结构化标签
  * 2. 再处理普通文本中的角色名/场景名（只在 HTML 标签外部替换）
  * 3. 用字符串扫描替代复杂正则，避免 lookbehind 等难调试语法
+ *
+ * currentEpisodeNumber：短剧分集场景传入当前分集号，形象照映射只收录本集与未标记分集的
+ * 形象照（未来分集照一律不收，防第 N 集解析出第 N+k 集装束照的标签）；缺省不过滤
  */
-export function convertPromptToHtml(prompt: string, characters: Character[], scenes: Scene[], props?: { id: string; name: string; imageUrls?: string[]; resolvedImageUrls?: string[] }[]): string {
+export function convertPromptToHtml(prompt: string, characters: Character[], scenes: Scene[], props?: { id: string; name: string; imageUrls?: string[]; resolvedImageUrls?: string[] }[], currentEpisodeNumber?: number): string {
   if (!prompt) return prompt;
 
   // 1. 已有的 role/scene/portrait/ref 标签用占位符保护（归一化、剔除内部 <img>），
@@ -164,6 +173,8 @@ export function convertPromptToHtml(prompt: string, characters: Character[], sce
   //      关键修复：不同角色的形象照名可能重名（如自动命名的"形象照 1"），只按名全局索引会导致
   //      所有角色的同名形象照都被解析成同一个角色的 character-id（生产事故：全部指向沙僧）
   //    - portraitMap：形象照名 -> { charId, portraitIndex }，全局兜底（同名取第一个）
+  //    分集过滤：传入 currentEpisodeNumber 时只收录本集与未标记分集的形象照，
+  //    未来分集（episodeNumber > 当前集）一律不收——防第 N 集分镜解析出第 N+k 集装束照标签
   const portraitByChar = new Map<string, Map<string, number>>();
   const portraitMap = new Map<string, { charId: string; portraitIndex: number }>();
   for (const char of characters) {
@@ -171,6 +182,9 @@ export function convertPromptToHtml(prompt: string, characters: Character[], sce
     for (let i = 0; i < portraits.length; i++) {
       const p = portraits[i];
       if (!p?.name) continue;
+      if (currentEpisodeNumber !== undefined && p.episodeNumber !== undefined && p.episodeNumber > currentEpisodeNumber) {
+        continue;
+      }
       if (!portraitByChar.has(char.id)) portraitByChar.set(char.id, new Map());
       portraitByChar.get(char.id)!.set(p.name, i);
       if (!portraitMap.has(p.name)) {
@@ -469,9 +483,12 @@ export function injectPortraitMarkers(
           img.episodeNumber === currentEpisodeNumber),
     );
     // 本集没有可用形象照时回退历史分集形象照（与 filterCharacterPortraitsByEpisode
-    // 的回退语义一致），避免跨集项目的分镜提示词全部缺失形象照标注
+    // 的回退语义一致），避免跨集项目的分镜提示词全部缺失形象照标注；
+    // 只回退 episodeNumber < 当前集的历史照，未来分集照不回退（防跨集串装束）
     if (portraits.length === 0) {
-      portraits = (char.fullBodyImages || []).filter((img) => !!img?.name);
+      portraits = (char.fullBodyImages || []).filter(
+        (img) => !!img?.name && img.episodeNumber !== undefined && img.episodeNumber < currentEpisodeNumber,
+      );
     }
     // 形象照全缺时回退「多视图」托底照：凡出镜角色必须有照可标，解析层按名字
     // 「多视图」回退 multiViewImages，视频提交端按 multi-view 标记取多视图参考图
@@ -525,15 +542,14 @@ export interface UniversalReferenceData {
  */
 export function buildActingPrefix(characters?: any[], _episode?: any): string {
   // 未来可扩展：按角色个性追加差异化表演提示
-  return `【表演指令--角色必须活着，不能只是张嘴】
-每个角色此刻都要有"想要"的目标和阻碍，用行为和微表情去追逐，不要展示情绪。
-脸部必须有真实微表情，且随台词与事件持续变化：眼皮跳动、嘴角微颤、眉峰收紧、瞳孔变化、真实眨眼；同一角色的表情要有从起点到终点的变化过程，禁止从头到尾同一张脸；禁止面瘫、禁止僵直凝视、禁止玻璃状眼神。
-受伤与疼痛必须有身体反应：倒抽冷气、咬紧牙关、伤处肌肉抽搐、渗出冷汗、本能地护住伤口。
-听者与旁观者不是背景板：必须给出持续的微表情反应（皱眉、移开视线、抿嘴、喉结滚动），从对手台词中段就开始，而不是等对方说完才"开机"。
-身体必须有与处境匹配的动作：重心变化、手势、后撤/逼近、动作任务（手里在做事）；禁止站桩、禁止自然下垂的双手。
-情绪有余韵：强事件之后，颤抖的手、没焦的眼神、紧绷的肩膀要延续到下一个动作。
-地位与距离：谁压谁一头要写在身体上；两人距离的改变就是节拍改变。
-强者安静而静止，弱者忙乱且喊叫；威胁不带预备动作，暴力不预告就抵达。
+  return `【表演指令——角色必须活着，不能只是张嘴】
+每个角色此刻都要有"想要"的目标与阻碍，用行为和微表情去追逐，不直接展示情绪。
+脸部微表情随台词与事件持续变化：真实眨眼、眼皮跳动、嘴角微颤、眉峰收紧、瞳孔变化；同一角色表情有从起点到终点的变化过程，禁止面瘫、僵直凝视、玻璃状眼神。
+听者与旁观者不是背景板：从对手台词中段就给出皱眉、移开视线、抿嘴、喉结滚动等反应。
+身体始终有事做：重心变化、手势、后撤/逼近、手里有动作任务；禁止站桩、双手自然下垂。
+情绪有余韵：强事件后的颤抖、失焦、紧绷延续到下一动作。
+地位写在身体上：谁压谁一头由姿态可见，两人距离改变就是节拍改变；强者安静静止，弱者忙乱喊叫；威胁与暴力不预告。
+受伤有身体反应：倒抽冷气、咬紧牙关、伤处肌肉抽搐、渗出冷汗、本能护住伤口。
 表情表演丰富自然，情绪通过眼神、嘴角、呼吸清晰可读。`;
 }
 
@@ -557,12 +573,14 @@ export function buildUniversalReferenceRequest(
    * 作为视频延长任务的 reference_video（视频1）提交，须排在参考视频数组首位，
    * 保证提示词[视频N]编号对应；参考图/音频与视频组合参考（官方支持） */
   derivativePrevVideoUrl?: string,
+  /** 当前分集号：形象照名解析只收录本集与未标记分集的形象照（未来分集照不解析，防串装束） */
+  currentEpisodeNumber?: number,
 ): UniversalReferenceData {
   // 统一把每个 shot.prompt 中的 `【角色:xxx】` / `【场景:xxx】` / `【道具:xxx】` 转换为结构化标签，
   // 确保 buildUniversalReferenceRequest 扫描时一定能识别参考图
   const shots = (episode.shots || []).map((shot) => ({
     ...shot,
-    prompt: convertPromptToHtml(shot.prompt || '', characters, scenes, props),
+    prompt: convertPromptToHtml(shot.prompt || '', characters, scenes, props, currentEpisodeNumber),
   }));
   const imageUrls: string[] = [];
   const urlToIndex = new Map<string, number>();
@@ -864,7 +882,7 @@ export function buildUniversalReferenceRequest(
   // 确保合并后的 videoPrompt 中提到的场景也能作为参考图提交
   const videoPromptForScan = episode.videoPrompt || '';
   if (videoPromptForScan) {
-    const videoPromptHtml = convertPromptToHtml(videoPromptForScan, characters, scenes, props);
+    const videoPromptHtml = convertPromptToHtml(videoPromptForScan, characters, scenes, props, currentEpisodeNumber);
     for (const match of videoPromptHtml.matchAll(/#<scene\s+scene-id="([^"]+)">/g)) {
       const sId = match[1]; if (sceneIdToImageNum.has(sId)) continue;
       const scene = scenes.find((s) => s.id === sId);
@@ -922,7 +940,7 @@ export function buildUniversalReferenceRequest(
   if (processedPrompt) {
     // 先统一转换 videoPrompt 中的显式标记（【角色:】/【场景:】/【形象照:】/【道具:】）为结构化标签，
     // 确保后续正则链能正确识别角色、场景、形象照、道具引用
-    processedPrompt = convertPromptToHtml(processedPrompt, characters, scenes, props);
+    processedPrompt = convertPromptToHtml(processedPrompt, characters, scenes, props, currentEpisodeNumber);
     // !<ref> 参考附件标签替换为「名称[类型N]」占位文本（与 shots 处理一致，同 url 编号复用）
     processedPrompt = replaceRefAssetTags(processedPrompt);
 

@@ -192,6 +192,13 @@ interface TaskQueueState {
   tasks: TaskEntry[];
   isTaskPanelOpen: boolean;
   isUserTaskPanelOpen: boolean;
+  /**
+   * 后端历史任务载入状态：刷新后本地任务立即恢复，但后端历史任务需异步拉取，
+   * 期间任务抽屉据此显示「正在载入」提示，避免用户误以为任务丢失
+   */
+  historyLoading: boolean;
+  /** 后端历史任务是否已完成首次载入（无论成功与否） */
+  historyLoaded: boolean;
   /** 视频任务重试回调（由具体页面注册，例如即时创作页） */
   retryVideoTaskHandler?: (task: TaskEntry) => void | Promise<void>;
 
@@ -234,6 +241,8 @@ export const useTaskQueueStore = create<TaskQueueState>((set, get) => ({
   tasks: loadPersistedTasks(),
   isTaskPanelOpen: false,
   isUserTaskPanelOpen: false,
+  historyLoading: false,
+  historyLoaded: false,
 
   addTask: (task) => {
     const id = `${Date.now()}-${Math.random().toString(36).substring(2, 11)}`;
@@ -540,12 +549,18 @@ setTimeout(() => {
   }
 }, 500);
 
+/** 后端历史任务载入中守卫：init 定时器/登录监听/用户切换等多入口可能并发触发，去重防重复请求 */
+let loadingBackendTasks = false;
+
 /** 从后端加载历史任务并合并到本地 */
 async function loadBackendTasks() {
-  try {
-    // 未登录时直接跳过，避免产生 401 噪音
-    if (!getMemberTokenFromCookie()) return;
+  // 未登录时直接跳过，避免产生 401 噪音
+  if (!getMemberTokenFromCookie()) return;
+  if (loadingBackendTasks) return;
 
+  loadingBackendTasks = true;
+  useTaskQueueStore.setState({ historyLoading: true });
+  try {
     const result = await queryLlmTasks({ limit: 100 });
     if (!result.success || result.data.length === 0) return;
 
@@ -569,6 +584,9 @@ async function loadBackendTasks() {
     }
   } catch {
     // 后端加载失败不影响本地使用
+  } finally {
+    loadingBackendTasks = false;
+    useTaskQueueStore.setState({ historyLoading: false, historyLoaded: true });
   }
 }
 

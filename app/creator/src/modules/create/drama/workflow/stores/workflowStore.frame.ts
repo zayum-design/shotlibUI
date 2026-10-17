@@ -25,7 +25,7 @@ export function createFrameSlice(set: SetFn, get: GetFn) {
 
 	  // 兜底：把提示词统一成带 character-id/scene-id 的标签（firstFramePrompt 可能是纯文本或缺 id 的标签），
 	  // 保证 parseFramePrompt 能提取到角色头像/形象照/场景图作为参考图（图上图）
-	  const framePromptHtml = convertPromptToHtml(episode.firstFramePrompt || '', characters, scenes, get().props);
+	  const framePromptHtml = convertPromptToHtml(episode.firstFramePrompt || '', characters, scenes, get().props, get().currentEpisodeNumber ?? 1);
 	  const { prompt: cleanPrompt, referenceImageUrls } = parseFramePrompt(
 	    framePromptHtml,
 	    scenes,
@@ -217,7 +217,7 @@ export function createFrameSlice(set: SetFn, get: GetFn) {
 	  if (!episode || !episode.lastFramePrompt?.trim()) return;
 
 	  // 兜底：把提示词统一成带 id 标签，保证 parseFramePrompt 能提取参考图（图上图，同首帧逻辑）
-	  const framePromptHtml = convertPromptToHtml(episode.lastFramePrompt || '', characters, scenes, get().props);
+	  const framePromptHtml = convertPromptToHtml(episode.lastFramePrompt || '', characters, scenes, get().props, get().currentEpisodeNumber ?? 1);
 	  const { prompt: cleanPrompt, referenceImageUrls } = parseFramePrompt(
 	    framePromptHtml,
 	    scenes,

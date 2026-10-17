@@ -39,6 +39,7 @@ import { ImageProcessingService } from '@/shared/processing/image/image-processi
 import { TextProcessingService } from '@/shared/processing/text/text-processing.service';
 import { ModelMetadataService } from '@/shared/ai/application/model-metadata.service';
 import { ModelConfigService } from '@/shared/providers/model-config.service';
+import { PollingMode } from '@/shared/ai/domain/types/task-status.enum';
 import { CostPolicy } from '@/shared/billing/cost-policy';
 import { AiGenerationUtilsService } from '@/shared/application/services/ai-generation-utils.service';
 import { CreatorLlmTaskService } from '@/shared/task-history/creator-llm-task.service';
@@ -860,12 +861,16 @@ export class EpisodesController {
         await this.checkDuplicateVideoTask(memberId, id);
       }
 
+      // 无队列环境（开源版 REDIS_ENABLED=false）：改为客户端轮询——
+      // 提交立即返回 taskId 由前端持久化后轮询；否则服务端同步阻塞最长 30 分钟，
+      // 前端在途期间拿不到 taskId，刷新/重启后无法查询上次任务，导致任务被重复提交
       if (!this.aiQueue) {
         return this.episodesService.generateVideoWithFrames(
           id,
           body,
           memberId,
           body.projectId,
+          PollingMode.CLIENT_SIDE,
         );
       }
       const modelId = body.model || this.getDefaultVideoModelId();
@@ -1009,12 +1014,16 @@ export class EpisodesController {
         await this.checkDuplicateVideoTask(memberId, id);
       }
 
+      // 无队列环境（开源版 REDIS_ENABLED=false）：改为客户端轮询——
+      // 提交立即返回 taskId 由前端持久化后轮询；否则服务端同步阻塞最长 30 分钟，
+      // 前端在途期间拿不到 taskId，刷新/重启后无法查询上次任务，导致任务被重复提交
       if (!this.aiQueue) {
         return this.episodesService.generateVideoWithReferences(
           id,
           body,
           memberId,
           body.projectId,
+          PollingMode.CLIENT_SIDE,
         );
       }
       const modelId = body.model || this.getDefaultVideoModelId();

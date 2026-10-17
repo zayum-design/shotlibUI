@@ -283,7 +283,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         const derivativePrevVideoUrl = isDerivative
           ? (getPrevVisibleEpisode(episodes, episodeId)?.generatedVideoUrl || '')
           : '';
-        const refData = buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, assetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl);
+        const refData = buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, assetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl, get().currentEpisodeNumber ?? 1);
         if (refData.referenceImages.length === 0 && refData.referenceAudios.length === 0 && refData.referenceVideos.length === 0) {
           previewRequestData = { endpoint: `/api/creator/episode/${episodeId}/video`, body: { videoPrompt: refData.processedPrompt, model: episode.model, ratio: getCurrentProjectAspectRatio(), duration: refData.totalDuration, resolution: episode.videoResolution } };
         } else {
@@ -401,7 +401,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         const derivativePrevVideoUrl = isDerivative
           ? (getPrevVisibleEpisode(get().episodes, episodeId)?.generatedVideoUrl || '')
           : '';
-        return buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, finalAssetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl);
+        return buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, finalAssetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl, get().currentEpisodeNumber ?? 1);
       };
 
       const doGenerate = async (submitAttempt = 0) => {
@@ -451,12 +451,26 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
               generatedVideoAssetId: undefined,
               videoTaskId: undefined,
               videoGenerationProgress: VIDEO_PROGRESS_START,
-              videoTaskStatus: undefined,
+              // 提交前置为 processing 并立即落库（见下方 saveToServer）：
+              // 手机端等跨设备场景以服务端数据为准识别「在途生成」，
+              // 防止 PC 正在生成（尤其开源版同步阻塞模式，期间拿不到 taskId）时手机端重复提交
+              videoTaskStatus: 'processing' as const,
               videoTaskError: undefined,
               generatedVideos: newHistory,
             };
           }),
         }));
+
+        // 「生成中」标记立即持久化（非阻塞）：与拿到 videoTaskId 后的落库同理，
+        // 保证手机端打开项目时按钮呈「生成中」置灰，而非可点击的「生成视频」
+        try {
+          const currentState = get();
+          saveToServer(currentState, currentState.currentEpisodeNumber ?? 1).catch((e: any) => {
+            console.warn('[generateEpisodeVideo] 生成中标记持久化失败（非阻塞）:', e?.message);
+          });
+        } catch (saveErr: any) {
+          console.warn('[generateEpisodeVideo] 生成中标记持久化失败（非阻塞）:', saveErr?.message);
+        }
 
         // 提交后立即启动模拟进度计时器，避免提交 API 期间（可能耗时数十秒）进度停留在 0%
         startVideoProgressTimer(episodeId);
@@ -781,6 +795,11 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
           ]);
 
           if (!response.success) {
+            // 后端把厂商真实失败（含 ComfyUI 执行失败）以 success:false + status:'failed' 透传，
+            // 必须归为不可恢复立即终止轮询；仅无 status 的笼统服务端错误（'系统繁忙'/'查询任务状态失败'）才是可重试瞬态
+            if (response.data?.status === 'failed' || response.data?.error) {
+              throw new Error(response.data.error?.message || response.message || '视频生成任务失败');
+            }
             throw new Error(response.message || '查询任务状态失败');
           }
 

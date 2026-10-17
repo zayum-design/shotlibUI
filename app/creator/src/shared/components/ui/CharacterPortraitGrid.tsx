@@ -121,28 +121,44 @@ export const CharacterPortraitGrid: React.FC<CharacterPortraitGridProps> = ({
 
   const canAddPortrait = portraitItems.length < 9;
 
-  // 复用历史形象照到当前分集
+  // 复用历史形象照到当前分集；本集已有同名形象照时弹确认框，确认后覆盖同名条目
   const handleReusePortrait = (img: NonNullable<Character['fullBodyImages']>[number]) => {
     const images = [...(character.fullBodyImages || [])];
-    if (!canAddPortrait) {
-      message.warning('本集形象照已达 9 张上限，请先删除后再复用');
-      return;
-    }
     const name = img.name || '形象照';
     // 同一角色同一分集下形象照名不得重复（名称用于分镜提示词的形象照引用匹配）
-    const duplicated = images.some(
+    const duplicateIndex = images.findIndex(
       (x) =>
         x?.isPortrait !== false &&
         x?.name === name &&
         (x.episodeNumber === undefined || x.episodeNumber === currentEpisodeNumber),
     );
-    if (duplicated) {
-      message.warning(`本集已存在同名形象照「${name}」`);
+    const doReuse = () => {
+      if (duplicateIndex >= 0) {
+        // 覆盖本集同名条目（保留槽位位置，不占用新名额）
+        images[duplicateIndex] = { ...img, isGenerating: false, episodeNumber: currentEpisodeNumber };
+      } else {
+        if (!canAddPortrait) {
+          message.warning('本集形象照已达 9 张上限，请先删除后再复用');
+          return;
+        }
+        images.push({ ...img, isGenerating: false, episodeNumber: currentEpisodeNumber });
+      }
+      updateCharacter(character.id, { fullBodyImages: images });
+      message.success(
+        duplicateIndex >= 0 ? `已覆盖本集形象照「${name}」` : `已复用形象照「${name}」到本集`,
+      );
+    };
+    if (duplicateIndex >= 0) {
+      Modal.confirm({
+        title: '覆盖同名形象照',
+        content: `本集已存在同名形象照「${name}」，确认用复用的形象照覆盖它吗？`,
+        okText: '覆盖',
+        cancelText: '取消',
+        onOk: doReuse,
+      });
       return;
     }
-    images.push({ ...img, isGenerating: false, episodeNumber: currentEpisodeNumber });
-    updateCharacter(character.id, { fullBodyImages: images });
-    message.success(`已复用形象照「${name}」到本集`);
+    doReuse();
   };
 
   const portraitImages = [...portraitItems, ...reusableItems].map(({ img }) => img);

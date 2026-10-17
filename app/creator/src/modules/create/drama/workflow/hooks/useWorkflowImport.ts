@@ -509,6 +509,31 @@ async function ensureCharacterImageAssets(
 }
 
 /**
+ * 检测导入数据中的本地相对路径图片地址（形如 ./characters/avatars/… 或 /api/workspace/…）。
+ * 这是导出 zip 内 workflow.json 的特征（仅供本地工作流使用）；
+ * 导入必须使用保留原始 URL 的 workflow-cloud.json，否则相对路径在浏览器端全部 404。
+ */
+function containsLocalRelativeImagePaths(data: any): boolean {
+  let found = false;
+  const visit = (o: any) => {
+    if (found || o === null || o === undefined) return;
+    if (typeof o === 'string') {
+      if (o.startsWith('./') || o.startsWith('/api/workspace/')) found = true;
+      return;
+    }
+    if (Array.isArray(o)) {
+      o.forEach(visit);
+      return;
+    }
+    if (typeof o === 'object') {
+      Object.values(o).forEach(visit);
+    }
+  };
+  visit(data);
+  return found;
+}
+
+/**
  * Workflow 数据导入 Hook：负责解析用户上传的 JSON 文件，
  * 同时支持 v2 完整项目格式与旧版平铺格式。
  */
@@ -726,6 +751,15 @@ export function useWorkflowImport(options: UseWorkflowImportOptions) {
 
           if (!hasWorkflowData) {
             message.error('导入失败：未识别到有效的工作流数据');
+            return;
+          }
+
+          // 防呆：拦截导出 zip 内供本地使用的 workflow.json（图片为相对路径），
+          // 引导改用 workflow-cloud.json；必须在清空项目数据之前拦截
+          if (containsLocalRelativeImagePaths(data)) {
+            message.error(
+              `导入失败：文件「${file.name}」包含本地相对路径图片地址（如 ./characters/avatars/…），这是导出压缩包内供本地工作流使用的 workflow.json；请改用压缩包里的 workflow-cloud.json 导入`,
+            );
             return;
           }
 

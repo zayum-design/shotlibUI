@@ -298,9 +298,12 @@ export class AiAssetProxyService {
    * 与 proxyUrl 的区别（跨用户复制风险控制）：
    * 1. 强制转存：同域名 URL 也复制（proxyUrl 对本域名 URL 直接跳过，
    *    正是导入分享数据时附件地址残留原用户路径的根因）
-   * 2. 源地址白名单：仅接受本平台 OSS 的 uploads/ai-assets/ 公有地址，防止借导入转存任意外链
-   * 3. 下载走 fetchAssetBuffer（SSRF 防护：内网/保留地址拦截）
-   * 4. metadata 记录 imported_from 溯源；单次转存条数由 DTO 上限约束
+   * 2. 源地址范围：本站地址 + 管理员显式配置的 ComfyUI 服务器地址
+   *    （COMFYUI_BASE_URL，开源版唯一配置源，与 comfyui-shared.getComfyBaseUrl 同源）；
+   *    其余任意外链仍拒绝，防止借导入转存 SSRF 任取内网资源。
+   *    ComfyUI 常部署在内网/本机，其地址不走 fetchAssetBuffer 的 SSRF 拦截，
+   *    而是按白名单主机放行后直接下载（与生成路径 proxyUrl 的下载行为一致）
+   * 3. metadata 记录 imported_from 溯源；单次转存条数由 DTO 上限约束
    */
   async transferAssets(
     items: Array<{
@@ -324,8 +327,14 @@ export class AiAssetProxyService {
     const ownBaseUrl =
       (this.configService.get('upload.baseUrl') as string) || '';
 
+    // 允许的外国地址主机：管理员配置的 ComfyUI 服务器（见 isAllowedForeignAssetUrl）
+    const comfyBaseUrl = this.getComfyBaseUrlOrEmpty();
+
     for (const item of items) {
-      if (!this.isPlatformAssetUrl(item.url, allowedPrefixes)) {
+      const isPlatform = this.isPlatformAssetUrl(item.url, allowedPrefixes);
+      const isAllowedForeign =
+        !!comfyBaseUrl && this.isAllowedForeignAssetUrl(item.url, comfyBaseUrl);
+      if (!isPlatform && !isAllowedForeign) {
         results.push({
           sourceUrl: item.url,
           error: '非本平台资产地址，已跳过',
@@ -334,9 +343,27 @@ export class AiAssetProxyService {
       }
       try {
         this.logger.log(`[transferAssets] 转存: ${item.url}`);
-        // fetchAssetBuffer 含 SSRF 防护；同 baseUrl 的本站资源会直接读本地文件
-        const buffer = await fetchAssetBuffer(item.url, ownBaseUrl);
-        const ext = this.inferExtension(item.url);
+        let buffer: Buffer;
+        let contentType: string | undefined;
+        if (isPlatform) {
+          // 本站地址：fetchAssetBuffer 走本地磁盘快路径，含 SSRF 防护
+          buffer = await fetchAssetBuffer(item.url, ownBaseUrl);
+        } else {
+          // 已配置的 ComfyUI 地址：其主机由管理员显式配置且常位于内网/本机，
+          // 不走 SSRF 拦截，直接下载（与生成路径 proxyUrl 行为一致）
+          const response = await fetch(item.url, {
+            headers: {
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            },
+          });
+          if (!response.ok) {
+            throw new Error(`下载失败: HTTP ${response.status}`);
+          }
+          contentType = response.headers.get('content-type') || undefined;
+          buffer = Buffer.from(await response.arrayBuffer());
+        }
+        const ext = this.inferExtension(item.url, contentType);
         const filename = `ai_${Date.now()}_${crypto
           .randomBytes(3)
           .toString('hex')}.${ext}`;
@@ -411,6 +438,31 @@ export class AiAssetProxyService {
         url === p ||
         url.startsWith(`${p}:`), // 本地开发 http://localhost:3000/uploads/... 形态
     );
+  }
+
+  /**
+   * 读取管理员配置的 ComfyUI 服务器地址（开源版唯一配置源 COMFYUI_BASE_URL，
+   * 与 comfyui-shared.getComfyBaseUrl 同源；未配置时返回空串表示不放行任何外国地址）。
+   *
+   * 用 process.env 直读而非 import comfyui 模块：商业版没有 comfyui 模块，
+   * 本共享文件必须保持两端一致。
+   */
+  private getComfyBaseUrlOrEmpty(): string {
+    return (process.env.COMFYUI_BASE_URL || '').trim().replace(/\/+$/, '');
+  }
+
+  /**
+   * 外国地址放行规则：仅放行与配置的 ComfyUI 服务器同主机（origin）的 http(s) 地址。
+   * ComfyUI 常部署在内网/本机，故不走 fetchAssetBuffer 的 SSRF 拦截，
+   * 以「管理员显式配置的主机白名单」控制跨用户复制/SSRF 风险，其余任意外链仍拒绝。
+   */
+  private isAllowedForeignAssetUrl(url: string, comfyBaseUrl: string): boolean {
+    if (!/^https?:\/\//i.test(url)) return false;
+    try {
+      return new URL(url).origin === new URL(comfyBaseUrl).origin;
+    } catch {
+      return false;
+    }
   }
 
   /**

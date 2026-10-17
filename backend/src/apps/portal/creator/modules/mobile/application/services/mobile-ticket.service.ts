@@ -58,6 +58,7 @@ export class MobileTicketService {
   async redeem(
     ticket: string,
     res: Response,
+    origin?: string,
   ): Promise<MobileTicketRedeemResultDto> {
     let payload: MobileTicketPayload;
     try {
@@ -89,7 +90,7 @@ export class MobileTicketService {
       };
     }
 
-    const session = await this.sessionIssuer.issueSession(payload.sub, res);
+    const session = await this.sessionIssuer.issueSession(payload.sub, res, origin);
     if (!session.ok) {
       this.logger.warn(`手机免登会话签发失败 memberId=${payload.sub}`);
       return {

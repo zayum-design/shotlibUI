@@ -1,0 +1,300 @@
+/**
+ * workflowStore.batchVideoQueue.ts — 批量生成视频任务队列 Slice
+ *
+ * 把「批量生成视频」从并发滑动窗口升级为按片段顺序执行的任务队列：
+ * - 严格按片段列表顺序逐个提交，上一片段视频生成成功后才提交下一片段
+ * - 衍生片段（isDerivative）提交前校验上一片段已有视频并幂等截取尾帧，
+ *   其 reference_video 由 generateEpisodeVideo 内部自动取上一片段视频
+ * - 队列整体持久化到 localStorage（key 含 projectId+分集），浏览器刷新后自动恢复续跑
+ * - 停止：在跑的片段继续完成，不再开始新片段；失败条目记日志后继续后续条目
+ */
+import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
+import { setSkipPreview, useWorkflowStore } from './workflowStore';
+import { getPrevVisibleEpisode } from './workflowStore.episode.video';
+import type { WorkflowState } from './workflowStore';
+import { message } from '../../../../../shared/utils/message';
+
+type SetFn = (partial: Partial<WorkflowState> | ((state: WorkflowState) => Partial<WorkflowState>)) => void;
+type GetFn = () => WorkflowState;
+
+/** 队列条目（可序列化） */
+export interface BatchVideoQueueItem {
+  episodeId: string;
+  title: string;
+  isDerivative: boolean;
+}
+
+/** 持久化队列（store 与 localStorage 同构） */
+export interface BatchVideoQueue {
+  v: 1;
+  projectId: string;
+  episodeNumber: number;
+  items: BatchVideoQueueItem[];
+  /** 下一个待执行下标；其前所有条目已终态 */
+  currentIndex: number;
+  status: 'running' | 'stopped' | 'completed';
+  startedAt: number;
+}
+
+const storageKey = (projectId: string, episodeNumber: number) =>
+  `shotlib:batch-video-queue:${projectId}:${episodeNumber}`;
+
+export interface BatchVideoQueueSliceState {
+  batchVideoQueue: BatchVideoQueue | null;
+}
+
+export interface BatchVideoQueueSliceActions {
+  /** 用一批片段启动/重启队列（只收未生成视频的片段，按传入顺序执行） */
+  startBatchVideoQueue: (episodes: WorkflowState['episodes']) => Promise<void>;
+  /** 停止队列：在跑片段继续完成，不再开始新片段 */
+  stopBatchVideoQueue: () => void;
+  /** 页面挂载时调用：检测到未完成的持久化队列则自动恢复续跑 */
+  resumeBatchVideoQueueIfNeeded: () => void;
+}
+
+export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQueueSliceState & BatchVideoQueueSliceActions {
+  /** 本次页面会话的运行令牌：停止/重启时令牌 +1，旧循环在下一个检查点退出 */
+  let runToken = 0;
+
+  const persist = (queue: BatchVideoQueue | null) => {
+    set({ batchVideoQueue: queue });
+    try {
+      if (queue) {
+        localStorage.setItem(storageKey(queue.projectId, queue.episodeNumber), JSON.stringify(queue));
+      }
+    } catch {
+      // 隐私模式等场景写入失败：降级为仅内存队列，刷新后无法恢复
+    }
+  };
+
+  const readPersisted = (projectId: string, episodeNumber: number): BatchVideoQueue | null => {
+    try {
+      const raw = localStorage.getItem(storageKey(projectId, episodeNumber));
+      if (!raw) return null;
+      const q = JSON.parse(raw);
+      return q?.v === 1 && Array.isArray(q.items) ? q : null;
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * 等待片段视频出终态。
+   * generateEpisodeVideo 只保证提交+启动轮询，完成需要自行等待：
+   * isGenerating=false 且有 generatedVideoUrl 即成功；否则取 videoTaskError。
+   */
+  const waitEpisodeVideoDone = async (
+    episodeId: string,
+    token: number,
+  ): Promise<{ ok: boolean; error?: string }> => {
+    for (;;) {
+      if (token !== runToken) return { ok: false, error: '已停止' };
+      const ep = get().episodes.find((e) => e.id === episodeId);
+      if (!ep || ep.deleted) return { ok: false, error: '片段不存在（可能已删除）' };
+      if (!ep.isGenerating) {
+        return ep.generatedVideoUrl ? { ok: true } : { ok: false, error: ep.videoTaskError || '生成失败' };
+      }
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  };
+
+  /**
+   * 等待恢复机制接管片段（isGenerating/videoTaskId 出现）。
+   * 刷新落在「提交返回前」窗口时，后端任务稍后落库，checkPendingVideoTasks 的
+   * 反查探测（约 70s）会接管并恢复轮询——队列先等它接管，避免后端重复计费。
+   * 返回 taken（已接管/已有结果）| timeout（确实丢失）| stopped。
+   */
+  const waitForTakeover = async (
+    episodeId: string,
+    token: number,
+  ): Promise<'taken' | 'timeout' | 'stopped'> => {
+    const deadline = Date.now() + 75000;
+    while (Date.now() < deadline) {
+      if (token !== runToken) return 'stopped';
+      const ep = get().episodes.find((e) => e.id === episodeId);
+      if (!ep || ep.deleted) return 'stopped';
+      if (ep.generatedVideoUrl || ep.isGenerating || ep.videoTaskId) return 'taken';
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+    return 'timeout';
+  };
+
+  /** 清理同片段的旧「中断/超时」失败条目，避免队列重提后任务面板残留误导性失败记录 */
+  const cleanupInterruptedEntries = (episodeId: string) => {
+    const tq = useTaskQueueStore.getState();
+    const INTERRUPT_ERRORS = new Set([
+      '页面刷新，任务中断',
+      'Bull 任务轮询超时',
+      '任务中断且无法恢复（缺少 jobId/videoTaskId）',
+      '任务已过期（后端无对应任务记录），请重新生成',
+    ]);
+    for (const t of tq.tasks) {
+      if (
+        t.type === 'episode-video' &&
+        t.status === 'failed' &&
+        (t.metadata?.episodeId === episodeId || t.metadata?.subId === episodeId) &&
+        INTERRUPT_ERRORS.has(t.error || '')
+      ) {
+        tq.removeTask(t.id);
+      }
+    }
+  };
+
+  const runQueue = async (queue: BatchVideoQueue) => {
+    const token = ++runToken;
+    setSkipPreview(true);
+    let succeeded = 0;
+    const failed: string[] = [];
+    const advance = () => {
+      queue.currentIndex++;
+      persist({ ...queue });
+    };
+    try {
+      while (queue.currentIndex < queue.items.length) {
+        if (token !== runToken) return; // 被停止或重启
+        // 项目/分集切换：挂起循环；回到原项目时由 resumeBatchVideoQueueIfNeeded 续跑
+        if (get().currentProjectId !== queue.projectId || (get().currentEpisodeNumber ?? 1) !== queue.episodeNumber) {
+          return;
+        }
+        // 片段数据尚未就绪（页面刚加载/恢复时 hydration 未完成）：最多等 60s
+        if (get().episodes.length === 0) {
+          const deadline = Date.now() + 60000;
+          while (get().episodes.length === 0 && Date.now() < deadline) {
+            if (token !== runToken) return;
+            await new Promise((r) => setTimeout(r, 500));
+          }
+        }
+        const item = queue.items[queue.currentIndex];
+        const ep = get().episodes.find((e) => e.id === item.episodeId);
+        if (!ep || ep.deleted) {
+          advance();
+          continue;
+        }
+        // 刷新恢复/重复点击幂等：已有视频直接算成功
+        if (ep.generatedVideoUrl) {
+          succeeded++;
+          advance();
+          continue;
+        }
+        // 已被接管（恢复机制已恢复轮询或服务端持久化了 videoTaskId）：不重复提交，等待完成即可
+        let needSubmit = !ep.isGenerating && !ep.videoTaskId;
+        if (needSubmit) {
+          // 先清掉同片段旧中断失败条目；随后等待恢复机制反查接管（≤75s），超时才重提
+          cleanupInterruptedEntries(item.episodeId);
+          const takeover = await waitForTakeover(item.episodeId, token);
+          if (token !== runToken) return;
+          const cur = get().episodes.find((e) => e.id === item.episodeId);
+          if (cur?.generatedVideoUrl) {
+            succeeded++;
+            advance();
+            continue;
+          }
+          needSubmit = !cur || (!cur.isGenerating && !cur.videoTaskId);
+          if (needSubmit) {
+            // 衍生片段：上一片段视频必须已生成成功，否则本条失败继续后续
+            if (item.isDerivative) {
+              const prev = getPrevVisibleEpisode(get().episodes, item.episodeId);
+              if (!prev?.generatedVideoUrl) {
+                failed.push(`「${item.title}」：上一片段视频未生成成功`);
+                advance();
+                continue;
+              }
+              const prepared = await get().prepareDerivativeFirstFrame(item.episodeId);
+              if (!prepared) {
+                failed.push(`「${item.title}」：衍生首帧准备失败`);
+                advance();
+                continue;
+              }
+            }
+            try {
+              await get().generateEpisodeVideo(item.episodeId);
+            } catch {
+              // generateEpisodeVideo 内部已处理错误提示并落 videoTaskError
+            }
+          }
+        }
+        const result = await waitEpisodeVideoDone(item.episodeId, token);
+        if (token !== runToken) return;
+        if (result.ok) succeeded++;
+        else {
+          failed.push(`「${item.title}」：${result.error}`);
+          // 熔断：本片段生成失败即终止整个批量队列。后续衍生片段首帧依赖本片段视频，
+          // 继续提交只会连锁失败并在前端堆积大量卡死的轮询（开源版 ComfyUI 批量雪崩根因）。
+          advance();
+          queue.status = 'completed';
+          persist({ ...queue });
+          message.warning(
+            `片段「${item.title}」生成失败，已停止批量生成。请修复该片段后重新批量生成剩余片段。`,
+          );
+          return;
+        }
+        advance();
+      }
+      queue.status = 'completed';
+      persist({ ...queue });
+      if (failed.length === 0) {
+        message.success(`批量生成完成，共 ${succeeded} 个片段`);
+      } else {
+        message.warning(
+          `批量生成结束：成功 ${succeeded}，失败/跳过 ${failed.length}（${failed[0]}${failed.length > 1 ? ' 等' : ''}）`,
+        );
+      }
+    } finally {
+      setSkipPreview(false);
+    }
+  };
+
+  return {
+    batchVideoQueue: null,
+
+    startBatchVideoQueue: async (episodes) => {
+      const projectId = get().currentProjectId;
+      const episodeNumber = get().currentEpisodeNumber ?? 1;
+      if (!projectId || episodes.length === 0) return;
+      const items: BatchVideoQueueItem[] = episodes
+        .filter((e) => !e.deleted && !e.generatedVideoUrl)
+        .map((e) => ({ episodeId: e.id, title: e.title || '未命名片段', isDerivative: !!e.isDerivative }));
+      if (items.length === 0) return;
+      const queue: BatchVideoQueue = {
+        v: 1,
+        projectId,
+        episodeNumber,
+        items,
+        currentIndex: 0,
+        status: 'running',
+        startedAt: Date.now(),
+      };
+      // 旧循环由令牌失效退出；同项目旧持久化记录被本条覆盖
+      persist(queue);
+      const { setTaskPanelOpen } = useTaskQueueStore.getState();
+      setTaskPanelOpen(true);
+      message.success(`已加入 ${items.length} 个视频生成任务，将按片段顺序逐个生成（含衍生片段自动衔接）`);
+      void runQueue(queue);
+    },
+
+    stopBatchVideoQueue: () => {
+      const q = get().batchVideoQueue;
+      if (!q || q.status !== 'running') return;
+      runToken++;
+      persist({ ...q, status: 'stopped' });
+      message.info('已停止批量生成队列（在跑的片段会继续完成，不再开始新片段）');
+    },
+
+    resumeBatchVideoQueueIfNeeded: () => {
+      const projectId = get().currentProjectId;
+      if (!projectId) return;
+      const q = readPersisted(projectId, get().currentEpisodeNumber ?? 1);
+      if (!q || q.status !== 'running') return;
+      if (get().batchVideoQueue?.status === 'running') return; // 本会话已在跑
+      persist(q);
+      const remaining = Math.max(0, q.items.length - q.currentIndex);
+      message.info(`检测到未完成的批量生成队列（剩余 ${remaining} 个片段），自动继续`);
+      void runQueue(q);
+    },
+  };
+}
+
+/** 供组件外部直接读取当前队列（免订阅整个 store） */
+export function getBatchVideoQueue(): BatchVideoQueue | null {
+  return useWorkflowStore.getState().batchVideoQueue;
+}

@@ -1,7 +1,6 @@
 import { Module, DynamicModule, Injectable } from '@nestjs/common';
 import { networkInterfaces } from 'os';
 import { DramaModule } from './modules/drama/drama.module';
-import { ComfyUIModule } from './modules/comfyui/comfyui.module';
 import { ModelRegistryModule } from '@/shared/model-registry/model-registry.module';
 import { ImageProcessingModule } from '@/shared/processing/image/image-processing.module';
 import { TextProcessingModule } from '@/shared/processing/text/text-processing.module';
@@ -39,8 +38,10 @@ class LanMobileHostResolver implements MobileHostResolver {
  * Payment / UserMaterials / RealPerson / MultiAgent / Generate /
  * InfiniteCanvas / Publish
  *
- * 开源版专属:ComfyUIModule(自建 ComfyUI 服务器图片/视频生成)仅存在于
- * 开源版 modules/comfyui/(同步白名单外),商业版无此模块,不影响商业版构建。
+ * 开源版专属:ComfyUI(自建服务器图片/视频)已迁至 shared/providers/comfyui/,
+ * 经 adapter-init.service.ts 可选动态导入统一注册(模型清单由 model.json 经
+ * CREATOR_EXTRA_MODEL_CONFIG_DIRS 注入 ModelConfigService)。商业版无该目录,
+ * 注册自动跳过,不影响商业版构建。
  *
  * MobileModule(手机扫码免登票据)以默认 Noop 会话签发注册:开源版无商业版
  * mobile-bridge 的真实登录态签发实现,兑换票据将返回 SESSION_FAILED,
@@ -51,7 +52,6 @@ export class CreatorAppModule {
   static registerAsync(): DynamicModule {
     const modules = [
       DramaModule,
-      ComfyUIModule,
       ModelRegistryModule,
       ImageProcessingModule,
       TextProcessingModule,

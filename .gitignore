@@ -18,3 +18,11 @@ backend/workspace/
 .vscode/
 *.log
 /.dev/
+
+# tests
+
+tests
+
+
+# comfyui-test
+comfyui-test

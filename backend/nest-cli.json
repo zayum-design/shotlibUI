@@ -31,7 +31,7 @@
         "watchAssets": true
       },
       {
-        "include": "apps/portal/creator/modules/**/workflows/*.json",
+        "include": "apps/portal/creator/shared/providers/**/workflows/*.json",
         "outDir": "dist/src",
         "watchAssets": true
       },

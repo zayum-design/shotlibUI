@@ -833,9 +833,11 @@ export const generateShotPromptPreview = (shot: Shot): string => {
  * 按分集过滤角色形象照，多视图跨集共享。
  * 用于视频生成、首尾帧生成、提示词解析等读取角色图片的场景。
  * 旧数据未标记 episodeNumber 的形象照默认保留（兼容已有项目）。
- * 回退语义：本集没有任何可用形象照（imageUrl 非空）时保留历史分集形象照——
- * 跨集资产复用，否则生成清单/提示词标注/装束参考图全部缺失，导致服饰不一致；
+ * 回退语义：本集没有任何可用形象照（imageUrl 非空）时保留历史分集（episodeNumber < 当前集）
+ * 形象照——跨集资产复用，否则生成清单/提示词标注/装束参考图全部缺失，导致服饰不一致；
  * 本集有可用形象照时仍清空他集形象照，保持"本集装束优先"的既有语义。
+ * 未来分集（episodeNumber > 当前集）的形象照一律清空：生成第 N 集时不得引用后续集才登场的
+ * 装束（生产事故：第1集现代赌场分镜串入第5集古装官袍照）。
  */
 export function filterCharacterPortraitsByEpisode(
   characters: Character[],
@@ -852,7 +854,9 @@ export function filterCharacterPortraitsByEpisode(
       ...c,
       fullBodyImages: fullBodyImages.map((img) => {
         if (img.episodeNumber === undefined || img.episodeNumber === episodeNumber) return img;
-        // 非当前分集的形象照：本集有可用形象照时保留占位结构但清空图片 URL，避免被下游引用；
+        // 未来分集形象照：无论本集是否有照，一律清空，禁止前向引用（防跨集串装束）
+        if (img.episodeNumber > episodeNumber) return { ...img, imageUrl: '', assetId: '' };
+        // 历史分集形象照：本集有可用形象照时保留占位结构但清空图片 URL，避免被下游引用；
         // 本集一张都没有时原样保留（回退历史形象照）
         return hasCurrentPortrait ? { ...img, imageUrl: '', assetId: '' } : img;
       }),

@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   HttpStatus,
   Inject,
@@ -76,7 +77,8 @@ export class MobileTicketController {
   async redeem(
     @Body() dto: MobileTicketRedeemDto,
     @Res({ passthrough: true }) res: Response,
+    @Headers('origin') origin?: string,
   ): Promise<MobileTicketRedeemResultDto> {
-    return this.mobileTicketService.redeem(dto.ticket, res);
+    return this.mobileTicketService.redeem(dto.ticket, res, origin);
   }
 }

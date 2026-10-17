@@ -1,22 +1,20 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import { Button, Empty, Progress, Tabs, Radio, Select, Tooltip } from 'antd';
 import { Clapperboard, Download, Play, Copy, Film, Square, Plus, ArrowRight } from 'lucide-react';
 import { buildUrl, getMemberTokenFromCookie } from '@/shared/config/api';
 import { motion } from 'framer-motion';
-import { useWorkflowStore, setSkipPreview, shouldPreview, triggerPreview } from '../../stores/workflowStore';
+import { useWorkflowStore, shouldPreview, triggerPreview } from '../../stores/workflowStore';
 import { useProjectStore } from '@/shared/stores/projectStore';
 import { EpisodeCard } from '@/shared/components/ui/EpisodeCard';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
 import { getVideoResolutionOptions } from '@/shared/utils/videoResolution';
-import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
-import { concurrentBatchExecute } from '@/shared/utils/concurrentBatch';
-import { message } from '../../../../../../shared/utils/message';
-import { getEpisodeVideoUrl } from '../../utils/workflowUtils';
+import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { checkEpisodeVideoCompliance } from '../../utils/videoComplianceCheck';
 import { VideoComplianceDialog } from '@/shared/components/ui/VideoComplianceDialog';
 import { getComplianceHelpers } from '../../providers/compliance-factory';
 import { EpisodeDialoguePreviewButton } from '../EpisodeDialoguePreviewButton';
-import { projectSyncApi } from '@/shared/services/projectSync.service';
+import { message } from '../../../../../../shared/utils/message';
+import { getEpisodeVideoUrl } from '../../utils/workflowUtils';
 import { DndContext, closestCenter, PointerSensor, useSensor, useSensors, DragOverlay } from '@dnd-kit/core';
 import type { DragStartEvent, DragEndEvent } from '@dnd-kit/core';
 import { SortableContext, horizontalListSortingStrategy, useSortable } from '@dnd-kit/sortable';
@@ -65,6 +63,10 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
     videoModels: allVideoModels,
     episodeMaxDuration,
     generateEpisodeVideo,
+    batchVideoQueue,
+    startBatchVideoQueue,
+    stopBatchVideoQueue,
+    resumeBatchVideoQueueIfNeeded,
     getEpisodeVideoPreviewData,
     addEpisode,
     reorderEpisodes,
@@ -229,9 +231,8 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
     }
   };
 
-  // 批量生成控制
-  const abortBatchRef = useRef<AbortController | null>(null);
-  const [isBatchGenerating, setIsBatchGenerating] = useState(false);
+  // 批量生成控制：任务队列在 store + localStorage 持久化（浏览器刷新不丢失），此处订阅运行状态
+  const isBatchGenerating = batchVideoQueue?.status === 'running';
   // 批量合规审核 dialog（批量生成前统一审核所有角色的头像/多视图/形象照）
   const [batchComplianceOpen, setBatchComplianceOpen] = useState(false);
   // 批量生成统一使用的视频模型（默认第一个可用模型，videoModels 异步加载后兜底赋值）
@@ -250,6 +251,8 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
   );
 
   // 批量执行（合规检查与预览确认通过后调用）
+  // 任务队列按片段顺序逐个执行：上一片段视频生成成功后才提交下一片段，
+  // 衍生片段自动等待上一片段视频就绪并截取尾帧；队列持久化，刷新后自动恢复续跑。
   const executeBatchGenerate = useCallback(async () => {
     const ungeneratedEpisodes = episodes.filter(ep => !ep.generatedVideoUrl);
     if (ungeneratedEpisodes.length === 0) return;
@@ -262,43 +265,11 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
         }
       });
     }
-    abortBatchRef.current = new AbortController();
-    setIsBatchGenerating(true);
-    setSkipPreview(true);
-    const { setTaskPanelOpen } = useTaskQueueStore.getState();
-    setTaskPanelOpen(true);
-    message.success(`已添加 ${ungeneratedEpisodes.length} 个视频生成任务到队列，将按各模型并发数处理`);
-    try {
-      // 并发提交：按选中的批量模型分组、按其 concurrentLimit 滑动窗口（soft 限流，
-      // 防瞬间打爆 BFF）。所有片段投入后端队列；真正的"同时生成数 ≤ concurrentLimit"
-      // 由后端 VariantConcurrencyGuard（仅 Bull processor 内 acquire）保证。
-      await concurrentBatchExecute(
-        ungeneratedEpisodes,
-        (ep) => batchVideoModel || ep.model,
-        async (ep) => {
-          if (abortBatchRef.current?.signal.aborted) return;
-          await generateEpisodeVideo(ep.id);
-        },
-        videoModels,
-      );
-    } finally {
-      setSkipPreview(false);
-      setIsBatchGenerating(false);
-      abortBatchRef.current = null;
-    }
-  }, [episodes, batchVideoModel, videoModels, generateEpisodeVideo]);
+    await startBatchVideoQueue(ungeneratedEpisodes);
+  }, [episodes, batchVideoModel, startBatchVideoQueue]);
 
-  // 批量生成所有片段视频
+  // 批量生成所有片段视频（含衍生片段：任务队列按顺序执行，衍生片段自动衔接上一片段视频）
   const handleBatchGenerate = async () => {
-    // 衍生片段守卫：任一片段开启衍生模式时必须按顺序串行生成（每个片段依赖上一视频末帧），禁止批量
-    const derivativeEpisodes = episodes.filter((ep) => !ep.deleted && ep.isDerivative);
-    if (derivativeEpisodes.length > 0) {
-      message.warning(
-        `本集有 ${derivativeEpisodes.length} 个片段开启了「衍生片段」，衍生片段必须按顺序逐个生成（依赖上一视频的最后一帧），禁止批量生成`,
-      );
-      return;
-    }
-
     const ungeneratedEpisodes = episodes.filter(ep => !ep.generatedVideoUrl);
     if (ungeneratedEpisodes.length === 0) {
       message.warning('所有片段视频已生成');
@@ -386,11 +357,9 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
     await executeBatchGenerate();
   };
 
-  // 停止批量生成
+  // 停止批量生成（在跑的片段继续完成，不再开始新片段）
   const handleStopBatchGenerate = () => {
-    abortBatchRef.current?.abort();
-    setIsBatchGenerating(false);
-    message.info('已停止批量生成');
+    stopBatchVideoQueue();
   };
 
   // 复制所有提示词
@@ -437,6 +406,13 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
     }
   }, [episodes, activeEpisodeTab, initialEpisodeId]);
 
+  // 恢复未完成的批量生成队列：队列持久化在 localStorage，浏览器刷新后自动续跑
+  // （依赖 episodes.length 确保片段数据就绪后再恢复，runner 内部另有 60s 兜底等待）
+  useEffect(() => {
+    if (episodes.length === 0) return;
+    resumeBatchVideoQueueIfNeeded();
+  }, [episodes.length, currentEpisodeNumber, resumeBatchVideoQueueIfNeeded]);
+
   if (displayedCharacters.length === 0 && displayedScenes.length === 0) {
     return (
       <Empty
@@ -450,8 +426,6 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
   // 统计信息（与 step5 判定一致：当前视频或历史视频均算已生成）
   const generatedCount = episodes.filter(ep => !!getEpisodeVideoUrl(ep)).length;
   const totalCount = episodes.length;
-  // 任一片段开启「衍生片段」时禁止批量生成（衍生片段依赖上一视频末帧，必须按顺序串行）
-  const hasDerivativeEpisodes = episodes.some((ep) => !ep.deleted && ep.isDerivative);
   const progressPercent = totalCount > 0 ? Math.round((generatedCount / totalCount) * 100) : 0;
 
   return (
@@ -589,30 +563,16 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
                     停止生成
                   </Button>
                 ) : (
-                  <>
-                    {/* 衍生片段开启时的小字提醒（批量生成禁用原因） */}
-                    {hasDerivativeEpisodes && (
-                      <span className="text-xs text-text-muted whitespace-nowrap">衍生片段开启，批量生成功能禁用</span>
-                    )}
-                    <Tooltip
-                      title={hasDerivativeEpisodes ? '此功能禁用' : undefined}
-                    >
-                      <Button
-                        type="primary"
-                        onClick={handleBatchGenerate}
-                        disabled={hasDerivativeEpisodes || !batchVideoModel || generatedCount === totalCount || episodes.some(ep => ep.isGenerating)}
-                        loading={episodes.some(ep => ep.isGenerating)}
-                        icon={<Play size={16} />}
-                        className={
-                          hasDerivativeEpisodes
-                            ? 'bg-bg-secondary border-0 text-text-muted cursor-not-allowed'
-                            : 'bg-accent-success border-0'
-                        }
-                      >
-                        批量生成视频
-                      </Button>
-                    </Tooltip>
-                  </>
+                  <Button
+                    type="primary"
+                    onClick={handleBatchGenerate}
+                    disabled={!batchVideoModel || generatedCount === totalCount || episodes.some(ep => ep.isGenerating) || isBatchGenerating}
+                    loading={episodes.some(ep => ep.isGenerating)}
+                    icon={<Play size={16} />}
+                    className="bg-accent-success border-0"
+                  >
+                    批量生成视频
+                  </Button>
                 )}
               </div>
             </div>

@@ -23,6 +23,7 @@ import { AIModelService } from '@/shared/ai/application/ai-model.service';
 import { IMAGE_USER_PRIORITY_NOTE } from '@/shared/ai/application/model-sdk.service';
 import { ImageProcessingService } from '@/shared/processing/image/image-processing.service';
 import { ModelMetadataService } from '@/shared/ai/application/model-metadata.service';
+import { PollingMode } from '@/shared/ai/domain/types/task-status.enum';
 import {
   ImageProcessingType,
   ImageProcessingRequest,
@@ -474,6 +475,8 @@ export class EpisodesService {
     body: GenerateVideoWithFramesRequest,
     memberId?: number,
     projectId?: string,
+    /** 轮询模式：不传默认 SERVER_SIDE（队列处理器用）；无队列同步回退传 CLIENT_SIDE 立即返回 taskId */
+    pollingMode?: PollingMode,
   ): Promise<GenerateVideoWithFramesResponse> {
     console.log(
       `[API] POST /api/creator/episode/${id}/video-with-frames - 模型: ${body.model || this.getDefaultVideoModelId()}, 片段ID: ${id}`,
@@ -507,6 +510,7 @@ export class EpisodesService {
         memberId,
         projectType: 'drama',
         projectId,
+        pollingMode,
       } as any);
 
       return {
@@ -535,6 +539,8 @@ export class EpisodesService {
     body: GenerateVideoWithReferencesRequest,
     memberId?: number,
     projectId?: string,
+    /** 轮询模式：不传默认 SERVER_SIDE（队列处理器用）；无队列同步回退传 CLIENT_SIDE 立即返回 taskId */
+    pollingMode?: PollingMode,
   ): Promise<GenerateVideoWithReferencesResponse> {
     let modelId = body.model || this.getDefaultVideoModelId();
     // 全能参考模式（references_to_video）要求模型支持 reference_image 能力。
@@ -591,6 +597,7 @@ export class EpisodesService {
         parameters: {
           referenceAudioMap: body.referenceAudioMap,
         },
+        pollingMode,
       });
       console.log(
         `[EpisodesService] processWithReferences OK, videoUrl=${result.videoUrl ? 'YES' : 'NO'}, taskId=${result.taskId || '(none)'}`,
@@ -674,12 +681,23 @@ export class EpisodesService {
       };
     } catch (error: any) {
       console.error(`[EpisodesService] 查询任务状态失败:`, error);
+      // 任务真实失败（厂商返回 success:false / 抛错，含 ComfyUI 执行失败）时，
+      // 必须把失败状态与错误透传给前端轮询，否则前端拿到笼统"系统繁忙"会当作
+      // 可重试瞬态错误无限轮询直至超时（开源版 ComfyUI 失败任务卡轮询的根因）。
+      // 仅当厂商连失败信息都无法给出（error 为空）时才按可重试瞬态处理。
+      const failedMessage = error?.message || '';
+      const isRealFailure =
+        !!failedMessage &&
+        failedMessage !== '系统繁忙，请稍后再试' &&
+        !/超时|timeout|timed out/i.test(failedMessage);
       return {
         success: false,
-        message: '系统繁忙，请稍后再试',
+        message: isRealFailure ? failedMessage : '系统繁忙，请稍后再试',
         data: {
           videoUrl: '',
           taskId: taskId,
+          status: isRealFailure ? 'failed' : undefined,
+          error: isRealFailure ? { message: failedMessage } : undefined,
         },
       };
     }
