@@ -81,12 +81,19 @@ export function useEpisodeManager(
   const saveEpisodeData = useCallback(
     async (pid: string, episodeNumber: number): Promise<boolean> => {
       const state = useWorkflowStore.getState();
-      // 同步全局变量到 store
-      useWorkflowStore.setState({
-        currentProjectId: pid,
-        currentEpisodeNumber: episodeNumber,
-      });
-      const success = await saveToServer({ ...state, currentProjectId: pid, currentEpisodeNumber: episodeNumber }, episodeNumber);
+      // 跨集写入防护：state 快照自身的分集号必须与目标分集号一致。
+      // 此前这里先强行把 live store 的 currentEpisodeNumber 改成目标值再保存，
+      // 等于把 store 里的旧分集数据塞进新分集号（同时绕过了 saveToServer 的
+      // 跨集写入防线1）——React 的 currentEpisode 与 live store 在切集窗口期
+      // 存在偏差，「第2集数据整体写进第1集」的根因。
+      if ((state.currentEpisodeNumber ?? 1) !== episodeNumber || state.currentProjectId !== pid) {
+        console.error(
+          `[useEpisodeManager/saveEpisodeData] 阻止跨集写入：目标第${episodeNumber}集 ≠ store当前第${state.currentEpisodeNumber ?? 1}集（store 数据未保存）`,
+        );
+        message.warning('保存已取消：页面分集状态不一致（可能正在切换分集），请稍后重试');
+        return false;
+      }
+      const success = await saveToServer(state, episodeNumber);
       if (!success) {
         console.warn(`[useEpisodeManager] 保存第${episodeNumber}集失败`);
       }
@@ -372,7 +379,10 @@ export function useEpisodeManager(
             isGeneratingEpisodes: false,
           });
         } else {
-          // 步骤 3：一次性 setState 替换
+          // 步骤 3：一次性 setState 替换。
+          // 先同步 React 的 currentEpisode 再改 store——缩小「React 分集号与 live store
+          // 分集号不一致」的窗口，配合 saveEpisodeData 的跨集写入防护双保险
+          setCurrentEpisode(episodeNumber);
           useWorkflowStore.setState(buildSetStateFromLoadResult(result, pid, episodeNumber));
 
           // 恢复视频任务
