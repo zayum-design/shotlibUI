@@ -507,6 +507,8 @@ export const UserTaskPanel: React.FC = () => {
         if (filter === 'all') return true;
         return getTaskMediaType(task.type) === filter;
       })
+      // 生成顺序倒序：越晚创建的任务越靠前（createdAt 降序）。
+      // 此前更新任务状态会改变顺序（updatedAt 参与隐式排序），导致「排序是乱的」
       .sort((a, b) => b.createdAt - a.createdAt);
   }, [tasks, filter]);
 

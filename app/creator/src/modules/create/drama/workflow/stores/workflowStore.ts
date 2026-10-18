@@ -771,6 +771,7 @@ export const useWorkflowStore = create<WorkflowState>()(
     ...createFrameSlice(set, get),
     ...createBatchSlice(set, get),
     ...createModelSlice(set, get),
+    ...createEpisodeSlice(set, get),
     ...createBatchVideoQueueSlice(set, get),
   };
 });

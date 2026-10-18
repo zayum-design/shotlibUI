@@ -135,6 +135,8 @@ async function createEpisodeVideoAssetRows(
 
 export interface EpisodeVideoSliceActions {
   generateEpisodeVideo: (episodeId: string, assetIdMap?: Map<string, string>) => Promise<void>;
+  /** 取消片段的视频生成（二次确认后调用）：未提交移出批量队列，已提交停止轮询并清除任务状态 */
+  cancelEpisodeVideo: (episodeId: string) => void;
   getEpisodeVideoPreviewData: (episodeId: string) => { endpoint: string; body: any } | null;
   pollVideoTaskStatus: (episodeId: string, taskId: string, taskQueueTaskId?: string) => Promise<void>;
   checkPendingVideoTasks: () => void;
@@ -196,6 +198,41 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
   });
 
   return {
+    /** 取消片段的视频生成（二次确认后调用）：未提交移出批量队列，已提交停止轮询并清除任务状态 */
+    cancelEpisodeVideo: (episodeId: string): void => {
+      const ep = get().episodes.find((e) => e.id === episodeId);
+      if (!ep || !ep.isGenerating) return;
+      const videoTaskId = ep.videoTaskId;
+      if (videoTaskId) {
+        CANCELLED_VIDEO_POLLS.add(`${episodeId}:${videoTaskId}`);
+      }
+      // 拦截可能挂起的瞬态重试，并释放重入锁
+      CANCELLED_GENERATIONS.add(episodeId);
+      GENERATING_EPISODES.delete(episodeId);
+      stopVideoProgressTimer(episodeId);
+      // 任务抽屉条目置 cancelled
+      const tq = useTaskQueueStore.getState();
+      for (const t of tq.tasks.filter(
+        (t) => t.type === 'episode-video' && (t.metadata?.episodeId === episodeId || t.metadata?.subId === episodeId),
+      )) {
+        if (t.status === 'pending' || t.status === 'running' || t.status === 'polling') {
+          tq.updateTask(t.id, { status: 'cancelled', error: '已手动取消' });
+        }
+      }
+      // 批量队列中未提交的条目标记取消（runQueue 跳过，不再提交 API）
+      get().cancelBatchVideoItem(episodeId);
+      // 清除片段生成状态；videoTaskError 标记「已手动取消」供批量队列识别为跳过而非失败
+      set((state) => ({
+        episodes: state.episodes.map((e) =>
+          e.id === episodeId
+            ? { ...e, isGenerating: false, videoGenerationProgress: 0, videoTaskId: undefined, videoTaskStatus: undefined, videoTaskError: '已手动取消' }
+            : e
+        ),
+      }));
+      console.log(`[cancelEpisodeVideo] 已取消片段 ${ep.title || episodeId} 的视频生成（taskId=${videoTaskId || '未提交'}）`);
+    },
+
+
     getEpisodeVideoPreviewData: (episodeId: string): { endpoint: string; body: any } | null => {
       const { episodes, characters, scenes } = get();
       const episode = episodes.find((e) => e.id === episodeId);
@@ -773,39 +810,6 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
      *   （远端任务无法召回，仍在后台运行，但不再等待其结果）
      * - 未提交（批量队列排队中）：从队列取消该条目，不提交 API
      */
-    cancelEpisodeVideo: (episodeId: string) => {
-      const ep = get().episodes.find((e) => e.id === episodeId);
-      if (!ep || !ep.isGenerating) return;
-      const videoTaskId = ep.videoTaskId;
-      if (videoTaskId) {
-        CANCELLED_VIDEO_POLLS.add(`${episodeId}:${videoTaskId}`);
-      }
-      // 拦截可能挂起的瞬态重试，并释放重入锁
-      CANCELLED_GENERATIONS.add(episodeId);
-      GENERATING_EPISODES.delete(episodeId);
-      stopVideoProgressTimer(episodeId);
-      // 任务抽屉条目置 cancelled
-      const tq = useTaskQueueStore.getState();
-      for (const t of tq.tasks.filter(
-        (t) => t.type === 'episode-video' && (t.metadata?.episodeId === episodeId || t.metadata?.subId === episodeId),
-      )) {
-        if (t.status === 'pending' || t.status === 'running' || t.status === 'polling') {
-          tq.updateTask(t.id, { status: 'cancelled', error: '已手动取消' });
-        }
-      }
-      // 批量队列中未提交的条目标记取消（runQueue 跳过，不再提交 API）
-      get().cancelBatchVideoItem(episodeId);
-      // 清除片段生成状态；videoTaskError 标记「已手动取消」供批量队列识别为跳过而非失败
-      set((state) => ({
-        episodes: state.episodes.map((e) =>
-          e.id === episodeId
-            ? { ...e, isGenerating: false, videoGenerationProgress: 0, videoTaskId: undefined, videoTaskStatus: undefined, videoTaskError: '已手动取消' }
-            : e
-        ),
-      }));
-      console.log(`[cancelEpisodeVideo] 已取消片段 ${ep.title || episodeId} 的视频生成（taskId=${videoTaskId || '未提交'}）`);
-    },
-
     pollVideoTaskStatus: async (episodeId: string, taskId: string, taskQueueTaskId?: string) => {
       const maxAttempts = 720; // 最多轮询720次 (2小时)
       const interval = 10000; // 每10秒轮询一次

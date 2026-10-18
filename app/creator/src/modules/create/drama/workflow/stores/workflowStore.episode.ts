@@ -29,6 +29,9 @@ type GetFn = StoreApi<WorkflowState>['getState'];
 let isGenerateEpisodesRunning = false;
 
 export interface EpisodeSliceActions {
+  /** 取消片段的视频生成（二次确认后调用）：未提交移出批量队列，已提交停止轮询并清除任务状态 */
+  cancelEpisodeVideo: (episodeId: string) => void;
+
   generateEpisodes: () => Promise<void>;
   updateEpisode: (id: string, updates: any) => void;
   // 把一个片段选定的视频设置（分辨率/模型等）同步到本集所有未删除片段，并一次性持久化
