@@ -134,7 +134,13 @@ start_backend() {
   log "启动后端(生产模式) → http://localhost:$BACKEND_PORT (日志: $BACKEND_LOG)"
   (
     cd "$BACKEND_DIR"
-    NODE_ENV=production nohup node dist/src/main.js > "$BACKEND_LOG" 2>&1 &
+    # CORS_ALLOWED_ORIGINS 必须注入:生产模式白名单默认只有 shotlib.com 域名,
+    # vite preview 代理会透传 Origin(http://localhost:5175),不注入则所有 API
+    # 被 CORS 拒绝(页面能打开但角色/场景/道具/片段数据全空)。
+    # 进程环境变量优先级高于 .env 文件,仅影响 build.sh 启动的实例。
+    NODE_ENV=production \
+      CORS_ALLOWED_ORIGINS="http://localhost:$FRONTEND_PORT,http://localhost:5174,http://localhost:5173" \
+      nohup node dist/src/main.js > "$BACKEND_LOG" 2>&1 &
     echo $! > "$BACKEND_PID_FILE"
   )
 }
