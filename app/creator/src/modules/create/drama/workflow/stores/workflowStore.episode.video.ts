@@ -46,7 +46,7 @@ const ACTIVE_BULL_POLLS = new Set<string>();
 
 /** 提交遇瞬态错误时的自动重试上限与间隔 */
 const VIDEO_SUBMIT_MAX_RETRY = 2;
-const VIDEO_SUBMIT_RETRY_DELAY_MS = 8000;
+const VIDEO_SUBMIT_RETRY_DELAY_MS = 30000;
 
 /**
  * 瞬态传输错误判定：HTTP 5xx（含后端重启窗口 vite 代理返回的空 502，浏览器只见
@@ -55,7 +55,6 @@ const VIDEO_SUBMIT_RETRY_DELAY_MS = 8000;
  */
 const isTransientVideoSubmitError = (errMsg: string): boolean =>
   /^HTTP 5\d\d/.test(errMsg) ||
-  errMsg.includes('系统繁忙') ||
   errMsg.includes('Failed to fetch') ||
   errMsg.includes('NetworkError') ||
   errMsg.includes('Network request failed') ||
@@ -452,6 +451,16 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
           CANCELLED_GENERATIONS.delete(episodeId);
           console.log(`[generateEpisodeVideo/doGenerate] episode ${episodeId} 已取消，跳过重试提交`);
           return;
+        }
+        // 瞬态重试前的状态反查：第一次提交可能实际已到达 ComfyUI 并创建任务、
+        // 只是响应在网关/代理层丢失——此时 episode 已被反查机制接管（videoTaskId/isGenerating）
+        // 或轮询已启动，直接重试会产生孤儿远端任务（ComfyUI 里出现 2 个任务的根因）
+        if (submitAttempt > 0) {
+          const cur = get().episodes.find((e) => e.id === episodeId);
+          if (cur?.videoTaskId || cur?.isGenerating) {
+            console.log(`[generateEpisodeVideo/doGenerate] 重试反查：episode ${episodeId} 已被接管（videoTaskId=${cur.videoTaskId || '无'}, isGenerating=${cur.isGenerating}），跳过重试`);
+            return;
+          }
         }
         // 重入守卫：同一 episode 同时只允许一个生成流程，避免重复提交导致后端 llm_task 出现重复记录
         if (GENERATING_EPISODES.has(episodeId)) {
