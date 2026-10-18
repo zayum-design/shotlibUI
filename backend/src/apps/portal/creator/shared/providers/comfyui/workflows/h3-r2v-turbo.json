@@ -54,9 +54,16 @@
  "create_video": {
   "class_type": "CreateVideo",
   "inputs": {
-   "images": 8,
-   "audio": "sRGB",
-   "fps": 24
+   "images": [
+    "decode",
+    0
+   ],
+   "fps": 24,
+   "audio": [
+    "decode_audio",
+    0
+   ],
+   "codec": "auto"
   }
  },
  "clip": {
@@ -98,17 +105,9 @@
     "create_video",
     0
    ],
-   "filename_prefix": "video/MiniMax_H3",
+   "filename_prefix": "video/MiniMax_H3_Turbo",
    "format": "auto",
-   "codec": "auto",
-   "audio": "auto"
-  }
- },
- "frame_math": {
-  "class_type": "ComfyMathExpression",
-  "inputs": {
-   "values.a": "__DURATION__",
-   "expression": "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17"
+   "codec": "auto"
   }
  },
  "purge_vram": {
