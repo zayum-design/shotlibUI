@@ -332,7 +332,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
           // 衍生片段：首帧引导语（延续视频1=上一片段视频，视频延长任务）插入【分镜时间线】之前，
           // 紧贴镜头内容；全能参考不支持 first_frame 角色与参考图混用。
           // 「向后延续」为官方文档要求的时间延长任务关键词（文档：提示词需表达向前/向后延长、延续、续写意图）
-          const derivativeGuidance = isDerivative ? '向后延续视频1，画面无缝延续，' : '';
+          const derivativeGuidance = isDerivative ? '向后延续<Video 1>，画面无缝延续，' : '';
           previewRequestData = { endpoint: `/api/creator/episode/${episodeId}/video-with-references`, body: { videoPrompt: withDerivativeGuidance(refData.processedPrompt, derivativeGuidance), referenceImageUrls: refData.referenceImages.map((u) => replaceUrlWithAssetId(u) || u), referenceVideos: refData.referenceVideos.length > 0 ? refData.referenceVideos : undefined, referenceAudios: refData.referenceAudios.length > 0 ? refData.referenceAudios : undefined, referenceAudioMap: Object.keys(refData.referenceAudioMap).length > 0 ? refData.referenceAudioMap : undefined, model: refData.referenceModel, ratio: getCurrentProjectAspectRatio(), duration: refData.totalDuration, resolution: episode.videoResolution } };
         }
       }
@@ -629,7 +629,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
               // 紧贴镜头内容；全能参考不支持 first_frame 角色与参考图混用。
               // 「向后延续」为官方文档要求的时间延长任务关键词（文档：提示词需表达向前/向后延长、延续、续写意图）
               const isDerivative = hasDerivativeFirstFrameRef(episode, scenes);
-              const derivativeGuidance = isDerivative ? '向后延续视频1，画面无缝延续，' : '';
+              const derivativeGuidance = isDerivative ? '向后延续<Video 1>，画面无缝延续，' : '';
               const finalPrompt = withDerivativeGuidance(refData.processedPrompt, derivativeGuidance);
               console.log('[generateEpisodeVideo] referenceImageUrls after replace:', referenceImageUrls);
               console.log('[generateEpisodeVideo] derivativeGuidance:', derivativeGuidance || '(none)');
