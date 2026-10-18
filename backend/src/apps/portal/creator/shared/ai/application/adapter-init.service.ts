@@ -101,6 +101,7 @@ export class AdapterInitService implements OnModuleInit {
       path.resolve(cwd, 'src/apps/portal/creator/shared/providers/comfyui'),
     ];
     const comfyDir = candidates.find((d) =>
+      fs.existsSync(path.join(d, 'model.json')) ||
       fs.existsSync(path.join(d, 'comfyui-image.adapter.js')) ||
       fs.existsSync(path.join(d, 'comfyui-image.adapter.ts')),
     );
