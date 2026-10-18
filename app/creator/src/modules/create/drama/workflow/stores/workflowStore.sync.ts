@@ -51,9 +51,15 @@ import { userStorage } from '@/shared/utils/userScopedStorage';
   const loadModule = await import('./workflowStore.sync.load');
   const { markUnsaved, debouncedSave } = await import('./workflowStore.sync.save');
 
-  useWorkflowStore.subscribe(() => {
+  useWorkflowStore.subscribe((state) => {
     // 使用模块命名空间引用，每次读取当前值，避免闭包捕获固定值
     if (loadModule.isLoadingFromServer) return;
+    // 生成中跳过自动保存：视频进度计时器每秒 set() 更新进度会触发本订阅，
+    // 生成期间等同于每秒一次防抖保存、版本号持续 +1——多标签页/多端共存时
+    // 交替保存互相推高版本，后保存方连续 409 重试耗尽弹「保存冲突」
+    //（视频完成时保存爆发竞争最激烈，表现为每次生成完成必弹 409）。
+    // 完成/提交等关键节点有显式保存（saveToServer）兜底，跳过期间不丢数据。
+    if (state.episodes?.some((e) => e.isGenerating)) return;
     markUnsaved();
     debouncedSave(loadModule.isLoadingFromServer);
   });
