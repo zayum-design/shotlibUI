@@ -509,6 +509,152 @@ async function ensureCharacterImageAssets(
 }
 
 /**
+ * 导入数据视频/音频资产转存（修复跨项目导入视频错串的根因）：
+ * 此前只转存了角色/道具/场景图片，片段的 generatedVideoUrl / generatedVideos[].url
+ * / 分镜参考音频 / 项目级 audioAssets 全部原样保留——仍指向项目A的 OSS 地址与资产行，
+ * 项目B保存/流转时同一 URL 被多片段引用即错串。
+ *
+ * 行为：
+ * 1. 收集全部视频/音频 URL，经后端 transfer-assets 转存到当前项目 OSS 路径（新建资产行）
+ * 2. 回写：generatedVideoUrl/generatedVideoAssetId、generatedVideos[].url/.assetId、
+ *    分镜 referenceAudios/referenceAudioMap、项目级 audioAssets 全部替换为新地址/新 assetId
+ * 3. 转存失败的视频字段清空（视频错串危害大，宁可让用户重新生成也不残留旧项目 URL）；
+ *    音频失败降级保留原 URL（参考素材，危害低）
+ */
+async function ensureEpisodeVideoAudioAssets(
+  projectId: string,
+  cleanedAssets: any,
+  cleanedEpisodesData: Record<number, any>,
+  onProgress?: (done: number, total: number) => void,
+): Promise<void> {
+  // 收集所有视频/音频 URL（sourceUrl -> 转存请求元数据）
+  type VideoAudioItem = { url: string; assetType: string; episodeNumber?: number; metadata?: Record<string, any> };
+  const toTransfer = new Map<string, VideoAudioItem>();
+  const add = (url: any, assetType: string, episodeNumber?: number, metadata?: Record<string, any>) => {
+    if (typeof url !== 'string' || !url || !/^https?:\/\//.test(url)) return;
+    if (!toTransfer.has(url)) toTransfer.set(url, { url, assetType, episodeNumber, metadata });
+  };
+
+  const visitEpisodeVideos = (ep: any, episodeNumber?: number) => {
+    if (!ep || typeof ep !== 'object') return;
+    add(ep.generatedVideoUrl, 'episode_video', episodeNumber, { episodeId: ep.id, title: ep.title, kind: 'current' });
+    if (Array.isArray(ep.generatedVideos)) {
+      ep.generatedVideos.forEach((v: any) => add(v?.url, 'episode_video', episodeNumber, { episodeId: ep.id, title: ep.title, kind: 'history' }));
+    }
+    // 分镜参考音频
+    if (Array.isArray(ep.shots)) {
+      for (const shot of ep.shots) {
+        (shot?.referenceAudios || []).forEach((u: string) => add(u, 'reference_audio', episodeNumber, { kind: 'reference_audio' }));
+        if (shot?.referenceAudioMap && typeof shot.referenceAudioMap === 'object') {
+          Object.values(shot.referenceAudioMap).forEach((u) => add(u, 'reference_audio', episodeNumber, { kind: 'reference_audio' }));
+        }
+      }
+    }
+  };
+
+  // 遍历所有分集的片段
+  for (const [epNum, epData] of Object.entries(cleanedEpisodesData || {})) {
+    const ep = epData as any;
+    const n = Number(epNum) || undefined;
+    if (Array.isArray(ep?.episodes)) ep.episodes.forEach((e: any) => visitEpisodeVideos(e, n));
+    // 分集级参考音频（部分版本存在）
+    (ep?.referenceAudios || []).forEach((u: string) => add(u, 'reference_audio', n, { kind: 'reference_audio' }));
+  }
+  // currentEpisodeData（部分数据结构单独存在）
+  if (Array.isArray(cleanedAssets?.currentEpisodeData?.episodes)) {
+    cleanedAssets.currentEpisodeData.episodes.forEach((e: any) => visitEpisodeVideos(e, cleanedAssets.currentEpisode));
+  }
+  // 项目级音频资产
+  if (Array.isArray(cleanedAssets?.audioAssets)) {
+    cleanedAssets.audioAssets.forEach((a: any) => add(a?.url, 'audio_asset', 0, { audioId: a?.id, name: a?.name, kind: 'audio' }));
+  }
+
+  const urls = Array.from(toTransfer.keys());
+  if (urls.length === 0) return;
+
+  console.log(`[ensureEpisodeVideoAudioAssets] 待转存视频/音频: ${urls.length} 个`);
+
+  // 分批转存（沿用图片转存的批次与超时配置）
+  const transferred = new Map<string, { url: string; assetId: string }>();
+  const BATCH = 50; // 视频文件大，批次比图片小
+  const batches = Math.ceil(urls.length / BATCH);
+  let done = 0;
+  for (let i = 0; i < urls.length; i += BATCH) {
+    const batch = urls.slice(i, i + BATCH).map((u) => toTransfer.get(u)!);
+    try {
+      const res = await projectSyncApi.transferAssets(projectId, { projectType: 'drama', assets: batch });
+      if (res.success && Array.isArray(res.data)) {
+        for (const item of res.data) {
+          if (item?.url && item?.assetId) transferred.set(item.sourceUrl, { url: item.url, assetId: item.assetId });
+        }
+      }
+    } catch (e) {
+      console.warn('[ensureEpisodeVideoAudioAssets] 转存批次失败，保留原地址兜底:', e);
+    }
+    done += 1;
+    onProgress?.(done, batches);
+  }
+
+  if (transferred.size > 0) {
+    console.log(`[ensureEpisodeVideoAudioAssets] 已转存 ${transferred.size}/${urls.length} 个视频/音频到新项目`);
+  }
+
+  // 回写：片段视频（命中换新 URL+assetId，未命中清空避免残留旧项目 URL）
+  const rewriteEpisode = (ep: any) => {
+    if (!ep || typeof ep !== 'object') return;
+    const cur = ep.generatedVideoUrl;
+    if (cur) {
+      const t = transferred.get(cur);
+      if (t) {
+        ep.generatedVideoUrl = t.url;
+        ep.generatedVideoAssetId = t.assetId;
+      } else {
+        // 转存失败/非本平台 URL：清空当前视频（用户重新生成），否则残留旧项目地址错串
+        ep.generatedVideoUrl = undefined;
+        ep.generatedVideoAssetId = undefined;
+      }
+    }
+    if (Array.isArray(ep.generatedVideos)) {
+      ep.generatedVideos = ep.generatedVideos
+        .map((v: any) => {
+          if (!v?.url) return null;
+          const t = transferred.get(v.url);
+          return t ? { ...v, url: t.url, assetId: t.assetId } : null;
+        })
+        .filter(Boolean);
+    }
+    // 分镜参考音频：命中换新 URL，未命中保留原地址（参考素材，降级不阻断）
+    if (Array.isArray(ep.shots)) {
+      for (const shot of ep.shots) {
+        if (Array.isArray(shot?.referenceAudios)) {
+          shot.referenceAudios = shot.referenceAudios.map((u: string) => transferred.get(u)?.url || u);
+        }
+        if (shot?.referenceAudioMap && typeof shot.referenceAudioMap === 'object') {
+          for (const k of Object.keys(shot.referenceAudioMap)) {
+            const u = shot.referenceAudioMap[k];
+            if (transferred.has(u)) shot.referenceAudioMap[k] = transferred.get(u)!.url;
+          }
+        }
+      }
+    }
+  };
+
+  for (const epData of Object.values(cleanedEpisodesData || {})) {
+    const ep = epData as any;
+    if (Array.isArray(ep?.episodes)) ep.episodes.forEach(rewriteEpisode);
+  }
+  if (Array.isArray(cleanedAssets?.currentEpisodeData?.episodes)) {
+    cleanedAssets.currentEpisodeData.episodes.forEach(rewriteEpisode);
+  }
+  // 项目级音频资产：命中换新 URL
+  if (Array.isArray(cleanedAssets?.audioAssets)) {
+    cleanedAssets.audioAssets = cleanedAssets.audioAssets.map((a: any) =>
+      a?.url && transferred.has(a.url) ? { ...a, url: transferred.get(a.url)!.url } : a,
+    );
+  }
+}
+
+/**
  * 检测导入数据中的本地相对路径图片地址（形如 ./characters/avatars/… 或 /api/workspace/…）。
  * 这是导出 zip 内 workflow.json 的特征（仅供本地工作流使用）；
  * 导入必须使用保留原始 URL 的 workflow-cloud.json，否则相对路径在浏览器端全部 404。
@@ -980,7 +1126,13 @@ async function applyV2ProjectData(
   // 此处不再单独删除资产；ensureCharacterImageAssets 会按导入数据重建 image_asset 行。
   onProgress?.(12, '重建图片资产…');
   await ensureCharacterImageAssets(projectId, cleanedAssets, cleanedEpisodesData, (done, total) => {
-    onProgress?.(12 + Math.round(28 * (total > 0 ? done / total : 1)), `重建图片资产（${done}/${total}）…`);
+    onProgress?.(12 + Math.round(20 * (total > 0 ? done / total : 1)), `重建图片资产（${done}/${total}）…`);
+  });
+
+  // 视频/音频资产转存到新项目（修复跨项目导入视频错串：URL/assetId 残留项目A 地址）
+  onProgress?.(34, '转存视频/音频资产…');
+  await ensureEpisodeVideoAudioAssets(projectId, cleanedAssets, cleanedEpisodesData, (done, total) => {
+    onProgress?.(34 + Math.round(10 * (total > 0 ? done / total : 1)), `转存视频/音频资产（${done}/${total}）…`);
   });
 
   // 项目级剧本（旧格式回退用）和目标分集专属剧本
