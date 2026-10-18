@@ -864,6 +864,15 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
           }
 
           if (response.data.status === 'failed' || response.data.error) {
+            // 诊断：打印判定失败时的完整响应，定位是后端真失败还是数据残留/错串
+            console.error('[pollVideoTaskStatus] 判定失败，完整响应:', JSON.stringify({
+              episodeId, taskId, modelId,
+              status: response.data.status,
+              error: response.data.error,
+              videoUrl: response.data.videoUrl,
+              success: response.success,
+              message: response.message,
+            }));
             throw new Error(response.data.error?.message || '视频生成任务失败');
           }
 
