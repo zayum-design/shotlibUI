@@ -16,7 +16,7 @@
   "class_type": "VAEDecode",
   "inputs": {
    "samples": [
-    "cleanup_gpu",
+    "sample",
     0
    ],
    "vae": [
@@ -110,26 +110,6 @@
    "codec": "auto"
   }
  },
- "purge_vram": {
-  "class_type": "LayerUtility: PurgeVRAM V2",
-  "inputs": {
-   "anything": [
-    "sample",
-    0
-   ],
-   "purge_cache": true,
-   "purge_models": true
-  }
- },
- "cleanup_gpu": {
-  "class_type": "easy cleanGpuUsed",
-  "inputs": {
-   "anything": [
-    "sample",
-    0
-   ]
-  }
- },
  "sample": {
   "class_type": "SamplerCustomAdvanced",
   "inputs": {
@@ -155,20 +135,11 @@
    ]
   }
  },
- "sage_patch": {
-  "class_type": "MiniMaxH3MemoryEfficientSageAttentionPatch",
-  "inputs": {
-   "model": [
-    "unet",
-    0
-   ]
-  }
- },
  "attention_backend": {
   "class_type": "ModelAttentionBackend",
   "inputs": {
    "model": [
-    "sage_patch",
+    "unet",
     0
    ],
    "attention_backend": "pytorch attention"
