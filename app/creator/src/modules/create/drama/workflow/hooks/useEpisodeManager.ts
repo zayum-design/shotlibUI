@@ -229,6 +229,13 @@ export function useEpisodeManager(
     if (result.episodesNeedRecovery.length === 0) return;
     console.log(`[episodeManager] 检测到 ${result.episodesNeedRecovery.length} 个片段有未完成的视频任务，自动恢复轮询`);
 
+    // 不可恢复片段数（用于汇总提示）：这些 videoTaskId 多为历史错串残留、
+    // 已从服务器历史还原的旧失败条目、或 ComfyUI 已不存在的任务——
+    // 自动恢复只会制造幻影任务条目并轮询不属于本片段/已死的任务
+    let unrecoverableCount = 0;
+    // 恢复轮询的任务年龄上限：超过即视为死任务（历史残留），不再续轮询
+    const TASK_RECOVERY_MAX_AGE_MS = 30 * 60 * 1000;
+
     for (const { id: epId, videoTaskId } of result.episodesNeedRecovery) {
       setTimeout(async () => {
         const { useTaskQueueStore } = await import('@/shared/stores/taskQueueStore');
@@ -236,26 +243,49 @@ export function useEpisodeManager(
         const ep = wfStore.getState().episodes.find((e) => e.id === epId);
         if (!ep || ep.videoTaskId !== videoTaskId || ep.generatedVideoUrl) return;
 
+        // 标记片段失败（不落库、不写抽屉）。若任务实际仍在其他设备生成中，
+        // 完成后刷新会带上 generatedVideoUrl 自愈；死任务则由用户重新生成
+        const markUnrecoverable = () => {
+          unrecoverableCount++;
+          wfStore.setState((state) => ({
+            episodes: state.episodes.map((e) =>
+              e.id === epId
+                ? { ...e, isGenerating: false, videoGenerationProgress: 0, videoTaskStatus: 'failed' as const, videoTaskError: '任务无法在本机恢复（任务记录丢失或已失效），请重新生成' }
+                : e
+            ),
+          }));
+          console.warn(`[episodeManager] 片段 ${ep.title || epId} 的 videoTaskId=${videoTaskId} 判定为不可恢复，跳过自动恢复（不创建任务条目）`);
+          if (unrecoverableCount === 1) {
+            message.warning('部分片段的视频任务无法在本机恢复（任务记录丢失或已失效），已标记为失败，请检查后重新生成');
+          }
+        };
+
         const tqState = useTaskQueueStore.getState();
         const existingTasks = tqState.tasks.filter(
           (t) => t.type === 'episode-video' && (t.metadata?.episodeId === epId || t.metadata?.subId === epId),
         );
         let taskQueueTaskId: string | undefined;
 
-        if (existingTasks.length > 0) {
-          const latestTask = existingTasks.sort((a, b) => b.createdAt - a.createdAt)[0];
-          taskQueueTaskId = latestTask.id;
-          if (latestTask.status === 'failed') {
-            tqState.updateTask(taskQueueTaskId, { status: 'running', error: undefined });
-          }
-        } else {
-          taskQueueTaskId = tqState.addTask({
-            type: 'episode-video',
-            name: `生成视频: ${ep.title || '片段'}`,
-            status: 'running',
-            modelVariant: ep.model,
-            metadata: { episodeId: epId, projectId: projId, videoTaskId },
-          });
+        if (existingTasks.length === 0) {
+          // 本地任务抽屉无对应条目（本浏览器从未提交过）：该 videoTaskId 属于
+          // 历史错串残留/其他设备提交/已失效任务，不可盲目恢复——否则切个分集
+          // tab 就会往历史任务里塞幻影条目并轮询不属于本片段的任务
+          markUnrecoverable();
+          return;
+        }
+
+        const latestTask = existingTasks.sort((a, b) => b.createdAt - a.createdAt)[0];
+        const taskAge = Date.now() - latestTask.createdAt;
+        if (latestTask.status === 'failed' && taskAge > TASK_RECOVERY_MAX_AGE_MS) {
+          // 旧失败条目（含从服务器历史还原的"页面刷新，任务中断"）：底层任务早已死亡，
+          // 恢复轮询只会卡轮询到超时，按不可恢复处理
+          markUnrecoverable();
+          return;
+        }
+
+        taskQueueTaskId = latestTask.id;
+        if (latestTask.status === 'failed') {
+          tqState.updateTask(taskQueueTaskId, { status: 'running', error: undefined });
         }
 
         wfStore.getState().pollVideoTaskStatus(epId, videoTaskId, taskQueueTaskId).catch((err: unknown) => {

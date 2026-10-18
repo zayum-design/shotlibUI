@@ -5,9 +5,11 @@
  * - 严格按片段列表顺序逐个提交，上一片段视频生成成功后才提交下一片段
  * - 衍生片段（isDerivative）提交前校验上一片段已有视频并幂等截取尾帧，
  *   其 reference_video 由 generateEpisodeVideo 内部自动取上一片段视频
- * - 队列整体持久化到 localStorage（key 含 projectId+分集），浏览器刷新后自动恢复续跑
+ * - 队列整体持久化到 localStorage（key 含 projectId+分集），刷新/重开页面后
+ *   经用户确认（Modal）才恢复续跑，绝不静默自动提交（避免幻影批量提交）
  * - 停止：在跑的片段继续完成，不再开始新片段；失败条目记日志后继续后续条目
  */
+import { Modal } from 'antd';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { setSkipPreview, useWorkflowStore } from './workflowStore';
 import { getPrevVisibleEpisode } from './workflowStore.episode.video';
@@ -48,13 +50,15 @@ export interface BatchVideoQueueSliceActions {
   startBatchVideoQueue: (episodes: WorkflowState['episodes']) => Promise<void>;
   /** 停止队列：在跑片段继续完成，不再开始新片段 */
   stopBatchVideoQueue: () => void;
-  /** 页面挂载时调用：检测到未完成的持久化队列则自动恢复续跑 */
+  /** 页面挂载时调用：检测到未完成的持久化队列则弹确认，经用户同意后才恢复续跑 */
   resumeBatchVideoQueueIfNeeded: () => void;
 }
 
 export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQueueSliceState & BatchVideoQueueSliceActions {
   /** 本次页面会话的运行令牌：停止/重启时令牌 +1，旧循环在下一个检查点退出 */
   let runToken = 0;
+  /** 本会话已对哪条持久化队列弹过恢复确认（防 effect 重复触发反复弹窗） */
+  const promptedQueues = new Set<string>();
 
   const persist = (queue: BatchVideoQueue | null) => {
     set({ batchVideoQueue: queue });
@@ -286,10 +290,29 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       const q = readPersisted(projectId, get().currentEpisodeNumber ?? 1);
       if (!q || q.status !== 'running') return;
       if (get().batchVideoQueue?.status === 'running') return; // 本会话已在跑
-      persist(q);
+      // 同一会话同一条队列只弹一次确认，避免 episodes.length 变化反复触发
+      const queueKey = `${projectId}:${q.episodeNumber}:${q.startedAt}`;
+      if (promptedQueues.has(queueKey)) return;
+      promptedQueues.add(queueKey);
       const remaining = Math.max(0, q.items.length - q.currentIndex);
-      message.info(`检测到未完成的批量生成队列（剩余 ${remaining} 个片段），自动继续`);
-      void runQueue(q);
+      // 静默自动恢复是"点分集 tab 即自动提交批量任务"的幻影提交根因——
+      // 批量生成涉及真实 AI 计费，必须经用户确认后才续跑；拒绝则停止并清除持久化队列
+      Modal.confirm({
+        title: '检测到未完成的批量生成',
+        content: `上次有 ${remaining} 个片段的视频批量生成未完成，是否继续？（不涉及的任务可点停止）`,
+        okText: '继续生成',
+        cancelText: '停止队列',
+        onOk: () => {
+          if (get().batchVideoQueue?.status === 'running') return;
+          persist(q);
+          message.info(`继续批量生成队列（剩余 ${remaining} 个片段），将按片段顺序逐个生成`);
+          void runQueue(q);
+        },
+        onCancel: () => {
+          persist({ ...q, status: 'stopped' });
+          message.info('已停止未完成的批量生成队列');
+        },
+      });
     },
   };
 }
