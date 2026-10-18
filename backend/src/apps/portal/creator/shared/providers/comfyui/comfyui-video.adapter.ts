@@ -323,7 +323,11 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
             class_type: 'GetVideoComponents',
             inputs: { video: [loadId, 0] },
           };
+          // GetVideoComponents 输出 [images, audio, fps, ...]：
+          // 槽 0 拆帧接 ref_videos，槽 1 音频轨接 ref_video_audios——
+          // 衍生片段的参考视频带声音/口型参照，只接帧会丢音频延续性
           r2vNode.inputs[`ref_videos.ref_video_${i}`] = [compId, 0];
+          r2vNode.inputs[`ref_video_audios.ref_video_audio_${i}`] = [compId, 1];
         }
       }
     }

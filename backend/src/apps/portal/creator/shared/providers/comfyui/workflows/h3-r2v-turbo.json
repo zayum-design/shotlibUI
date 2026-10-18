@@ -94,7 +94,7 @@
     0
    ],
    "scheduler": "simple",
-   "steps": "__STEPS__",
+   "steps": 4,
    "denoise": 1
   }
  },
@@ -152,7 +152,7 @@
     "attention_backend",
     0
    ],
-   "lora_name": "MiniMax_h3/lightx2v/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+   "lora_name": "MiniMax_h3/lightx2v/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
    "strength_model": 1
   }
  },
@@ -180,7 +180,7 @@
  "unet": {
   "class_type": "UNETLoader",
   "inputs": {
-   "unet_name": "MiniMax-H3/Comfy-Org/minimax_h3_fl2va_int8_convrot.safetensors",
+   "unet_name": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
    "weight_dtype": "default"
   }
  }
