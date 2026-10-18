@@ -422,10 +422,10 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         let taskId: string;
         let backendId: number | undefined;
         const taskStartTime = Date.now();
-        if (latestExistingTask && ['running', 'polling'].includes(latestExistingTask.status)) {
+        if (latestExistingTask && ['pending', 'running', 'polling'].includes(latestExistingTask.status)) {
           taskId = latestExistingTask.id;
           backendId = latestExistingTask.metadata?.backendId as number | undefined;
-          console.log(`[generateEpisodeVideo/doGenerate] 复用中断任务 taskId=${taskId}, backendId=${backendId}`);
+          console.log(`[generateEpisodeVideo/doGenerate] 复用${latestExistingTask.status === 'pending' ? '排队中' : '中断'}任务 taskId=${taskId}, backendId=${backendId}`);
         } else {
           taskId = addTask({
             type: 'episode-video',

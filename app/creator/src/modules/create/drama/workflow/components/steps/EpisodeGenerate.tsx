@@ -566,8 +566,7 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
                   <Button
                     type="primary"
                     onClick={handleBatchGenerate}
-                    disabled={!batchVideoModel || generatedCount === totalCount || episodes.some(ep => ep.isGenerating) || isBatchGenerating}
-                    loading={episodes.some(ep => ep.isGenerating)}
+                    disabled={!batchVideoModel || generatedCount === totalCount}
                     icon={<Play size={16} />}
                     className="bg-accent-success border-0"
                   >
