@@ -211,7 +211,7 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
           advance();
           continue;
         }
-        const ep = get().episodes.find((e) => e.id === item.episodeId);
+        let ep = get().episodes.find((e) => e.id === item.episodeId);
         if (!ep || ep.deleted) {
           advance();
           continue;
@@ -222,14 +222,29 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
           advance();
           continue;
         }
+        // 队列自有片段脏数据清理：残留的 videoTaskId（错串遗留/ComfyUI 已删除的死任务）
+        // 不能接管——clear 后由下方重新提交；否则等接管 75s 超时会误触发首片段熔断全灭
+        if (ep.videoTaskId && !ep.isGenerating) {
+          const myEntryId = queue.taskEntryIds?.[item.episodeId];
+          const myEntry = myEntryId ? useTaskQueueStore.getState().tasks.find((t) => t.id === myEntryId) : undefined;
+          const owned = !!(myEntry?.metadata?.videoTaskId && myEntry.metadata.videoTaskId === ep.videoTaskId);
+          if (!owned) {
+            set((state) => ({
+              episodes: state.episodes.map((e) =>
+                e.id === item.episodeId ? { ...e, videoTaskId: undefined } : e
+              ),
+            }));
+            ep = get().episodes.find((e) => e.id === item.episodeId);
+            if (!ep) { advance(); continue; }
+          }
+        }
         // 已被接管（恢复机制已恢复轮询或服务端持久化了 videoTaskId）：不重复提交，等待完成即可
         let needSubmit = !ep.isGenerating && !ep.videoTaskId;
         if (needSubmit) {
-          if (resumed) {
-            // 仅恢复场景需要等恢复机制反查接管（≤75s）：刷新落在「提交返回前」窗口时
-            // 后端任务稍后落库，checkPendingVideoTasks 会接管——新鲜启动的队列无此窗口，
-            // 等待纯属空耗（曾导致点击批量生成后 75s 才出现首个任务条目）
-            cleanupInterruptedEntries(item.episodeId);
+          cleanupInterruptedEntries(item.episodeId);
+          // 接管等待仅首个片段且需提交时做（「提交返回前」窗口只会出现在第一个待处理条目），
+          // 后续片段等待纯属空耗
+          if (resumed && queue.currentIndex === 0) {
             const takeover = await waitForTakeover(item.episodeId, token);
             if (token !== runToken) return;
             const cur = get().episodes.find((e) => e.id === item.episodeId);
@@ -239,8 +254,6 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
               continue;
             }
             needSubmit = !cur || (!cur.isGenerating && !cur.videoTaskId);
-          } else {
-            cleanupInterruptedEntries(item.episodeId);
           }
           if (needSubmit) {
             // 衍生片段：上一片段视频必须已生成成功，否则本条失败继续后续
@@ -412,4 +425,30 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
 /** 供组件外部直接读取当前队列（免订阅整个 store） */
 export function getBatchVideoQueue(): BatchVideoQueue | null {
   return useWorkflowStore.getState().batchVideoQueue;
+}
+
+/**
+ * 片段是否属于某个「running 状态的持久化批量队列」（待处理条目）。
+ * 用于 recoverVideoTasks 让位：队列自有片段由 runQueue 统一管理，
+ * 恢复机制不抢（否则会拿队列排队条目轮询错串残留的脏 videoTaskId，互相打架）。
+ */
+export function isEpisodeInRunningBatchQueue(episodeId: string): boolean {
+  const q = useWorkflowStore.getState().batchVideoQueue;
+  if (q && q.status === 'running' && q.currentIndex < q.items.length &&
+      q.items.slice(q.currentIndex).some((i) => i.episodeId === episodeId)) {
+    return true;
+  }
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith('shotlib:batch-video-queue:')) continue;
+      const pq = JSON.parse(localStorage.getItem(key) || 'null');
+      if (pq?.v === 1 && pq.status === 'running' && Array.isArray(pq.items) &&
+          pq.currentIndex < pq.items.length &&
+          pq.items.slice(pq.currentIndex).some((it: BatchVideoQueueItem) => it.episodeId === episodeId)) {
+        return true;
+      }
+    }
+  } catch {}
+  return false;
 }

@@ -14,6 +14,7 @@ import {
   type WorkflowLoadResult,
 } from '@/modules/create/drama/workflow/stores/workflowStore.sync.load';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
+import { isEpisodeInRunningBatchQueue } from '@/modules/create/drama/workflow/stores/workflowStore.batchVideoQueue';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import { clearEpisodeStorage } from '@/modules/create/drama/workflow/stores/workflowStore.storage';
 import { saveGuard } from '@/modules/create/drama/workflow/utils/workflowSaveGuard';
@@ -247,6 +248,13 @@ export function useEpisodeManager(
     const TASK_RECOVERY_MAX_AGE_MS = 30 * 60 * 1000;
 
     for (const { id: epId, videoTaskId } of result.episodesNeedRecovery) {
+      // 属于 running 批量队列的片段由队列自行管理（含脏 videoTaskId 清理与重新提交），
+      // 恢复机制让位——否则队列确认续跑与恢复机制同时动同一批片段会互相打架：
+      // 恢复把队列排队条目抢去轮询死 taskId，队列等接管失败 → 首片段熔断全灭
+      if (isEpisodeInRunningBatchQueue(epId)) {
+        console.log(`[episodeManager] 片段 ${epId} 属于运行中的批量队列，跳过恢复（由队列接管）`);
+        continue;
+      }
       setTimeout(async () => {
         const { useTaskQueueStore } = await import('@/shared/stores/taskQueueStore');
         const wfStore = useWorkflowStore;
