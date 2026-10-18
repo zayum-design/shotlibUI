@@ -113,10 +113,9 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   init: async () => {
     set({ isLoading: true });
     try {
-      const genericRes = await projectSyncApi.getProjects();
-
       let allProjects: Project[] = [];
 
+      const genericRes = await projectSyncApi.getProjects();
       if (genericRes.success) {
         const data = genericRes.data as any;
         const list = Array.isArray(data) ? data : data?.list || [];
@@ -124,6 +123,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       } else {
         console.warn('[projectStore] getProjects returned success=false:', (genericRes as any).message);
       }
+
 
       // 按 updatedAt 倒序排列
       allProjects.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
