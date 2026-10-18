@@ -113,9 +113,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   init: async () => {
     set({ isLoading: true });
     try {
-      const [genericRes, musicRes] = await Promise.all([
-        projectSyncApi.getProjects(),
-      ]);
+      const genericRes = await projectSyncApi.getProjects();
 
       let allProjects: Project[] = [];
 
@@ -125,12 +123,6 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
         allProjects = allProjects.concat(list.map(mapProject));
       } else {
         console.warn('[projectStore] getProjects returned success=false:', (genericRes as any).message);
-      }
-
-      if (musicRes?.success) {
-        const data = musicRes.data as any;
-        const list = Array.isArray(data) ? data : data?.list || [];
-        allProjects = allProjects.concat(list.map(mapProject));
       }
 
       // 按 updatedAt 倒序排列

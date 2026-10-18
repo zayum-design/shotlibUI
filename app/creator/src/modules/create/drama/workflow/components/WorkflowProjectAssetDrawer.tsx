@@ -366,7 +366,7 @@ export const WorkflowProjectAssetDrawer: React.FC<WorkflowProjectAssetDrawerProp
         footer={null}
         onCancel={() => setVideoPreviewUrl('')}
         centered
-        size={720}
+        width={720}
         title="视频预览"
         destroyOnHidden
       >
@@ -381,7 +381,7 @@ export const WorkflowProjectAssetDrawer: React.FC<WorkflowProjectAssetDrawerProp
         footer={null}
         onCancel={() => setVoicePreviewUrl('')}
         centered
-        size={480}
+        width={480}
         title="音色试听"
         destroyOnHidden
       >
