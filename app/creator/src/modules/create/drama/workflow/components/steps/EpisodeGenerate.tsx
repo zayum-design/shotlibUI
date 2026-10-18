@@ -5,7 +5,7 @@ import { buildUrl, getMemberTokenFromCookie } from '@/shared/config/api';
 import { motion } from 'framer-motion';
 import { useWorkflowStore, shouldPreview, triggerPreview } from '../../stores/workflowStore';
 import { useProjectStore } from '@/shared/stores/projectStore';
-import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
+import { useLoadingStore } from '@/shared/stores/useLoadingStore';
 import { EpisodeCard } from '@/shared/components/ui/EpisodeCard';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
 import { getVideoResolutionOptions } from '@/shared/utils/videoResolution';
@@ -277,9 +277,9 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
       return;
     }
 
-    // 立即显示全局载入遮罩（文字进度），任务队列创建完成后由 startBatchVideoQueue 关闭
-    const { setGlobalLoading } = useTaskQueueStore.getState();
-    setGlobalLoading(true, '正在准备批量生成…');
+    // 立即显示整页全局遮罩（与生成剧本同款，含文字进度），任务队列创建完成后由 startBatchVideoQueue 关闭
+    const pageLoading = useLoadingStore.getState();
+    pageLoading.show({ title: '正在批量生成视频', description: '正在准备批量生成…' });
 
     // 合规前置检查：与单条生成（EpisodeCard）同一套门禁，
     // 防止批量路径绕过合规 dialog 直接提交未审核图片
@@ -295,7 +295,7 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
         }).hasUncompliant,
     );
     if (offenders.length > 0) {
-      setGlobalLoading(false);
+      pageLoading.hide();
       // 首尾帧模式的片段审核对象是首尾帧图，需在片段卡片上单独处理
       const framesModeOffenders = offenders.filter(
         (ep) => ep.videoGenerationMode === 'first_last_frame',
@@ -322,7 +322,7 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
     }
 
     if (shouldPreview() && previewItems.length > 0) {
-      setGlobalLoading(false);
+      pageLoading.hide();
       triggerPreview(previewItems, executeBatchGenerate);
       return;
     }
@@ -331,8 +331,8 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
       await executeBatchGenerate();
     } finally {
       // startBatchVideoQueue 正常路径已关闭遮罩；异常中断兜底关闭，避免遮罩常驻
-      if (useTaskQueueStore.getState().globalLoading.visible) {
-        setGlobalLoading(false);
+      if (useLoadingStore.getState().isOpen) {
+        useLoadingStore.getState().hide();
       }
     }
   };

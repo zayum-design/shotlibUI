@@ -229,6 +229,16 @@ export function useEpisodeManager(
     if (result.episodesNeedRecovery.length === 0) return;
     console.log(`[episodeManager] 检测到 ${result.episodesNeedRecovery.length} 个片段有未完成的视频任务，自动恢复轮询`);
 
+    // 整页全局遮罩（与生成剧本同款）：载入并恢复进行中的视频生成任务期间显示，
+    // 恢复动作全部发起后自动关闭（内部 setTimeout 为 1s，留 1.5s 余量）
+    void import('@/shared/stores/useLoadingStore').then(({ useLoadingStore }) => {
+      useLoadingStore.getState().show({
+        title: '正在载入视频生成任务',
+        description: `${result.episodesNeedRecovery.length} 个片段的任务待恢复，正在查询…`,
+      });
+      setTimeout(() => useLoadingStore.getState().hide(), 1500);
+    });
+
     // 不可恢复片段数（用于汇总提示）：这些 videoTaskId 多为历史错串残留、
     // 已从服务器历史还原的旧失败条目、或 ComfyUI 已不存在的任务——
     // 自动恢复只会制造幻影任务条目并轮询不属于本片段/已死的任务

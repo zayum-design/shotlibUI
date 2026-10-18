@@ -473,7 +473,7 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
 type MediaFilter = 'all' | 'text' | 'image' | 'video' | 'audio';
 
 export const UserTaskPanel: React.FC = () => {
-  const { tasks, isUserTaskPanelOpen, setUserTaskPanelOpen, clearCompleted, clearAll, historyLoading, globalLoading, setGlobalLoading } = useTaskQueueStore();
+  const { tasks, isUserTaskPanelOpen, setUserTaskPanelOpen, clearCompleted, clearAll, historyLoading } = useTaskQueueStore();
   const [filter, setFilter] = useState<MediaFilter>('all');
 
   const filteredTasks = useMemo(() => {
@@ -484,15 +484,6 @@ export const UserTaskPanel: React.FC = () => {
       })
       .sort((a, b) => b.createdAt - a.createdAt);
   }, [tasks, filter]);
-
-  // 进行中的视频生成任务数：>0 时历史载入也强制显示全局遮罩（任务记录载入完成才关闭）
-  const activeVideoCount = useMemo(
-    () =>
-      tasks.filter(
-        (t) => t.type === 'episode-video' && (t.status === 'pending' || t.status === 'running' || t.status === 'polling'),
-      ).length,
-    [tasks],
-  );
 
   const counts = useMemo(() => {
     const total = tasks.length;
@@ -558,43 +549,36 @@ export const UserTaskPanel: React.FC = () => {
         </div>
 
         {/* 任务列表 */}
-        <div className="flex-1 overflow-auto pr-1 relative">
-          {filteredTasks.length === 0 && !historyLoading ? (
-            <Empty
-              description={
-                <div className="py-8">
-                  <div className="w-16 h-16 mx-auto mb-4 rounded-full bg-bg-tertiary flex items-center justify-center">
-                    <ListTodo size={32} className="text-text-muted" />
+        <div className="flex-1 overflow-auto pr-1">
+          {filteredTasks.length === 0 ? (
+            historyLoading ? (
+              /* 后端历史任务载入中：本地任务已即时恢复，此处仅覆盖「连本地都没有」的空窗，
+                 用文字进度告知用户任务记录正在拉取，避免误以为任务丢失 */
+              <div className="flex flex-col items-center justify-center gap-3 py-16 text-text-secondary">
+                <Loader2 size={28} className="animate-spin text-accent-primary" />
+                <p className="text-sm">正在载入任务记录…</p>
+                <p className="text-xs text-text-muted">正在从服务器拉取历史任务，首次载入可能需要十几秒</p>
+              </div>
+            ) : (
+              <Empty
+                description={
+                  <div className="py-8">
+                    <div className="w-16 h-16 mx-auto mb-4 rounded-full bg-bg-tertiary flex items-center justify-center">
+                      <ListTodo size={32} className="text-text-muted" />
+                    </div>
+                    <h4 className="text-text-primary mb-2">暂无任务</h4>
+                    <p className="text-text-secondary text-sm">
+                      {tasks.length === 0 ? '尚未记录任何生成任务' : '没有匹配该类型的任务'}
+                    </p>
                   </div>
-                  <h4 className="text-text-primary mb-2">暂无任务</h4>
-                  <p className="text-text-secondary text-sm">
-                    {tasks.length === 0 ? '尚未记录任何生成任务' : '没有匹配该类型的任务'}
-                  </p>
-                </div>
-              }
-            />
+                }
+              />
+            )
           ) : (
             <div className="space-y-1">
               {filteredTasks.map((task) => (
                 <TaskCard key={task.id} task={task} />
               ))}
-            </div>
-          )}
-
-          {/* 全局载入遮罩：批量提交(globalLoading)点击即显、带文字进度，任务创建完成自动关闭；
-              历史任务拉取(historyLoading)在列表为空或有进行中视频任务时显示，全部载入后关闭 */}
-          {(globalLoading.visible || (historyLoading && (filteredTasks.length === 0 || activeVideoCount > 0))) && (
-            <div className="absolute inset-0 z-10 bg-bg-primary/85 flex flex-col items-center justify-center gap-3 text-text-secondary">
-              <Loader2 size={28} className="animate-spin text-accent-primary" />
-              <p className="text-sm">{globalLoading.visible ? globalLoading.text : '正在载入任务记录…'}</p>
-              <p className="text-xs text-text-muted">
-                {globalLoading.visible
-                  ? '任务队列创建完成后自动关闭'
-                  : '正在从服务器拉取历史任务，全部载入后自动关闭'}
-              </p>
-              {activeVideoCount > 0 && (
-                <p className="text-xs text-text-secondary">进行中的视频生成任务：{activeVideoCount} 个</p>
-              )}
             </div>
           )}
         </div>

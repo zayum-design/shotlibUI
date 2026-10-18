@@ -308,9 +308,11 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       // 立即为每个片段预创建「排队中」任务条目：点击批量生成后任务队列立刻完整可见
       // （文字进度：排队中 N 条 → 逐个转为生成中），无需等首个片段提交（曾空等 75s）；
       // 条目在提交时被 generateEpisodeVideo 复用，不会重复创建。
-      // 全程显示全局载入遮罩并逐条更新文字进度，创建完成自动关闭
+      // 全程整页全局遮罩（与生成剧本同款）逐条更新文字进度，创建完成自动关闭
+      const { useLoadingStore } = await import('@/shared/stores/useLoadingStore');
+      const pageLoading = useLoadingStore.getState();
+      pageLoading.show({ title: '正在批量生成视频', description: `正在批量创建任务（0/${items.length}）…` });
       const tqState = useTaskQueueStore.getState();
-      tqState.setGlobalLoading(true, `正在批量创建任务（0/${items.length}）…`);
       const taskEntryIds: Record<string, string> = {};
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
@@ -321,9 +323,9 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
           modelVariant: get().episodes.find((e) => e.id === item.episodeId)?.model,
           metadata: { episodeId: item.episodeId, projectId },
         });
-        tqState.setGlobalLoading(true, `正在批量创建任务（${i + 1}/${items.length}）…`);
+        pageLoading.setDescription(`正在批量创建任务（${i + 1}/${items.length}）…`);
       }
-      tqState.setGlobalLoading(false);
+      pageLoading.hide();
       const queue: BatchVideoQueue = {
         v: 1,
         projectId,
