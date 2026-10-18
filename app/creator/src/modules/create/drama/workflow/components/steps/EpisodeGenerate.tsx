@@ -420,8 +420,9 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
     }
   }, [episodes, activeEpisodeTab, initialEpisodeId]);
 
-  // 恢复未完成的批量生成队列：队列持久化在 localStorage，浏览器刷新后自动续跑
-  // （依赖 episodes.length 确保片段数据就绪后再恢复，runner 内部另有 60s 兜底等待）
+  // 批量生成队列恢复确认已上移到 WorkflowPage 页面级（数据加载完成即提示，
+  // 不再依赖进入本步骤才弹）。此处保留 effect 以兜底「直接在 Step3 挂载且页面级
+  // 数据加载尚未触发」的边角场景（resume 内部有 promptedQueues 去重，不会重复弹窗）
   useEffect(() => {
     if (episodes.length === 0) return;
     resumeBatchVideoQueueIfNeeded();

@@ -548,13 +548,17 @@ export function WorkflowPage() {
         // 会漏掉 Phase1(Bull jobId)/Phase2(videoTaskId) 任务——直接刷新落在第2集时
         // 任务永远无法恢复（第1集正常是因为通常经 Tab 切换进入，切换路径有 recoverVideoTasks）
         useWorkflowStore.getState().checkPendingVideoTasks();
+        // 批量生成队列恢复确认：页面级触发（数据加载完成即提示），
+        // 不再依赖进入 Step3 才弹（此前挂在 EpisodeGenerate 的 effect 上，页面打开不提示）
+        useWorkflowStore.getState().resumeBatchVideoQueueIfNeeded();
       } else {
         // 后端加载失败且无缓存数据：项目可能不存在或后端不可用
         console.warn('[WorkflowPage] 后端加载失败，检查项目是否存在...');
         const cachedDataExists = cachedData && Object.keys(cachedData).length > 0;
         if (cachedDataExists) {
-          // 后端不可用但缓存有数据：同样恢复未完成的视频任务轮询
+          // 后端不可用但缓存有数据：同样恢复未完成的视频任务轮询与批量队列确认
           useWorkflowStore.getState().checkPendingVideoTasks();
+          useWorkflowStore.getState().resumeBatchVideoQueueIfNeeded();
         }
         if (!cachedDataExists) {
           // 校验项目是否存在于项目列表中
