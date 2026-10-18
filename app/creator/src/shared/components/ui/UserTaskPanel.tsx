@@ -7,6 +7,7 @@ import {
   Calendar,
   Loader2,
   CheckCircle,
+  CheckCircle2,
   AlertCircle,
   FileText,
   Image as ImageIcon,
@@ -102,6 +103,14 @@ const formatTime = (timestamp: number): string => {
 const formatDate = (timestamp: number): string => {
   const date = new Date(timestamp);
   return `${date.getFullYear()}-${(date.getMonth() + 1).toString().padStart(2, '0')}-${date.getDate().toString().padStart(2, '0')}`;
+};
+
+/** 耗时格式化：毫秒 → 「X 分 Y 秒」/「X 秒」 */
+const formatDuration = (ms: number): string => {
+  const totalSeconds = Math.max(0, Math.round(ms / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return minutes > 0 ? `${minutes} 分 ${seconds} 秒` : `${seconds} 秒`;
 };
 
 /** 截断文本到指定长度 */
@@ -315,7 +324,7 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
                 )}
               </div>
 
-              {/* 时间 */}
+              {/* 时间 + 轮询次数/耗时 */}
               <div className="flex items-center gap-3 text-xs text-text-muted">
                 <span className="flex items-center gap-1">
                   <Calendar size={11} />
@@ -325,6 +334,22 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
                   <Clock size={11} />
                   {formatTime(task.createdAt)}
                 </span>
+                {/* 视频生成任务：轮询进行中显示已查询次数（结果到达后由下方结果区展示） */}
+                {task.type === 'episode-video' &&
+                  (task.status === 'polling' || task.status === 'running') &&
+                  task.pollCount > 0 && (
+                    <span className="flex items-center gap-1 text-accent-primary">
+                      <RefreshCw size={11} />
+                      已查询 {task.pollCount} 次
+                    </span>
+                  )}
+                {/* 已完成：展示生成耗时（结果视频/图片在下方结果区） */}
+                {task.status === 'completed' && task.updatedAt > task.createdAt && (
+                  <span className="flex items-center gap-1 text-accent-success">
+                    <CheckCircle2 size={11} />
+                    耗时 {formatDuration(task.updatedAt - task.createdAt)}
+                  </span>
+                )}
                 {isQueued && q?.etaSeconds ? (
                   <span className="flex items-center gap-1 text-orange-400">
                     <Clock size={11} />
