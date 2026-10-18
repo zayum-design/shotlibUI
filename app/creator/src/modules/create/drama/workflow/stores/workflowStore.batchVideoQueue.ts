@@ -233,21 +233,40 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
             needSubmit = !cur || (!cur.isGenerating && !cur.videoTaskId);
           }
           if (needSubmit) {
+            // 任务条目提前创建：片段一开始处理就出现在任务历史，避免「上一个完成到下一个开始」
+            // 之间（衍生片段截尾帧上传 + 提交 API 耗时十几秒）页面无任何提示、误以为服务停止
+            const tq = useTaskQueueStore.getState();
+            const entryId = tq.addTask({
+              type: 'episode-video',
+              name: `生成视频: ${item.title}`,
+              status: 'pending',
+              modelVariant: get().episodes.find((e) => e.id === item.episodeId)?.model,
+              metadata: { episodeId: item.episodeId, projectId: queue.projectId },
+            });
             // 衍生片段：上一片段视频必须已生成成功，否则本条失败继续后续
             if (item.isDerivative) {
+              // 截上一片段视频尾帧耗时较长（后端下载视频+ffmpeg 截帧+上传素材库），
+              // 期间条目显示阶段文案，让用户知道正在载入衍生参考而非卡死
+              tq.updateTask(entryId, { status: 'pending', metadata: { ...tq.tasks.find((t) => t.id === entryId)?.metadata, stage: '正在载入衍生参考视频…' } });
               const prev = getPrevVisibleEpisode(get().episodes, item.episodeId);
               if (!prev?.generatedVideoUrl) {
+                tq.failTask(entryId, '上一片段视频未生成成功');
                 failed.push(`「${item.title}」：上一片段视频未生成成功`);
                 advance();
                 continue;
               }
               const prepared = await get().prepareDerivativeFirstFrame(item.episodeId);
               if (!prepared) {
+                tq.failTask(entryId, '衍生首帧准备失败');
                 failed.push(`「${item.title}」：衍生首帧准备失败`);
                 advance();
                 continue;
               }
+              // 准备完成，清掉阶段文案转提交
+              tq.updateTask(entryId, { metadata: { ...useTaskQueueStore.getState().tasks.find((t) => t.id === entryId)?.metadata, stage: undefined } });
             }
+            // 提交开始：条目转「生成中」（generateEpisodeVideo 会复用同片段最新条目，不重复建行）
+            tq.updateTask(entryId, { status: 'running', metadata: { ...useTaskQueueStore.getState().tasks.find((t) => t.id === entryId)?.metadata, stage: undefined } });
             try {
               await get().generateEpisodeVideo(item.episodeId);
             } catch {

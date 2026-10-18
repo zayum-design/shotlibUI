@@ -350,6 +350,16 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
                     耗时 {formatDuration(task.updatedAt - task.createdAt)}
                   </span>
                 )}
+                {/* 批量队列衍生片段等阶段提示（小字）：载入参考/截帧等准备阶段的实时进度 */}
+                {(() => {
+                  const stage = task.metadata?.stage as string | undefined;
+                  return stage && (task.status === 'pending' || task.status === 'running') ? (
+                    <span className="flex items-center gap-1 text-accent-primary">
+                      <Loader2 size={11} className="animate-spin" />
+                      {stage}
+                    </span>
+                  ) : null;
+                })()}
                 {isQueued && q?.etaSeconds ? (
                   <span className="flex items-center gap-1 text-orange-400">
                     <Clock size={11} />
