@@ -90,6 +90,22 @@ function loadPersistedTasks(): TaskEntry[] {
     if (!Array.isArray(parsed)) return [];
 
     const now = Date.now();
+    // 批量队列预创建的「排队中」条目：其队列仍以 running 状态持久化在 localStorage
+    // （刷新后由 resumeBatchVideoQueueIfNeeded 确认续跑）时，条目保持 pending 交由队列结算，
+    // 不能按旧语义「pending 无执行上下文」误标失败——否则恢复时抽屉堆满"排队任务取消"假失败
+    const batchEntryIds = new Set<string>();
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!key || !key.startsWith('shotlib:batch-video-queue:')) continue;
+        const q = JSON.parse(localStorage.getItem(key) || 'null');
+        if (q?.v === 1 && q.status === 'running' && q.taskEntryIds) {
+          for (const id of Object.values(q.taskEntryIds)) {
+            if (typeof id === 'string') batchEntryIds.add(id);
+          }
+        }
+      }
+    } catch {}
     return parsed
       .filter((t) => {
         // 过期清理：已完成/失败超 24h 丢弃（仅清理无后端 ID 的本地任务）
@@ -107,8 +123,9 @@ function loadPersistedTasks(): TaskEntry[] {
         if (t.status === 'running' || t.status === 'polling') {
           return { ...t, status: 'failed' as TaskStatus, error: '页面刷新，任务中断', updatedAt: now };
         }
-        // 刷新后 pending 也标记为失败（无执行上下文）
-        if (t.status === 'pending') {
+        // 刷新后 pending 也标记为失败（无执行上下文）；
+        // 例外：仍属 running 批量队列的排队条目——队列恢复续跑后会接管结算
+        if (t.status === 'pending' && !batchEntryIds.has(t.id)) {
           return { ...t, status: 'failed' as TaskStatus, error: '页面刷新，排队任务取消', updatedAt: now };
         }
         return t;

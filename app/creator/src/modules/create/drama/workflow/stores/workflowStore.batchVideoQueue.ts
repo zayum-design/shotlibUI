@@ -391,6 +391,7 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
         },
         onCancel: () => {
           persist({ ...q, status: 'stopped' });
+          settlePendingEntries(q, '批量生成已停止');
           message.info('已停止未完成的批量生成队列');
         },
       });
