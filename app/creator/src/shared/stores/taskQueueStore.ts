@@ -568,6 +568,8 @@ setTimeout(() => {
 
 /** 后端历史任务载入中守卫：init 定时器/登录监听/用户切换等多入口可能并发触发，去重防重复请求 */
 let loadingBackendTasks = false;
+/** 本会话是否已对历史任务加载失败做过一次重试（防无限重试） */
+let backendTasksRetried = false;
 
 /** 从后端加载历史任务并合并到本地 */
 async function loadBackendTasks() {
@@ -600,7 +602,12 @@ async function loadBackendTasks() {
       }));
     }
   } catch {
-    // 后端加载失败不影响本地使用
+    // 后端加载失败不影响本地使用；重启窗口（空 502）等瞬态失败 5s 后重试一次，
+    // 避免任务历史"无缘无故不载入"（防无限重试：仅一次）
+    if (!backendTasksRetried) {
+      backendTasksRetried = true;
+      setTimeout(() => { void loadBackendTasks(); }, 5000);
+    }
   } finally {
     loadingBackendTasks = false;
     useTaskQueueStore.setState({ historyLoading: false, historyLoaded: true });

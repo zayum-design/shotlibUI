@@ -410,7 +410,7 @@ export const ScriptDialoguePreviewButton: React.FC<ScriptDialoguePreviewButtonPr
         open={open}
         onCancel={handleClose}
         width={860}
-        maskClosable={false}
+        mask={{ closable: false }}
         keyboard={false}
         footer={
           <div className="flex items-center justify-between">

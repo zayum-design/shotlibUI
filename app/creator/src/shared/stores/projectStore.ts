@@ -115,10 +115,6 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     try {
       const [genericRes, musicRes] = await Promise.all([
         projectSyncApi.getProjects(),
-        projectSyncApi.getMusicProjects().catch((e) => {
-          console.warn('[projectStore] getMusicProjects failed:', e);
-          return { success: false, data: [] };
-        }),
       ]);
 
       let allProjects: Project[] = [];
@@ -131,7 +127,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
         console.warn('[projectStore] getProjects returned success=false:', (genericRes as any).message);
       }
 
-      if (musicRes.success) {
+      if (musicRes?.success) {
         const data = musicRes.data as any;
         const list = Array.isArray(data) ? data : data?.list || [];
         allProjects = allProjects.concat(list.map(mapProject));

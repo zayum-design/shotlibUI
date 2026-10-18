@@ -68,7 +68,7 @@ export const ProjectAssetDrawer: React.FC<ProjectAssetDrawerProps> = ({
     <Drawer
       title="项目资产库"
       placement="right"
-      width={420}
+      size={420}
       open={open}
       onClose={onClose}
       styles={{ body: { padding: 0 } }}

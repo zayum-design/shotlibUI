@@ -120,7 +120,7 @@ export const ImportStepSelectModal: React.FC<ImportStepSelectModalProps> = ({
       footer={footer}
       onCancel={onCancel}
       width={600}
-      destroyOnClose
+      destroyOnHidden
     >
       <div className="space-y-4">
         <div className="text-sm text-text-secondary">

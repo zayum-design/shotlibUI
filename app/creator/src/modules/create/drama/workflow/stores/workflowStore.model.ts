@@ -16,6 +16,8 @@ export interface ModelSliceActions {
 }
 
 export function createModelSlice(set: SetFn, get: GetFn): ModelSliceActions {
+  /** 本会话是否已对模型列表加载失败做过一次重试（防无限重试） */
+  let loadModelsRetried = false;
   return {
     loadModels: async () => {
       try {
@@ -99,7 +101,13 @@ export function createModelSlice(set: SetFn, get: GetFn): ModelSliceActions {
         }
       } catch (error) {
         console.error('Failed to load models:', error);
-        // 保持默认模型列表
+        // 保持默认模型列表。
+        // 后端重启窗口（vite 代理空 502）等瞬态失败：3s 后重试一次——
+        // 否则模型列表回退占位符，ComfyUI 等模型会"无缘无故消失"直到下次手动加载
+        if (!loadModelsRetried) {
+          loadModelsRetried = true;
+          setTimeout(() => { void get().loadModels(); }, 3000);
+        }
       }
     },
   };

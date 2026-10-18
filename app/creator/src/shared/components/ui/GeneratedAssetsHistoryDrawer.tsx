@@ -101,7 +101,7 @@ export const GeneratedAssetsHistoryDrawer: React.FC<GeneratedAssetsHistoryDrawer
         </div>
       }
       placement="right"
-      width={560}
+      size={560}
       open={open}
       onClose={onClose}
       className="[&_.ant-drawer-content]:bg-bg-primary [&_.ant-drawer-wrapper-body]:bg-bg-primary [&_.ant-drawer-body]:bg-bg-primary [&_.ant-drawer-header]:bg-bg-secondary [&_.ant-drawer-title]:text-text-primary [&_.ant-drawer-close]:text-text-muted"

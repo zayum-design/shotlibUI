@@ -339,7 +339,7 @@ export const EpisodePromptReviewButton: React.FC<EpisodePromptReviewButtonProps>
           </div>
         }
         width={860}
-        maskClosable={false}
+        mask={{ closable: false }}
       >
         <div className="max-h-[60vh] overflow-y-auto py-2 space-y-3">
           {pendingChanges?.map((item) => (

@@ -345,7 +345,7 @@ export const PreviewRequestModal: React.FC<PreviewRequestModalProps> = ({
         title={playingMedia?.label}
         footer={null}
         zIndex={2100}
-        destroyOnClose
+        destroyOnHidden
         width={playingMedia?.type === 'video' ? 720 : 420}
       >
         {playingMedia?.type === 'video' ? (

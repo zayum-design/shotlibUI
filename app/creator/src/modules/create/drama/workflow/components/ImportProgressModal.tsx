@@ -40,10 +40,10 @@ export const ImportProgressModal: React.FC<{ state: ImportProgressState }> = ({ 
     title={state.done ? '导入完成' : '正在导入数据'}
     footer={null}
     closable={false}
-    maskClosable={false}
+    mask={{ closable: false }}
     keyboard={false}
     width={480}
-    destroyOnClose
+    destroyOnHidden
   >
     <div className="space-y-4 py-1">
       <Progress

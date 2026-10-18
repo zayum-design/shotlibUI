@@ -1431,7 +1431,7 @@ export const CreateCharacterDialog: React.FC<CreateCharacterDialogProps> = ({
         centered
         footer={null}
         destroyOnHidden
-        maskClosable={false}
+        mask={{ closable: false }}
         title={
           <div className="flex items-center gap-2 text-text-primary">
             <UserPlus size={20} className="text-accent-primary" />
@@ -1477,7 +1477,7 @@ export const CreateCharacterDialog: React.FC<CreateCharacterDialogProps> = ({
         cancelText="取消"
         width={640}
         zIndex={1100}
-        maskClosable={false}
+        mask={{ closable: false }}
         okButtonProps={{ disabled: !portraitPreviewUrl }}
       >
         <div className="mt-2 flex gap-4">

@@ -316,7 +316,7 @@ export const ScriptReviewButton: React.FC<ScriptReviewButtonProps> = ({ disabled
           </div>
         }
         width={860}
-        maskClosable={false}
+        mask={{ closable: false }}
       >
         <div className="py-2 space-y-3">
           {/* 故事梗概同步修改预览：确认后与剧本一同应用 */}

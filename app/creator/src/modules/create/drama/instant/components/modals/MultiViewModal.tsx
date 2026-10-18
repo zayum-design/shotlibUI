@@ -831,7 +831,7 @@ export const MultiViewModal: React.FC<Props> = ({ page, handleVoiceOptionEnter, 
             </Button>
           </div>
         }
-        maskClosable={false}
+        mask={{ closable: false }}
         title={
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-lg overflow-hidden bg-bg-tertiary border border-border flex items-center justify-center flex-shrink-0">
@@ -1309,7 +1309,7 @@ export const MultiViewModal: React.FC<Props> = ({ page, handleVoiceOptionEnter, 
         cancelText="取消"
         width={640}
         zIndex={1100}
-        maskClosable={false}
+        mask={{ closable: false }}
         okButtonProps={{ disabled: !portraitPreviewUrl }}
       >
         <div className="mt-2 flex gap-4">

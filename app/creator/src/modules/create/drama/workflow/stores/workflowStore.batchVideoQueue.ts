@@ -129,7 +129,7 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
     return 'timeout';
   };
 
-  /** 清理同片段的旧「中断/超时」失败条目，避免队列重提后任务面板残留误导性失败记录 */
+  /** 清理同片段的旧「中断/超时/队列终止」终态条目，避免队列重提后任务面板残留误导性记录 */
   const cleanupInterruptedEntries = (episodeId: string) => {
     const tq = useTaskQueueStore.getState();
     const INTERRUPT_ERRORS = new Set([
@@ -137,11 +137,17 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       'Bull 任务轮询超时',
       '任务中断且无法恢复（缺少 jobId/videoTaskId）',
       '任务已过期（后端无对应任务记录），请重新生成',
+      // 批量队列结算产生的终态（熔断/手动停止/取消/异常中断）：重新批量生成时一并清掉
+      '批量生成已停止：上一片段生成失败',
+      '批量生成已停止',
+      '批量生成已手动停止',
+      '批量生成中断：队列发生异常',
+      '已手动取消',
     ]);
     for (const t of tq.tasks) {
       if (
         t.type === 'episode-video' &&
-        t.status === 'failed' &&
+        (t.status === 'failed' || t.status === 'cancelled') &&
         (t.metadata?.episodeId === episodeId || t.metadata?.subId === episodeId) &&
         INTERRUPT_ERRORS.has(t.error || '')
       ) {
@@ -150,15 +156,19 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
     }
   };
 
-  /** 队列终态结算：仍在排队（pending）的条目标记失败，避免队列结束后残留"排队中"僵尸条目 */
-  const settlePendingEntries = (q: BatchVideoQueue, error: string) => {
+  /** 队列终态结算：仍在排队（pending）的条目标记终态，避免队列结束后残留"排队中"僵尸条目 */
+  const settlePendingEntries = (q: BatchVideoQueue, error: string, status: 'failed' | 'cancelled' = 'failed') => {
     const tq = useTaskQueueStore.getState();
     for (const item of q.items) {
       const entryId = q.taskEntryIds?.[item.episodeId];
       if (!entryId) continue;
       const entry = tq.tasks.find((t) => t.id === entryId);
       if (entry && entry.status === 'pending') {
-        tq.failTask(entryId, error);
+        if (status === 'cancelled') {
+          tq.updateTask(entryId, { status: 'cancelled', error });
+        } else {
+          tq.failTask(entryId, error);
+        }
       }
     }
   };
@@ -267,11 +277,11 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
           // 熔断：本片段生成失败即终止整个批量队列。后续衍生片段首帧依赖本片段视频，
           // 继续提交只会连锁失败并在前端堆积大量卡死的轮询（开源版 ComfyUI 批量雪崩根因）。
           advance();
-          queue.status = 'completed';
+          queue.status = 'stopped';
           persist({ ...queue });
           settlePendingEntries(queue, '批量生成已停止：上一片段生成失败');
           message.warning(
-            `片段「${item.title}」生成失败，已停止批量生成。请修复该片段后重新批量生成剩余片段。`,
+            `片段「${item.title}」生成失败，已停止批量生成。可刷新页面后继续剩余片段，或修复该片段后重新批量生成。`,
           );
           return;
         }
@@ -349,7 +359,7 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       if (!q || q.status !== 'running') return;
       runToken++;
       persist({ ...q, status: 'stopped' });
-      settlePendingEntries(q, '批量生成已手动停止');
+      settlePendingEntries(q, '批量生成已手动停止', 'cancelled');
       message.info('已停止批量生成队列（在跑的片段会继续完成，不再开始新片段）');
     },
 
@@ -362,7 +372,7 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       const next = { ...q, cancelledIds };
       persist(next);
       // 未提交的排队条目直接结算为已取消；在跑的条目由 cancelEpisodeVideo 处理轮询与状态
-      settlePendingEntries(next, '已手动取消');
+      settlePendingEntries(next, '已手动取消', 'cancelled');
     },
 
     resumeBatchVideoQueueIfNeeded: () => {
@@ -391,7 +401,7 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
         },
         onCancel: () => {
           persist({ ...q, status: 'stopped' });
-          settlePendingEntries(q, '批量生成已停止');
+          settlePendingEntries(q, '批量生成已停止', 'cancelled');
           message.info('已停止未完成的批量生成队列');
         },
       });

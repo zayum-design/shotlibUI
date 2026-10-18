@@ -352,7 +352,7 @@ export const EpisodeDialoguePreviewButton: React.FC<EpisodeDialoguePreviewButton
         open={open}
         onCancel={handleClose}
         width={860}
-        maskClosable={false}
+        mask={{ closable: false }}
         keyboard={false}
         footer={
           <div className="flex items-center justify-between">

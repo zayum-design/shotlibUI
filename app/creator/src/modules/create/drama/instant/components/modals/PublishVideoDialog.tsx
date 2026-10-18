@@ -67,7 +67,7 @@ export const PublishVideoDialog: React.FC<PublishVideoDialogProps> = ({
       onCancel={onClose}
       footer={null}
       width={480}
-      destroyOnClose
+      destroyOnHidden
     >
       <div className="space-y-4">
         {/* 视频预览 */}

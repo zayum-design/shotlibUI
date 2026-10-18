@@ -30,7 +30,7 @@ export function DevelopmentDirectionModal({
       onCancel={onClose}
       footer={null}
       width={720}
-      destroyOnClose
+      destroyOnHidden
     >
       <div className="space-y-4 max-h-[70vh] overflow-y-auto pr-1">
         {loading ? (

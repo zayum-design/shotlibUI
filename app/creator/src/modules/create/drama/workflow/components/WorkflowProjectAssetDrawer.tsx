@@ -239,7 +239,7 @@ export const WorkflowProjectAssetDrawer: React.FC<WorkflowProjectAssetDrawerProp
     <Drawer
       title="项目资产库"
       placement="right"
-      width={420}
+      size={420}
       open={open}
       onClose={onClose}
       // 关键：不能用遮罩——mask 会盖住整页，拖拽落点（角色/场景卡片）全部被遮挡，
@@ -366,7 +366,7 @@ export const WorkflowProjectAssetDrawer: React.FC<WorkflowProjectAssetDrawerProp
         footer={null}
         onCancel={() => setVideoPreviewUrl('')}
         centered
-        width={720}
+        size={720}
         title="视频预览"
         destroyOnHidden
       >
@@ -381,7 +381,7 @@ export const WorkflowProjectAssetDrawer: React.FC<WorkflowProjectAssetDrawerProp
         footer={null}
         onCancel={() => setVoicePreviewUrl('')}
         centered
-        width={480}
+        size={480}
         title="音色试听"
         destroyOnHidden
       >

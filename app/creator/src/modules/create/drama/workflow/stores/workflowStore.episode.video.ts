@@ -55,6 +55,7 @@ const VIDEO_SUBMIT_RETRY_DELAY_MS = 8000;
  */
 const isTransientVideoSubmitError = (errMsg: string): boolean =>
   /^HTTP 5\d\d/.test(errMsg) ||
+  errMsg.includes('系统繁忙') ||
   errMsg.includes('Failed to fetch') ||
   errMsg.includes('NetworkError') ||
   errMsg.includes('Network request failed') ||
