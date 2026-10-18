@@ -217,9 +217,11 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
         let needSubmit = !ep.isGenerating && !ep.videoTaskId;
         if (needSubmit) {
           cleanupInterruptedEntries(item.episodeId);
-          // 接管等待仅首个片段且需提交时做（「提交返回前」窗口只会出现在第一个待处理条目），
-          // 后续片段等待纯属空耗
-          if (resumed && queue.currentIndex === 0) {
+          // 恢复续跑场景：先等恢复机制反查接管（≤75s）。刷新落在「提交返回后、taskId 落库前」
+          // 窗口时，片段实际已提交到 ComfyUI 但本地无 taskId——直接重提会重复计费；
+          // checkPendingVideoTasks 的反查探测会找回并恢复轮询，等它接管后继续走 waitEpisodeVideoDone。
+          // 新鲜启动的队列无此窗口（提交即同步返回 taskId 并落库），等待纯属空耗。
+          if (resumed) {
             const takeover = await waitForTakeover(item.episodeId, token);
             if (token !== runToken) return;
             const cur = get().episodes.find((e) => e.id === item.episodeId);
