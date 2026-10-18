@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
-import { Button, Input, Select, Slider, Radio, Tooltip, Spin, Switch } from 'antd';
-import { Video, ChevronLeft, ChevronRight, CheckCircle2, AlertTriangle, Play, XCircle, Clock, GitBranch } from 'lucide-react';
+import { Button, Input, Select, Slider, Radio, Tooltip, Spin, Switch, Modal } from 'antd';
+import { Video, ChevronLeft, ChevronRight, CheckCircle2, AlertTriangle, Play, XCircle, Clock, GitBranch, Ban } from 'lucide-react';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
@@ -137,6 +137,7 @@ export const EpisodeCardVideoPanel: React.FC<EpisodeCardVideoPanelProps> = ({
 
   // 生成按钮点击处理
   const handleGenerateClick = () => {
+
     if (isInterrupted || isTimeout) {
       // 中断/超时：继续轮询
       handleRetryGenerate();
@@ -144,6 +145,24 @@ export const EpisodeCardVideoPanel: React.FC<EpisodeCardVideoPanelProps> = ({
       // 未生成、已生成或失败：重新生成
       handleGenerate();
     }
+  };
+
+  // 取消视频生成（二次确认）：未提交的移出批量队列，已提交的停止轮询并清除任务状态
+  const handleCancelGenerate = () => {
+    const submitted = !!episode.videoTaskId;
+    Modal.confirm({
+      title: '取消视频生成',
+      content: submitted
+        ? '任务已提交，取消后将停止等待结果（远端任务仍在后台运行，可能产生计费）。确认取消？'
+        : '任务尚未提交到模型，确认取消后将从批量队列中移除该片段。',
+      okText: '确认取消',
+      okButtonProps: { danger: true },
+      cancelText: '继续生成',
+      onOk: () => {
+        useWorkflowStore.getState().cancelEpisodeVideo(episode.id);
+        message.info('已取消该片段的视频生成');
+      },
+    });
   };
 
   // 确定按钮文案
@@ -368,6 +387,18 @@ export const EpisodeCardVideoPanel: React.FC<EpisodeCardVideoPanelProps> = ({
           >
             {buttonText}
           </Button>
+          {/* 生成中：取消按钮（二次确认。未提交的移出批量队列；已提交的停止轮询、清除任务状态） */}
+          {episode.isGenerating && (
+            <Button
+              size="large"
+              danger
+              icon={<Ban size={16} />}
+              onClick={handleCancelGenerate}
+              className="flex-shrink-0"
+            >
+              取消
+            </Button>
+          )}
           {/* 片段衍生：已生成视频时可一键衍生（截尾帧→插入新片段） */}
           {!!episode.generatedVideoUrl && !episode.isGenerating && (
             <Button

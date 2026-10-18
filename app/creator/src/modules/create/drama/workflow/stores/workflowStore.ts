@@ -300,11 +300,15 @@ export interface WorkflowState {
   deriveEpisodeFromVideo: (episodeId: string) => Promise<{ newEpisodeId: string } | null>;
   prepareDerivativeFirstFrame: (episodeId: string) => Promise<boolean>;
   generateEpisodeVideo: (episodeId: string, assetIdMap?: Map<string, string>) => Promise<void>;
+  /** 取消片段的视频生成：二次确认后调用——未提交的移出批量队列并取消任务条目，已提交的停止轮询并清除任务状态 */
+  cancelEpisodeVideo: (episodeId: string) => void;
   getEpisodeVideoPreviewData: (episodeId: string) => { endpoint: string; body: any } | null;
   pollVideoTaskStatus: (episodeId: string, taskId: string, taskQueueTaskId?: string) => Promise<void>;
   // 批量生成视频任务队列（见 workflowStore.batchVideoQueue.ts）
   startBatchVideoQueue: (episodes: Episode[]) => Promise<void>;
   stopBatchVideoQueue: () => void;
+  /** 把片段标记为批量队列已取消：未提交的条目 runQueue 将跳过 */
+  cancelBatchVideoItem: (episodeId: string) => void;
   resumeBatchVideoQueueIfNeeded: () => void;
   /** [Step5] 合并当前分集已生成的片段视频为完整短片 */
   composeEpisodeVideos: () => Promise<void>;

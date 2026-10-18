@@ -199,6 +199,11 @@ interface TaskQueueState {
   historyLoading: boolean;
   /** 后端历史任务是否已完成首次载入（无论成功与否） */
   historyLoaded: boolean;
+  /**
+   * 全局任务载入遮罩：批量生成提交、历史任务拉取等阶段整面板转圈并显示文字进度，
+   * 与 historyLoading（空列表提示）互补——有进行中的视频任务时也强制显示
+   */
+  globalLoading: { visible: boolean; text: string };
   /** 视频任务重试回调（由具体页面注册，例如即时创作页） */
   retryVideoTaskHandler?: (task: TaskEntry) => void | Promise<void>;
 
@@ -217,6 +222,8 @@ interface TaskQueueState {
   setTaskPanelOpen: (open: boolean) => void;
   setUserTaskPanelOpen: (open: boolean) => void;
   setRetryVideoTaskHandler: (handler?: (task: TaskEntry) => void | Promise<void>) => void;
+  /** 显示/关闭全局载入遮罩（text 为转圈下方的文字进度说明） */
+  setGlobalLoading: (visible: boolean, text?: string) => void;
 }
 
 /** 根据任务类型推断项目类型 */
@@ -243,6 +250,7 @@ export const useTaskQueueStore = create<TaskQueueState>((set, get) => ({
   isUserTaskPanelOpen: false,
   historyLoading: false,
   historyLoaded: false,
+  globalLoading: { visible: false, text: '' },
 
   addTask: (task) => {
     const id = `${Date.now()}-${Math.random().toString(36).substring(2, 11)}`;
@@ -477,6 +485,10 @@ export const useTaskQueueStore = create<TaskQueueState>((set, get) => ({
 
   setRetryVideoTaskHandler: (handler) => {
     set({ retryVideoTaskHandler: handler });
+  },
+
+  setGlobalLoading: (visible, text = '') => {
+    set({ globalLoading: { visible, text } });
   },
 }));
 

@@ -37,6 +37,10 @@ const GENERATING_EPISODES = new Set<string>();
 // 恢复链路可能从多个入口触发同一任务的轮询（页面挂载 / 数据加载完成 / 任务队列恢复订阅），
 // 防止同一任务并发启动多个轮询循环
 const ACTIVE_VIDEO_POLLS = new Set<string>();
+/** 已请求取消的轮询（pollKey），轮询循环下一跳静默退出 */
+const CANCELLED_VIDEO_POLLS = new Set<string>();
+/** 已请求取消的生成流程（episodeId）：拦截瞬态重试的延迟重提交 */
+const CANCELLED_GENERATIONS = new Set<string>();
 const ACTIVE_BULL_POLLS = new Set<string>();
 // 进度算法与常量复用自 @/shared/utils/videoProgress（与 generate 模块视频占位共用同一曲线）
 
@@ -405,6 +409,12 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
       };
 
       const doGenerate = async (submitAttempt = 0) => {
+        // 用户已取消：拦截瞬态重试的延迟重提交
+        if (CANCELLED_GENERATIONS.has(episodeId)) {
+          CANCELLED_GENERATIONS.delete(episodeId);
+          console.log(`[generateEpisodeVideo/doGenerate] episode ${episodeId} 已取消，跳过重试提交`);
+          return;
+        }
         // 重入守卫：同一 episode 同时只允许一个生成流程，避免重复提交导致后端 llm_task 出现重复记录
         if (GENERATING_EPISODES.has(episodeId)) {
           console.log(`[generateEpisodeVideo/doGenerate] episode ${episodeId} 已有生成流程在进行，跳过重复执行`);
@@ -756,6 +766,45 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
       await doGenerate();
     },
 
+    /**
+     * 取消片段的视频生成（卡片「生成视频」旁的取消按钮，二次确认后调用）：
+     * - 已提交（有 videoTaskId/轮询中）：停止轮询、取消任务条目、清除片段任务状态
+     *   （远端任务无法召回，仍在后台运行，但不再等待其结果）
+     * - 未提交（批量队列排队中）：从队列取消该条目，不提交 API
+     */
+    cancelEpisodeVideo: (episodeId: string) => {
+      const ep = get().episodes.find((e) => e.id === episodeId);
+      if (!ep || !ep.isGenerating) return;
+      const videoTaskId = ep.videoTaskId;
+      if (videoTaskId) {
+        CANCELLED_VIDEO_POLLS.add(`${episodeId}:${videoTaskId}`);
+      }
+      // 拦截可能挂起的瞬态重试，并释放重入锁
+      CANCELLED_GENERATIONS.add(episodeId);
+      GENERATING_EPISODES.delete(episodeId);
+      stopVideoProgressTimer(episodeId);
+      // 任务抽屉条目置 cancelled
+      const tq = useTaskQueueStore.getState();
+      for (const t of tq.tasks.filter(
+        (t) => t.type === 'episode-video' && (t.metadata?.episodeId === episodeId || t.metadata?.subId === episodeId),
+      )) {
+        if (t.status === 'pending' || t.status === 'running' || t.status === 'polling') {
+          tq.updateTask(t.id, { status: 'cancelled', error: '已手动取消' });
+        }
+      }
+      // 批量队列中未提交的条目标记取消（runQueue 跳过，不再提交 API）
+      get().cancelBatchVideoItem(episodeId);
+      // 清除片段生成状态；videoTaskError 标记「已手动取消」供批量队列识别为跳过而非失败
+      set((state) => ({
+        episodes: state.episodes.map((e) =>
+          e.id === episodeId
+            ? { ...e, isGenerating: false, videoGenerationProgress: 0, videoTaskId: undefined, videoTaskStatus: undefined, videoTaskError: '已手动取消' }
+            : e
+        ),
+      }));
+      console.log(`[cancelEpisodeVideo] 已取消片段 ${ep.title || episodeId} 的视频生成（taskId=${videoTaskId || '未提交'}）`);
+    },
+
     pollVideoTaskStatus: async (episodeId: string, taskId: string, taskQueueTaskId?: string) => {
       const maxAttempts = 720; // 最多轮询720次 (2小时)
       const interval = 10000; // 每10秒轮询一次
@@ -776,6 +825,12 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
       ACTIVE_VIDEO_POLLS.add(pollKey);
 
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        // 用户取消：静默退出（cancelEpisodeVideo 已清理片段状态与任务条目）
+        if (CANCELLED_VIDEO_POLLS.has(pollKey)) {
+          CANCELLED_VIDEO_POLLS.delete(pollKey);
+          ACTIVE_VIDEO_POLLS.delete(pollKey);
+          return;
+        }
         console.log(`[pollVideoTaskStatus] 轮询任务状态: ${taskId}, 第${attempt}次, 模型: ${modelId || '默认'}`);
         if (taskQueueTaskId) {
           try { useTaskQueueStore.getState().incrementPollCount(taskQueueTaskId); } catch {}

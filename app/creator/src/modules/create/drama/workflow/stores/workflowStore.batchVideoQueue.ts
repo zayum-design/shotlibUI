@@ -38,6 +38,8 @@ export interface BatchVideoQueue {
   startedAt: number;
   /** 每个片段预创建的任务抽屉条目 id（排队中可见，提交时复用不重复创建） */
   taskEntryIds?: Record<string, string>;
+  /** 已被用户取消的片段（未提交的 runQueue 跳过，不再提交 API） */
+  cancelledIds?: string[];
 }
 
 const storageKey = (projectId: string, episodeNumber: number) =>
@@ -52,6 +54,8 @@ export interface BatchVideoQueueSliceActions {
   startBatchVideoQueue: (episodes: WorkflowState['episodes']) => Promise<void>;
   /** 停止队列：在跑片段继续完成，不再开始新片段 */
   stopBatchVideoQueue: () => void;
+  /** 把片段标记为批量队列已取消：未提交的条目 runQueue 将跳过 */
+  cancelBatchVideoItem: (episodeId: string) => void;
   /** 页面挂载时调用：检测到未完成的持久化队列则弹确认，经用户同意后才恢复续跑 */
   resumeBatchVideoQueueIfNeeded: () => void;
 }
@@ -192,6 +196,11 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
           }
         }
         const item = queue.items[queue.currentIndex];
+        // 用户已取消（未提交）：跳过不提交 API
+        if (queue.cancelledIds?.includes(item.episodeId)) {
+          advance();
+          continue;
+        }
         const ep = get().episodes.find((e) => e.id === item.episodeId);
         if (!ep || ep.deleted) {
           advance();
@@ -249,7 +258,11 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
         const result = await waitEpisodeVideoDone(item.episodeId, token);
         if (token !== runToken) return;
         if (result.ok) succeeded++;
-        else {
+        else if (result.error === '已手动取消') {
+          // 用户主动取消当前片段：跳过并继续后续片段（不触发失败熔断）
+          advance();
+          continue;
+        } else {
           failed.push(`「${item.title}」：${result.error}`);
           // 熔断：本片段生成失败即终止整个批量队列。后续衍生片段首帧依赖本片段视频，
           // 继续提交只会连锁失败并在前端堆积大量卡死的轮询（开源版 ComfyUI 批量雪崩根因）。
@@ -294,10 +307,13 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       if (items.length === 0) return;
       // 立即为每个片段预创建「排队中」任务条目：点击批量生成后任务队列立刻完整可见
       // （文字进度：排队中 N 条 → 逐个转为生成中），无需等首个片段提交（曾空等 75s）；
-      // 条目在提交时被 generateEpisodeVideo 复用，不会重复创建
+      // 条目在提交时被 generateEpisodeVideo 复用，不会重复创建。
+      // 全程显示全局载入遮罩并逐条更新文字进度，创建完成自动关闭
       const tqState = useTaskQueueStore.getState();
+      tqState.setGlobalLoading(true, `正在批量创建任务（0/${items.length}）…`);
       const taskEntryIds: Record<string, string> = {};
-      for (const item of items) {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
         taskEntryIds[item.episodeId] = tqState.addTask({
           type: 'episode-video',
           name: `生成视频: ${item.title}`,
@@ -305,7 +321,9 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
           modelVariant: get().episodes.find((e) => e.id === item.episodeId)?.model,
           metadata: { episodeId: item.episodeId, projectId },
         });
+        tqState.setGlobalLoading(true, `正在批量创建任务（${i + 1}/${items.length}）…`);
       }
+      tqState.setGlobalLoading(false);
       const queue: BatchVideoQueue = {
         v: 1,
         projectId,
@@ -331,6 +349,18 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       persist({ ...q, status: 'stopped' });
       settlePendingEntries(q, '批量生成已手动停止');
       message.info('已停止批量生成队列（在跑的片段会继续完成，不再开始新片段）');
+    },
+
+    cancelBatchVideoItem: (episodeId) => {
+      const q = get().batchVideoQueue;
+      if (!q) return;
+      if (!q.items.some((i) => i.episodeId === episodeId)) return;
+      if (q.cancelledIds?.includes(episodeId)) return;
+      const cancelledIds = [...(q.cancelledIds || []), episodeId];
+      const next = { ...q, cancelledIds };
+      persist(next);
+      // 未提交的排队条目直接结算为已取消；在跑的条目由 cancelEpisodeVideo 处理轮询与状态
+      settlePendingEntries(next, '已手动取消');
     },
 
     resumeBatchVideoQueueIfNeeded: () => {
