@@ -279,13 +279,24 @@ export function useEpisodeManager(
         };
 
         const tqState = useTaskQueueStore.getState();
-        const existingTasks = tqState.tasks.filter(
+
+        // 关键时序修复：正在生成的任务条目可能来自后端历史（loadBackendTasks 异步拉取），
+        // 切集瞬间本地抽屉可能还没合并——若此时判「无本地条目」会把正在跑的任务误标失败。
+        // 先等历史任务首次载入完成（historyLoaded）再做判定
+        if (!useTaskQueueStore.getState().historyLoaded) {
+          const deadline = Date.now() + 10000;
+          while (!useTaskQueueStore.getState().historyLoaded && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 200));
+          }
+        }
+
+        const existingTasks = useTaskQueueStore.getState().tasks.filter(
           (t) => t.type === 'episode-video' && (t.metadata?.episodeId === epId || t.metadata?.subId === epId),
         );
         let taskQueueTaskId: string | undefined;
 
         if (existingTasks.length === 0) {
-          // 本地任务抽屉无对应条目（本浏览器从未提交过）：该 videoTaskId 属于
+          // 本地任务抽屉无对应条目（本浏览器从未提交过且历史也没有）：该 videoTaskId 属于
           // 历史错串残留/其他设备提交/已失效任务，不可盲目恢复——否则切个分集
           // tab 就会往历史任务里塞幻影条目并轮询不属于本片段的任务
           markUnrecoverable();
