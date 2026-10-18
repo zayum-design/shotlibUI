@@ -679,7 +679,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             const newVideoAssetId = videoAssetIds.get(responseData.videoUrl);
             const existingVideos = episode.generatedVideos || [];
             const newVideoHistory = episode.generatedVideoUrl
-              ? [{ url: episode.generatedVideoUrl, sequence: existingVideos.length + 1, createdAt: new Date().toISOString(), timestamp: Date.now(), generationMode: episode.videoGenerationMode, assetId: episode.generatedVideoAssetId }, ...existingVideos]
+              ? [...existingVideos, { url: episode.generatedVideoUrl, sequence: existingVideos.length + 1, createdAt: new Date().toISOString(), timestamp: Date.now(), generationMode: episode.videoGenerationMode, assetId: episode.generatedVideoAssetId }]
               : existingVideos;
             set((state) => ({
               episodes: state.episodes.map((e) =>
@@ -884,7 +884,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
               );
               const existingVideos = currentEpisode.generatedVideos || [];
               let newVideoHistory = currentEpisode.generatedVideoUrl
-                ? [{ url: currentEpisode.generatedVideoUrl, sequence: existingVideos.length + 1, createdAt: new Date().toISOString(), timestamp: Date.now(), generationMode: currentEpisode.videoGenerationMode, assetId: currentEpisode.generatedVideoAssetId }, ...existingVideos]
+                ? [...existingVideos, { url: currentEpisode.generatedVideoUrl, sequence: existingVideos.length + 1, createdAt: new Date().toISOString(), timestamp: Date.now(), generationMode: currentEpisode.videoGenerationMode, assetId: currentEpisode.generatedVideoAssetId }]
                 : existingVideos;
               if (extraUrlsPoll.length > 0) {
                 const extraVideos = extraUrlsPoll.map((url: string, idx: number) => ({
@@ -1451,7 +1451,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             );
             const existingVideos = episode?.generatedVideos || [];
             const newVideoHistory = episode?.generatedVideoUrl
-              ? [{ url: episode.generatedVideoUrl, sequence: existingVideos.length + 1, createdAt: new Date().toISOString(), timestamp: Date.now(), generationMode: episode.videoGenerationMode, assetId: episode.generatedVideoAssetId }, ...existingVideos]
+              ? [...existingVideos, { url: episode.generatedVideoUrl, sequence: existingVideos.length + 1, createdAt: new Date().toISOString(), timestamp: Date.now(), generationMode: episode.videoGenerationMode, assetId: episode.generatedVideoAssetId }]
               : existingVideos;
             set((state) => ({
               episodes: state.episodes.map((e) =>
