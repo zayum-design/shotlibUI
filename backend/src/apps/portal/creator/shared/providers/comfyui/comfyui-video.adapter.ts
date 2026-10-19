@@ -39,6 +39,7 @@ import {
   hasClassNode,
   isPromptInQueue,
   joinComfyUrl,
+  probeClassNode,
   submitPrompt,
   uploadImage,
 } from './comfyui-api';
@@ -217,7 +218,8 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
       // Context-IR 允许的时长范围 4~15 秒
       const irDuration = Math.min(15, Math.max(4, Math.round(durationSec)));
 
-      if (await hasClassNode(fetcher, baseUrl, CONTEXT_IR_NODE)) {
+      const probe = await probeClassNode(fetcher, baseUrl, CONTEXT_IR_NODE);
+      if (probe.installed) {
         logger.log(
           `服务器已安装 ${CONTEXT_IR_NODE},提示词优化将在 ComfyUI 节点内执行`,
         );
@@ -225,7 +227,8 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
       } else {
         logger.warn(
           `服务器未安装 ${CONTEXT_IR_NODE} 自定义节点` +
-            '(comfyui-nodes/shotlib-h3-context-ir),跳过提示词优化,使用原始提示词',
+            '(comfyui-nodes/shotlib-h3-context-ir),跳过提示词优化,使用原始提示词' +
+            `;探测详情: ${probe.detail}(200 空对象=目录在但启动未注册,需重启 ComfyUI;404=路由不存在)`,
         );
       }
     } else if (supports?.context_ir) {

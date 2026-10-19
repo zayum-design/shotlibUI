@@ -1187,6 +1187,8 @@ reviewEpisodePrompts: async (mode: 'review' | 'modify', requirement?: string) =>
     firstFramePrompt: e.firstFramePrompt,
     lastFramePrompt: e.lastFramePrompt,
     firstLastFrameVideoPrompt: e.firstLastFrameVideoPrompt,
+    // 衍生标记：供校验审阅核验相邻片段衍生状态与场景切换事实是否一致
+    isDerivative: e.isDerivative === true,
     shots: (e.shots || []).map((shot: any) => ({
       id: shot.id,
       prompt: shot.prompt,
@@ -1379,14 +1381,48 @@ applyEpisodePromptChanges: async (items: EpisodePromptChangeItem[]) => {
   const toHtml = (text: string) => (text ? convertPromptToHtml(withPortrait(text), characters, scenes, props, episodeNumber) : '');
 
   // 新增/删除片段处理（action=add/delete）
+  // 提取文本中首个【场景:X】标记的场景名,用于衍生判定的同场景兜底(与后端 enrichEpisodes 同规则)
+  const extractSceneMarker = (text: string): string => {
+    const m = /【\s*场景\s*[:：]\s*([^】\n]+)】/.exec(text || '');
+    return m ? m[1].trim() : '';
+  };
+  const sceneOfEpisode = (ep: any): string =>
+    extractSceneMarker(
+      `${ep?.description || ''}\n` + (ep?.shots || []).map((s: any) => s?.rawPrompt || s?.prompt || '').join('\n'),
+    );
+  // 追加新片段时,首个新片段承接「当前最后一个未删除片段」;
+  // 多个新增片段时,后一个承接前一个新增片段(按追加顺序)
   const addedEpisodes: any[] = [];
   const deletedEpisodeIds = new Set<string>();
+  const itemDeletes = new Set(items.filter((i) => i.action === 'delete').map((i) => i.episodeId));
+  let prevScene = sceneOfEpisode(
+    [...(state.episodes || [])].filter((e: any) => !e.deleted && !itemDeletes.has(e.id)).pop(),
+  );
   for (const item of items) {
     if (item.action === 'add' && item.episodeData) {
       const raw = item.episodeData as any;
       const rawShots = Array.isArray(raw.shots) ? raw.shots : [];
       const shotDurations = normalizeAddedShotDurations(rawShots, state.episodeMaxDuration || 15);
       const totalShotDuration = shotDurations.reduce((sum, d) => sum + d, 0);
+      // 衍生标记:修改端 LLM 输出 continuesFromPrevious 则宽松转换(兼容字符串 "true");
+      // 字段缺失时按同场景兜底(与最后一个未删除片段首个【场景:X】标记一致 → 视为延续)
+      const rawContinues = raw.continuesFromPrevious;
+      const newScene = extractSceneMarker(
+        `${raw.description || ''}\n` + rawShots.map((s: any) => s?.prompt || '').join('\n'),
+      );
+      const isDerivative =
+        rawContinues === true ||
+        (typeof rawContinues === 'string' && rawContinues.trim().toLowerCase() === 'true')
+          ? true
+          : rawContinues === undefined || rawContinues === null
+            ? !!prevScene && prevScene === newScene
+            : false;
+      console.log(
+        `[applyEpisodePromptChanges] 新增片段「${raw.title || '新片段'}」衍生判定: ` +
+        `continuesFromPrevious=${JSON.stringify(rawContinues)} 上场景=${prevScene || '(无)'} 本场景=${newScene || '(无)'} → isDerivative=${isDerivative}`,
+      );
+      // 本片段场景记入承接链,供下一个新增片段比对
+      prevScene = newScene || prevScene;
       addedEpisodes.push({
         id: crypto.randomUUID(),
         title: raw.title || '新片段',
@@ -1396,6 +1432,7 @@ applyEpisodePromptChanges: async (items: EpisodePromptChangeItem[]) => {
         videoDuration: totalShotDuration || 5,
         videoGenerationMode: 'reference_image',
         deleted: false,
+        isDerivative,
         videoPrompt: raw.videoPrompt || '',
         rawVideoPrompt: raw.videoPrompt || '',
         htmlPrompt: toHtml(raw.videoPrompt || ''),

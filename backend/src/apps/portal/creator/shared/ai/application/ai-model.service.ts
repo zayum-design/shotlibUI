@@ -30,6 +30,16 @@ import {
 import { PromptLoaderService } from './services/prompt-loader.service';
 import { LyricsGenerationService } from './services/lyrics-generation.service';
 
+
+/**
+ * 从片段文本(description + 分镜提示词)提取首个【场景:名称】标记的场景名,
+ * 用于衍生判定的同场景兜底(相邻片段场景一致 → 视为延续)
+ */
+function extractSceneMarker(text: string): string {
+  const m = /【\s*场景\s*[:：]\s*([^】\n]+)】/.exec(text || '');
+  return m ? m[1].trim() : '';
+}
+
 @Injectable()
 export class AIModelService {
   constructor(
@@ -1085,6 +1095,8 @@ export class AIModelService {
         const lines = [
           `片段 ${epIndex + 1}：${ep.title || ''}（id: ${ep.id}）`,
         ];
+        // 衍生（延续）标记：供校验审阅核验相邻片段的衍生状态是否与场景切换事实一致
+        lines.push(`  衍生标记(isDerivative)：${ep.isDerivative === true}`);
         if (ep.description) lines.push(`  片段描述：${ep.description}`);
         lines.push(
           `  视频提示词(videoPrompt)：${stripNoise(ep.videoPrompt) || '（空）'}`,
@@ -1653,6 +1665,46 @@ export class AIModelService {
           )
         : '';
 
+      // 衍生片段标记：LLM 判断与上一片段同场景且时间紧接延续时输出 continuesFromPrevious=true，
+      // 前端据此开启「衍生片段」开关（生成时以上一视频末帧作为本片段分镜1首帧参照）。
+      // 第 1 个片段恒为 false（无上一片段可承接）
+      // 宽松解析：兼容字符串 "true"（部分模型 JSON 输出布尔/字符串混用，严格 === 曾导致
+      // 全量 isDerivative=false 的回归）；字段完全缺失时按【场景:X】标记兜底判定，
+      // LLM 明确输出 false 时尊重模型判断、不兜底
+      const rawContinues = ep.continuesFromPrevious;
+      let isDerivative = false;
+      if (index > 0) {
+        const llmFlag =
+          rawContinues === true ||
+          (typeof rawContinues === 'string' &&
+            rawContinues.trim().toLowerCase() === 'true');
+        if (rawContinues === undefined || rawContinues === null) {
+          // 字段缺失 → 同场景兜底：相邻片段首个【场景:X】标记一致则视为延续
+          const prevEp = episodes[index - 1];
+          const prevScene = extractSceneMarker(
+            `${prevEp?.description || ''}\n` +
+              (prevEp?.shots || [])
+                .map((s: any) => s?.prompt || '')
+                .join('\n'),
+          );
+          const curScene = extractSceneMarker(
+            `${ep.description || ''}\n` +
+              (ep.shots || []).map((s: any) => s?.prompt || '').join('\n'),
+          );
+          isDerivative = !!prevScene && prevScene === curScene;
+          console.log(
+            `[AIModelService] 片段${index + 1}「${ep.title || ''}」缺失 continuesFromPrevious,` +
+              `同场景兜底: 上场景=${prevScene || '(无)'} 本场景=${curScene || '(无)'} → isDerivative=${isDerivative}`,
+          );
+        } else {
+          isDerivative = llmFlag;
+        }
+        console.log(
+          `[AIModelService] 片段${index + 1}「${ep.title || ''}」continuesFromPrevious=` +
+            `${JSON.stringify(rawContinues)}(类型${typeof rawContinues}) → isDerivative=${isDerivative}`,
+        );
+      }
+
       return {
         id: episodeId,
         title: ep.title || `片段${index + 1}：剧情发展`,
@@ -1669,10 +1721,7 @@ export class AIModelService {
         rawFirstLastFrameVideoPrompt: ep.firstLastFrameVideoPrompt || '',
         firstFrameDialogue: ep.firstFrameDialogue || '',
         lastFrameDialogue: ep.lastFrameDialogue || '',
-        // 衍生片段标记：LLM 判断与上一片段同场景且时间紧接延续时输出 continuesFromPrevious=true，
-        // 前端据此开启「衍生片段」开关（生成时以上一视频末帧作为本片段分镜1首帧参照）。
-        // 第 1 个片段恒为 false（无上一片段可承接）
-        isDerivative: index > 0 && ep.continuesFromPrevious === true,
+        isDerivative,
       };
     });
   }

@@ -118,16 +118,49 @@ export async function hasClassNode(
   baseUrl: string,
   classType: string,
 ): Promise<boolean> {
+  return (await probeClassNode(fetcher, baseUrl, classType)).installed;
+}
+
+export interface ClassNodeProbe {
+  installed: boolean;
+  /** 探测细节,供日志区分「404 路由不存在」「200 空对象=未注册」「请求异常」三种情形 */
+  detail: string;
+}
+
+/** 带探测详情版本的 hasClassNode(诊断日志用,行为一致) */
+export async function probeClassNode(
+  fetcher: Fetcher,
+  baseUrl: string,
+  classType: string,
+): Promise<ClassNodeProbe> {
   try {
     const resp = await fetcher(
       joinComfyUrl(baseUrl, `/object_info/${encodeURIComponent(classType)}`),
       { method: 'GET', timeout: 10000 },
     );
-    if (!resp.ok) return false;
-    const data = (await resp.json()) as Record<string, unknown>;
-    return typeof data === 'object' && data !== null && classType in data;
-  } catch {
-    return false;
+    if (!resp.ok) {
+      return { installed: false, detail: `HTTP ${resp.status}` };
+    }
+    const text = await resp.text();
+    let data: Record<string, unknown> = {};
+    try {
+      data = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      return { installed: false, detail: `响应非 JSON(长度 ${text.length})` };
+    }
+    const installed =
+      typeof data === 'object' && data !== null && classType in data;
+    return {
+      installed,
+      detail: installed
+        ? '节点已注册'
+        : `HTTP 200 但响应无该类(空对象或未注册,响应长度 ${text.length})`,
+    };
+  } catch (error) {
+    return {
+      installed: false,
+      detail: `请求异常: ${error instanceof Error ? error.message : String(error)}`,
+    };
   }
 }
 
