@@ -150,7 +150,7 @@
    "type": "video",
    "baseUrl": "",
    "workflow": "h3-r2v-turbo",
-   "description": "lightx2v turbo LoRA 8 步采样加速版（参考生视频），质量略降但生成速度约 3-5 倍",
+   "description": "lightx2v turbo LoRA 4 步采样加速版（参考生视频），质量略降但生成速度约 3-5 倍",
    "enabled": true,
    "async": true,
    "duration": {
