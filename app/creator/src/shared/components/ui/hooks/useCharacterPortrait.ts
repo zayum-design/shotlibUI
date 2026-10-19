@@ -1,8 +1,8 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useMemo } from 'react';
 import { shouldPreview } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { uploadFile } from '@/shared/utils/upload';
-import type { Character } from '../../../types';
+import type { Character, ModelConfig } from '../../../types';
 import { message } from '../../../utils/message';
 
 interface UseCharacterPortraitOptions {
@@ -15,6 +15,8 @@ interface UseCharacterPortraitOptions {
   syncToCloud: () => Promise<void>;
   /** 模型选择写回(即时持久化到 character.model);不传则仅本地 state */
   onModelChange?: (model: string) => void;
+  /** 可用图片模型列表(用于过滤出参考图模型,形象照只准选参考图模型) */
+  imageModels?: ModelConfig[];
 }
 
 export function useCharacterPortrait({
@@ -26,6 +28,7 @@ export function useCharacterPortrait({
   episodeNumber,
   syncToCloud,
   onModelChange,
+  imageModels,
 }: UseCharacterPortraitOptions) {
   const [portraitDialogOpen, setPortraitDialogOpen] = useState(false);
   const [avatarUploadDialogOpen, setAvatarUploadDialogOpen] = useState(false);
@@ -35,6 +38,17 @@ export function useCharacterPortrait({
   const [generatedPortraitUrl, setGeneratedPortraitUrl] = useState<string>('');
   const [generatedPortraitAssetId, setGeneratedPortraitAssetId] = useState<string>('');
   const [selectedPortraitModel, setSelectedPortraitModel] = useState(character.model);
+
+  // 形象照必须带头像参考生成:文生图模型(image_to_image!==true)在此过滤,
+  // 仅保留参考图(图生图)模型;当前选中值不在过滤列表时回退到首个参考图模型
+  const refImageModels = useMemo(
+    () => (imageModels || []).filter((m) => m.supports?.image_to_image === true),
+    [imageModels],
+  );
+  const effectivePortraitModel =
+    refImageModels.length > 0 && !refImageModels.some((m) => m.id === selectedPortraitModel)
+      ? refImageModels[0].id
+      : selectedPortraitModel;
 
   // 初值竞态修复:characters 从缓存/后端异步加载后 character.model 才有值,
   // useState 初值不会跟随更新——用 effect 同步,否则下拉显示空/旧模型
@@ -99,7 +113,7 @@ export function useCharacterPortrait({
     }
     setIsGeneratingPortrait(true);
     try {
-      const result = await generatePortrait(character.id, portraitPrompt.trim(), selectedPortraitModel, portraitName.trim() || undefined);
+      const result = await generatePortrait(character.id, portraitPrompt.trim(), effectivePortraitModel, portraitName.trim() || undefined);
       if (result) {
         setGeneratedPortraitUrl(result.imageUrl);
         setGeneratedPortraitAssetId(result.assetId || '');
@@ -109,7 +123,7 @@ export function useCharacterPortrait({
     } finally {
       setIsGeneratingPortrait(false);
     }
-  }, [character.id, portraitPrompt, portraitName, selectedPortraitModel, generatePortrait]);
+  }, [character.id, portraitPrompt, portraitName, effectivePortraitModel, generatePortrait]);
 
   const handleConfirmAddPortrait = useCallback(async () => {
     if (!generatedPortraitUrl && selectedFiles.length === 0) return;
@@ -233,8 +247,10 @@ export function useCharacterPortrait({
     setPortraitName,
     generatedPortraitUrl,
     setGeneratedPortraitUrl,
-    selectedPortraitModel,
+    selectedPortraitModel: effectivePortraitModel,
     setSelectedPortraitModel: handlePortraitModelChange,
+    /** 参考图(图生图)模型过滤后的列表,形象照下拉专用 */
+    refImageModels,
     uploadPreviewUrls,
     setUploadPreviewUrls,
     selectedFiles,

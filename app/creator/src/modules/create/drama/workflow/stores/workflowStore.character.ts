@@ -514,6 +514,17 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
       const character = get().characters.find((c) => c.id === characterId);
       if (!character) return;
 
+      // 形象照/全身照必须带头像参考生成:全局默认图片模型是文生图(image_to_image!==true)时
+      // 会被适配器静默丢弃参考图,这里自动切到模型列表首个参考图(图生图)模型
+      const models = get().imageModels;
+      const effectiveImageModel =
+        models.find((m) => m.id === imageModel)?.supports?.image_to_image === true
+          ? imageModel
+          : models.find((m) => m.supports?.image_to_image === true)?.id || imageModel;
+      if (effectiveImageModel !== imageModel) {
+        console.log(`[regenerateFullBody] 默认图片模型 ${imageModel} 不支持参考图,自动切换到 ${effectiveImageModel}`);
+      }
+
       const filteredGlobalPrompt = era?.globalPrompt && !String(era.globalPrompt).startsWith('undefined') ? era.globalPrompt : undefined;
       // args 单点：doGenerate 与 triggerPreview 共用（多视图固定 16:9；形象照固定 9:16）
       const aspectRatio = isMultiView ? '16:9' : '9:16';
@@ -529,13 +540,13 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
         const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
         const fullBodyPrompt = character.imagePrompt || character.description || `生成角色全身照: ${character.name}`;
         const taskName = isMultiView ? `生成角色全身照: ${character.name}` : `生成角色形象照: ${character.name}`;
-        const taskId = addTask({ type: isMultiView ? 'character-views' : 'character-fullbody', name: taskName, status: 'running', prompt: fullBodyPrompt, modelVariant: imageModel });
+        const taskId = addTask({ type: isMultiView ? 'character-views' : 'character-fullbody', name: taskName, status: 'running', prompt: fullBodyPrompt, modelVariant: effectiveImageModel });
 
         try {
           const response = await workflowApi.regenerateViewApi(
             characterId,
             index,
-            imageModel,
+            effectiveImageModel,
             filteredGlobalPrompt,
             aspectRatio,
             undefined,

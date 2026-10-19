@@ -14,6 +14,7 @@ interface ImageModel {
   name: string;
   description?: string;
   disabled?: boolean;
+  supports?: { image_to_image?: boolean; [key: string]: unknown };
 }
 
 interface CharacterPortraitDialogProps {
@@ -64,6 +65,9 @@ export const CharacterPortraitDialog: React.FC<CharacterPortraitDialogProps> = (
   firstAvatarIndex,
   isConfirming = false,
 }) => {
+  // 形象照必须带头像参考生成:文生图模型(image_to_image!==true)不下发可选
+  const refImageModels = imageModels.filter((m) => m.supports?.image_to_image === true);
+
   // 图片预览状态
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewIndex, setPreviewIndex] = useState(0);
@@ -174,7 +178,7 @@ export const CharacterPortraitDialog: React.FC<CharacterPortraitDialogProps> = (
             <Select
               value={selectedPortraitModel}
               onChange={setSelectedPortraitModel}
-              options={imageModels.map((m) => ({
+              options={refImageModels.map((m) => ({
                 value: m.id,
                 label: m.name,
                 disabled: m.disabled,

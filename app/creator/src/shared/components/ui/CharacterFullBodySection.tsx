@@ -20,6 +20,7 @@ interface ImageModel {
   name: string;
   description?: string;
   disabled?: boolean;
+  supports?: { image_to_image?: boolean; [key: string]: unknown };
 }
 
 interface CharacterFullBodySectionProps {
@@ -56,6 +57,14 @@ export const CharacterFullBodySection: React.FC<CharacterFullBodySectionProps> =
 }) => {
   const resolvedFullBodyUrl = useResolvedImageUrl(fullBodyImage?.assetId, fullBodyImage?.imageUrl);
   const hasFullBodyResolved = !!resolvedFullBodyUrl;
+
+  // 多视图必须带头像参考生成:文生图模型(image_to_image!==true)不下发可选;
+  // 当前选中值不在过滤列表时回退到首个参考图模型(选中值可能来自头像模型,是文生图)
+  const refImageModels = imageModels.filter((m) => m.supports?.image_to_image === true);
+  const effectiveViewsModel =
+    refImageModels.length > 0 && !refImageModels.some((m) => m.id === selectedViewsModel)
+      ? refImageModels[0].id
+      : selectedViewsModel;
 
   return (
     <>
@@ -116,9 +125,9 @@ export const CharacterFullBodySection: React.FC<CharacterFullBodySectionProps> =
       {/* 图片下方：模型下拉框 + 操作按钮（两行） */}
       <div className="flex flex-col gap-2 mt-2.5">
         <Select
-          value={selectedViewsModel}
+          value={effectiveViewsModel}
           onChange={(v) => setSelectedViewsModel(v)}
-          options={imageModels.map((m) => ({
+          options={refImageModels.map((m) => ({
             value: m.id,
             label: (
               <Tooltip title={m.description}>

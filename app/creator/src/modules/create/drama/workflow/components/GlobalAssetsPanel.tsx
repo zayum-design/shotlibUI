@@ -23,6 +23,7 @@ export const GlobalAssetsPanel: React.FC = () => {
     episodes,
     composedVideoUrl,
     currentEpisodeNumber,
+    sceneImageAspectRatio,
   } = useWorkflowStore();
 
   // 场景管理界面过滤片段衍生场景（isDerived 入库持久化，但不在此显示，避免污染场景库）
@@ -44,10 +45,12 @@ export const GlobalAssetsPanel: React.FC = () => {
   const { getUrl } = useResolvedImageUrls(allAssetIds);
   const resolveUrl = (assetId?: string, fallbackUrl?: string) => getUrl(assetId) || fallbackUrl || '';
 
-  const aspectRatio = useProjectStore((s) => {
+  const projectAspectRatio = useProjectStore((s) => {
     const project = s.projects.find((p) => p.id === s.currentProjectId);
     return project?.aspectRatio || '16:9';
   });
+  // 场景图比例优先用后端 env 下发值（sceneImageAspectRatio），未配置时回退到项目比例
+  const aspectRatio = sceneImageAspectRatio || projectAspectRatio;
   const sceneAspect = aspectRatio === '9:16' ? 'aspect-[9/16]' : aspectRatio === '21:9' ? 'aspect-[21/9]' : aspectRatio === '1:1' ? 'aspect-square' : 'aspect-video';
 
   const [activeTab, setActiveTab] = useState('characters');
