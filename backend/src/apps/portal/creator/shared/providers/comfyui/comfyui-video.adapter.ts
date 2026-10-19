@@ -181,7 +181,7 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     {
       const p = (sizeRequest.parameters || {}) as Record<string, unknown>;
       logger.log(
-        `提交参数 model=${request.modelId} ratio=${p.ratio || '(未传,将按 16:9)'} resolution=${p.resolution || '(未传)'} 尺寸=${width}x${height}`,
+        `[提交诊断] ComfyUI submit 入口 variant=${request.modelId} ratio=${p.ratio || '(未传,将按 16:9)'} resolution=${p.resolution || '(未传)'} 尺寸=${width}x${height} refImages=${(request.input.referenceImageUrls || []).length} refVideos=${(request.input.referenceVideoUrls || []).length} promptLen=${prompt.length}`,
       );
     }
 
@@ -232,6 +232,46 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
       logger.log('未配置 MINIMAX_API_KEY,跳过提示词优化,使用原始提示词');
     }
 
+    // 参考生视频(r2v):先取料参考图(单张失败不拖垮整单,见下方重编号),
+    // 节点注入在 workflow 生成之后执行
+    const needRefImages = !!template['r2v'];
+    const fetchedRefImages: { name: string; origIdx: number }[] = [];
+    if (needRefImages) {
+      const refUrls = (request.input.referenceImageUrls || []).filter((u) => !!u);
+      const stamp = Date.now();
+      // 单张参考图地址失效(历史资产指向已下线的 ComfyUI 隧道/OSS 地址)不应拖垮整个提交:
+      // 失败的跳过并同步移除提示词里对应的 <Picture N> 标记,成功的按原顺序重编号,
+      // 保证 <Picture N> 与 ref_image_N 槽位一一对应;最多取满 9 个槽位为止
+      for (let i = 0; i < refUrls.length && fetchedRefImages.length < 9; i++) {
+        try {
+          const blob = await fetchImageBlob(refUrls[i]);
+          const name = await uploadImage(
+            fetcher,
+            baseUrl,
+            blob,
+            `shotlib_ref_${stamp}_${i}.png`,
+          );
+          fetchedRefImages.push({ name, origIdx: i });
+        } catch (e) {
+          logger.warn(
+            `[ComfyUI] 参考图 ${i + 1}/${refUrls.length} 取料失败,跳过本张: ${(e as Error).message}`,
+          );
+        }
+      }
+      if (fetchedRefImages.length < refUrls.length) {
+        const okMap = new Map(
+          fetchedRefImages.map((f, newIdx) => [f.origIdx, newIdx]),
+        );
+        prompt = prompt.replace(/<Picture (\d+)>/g, (_m, nStr) => {
+          const hit = okMap.get(parseInt(nStr, 10) - 1);
+          return hit === undefined ? '' : `<Picture ${hit + 1}>`;
+        });
+      }
+    }
+
+    // 极速测试变体(如 h3-r2v-turbo-fast):变体配置可显式声明固定采样步数(steps:1),
+    // 覆盖请求参数与默认值,配合 240p 超低分辨率实现秒级出片,仅用于流程联调
+    const variantSteps = Number((variant as Record<string, unknown>).steps);
     const params: WorkflowInjectParams = {
       prompt,
       width,
@@ -239,7 +279,10 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
       // 业务传的是秒,模板要帧;H3 网格 17k+5
       length: secondsToH3Length(durationSec),
       seed: numberParam(request, 'seed', randomSeed()),
-      steps: numberParam(request, 'steps', 20),
+      steps:
+        Number.isFinite(variantSteps) && variantSteps > 0
+          ? variantSteps
+          : numberParam(request, 'steps', 20),
     };
 
     // 首尾帧:上传两张参考图并注入 LoadImage
@@ -265,28 +308,23 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
 
     const workflow = injectWorkflow(template, params);
 
-    // 参考生视频(r2v):上传头像/形象照/场景图等参考图,注入 ref_images autogrow 槽位。
+    // 参考生视频(r2v):把取料成功的参考图注入 ref_images autogrow 槽位。
     // COMFY_AUTOGROW_V3 在 API 格式中必须用点分键(每个槽位一个 key):
     //   ref_images.ref_image_0 = [load_ref_1, 0]
     //   而非数组 ref_images = [[load_ref_1, 0]](数组会被当字面值,连线丢失)。
     // MiniMaxH3ReferenceToVideo 最多 9 张 ref_image;未提供参考图时退化为文生视频。
-    const needRefImages = !!template['r2v'];
-    if (needRefImages) {
+    // 取料阶段在上方 params 构建前已完成(失败的参考图已连同 <Picture N> 标记一起移除)
+    if (needRefImages && fetchedRefImages.length > 0) {
       const r2vNode = workflow['r2v'] as
         | { inputs: Record<string, unknown> }
         | undefined;
-      const refUrls = (request.input.referenceImageUrls || []).filter((u) => !!u);
-      if (r2vNode && refUrls.length > 0) {
-        const stamp = Date.now();
-        for (let i = 0; i < Math.min(refUrls.length, 9); i++) {
-          const name = await uploadImage(
-            fetcher,
-            baseUrl,
-            await fetchImageBlob(refUrls[i]),
-            `shotlib_ref_${stamp}_${i}.png`,
-          );
+      if (r2vNode) {
+        for (let i = 0; i < fetchedRefImages.length; i++) {
           const nodeId = `load_ref_${i + 1}`;
-          workflow[nodeId] = { class_type: 'LoadImage', inputs: { image: name } };
+          workflow[nodeId] = {
+            class_type: 'LoadImage',
+            inputs: { image: fetchedRefImages[i].name },
+          };
           // 点分键:ref_images.ref_image_0/ref_image_1/... 对应 <Picture 1>/<Picture 2>/...
           r2vNode.inputs[`ref_images.ref_image_${i}`] = [nodeId, 0];
         }
@@ -308,6 +346,13 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
             false,
           );
         }
+        // 占位错串排查:打印实际注入的参考视频 URL——衍生片段若被注入非上一片段的视频,
+        // 对比本行与「上一片段写回的视频URL」即可定位错串发生在前端选料还是后端注入
+        logger.log(
+          `[ComfyUI] r2v 参考视频注入 promptLen=${prompt.length} refVideos=${referenceVideoUrls
+            .map((u, i) => `[${i}]${u}`)
+            .join(' | ')}`,
+        );
         const stamp = Date.now();
         for (let i = 0; i < Math.min(referenceVideoUrls.length, 3); i++) {
           const name = await uploadImage(
@@ -374,6 +419,7 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     }
 
     const { prompt_id, number } = await submitPrompt(fetcher, baseUrl, workflow);
+    logger.log(`[提交诊断] ComfyUI submit 成功 prompt_id=${prompt_id} queueNumber=${number}`);
 
     return this.buildSuccessResponse(
       {
@@ -469,7 +515,15 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
 
     // 完成
     if (entry.status?.completed) {
-      const urls = collectOutputUrls(baseUrl, entry);
+      // 只收集 output 类产物:衍生任务 LoadVideo 会把输入参考视频(type=input)记进
+      // outputs,不过滤会被转存成「第二个视频」回流前端,占位出现 2 个视频(实测根因)
+      const urls = collectOutputUrls(baseUrl, entry, ['output']);
+      // 排查日志:打印本任务收集到的产物文件名,确认参考视频不再混入
+      logger.log(
+        `[ComfyUI] 任务完成产物收集 taskId=${taskId} files=${urls
+          .map((u) => new URL(u).searchParams.get('filename') || u)
+          .join(' | ') || '(无)'}`,
+      );
       return this.buildSuccessResponse(
         {
           taskId,
@@ -493,6 +547,39 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     return (url, options) =>
       this.fetchWithTimeout(url, { ...options }) as Promise<Response>;
   }
+
+  /**
+   * 取消任务(前端「停止生成」/批量队列停止):
+   * 1. POST /interrupt 中断当前执行中的任务(ComfyUI 是全局中断,任务不在执行时为空操作)
+   * 2. DELETE /history/{taskId} 删除任务记录与队列条目——查询侧据此判定
+   *    「已取消或删除」,并释放串行队列槽位
+   * 任何一步失败都不抛出(取消是尽力而为,远端任务可能已经跑完)
+   */
+  async cancel(taskId: string): Promise<boolean> {
+    const baseUrl = getComfyBaseUrl();
+    const fetcher = this.fetcher();
+    try {
+      await fetcher(joinComfyUrl(baseUrl, '/interrupt'), {
+        method: 'POST',
+        timeout: 10000,
+      });
+    } catch (error: any) {
+      this.logger.warn(`[ComfyUI] /interrupt 失败(忽略,继续删除记录): ${error?.message}`);
+    }
+    try {
+      const resp = await fetcher(
+        joinComfyUrl(baseUrl, `/history/${encodeURIComponent(taskId)}`),
+        { method: 'DELETE', timeout: 10000 },
+      );
+      // 404 = 任务已不在(可能已完成/已被删),同样视为取消达成
+      if (!resp.ok && resp.status !== 404) {
+        this.logger.warn(`[ComfyUI] 删除 history ${taskId} 返回 HTTP ${resp.status}`);
+      }
+    } catch (error: any) {
+      this.logger.warn(`[ComfyUI] 删除 history ${taskId} 失败: ${error?.message}`);
+    }
+    return true;
+  }
 }
 
 /** 远程 URL → Blob(参考图上传前的取料步骤;后端直连 OSS 公网地址) */
@@ -504,6 +591,9 @@ async function fetchImageBlob(url: string): Promise<Blob> {
     }
     return new Blob([await resp.arrayBuffer()]);
   } catch (e) {
+    // 排查日志:打出完整 URL——参考图取料失败几乎都是 URL 不可达
+    // (OSS 域名网络抖动 / mock 重启产物丢失 / 内网地址后端无法解析)
+    console.error(`[ComfyUI] 获取参考图失败 url=${url}: ${(e as Error).message}`);
     throw new Error(`获取参考图失败: ${(e as Error).message}`);
   }
 }
@@ -517,6 +607,9 @@ async function fetchVideoBlob(url: string): Promise<Blob> {
     }
     return new Blob([await resp.arrayBuffer()]);
   } catch (e) {
+    // 排查日志:打出完整 URL——衍生片段的参考视频取料失败几乎都是 URL 已死
+    // (mock 重启产物丢失 / OSS 对象被清 / 代理降级回原 URL)
+    console.error(`[ComfyUI] 获取参考视频失败 url=${url}: ${(e as Error).message}`);
     throw new Error(`获取参考视频失败: ${(e as Error).message}`);
   }
 }

@@ -94,8 +94,9 @@ const ASPECT_SIZE: Record<string, { width: number; height: number }> = {
   '3:4': { width: 736, height: 992 },
 };
 
-/** 标清度(如 720p)→ 16:9 基准宽/高,再按画幅翻转或缩放 */
+/** 标清度(如 720p)→ 16:9 基准宽/高,再按画幅翻转或缩放(240p 为极速测试档,32 对齐 416x224) */
 const RESOLUTION_BASE: Record<number, { width: number; height: number }> = {
+  240: { width: 416, height: 224 },
   480: { width: 832, height: 480 },
   540: { width: 960, height: 544 },
   720: { width: 1248, height: 704 },

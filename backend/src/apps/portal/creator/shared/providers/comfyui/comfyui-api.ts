@@ -195,15 +195,25 @@ export function buildViewUrl(baseUrl: string, file: ComfyOutputFile): string {
   return `${baseUrl.slice(0, qIndex)}/view?${baseUrl.slice(qIndex + 1)}&${q.toString()}`;
 }
 
-/** 从 history 记录收集全部产物文件的 /view 地址 */
+/**
+ * 从 history 记录收集全部产物文件的 /view 地址
+ *
+ * onlyTypes: 限定收集的文件类型(ComfyOutputFile.type,如 ['output'])。
+ * 视频链路必须传 ['output']——衍生任务的 LoadVideo 节点会把输入侧参考视频
+ * (type=input)也记录进 history outputs,不过滤会被当成第二个产物转存,
+ * 前端把参考视频(上一片段)归档成历史,占位出现 2 个视频(实测根因)。
+ * 图片链路缺省不过滤(保持原行为)。
+ */
 export function collectOutputUrls(
   baseUrl: string,
   entry: ComfyHistoryEntry,
+  onlyTypes?: string[],
 ): string[] {
   const urls: string[] = [];
   for (const outputs of Object.values(entry.outputs || {})) {
     const files = [...(outputs.images || []), ...(outputs.gifs || [])];
     for (const f of files) {
+      if (onlyTypes && !onlyTypes.includes(f.type || 'output')) continue;
       urls.push(buildViewUrl(baseUrl, f));
     }
   }

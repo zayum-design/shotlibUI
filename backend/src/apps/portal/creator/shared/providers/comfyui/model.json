@@ -183,6 +183,41 @@
    },
    "priceType": "free",
    "concurrent_limit": 1
+  },
+  {
+   "id": "minimax-h3-r2v-turbo-fast",
+   "name": "[ComfyUI] MiniMax H3 极速测试(秒级)",
+   "type": "video",
+   "baseUrl": "",
+   "workflow": "h3-r2v-turbo-fast",
+   "description": "1步采样+240p超低分辨率,秒级出片,仅用于占位/批量队列/衍生衔接等流程联调测试,画面质量不保证",
+   "enabled": true,
+   "async": true,
+   "steps": 1,
+   "duration": {
+    "min": 4,
+    "max": 15,
+    "default": 5,
+    "allowAuto": false
+   },
+   "supports": {
+    "text_to_video": true,
+    "reference_image": true,
+    "reference_image_max_count": 9,
+    "reference_video": true,
+    "reference_video_max_count": 3,
+    "seed": true,
+    "size_preset": false,
+    "size_custom": true,
+    "max_resolution": "416x224",
+    "context_ir": true,
+    "resolutions": [
+     "240p"
+    ],
+    "requires_compliance": false
+   },
+   "priceType": "free",
+   "concurrent_limit": 1
   }
  ]
 }
