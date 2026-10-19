@@ -123,7 +123,7 @@ export function createEpisodeDeriveSlice(set: SetFn, get: GetFn): EpisodeDeriveS
         model: srcEp.model,
         videoGenerationMode: 'reference_image',
         videoDuration: 5,
-        videoResolution: srcEp.videoResolution ?? '720p',
+        videoResolution: srcEp.videoResolution ?? '480p',
         shots: [derivedShot],
         // 标记衍生片段：生成时提交上一片段视频作 reference_video（视频延长接续），
         // 并触发 prepareDerivativeFirstFrame 守卫/补入库与合规对话框的入库状态展示。

@@ -534,8 +534,8 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
                 <div className="flex items-center gap-2">
                   <span className="text-xs text-text-muted">分辨率：</span>
                   <Radio.Group
-                    value={resolutionOptions.some((o) => o.value === (episodes[0]?.videoResolution || '720p'))
-                      ? episodes[0]?.videoResolution || '720p'
+                    value={resolutionOptions.some((o) => o.value === (episodes[0]?.videoResolution || '480p'))
+                      ? episodes[0]?.videoResolution || '480p'
                       : resolutionOptions[0].value}
                     onChange={(e) => {
                       const resolution = e.target.value;

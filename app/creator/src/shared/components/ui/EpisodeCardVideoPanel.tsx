@@ -307,8 +307,8 @@ export const EpisodeCardVideoPanel: React.FC<EpisodeCardVideoPanelProps> = ({
         {/* 分辨率 + 视频模型 + 积分（无文字标签） */}
         <div className="flex items-center gap-2 mb-2 max-md:flex-wrap">
           <Radio.Group
-            value={resolutionOptions.some((o) => o.value === (episode.videoResolution || '720p'))
-              ? episode.videoResolution || '720p'
+            value={resolutionOptions.some((o) => o.value === (episode.videoResolution || '480p'))
+              ? episode.videoResolution || '480p'
               : resolutionOptions[0].value}
             onChange={(e) => syncVideoSettingsToAllEpisodes(() => ({ videoResolution: e.target.value }))}
             size="small"

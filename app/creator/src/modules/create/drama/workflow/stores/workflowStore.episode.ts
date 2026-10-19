@@ -440,8 +440,8 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
         model: videoModel, // 沿用当前默认视频模型（分辨率/模型一处选定处处同步，默认模型随之更新）
         videoGenerationMode: 'reference_image', // 必填，与默认 tab 一致
         videoDuration: 5, // 必填
-        // 沿用本集最后一个未删除片段的分辨率选择，保持与全局同步选择一致
-        videoResolution: [...episodes].reverse().find((e) => !e.deleted)?.videoResolution ?? '720p',
+        // 沿用本集最后一个未删除片段的分辨率选择，保持与全局同步选择一致（新片段默认 480p）
+        videoResolution: [...episodes].reverse().find((e) => !e.deleted)?.videoResolution ?? '480p',
         shots: [],
         // 唯一的大 index（= 当前片段数），避免后续中间插入时与现有片段 index 冲突被覆盖
         index: episodes.length,
