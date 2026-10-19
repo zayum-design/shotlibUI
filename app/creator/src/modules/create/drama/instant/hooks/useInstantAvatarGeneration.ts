@@ -57,7 +57,7 @@ export function useInstantAvatarGeneration({
           const jobId = jobData.jobId;
           const pollResult = await workflowApi.pollJobStatus<{ avatarUrls?: string[] }>(jobId, {
             interval: 3000,
-            maxWaitTime: 5 * 60 * 1000,
+            maxWaitTime: 15 * 60 * 1000,
             onPoll: () => incrementPollCount(taskId),
           });
 

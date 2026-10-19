@@ -368,7 +368,7 @@ export const MultiViewModal: React.FC<Props> = ({ page, handleVoiceOptionEnter, 
       const jobData = res.data as { jobId?: string; avatarUrls?: string[] } | undefined;
       let urls: string[] = [];
       if (jobData?.jobId) {
-        const poll = await pollJobStatus<{ avatarUrls?: string[] }>(jobData.jobId, { interval: 3000, maxWaitTime: 5 * 60 * 1000 });
+        const poll = await pollJobStatus<{ avatarUrls?: string[] }>(jobData.jobId, { interval: 3000, maxWaitTime: 15 * 60 * 1000 });
         if (!poll.success) { message.error(poll.error || '头像生成失败'); return; }
         urls = poll.data?.avatarUrls || [];
       } else {
@@ -517,7 +517,7 @@ export const MultiViewModal: React.FC<Props> = ({ page, handleVoiceOptionEnter, 
       const jobData = res.data as { jobId?: string; fullBodyUrls?: string[] } | undefined;
       let urls: string[] = [];
       if (jobData?.jobId) {
-        const poll = await pollJobStatus<{ fullBodyUrls?: string[] }>(jobData.jobId, { interval: 3000, maxWaitTime: 5 * 60 * 1000 });
+        const poll = await pollJobStatus<{ fullBodyUrls?: string[] }>(jobData.jobId, { interval: 3000, maxWaitTime: 15 * 60 * 1000 });
         if (!poll.success) { message.error(poll.error || '多视图生成失败'); return; }
         urls = poll.data?.fullBodyUrls || [];
       } else {
@@ -669,7 +669,7 @@ export const MultiViewModal: React.FC<Props> = ({ page, handleVoiceOptionEnter, 
       const jobData = res.data as { jobId?: string; portraitUrls?: string[] } | undefined;
       let urls: string[] = [];
       if (jobData?.jobId) {
-        const poll = await pollJobStatus<{ portraitUrls?: string[] }>(jobData.jobId, { interval: 3000, maxWaitTime: 5 * 60 * 1000 });
+        const poll = await pollJobStatus<{ portraitUrls?: string[] }>(jobData.jobId, { interval: 3000, maxWaitTime: 15 * 60 * 1000 });
         if (!poll.success) { message.error(poll.error || '形象照生成失败'); return; }
         urls = poll.data?.portraitUrls || [];
       } else {

@@ -90,7 +90,7 @@ regenerateSceneImage: async (sceneId: string, index: number) => {
 
         const pollResult = await workflowApi.pollJobStatus<workflowApi.GenerateSceneImageResponse>(jobId, {
           interval: 3000,
-          maxWaitTime: 5 * 60 * 1000,
+          maxWaitTime: 15 * 60 * 1000,
           onPoll: (attempt) => {
             incrementPollCount(taskId);
           },
@@ -306,7 +306,7 @@ generateSceneImages: async (sceneId: string, model?: string, selectedViews?: num
 
         const pollResult = await workflowApi.pollJobStatus<workflowApi.GenerateSceneImageResponse>(jobId, {
           interval: 3000,
-          maxWaitTime: 5 * 60 * 1000,
+          maxWaitTime: 15 * 60 * 1000,
           onPoll: (attempt) => {
             incrementPollCount(taskId);
           },

@@ -514,7 +514,7 @@ export function useInstantShotManager({
             const jobId = jobData.jobId;
             const pollResult = await workflowApi.pollJobStatus<{ images?: string[]; imageUrl?: string }>(jobId, {
               interval: 3000,
-              maxWaitTime: 5 * 60 * 1000,
+              maxWaitTime: 15 * 60 * 1000,
               onPoll: () => incrementPollCount(taskId),
             });
 

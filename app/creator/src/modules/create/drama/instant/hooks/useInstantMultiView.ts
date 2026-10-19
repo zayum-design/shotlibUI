@@ -117,7 +117,7 @@ export function useInstantMultiView({
           const jobId = jobData.jobId;
           const pollResult = await workflowApi.pollJobStatus<{ fullBodyUrls?: string[] }>(jobId, {
             interval: 3000,
-            maxWaitTime: 5 * 60 * 1000,
+            maxWaitTime: 15 * 60 * 1000,
             onPoll: () => incrementPollCount(taskId),
           });
 

@@ -120,7 +120,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
 
             const pollResult = await workflowApi.pollJobStatus<workflowApi.GenerateAvatarResponse>(jobId, {
               interval: 3000,
-              maxWaitTime: 5 * 60 * 1000,
+              maxWaitTime: 15 * 60 * 1000,
               onPoll: (attempt) => {
                 incrementPollCount(taskId);
               },
@@ -309,7 +309,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
         if (jobData?.jobId) {
           const pollResult = await workflowApi.pollJobStatus<workflowApi.GenerateAvatarResponse>(jobData.jobId, {
             interval: 3000,
-            maxWaitTime: 5 * 60 * 1000,
+            maxWaitTime: 15 * 60 * 1000,
             onPoll: () => incrementPollCount(taskId),
           });
           if (!pollResult.success) {
@@ -423,7 +423,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
 
             const pollResult = await workflowApi.pollJobStatus<workflowApi.GenerateCharacterViewsResponse>(jobId, {
               interval: 3000,
-              maxWaitTime: 5 * 60 * 1000,
+              maxWaitTime: 15 * 60 * 1000,
               onPoll: (attempt) => {
                 incrementPollCount(taskId);
               },
@@ -564,7 +564,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
 
             const pollResult = await workflowApi.pollJobStatus<workflowApi.RegenerateViewResponse>(jobId, {
               interval: 3000,
-              maxWaitTime: 5 * 60 * 1000,
+              maxWaitTime: 15 * 60 * 1000,
               onPoll: (attempt) => {
                 incrementPollCount(taskId);
               },
@@ -728,7 +728,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             const jobId = jobData.jobId;
             const pollResult = await workflowApi.pollJobStatus(jobId, {
               interval: 3000,
-              maxWaitTime: 5 * 60 * 1000,
+              maxWaitTime: 15 * 60 * 1000,
               onPoll: () => incrementPollCount(taskId),
             });
             if (!pollResult.success) {

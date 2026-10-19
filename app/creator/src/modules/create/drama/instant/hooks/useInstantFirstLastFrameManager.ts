@@ -150,7 +150,7 @@ export function useInstantFirstLastFrameManager({
           const jobId = jobData.jobId;
           const pollResult = await workflowApi.pollJobStatus<workflowApi.GenerateFrameImageResponse>(jobId, {
             interval: 3000,
-            maxWaitTime: 5 * 60 * 1000,
+            maxWaitTime: 15 * 60 * 1000,
             onPoll: () => incrementPollCount(taskId),
           });
 
@@ -342,7 +342,7 @@ export function useInstantFirstLastFrameManager({
           const jobId = jobData.jobId;
           const pollResult = await workflowApi.pollJobStatus<workflowApi.GenerateFrameImageResponse>(jobId, {
             interval: 3000,
-            maxWaitTime: 5 * 60 * 1000,
+            maxWaitTime: 15 * 60 * 1000,
             onPoll: () => incrementPollCount(taskId),
           });
 

@@ -431,7 +431,7 @@ export const CreateCharacterDialog: React.FC<CreateCharacterDialogProps> = ({
       if (jobData?.jobId) {
         const pollResult = await pollJobStatus<{ avatarUrls?: string[] }>(jobData.jobId, {
           interval: 3000,
-          maxWaitTime: 5 * 60 * 1000,
+          maxWaitTime: 15 * 60 * 1000,
         });
 
         if (!pollResult.success) {
@@ -499,7 +499,7 @@ export const CreateCharacterDialog: React.FC<CreateCharacterDialogProps> = ({
       if (jobData?.jobId) {
         const pollResult = await pollJobStatus<{ fullBodyUrls?: string[] }>(jobData.jobId, {
           interval: 3000,
-          maxWaitTime: 5 * 60 * 1000,
+          maxWaitTime: 15 * 60 * 1000,
         });
         if (!pollResult.success) {
           message.error(pollResult.error || '多视图生成失败');
@@ -589,7 +589,7 @@ export const CreateCharacterDialog: React.FC<CreateCharacterDialogProps> = ({
       if (jobData?.jobId) {
         const pollResult = await pollJobStatus<{ portraitUrls?: string[] }>(jobData.jobId, {
           interval: 3000,
-          maxWaitTime: 5 * 60 * 1000,
+          maxWaitTime: 15 * 60 * 1000,
         });
         if (!pollResult.success) {
           message.error(pollResult.error || '形象图生成失败');
