@@ -249,6 +249,27 @@ export function filterImportDataBySteps(data: any, maxStep: number): any {
   return d;
 }
 
+/** 清除单集数据中的已生成视频（导入时用户选择「不载入已生成视频」）
+ * 片段重置为未生成状态：当前/历史视频、任务 id/状态、生成中标记全部清除 */
+function stripGeneratedVideos(epData: any): void {
+  if (!epData || typeof epData !== 'object') return;
+  for (const item of epData.episodes || []) {
+    if (!item || typeof item !== 'object') continue;
+    delete item.generatedVideoUrl;
+    delete item.generatedVideos;
+    delete item.generatedVideoAssetId;
+    delete item.videoTaskId;
+    delete item.videoTaskStatus;
+    delete item.videoTaskError;
+    item.isGenerating = false;
+    item.videoGenerationProgress = 0;
+  }
+  // 视频被清除后该集最多停在「片段生成」步骤（与 stripEpisodeDataBySteps 的语义一致）
+  if (typeof epData.currentStep === 'number' && epData.currentStep >= 4) {
+    epData.currentStep = 3;
+  }
+}
+
 /**
  * 按分集选择过滤导入数据（每集可独立选择导入到第几步）
  *
@@ -257,15 +278,31 @@ export function filterImportDataBySteps(data: any, maxStep: number): any {
  *   - 每集按各自 maxStep 裁剪（规则同 filterImportDataBySteps）
  *   - 项目级资产（角色/场景）在所有选中分集都 ≤ 2 步时才清除（任一分集需要分解数据即保留）
  *   - currentEpisode 不在选中范围时切换为最小选中分集号
+ * @param includeVideos 是否载入已生成的视频。支持两种形态:
+ *   - boolean:false = 全部导入到第 5 步的分集都清除视频
+ *   - Record<分集号, boolean> = 每集独立设定(缺省视为 true)
+ *   清除视频的分集片段重置为未生成状态
  */
-export function filterImportDataBySelection(data: any, selection: Record<number, number>): any {
+export function filterImportDataBySelection(
+  data: any,
+  selection: Record<number, number>,
+  includeVideos: boolean | Record<number, boolean> = true,
+): any {
   if (!data || typeof data !== 'object') return data;
+  const videoOn = (n: number): boolean =>
+    typeof includeVideos === 'boolean' ? includeVideos : (includeVideos?.[n] ?? true);
 
   const isV2 = data.version === 2 && data.projectAssets;
   if (!isV2) {
     // 旧格式：平铺单集数据，取所选步数（仅一个伪分集）
     const step = Math.max(1, ...Object.values(selection));
-    return filterImportDataBySteps(data, step);
+    const filtered = filterImportDataBySteps(data, step);
+    if (!videoOn(1) && step >= 5) {
+      const d = JSON.parse(JSON.stringify(filtered));
+      stripGeneratedVideos(d);
+      return d;
+    }
+    return filtered;
   }
 
   const selected = Object.keys(selection)
@@ -286,6 +323,10 @@ export function filterImportDataBySelection(data: any, selection: Record<number,
     const ep = srcEpisodesData[n];
     if (!ep) continue;
     stripEpisodeDataBySteps(ep, selection[n] ?? 5);
+    // 导入到第 5 步但该集选择不载入视频：该集片段重置为未生成
+    if (!videoOn(n) && (selection[n] ?? 5) >= 5) {
+      stripGeneratedVideos(ep);
+    }
     newData[n] = ep;
   }
   if (Object.keys(newData).length === 0) return data;

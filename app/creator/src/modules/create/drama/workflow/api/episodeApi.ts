@@ -447,6 +447,29 @@ export async function queryVideoTaskStatusApi(
 }
 
 /**
+ * POST /api/creator/episode/{id}/video-task/{taskId}/cancel
+ * 取消视频生成任务(尽力而为:ComfyUI /interrupt + 删 history)
+ */
+export async function cancelVideoTaskApi(
+  episodeId: string,
+  taskId: string,
+  modelId?: string,
+  projectId?: string
+): Promise<ApiResponse<{ cancelled: boolean }>> {
+  let url = buildUrl(API_ENDPOINTS.EPISODE_VIDEO_TASK, { id: episodeId, taskId });
+  url = `${url}/cancel`;
+  const params = new URLSearchParams();
+  if (modelId) params.set('modelId', modelId);
+  if (projectId) params.set('projectId', projectId);
+  const qs = params.toString();
+  if (qs) url = `${url}?${qs}`;
+
+  return apiRequest<ApiResponse<{ cancelled: boolean }>>(url, {
+    method: 'POST',
+  });
+}
+
+/**
  * 构建首帧生成请求体（业务语义 body）。尺寸由 aspectRatio 派生。
  * generateFirstFrameApi 与预览 triggerPreview 共用此函数。
  */

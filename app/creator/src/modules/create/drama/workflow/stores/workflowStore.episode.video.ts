@@ -48,6 +48,9 @@ const ACTIVE_BULL_POLLS = new Set<string>();
 const VIDEO_SUBMIT_MAX_RETRY = 2;
 const VIDEO_SUBMIT_RETRY_DELAY_MS = 30000;
 
+// 修复版本标记:验证浏览器加载的是最新代码(排查时请确认 Console 有本行)
+console.info('[workflowStore.episode.video] fixes-20261019-5 已加载: 双任务根因修复/过期轮询守卫/完成写回幂等(重复回调跳过归档)/查询超时60s/占位错串全链路快照日志');
+
 /**
  * 瞬态传输错误判定：HTTP 5xx（含后端重启窗口 vite 代理返回的空 502，浏览器只见
  * "HTTP 502: Bad Gateway"）、网络层失败。此类错误不代表任务未提交成功——请求可能已到
@@ -204,6 +207,16 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
       const videoTaskId = ep.videoTaskId;
       if (videoTaskId) {
         CANCELLED_VIDEO_POLLS.add(`${episodeId}:${videoTaskId}`);
+        // 通知后端取消远端任务（ComfyUI /interrupt + 删 history），尽力而为不阻塞——
+        // 此前只停前端轮询，远端任务继续占着串行队列槽位跑几十分钟
+        workflowApi.cancelVideoTaskApi(
+          episodeId,
+          videoTaskId,
+          ep.model,
+          get().currentProjectId,
+        ).catch((e: any) => {
+          console.warn(`[cancelEpisodeVideo] 后端取消任务失败（忽略，已停止前端轮询）: ${e?.message}`);
+        });
       }
       // 拦截可能挂起的瞬态重试，并释放重入锁
       CANCELLED_GENERATIONS.add(episodeId);
@@ -493,6 +506,14 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
           });
         }
 
+        // 占位错串排查:提交前打印本片段视频字段——本片段此前应「无 url 或有本片段旧 url」,
+        // 若此处出现其他片段的 url,说明在「上一片段完成 → 本片段提交」之间被外部写脏
+        {
+          const preEp = get().episodes.find((e) => e.id === episodeId);
+          console.log(
+            `[generateEpisodeVideo/doGenerate] 提交前快照 episode=${episodeId} title=${preEp?.title} 现有url=${preEp?.generatedVideoUrl ? preEp.generatedVideoUrl.split('/').pop() : '(无)'} generatedVideos=[${(preEp?.generatedVideos || []).map((v) => v.url.split('/').pop()).join(' | ') || '(空)'}]`,
+          );
+        }
         set((state) => ({
           episodes: state.episodes.map((e) => {
             if (e.id !== episodeId) return e;
@@ -501,6 +522,11 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             const newHistory = currentUrl && !existingHistory.some((v) => v.url === currentUrl)
               ? [{ url: currentUrl, sequence: existingHistory.length + 1, createdAt: new Date().toISOString(), timestamp: Date.now(), generationMode: e.videoGenerationMode, assetId: e.generatedVideoAssetId }, ...existingHistory]
               : existingHistory;
+            // 占位错串排查:归档进历史的必须是「本片段自己」的 url——若 currentUrl 是别的片段的
+            // 视频,此处会把它永久压进本片段历史,占位立即显示 2 个视频且衍生选料会拿错参考
+            console.log(
+              `[generateEpisodeVideo/doGenerate] 归档判断 episode=${e.id} title=${e.title} currentUrl=${currentUrl ? currentUrl.split('/').pop() : '(无,不归档)'} 归档后历史=${newHistory.length}条`,
+            );
             return {
               ...e,
               isGenerating: true,
@@ -522,7 +548,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         // 保证手机端打开项目时按钮呈「生成中」置灰，而非可点击的「生成视频」
         try {
           const currentState = get();
-          saveToServer(currentState, currentState.currentEpisodeNumber ?? 1).catch((e: any) => {
+          saveToServer(currentState, currentState.currentEpisodeNumber ?? 1, { origin: 'auto' }).catch((e: any) => {
             console.warn('[generateEpisodeVideo] 生成中标记持久化失败（非阻塞）:', e?.message);
           });
         } catch (saveErr: any) {
@@ -642,6 +668,9 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
               const finalPrompt = withDerivativeGuidance(refData.processedPrompt, derivativeGuidance);
               console.log('[generateEpisodeVideo] referenceImageUrls after replace:', referenceImageUrls);
               console.log('[generateEpisodeVideo] derivativeGuidance:', derivativeGuidance || '(none)');
+              // 占位错串排查:打印实际提交的参考视频 URL——衍生片段这里必须是上一片段的视频,
+              // 与后端 [ComfyUI] r2v 参考视频注入 日志对比可定位错串环节(前端选料/后端注入)
+              console.log('[generateEpisodeVideo] referenceVideos submitted:', refData.referenceVideos);
               console.log(`[generateEpisodeVideo/doGenerate] calling generateEpisodeVideoWithReferencesApi, refImageCount=${referenceImageUrls.length}, model=${refData.referenceModel}, ratio=${getCurrentProjectAspectRatio()}, duration=${refData.totalDuration}`);
               response = await workflowApi.generateEpisodeVideoWithReferencesApi(
                 episodeId,
@@ -671,6 +700,8 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
           const fallbackTaskId = responseData?.taskId;
 
           if (!response.success || (!jobId && !fallbackTaskId && !responseData?.videoUrl)) {
+            // 排查日志:后端把真实错误掩码成「系统繁忙」,完整响应只在此可见
+            console.error(`[generateEpisodeVideo/doGenerate] 提交失败 episode=${episodeId} model=${episode.model}:`, JSON.stringify(response));
             const errMsg = response.message || '提交失败';
             const err: any = new Error(errMsg);
             err.taskId = fallbackTaskId;
@@ -722,7 +753,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             try {
               const currentState = get();
               const currentEpisodeNumber = get().currentEpisodeNumber ?? 1;
-              saveToServer(currentState, currentEpisodeNumber).catch((e: any) => {
+              saveToServer(currentState, currentEpisodeNumber, { origin: 'auto' }).catch((e: any) => {
                 console.warn(`[generateEpisodeVideo] videoTaskId ${videoTaskId} 持久化失败（非阻塞）:`, e?.message);
               });
             } catch (saveErr: any) {
@@ -742,7 +773,15 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             get().resumeBullVideoPolling(taskId, jobId, episodeId);
           }
         } catch (error: any) {
-          console.error('[generateEpisodeVideo] 视频生成失败:', error);
+          // 排查日志:打印错误全部可用字段(status/body/stack),网络层错误只有这里能看到原始形态
+          console.error(`[generateEpisodeVideo] 视频生成失败 episode=${episodeId}:`, {
+            message: error?.message,
+            status: error?.status,
+            body: error?.body ?? error?.response,
+            taskId: error?.taskId,
+            stack: error?.stack,
+            raw: error,
+          });
           const errMsg = error?.message || String(error);
           // 失败但保留了 taskId：说明后端服务端轮询超时但任务仍在生成
           // 转为继续客户端轮询，而非直接标记 failed
@@ -858,8 +897,11 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
               modelId,
               get().currentProjectId,
             ),
+            // 后端完成态要下载 ComfyUI 产物并转存 OSS,慢链路(大视频/弱网)可能超过
+            // 15s——超时前端会再发一次查询,后端重复转存出新 OSS URL,同一任务两次
+            // 写回把首个 URL 归档成「历史视频」,占位出现 2 个视频(衍生片段双视频根因之一)
             new Promise<never>((_, reject) =>
-              setTimeout(() => reject(new Error('查询任务状态超时')), 15000),
+              setTimeout(() => reject(new Error('查询任务状态超时')), 60000),
             ),
           ]);
 
@@ -889,8 +931,33 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
           const isCompleted = completedStatuses.includes(response.data.status || '');
 
           if (response.success && response.data.videoUrl && isCompleted) {
-            console.log(`[pollVideoTaskStatus] 视频生成完成: ${response.data.videoUrl}`);
             const currentEpisode = get().episodes.find((e) => e.id === episodeId);
+            // 占位错串排查:写回前打印 片段↔任务↔新旧URL 三元组——
+            // 若 newUrl 不属于本片段的任务产物,可据此判定错串发生在轮询写回环节
+            console.log(
+              `[pollVideoTaskStatus] 完成写回 episode=${episodeId} taskId=${taskId} title=${currentEpisode?.title} oldUrl=${currentEpisode?.generatedVideoUrl || '(空)'} newUrl=${response.data.videoUrl}`,
+            );
+            // 幂等保护:同一任务因前端查询超时等原因被多次写回时,后到的相同 URL 不得
+            // 再归档进历史——否则占位会出现 2 个相同视频(衍生片段占位双视频根因之一)
+            if (currentEpisode?.generatedVideoUrl === response.data.videoUrl) {
+              console.log(`[pollVideoTaskStatus] 重复完成回调,URL 相同,跳过写回 episode=${episodeId} taskId=${taskId}`);
+              if (taskQueueTaskId) {
+                try { useTaskQueueStore.getState().completeTask(taskQueueTaskId, { videoUrl: response.data.videoUrl }, Date.now() - pollStartTime); } catch {}
+              }
+              ACTIVE_VIDEO_POLLS.delete(pollKey);
+              return;
+            }
+            // 过期轮询保护：片段已被更新的任务接管（重新生成/重复提交产生了新 taskId）时，
+            // 本次晚到的完成结果不得覆盖新任务的状态——否则「最新生成的视频被压进历史、
+            // 占位显示旧视频」
+            if (currentEpisode?.videoTaskId && currentEpisode.videoTaskId !== taskId) {
+              console.warn(`[pollVideoTaskStatus] 过期轮询结果丢弃: episode=${episodeId} 当前 taskId=${currentEpisode.videoTaskId} 与完成轮询 taskId=${taskId} 不一致`);
+              if (taskQueueTaskId) {
+                try { useTaskQueueStore.getState().removeTask(taskQueueTaskId); } catch {}
+              }
+              ACTIVE_VIDEO_POLLS.delete(pollKey);
+              return;
+            }
             if (currentEpisode) {
               // 主视频 + 附加视频全部建行到项目资产库，通过 assetId 关联
               const extraUrlsPoll: string[] = response.data.videoUrls?.slice(1) || [];
@@ -924,6 +991,15 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
                 ),
               }));
               message.success(`${currentEpisode.title} 视频生成完成`);
+              // 占位错串排查:写回后打印该片段的视频字段最终值——generatedVideoUrl 与
+              // generatedVideos 必须是本片段任务的产物;下一任务开始时占位出现 2 个视频,
+              // 对比此处快照与「下一任务提交前快照」即可锁定变异时间点
+              {
+                const afterEp = get().episodes.find((e) => e.id === episodeId);
+                console.log(
+                  `[pollVideoTaskStatus] 写回后快照 episode=${episodeId} url=${afterEp?.generatedVideoUrl ? afterEp.generatedVideoUrl.split('/').pop() : '(无)'} generatedVideos=[${(afterEp?.generatedVideos || []).map((v) => v.url.split('/').pop()).join(' | ') || '(空)'}]`,
+                );
+              }
             } else {
               set((state) => ({
                 episodes: state.episodes.map((e) =>
@@ -1446,7 +1522,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             try {
               const currentState = get();
               const currentEpisodeNumber = currentState.currentEpisodeNumber ?? 1;
-              saveToServer(currentState, currentEpisodeNumber).catch((e: any) => {
+              saveToServer(currentState, currentEpisodeNumber, { origin: 'auto' }).catch((e: any) => {
                 console.warn(`[resumeBullVideoPolling] videoTaskId ${result.taskId} 持久化失败（非阻塞）:`, e?.message);
               });
             } catch (saveErr: any) {

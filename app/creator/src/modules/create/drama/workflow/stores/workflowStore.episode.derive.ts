@@ -178,6 +178,11 @@ export function createEpisodeDeriveSlice(set: SetFn, get: GetFn): EpisodeDeriveS
       }
 
       // 截上一片段视频尾帧（后端下载视频截尾帧并上传素材库）
+      // 占位错串排查:打印截帧源视频——衍生片段必须是紧邻上一片段的视频,此处若出现
+      // 更靠前片段的视频,说明上一片段的 generatedVideoUrl 已被错写(根因在前置环节)
+      console.log(
+        `[prepareDerivativeFirstFrame] 截帧源 episode=${episodeId} title=${ep.title} prevEpisode=${prevEp.id} prevTitle=${prevEp.title} prevVideo=${videoUrl}`,
+      );
       const captured = await captureLastFrameAsset(videoUrl, currentProjectId);
       if (!captured) return false;
       const { assetId, url } = captured;

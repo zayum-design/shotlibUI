@@ -717,7 +717,7 @@ export function useWorkflowImport(options: UseWorkflowImportOptions) {
 
   /** 实际执行导入：按所选分集/步骤过滤后清空目标项目并写入，全程展示进度 */
   const proceedImport = useCallback(
-    async (rawData: any, selection: ImportSelection) => {
+    async (rawData: any, selection: ImportSelection, videoFlags: Record<number, boolean> = {}) => {
       if (!projectId) {
         message.error('导入失败：当前项目 ID 为空');
         return;
@@ -756,7 +756,7 @@ export function useWorkflowImport(options: UseWorkflowImportOptions) {
         }
 
         // 按所选分集与每集步骤过滤数据
-        const data = filterImportDataBySelection(rawData, selection);
+        const data = filterImportDataBySelection(rawData, selection, videoFlags);
 
         if (isV2) {
           const failed = await applyV2ProjectData(data, {
@@ -820,7 +820,7 @@ export function useWorkflowImport(options: UseWorkflowImportOptions) {
 
   /** 分集/步骤选择弹窗确认后：走原有的两次高危确认，再执行导入 */
   const handleStepSelectConfirm = useCallback(
-    (selection: ImportSelection) => {
+    (selection: ImportSelection, videoFlags: Record<number, boolean> = {}) => {
       const pending = pendingImport;
       setPendingImport(null);
       if (!pending) return;
@@ -845,7 +845,7 @@ export function useWorkflowImport(options: UseWorkflowImportOptions) {
             // antd confirm 会等 Promise 完成才关闭弹窗，整个导入期间确认框
             // 会盖在进度弹窗上面。改为立即关闭，导入转后台由进度弹窗展示
             onOk: () => {
-              void proceedImport(rawData, selection);
+              void proceedImport(rawData, selection, videoFlags);
             },
           });
         },

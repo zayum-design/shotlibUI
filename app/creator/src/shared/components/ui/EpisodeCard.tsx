@@ -657,10 +657,18 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
   // 计算当前应该显示的视频列表
   const allVideos = useMemo(() => {
     const generatedVideos = episode.generatedVideos || [];
-    return episode.generatedVideoUrl
+    const list = episode.generatedVideoUrl
       ? [{ url: episode.generatedVideoUrl, sequence: generatedVideos.length + 1, createdAt: new Date().toISOString(), generationMode: episode.videoGenerationMode }, ...generatedVideos]
       : generatedVideos;
-  }, [episode.generatedVideoUrl, episode.generatedVideos, episode.videoGenerationMode]);
+    // 占位错串排查:占位出现 2 个视频时,此处打印面板实际拿到的列表——
+    // 与 store 快照对比可区分「store 数据错」还是「显示组装错」
+    if (list.length > 1) {
+      console.log(
+        `[EpisodeCard] 多视频占位 episode=${episode.id} title=${episode.title} allVideos=[${list.map((v) => v.url.split('/').pop()).join(' | ')}]`,
+      );
+    }
+    return list;
+  }, [episode.generatedVideoUrl, episode.generatedVideos, episode.videoGenerationMode, episode.id, episode.title]);
   
   const [currentVideoIndex, setCurrentVideoIndex] = useState(0);
   

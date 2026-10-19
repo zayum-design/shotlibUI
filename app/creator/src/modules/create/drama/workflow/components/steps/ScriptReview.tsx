@@ -131,24 +131,41 @@ export const ScriptReview: React.FC<ScriptReviewProps> = ({ onStepChange }) => {
           <label className="text-sm font-medium text-text-secondary">
             生成的剧本
           </label>
-          <div className="flex items-center gap-3 max-md:flex-wrap max-md:gap-2">
-            <span className="text-xs text-text-muted">{script.length} 字符</span>
+          <div className="flex items-center gap-2 max-md:flex-wrap max-md:gap-1">
+            {/* 剧本编辑模型选择(重新生成按钮前;与步骤1生成剧本/底部分解共用 textModel,
+                重新生成剧本及后续分解都走同一模型;深度思考开关与生成剧本共用 scriptDeepThinking) */}
             <div className="flex items-center gap-2">
-              {/* 剧本模型选择已前移至步骤1生成剧本按钮旁，重新生成时沿用该模型 */}
-              <ScriptReviewButton disabled={isLocked} />
-              {/* 剧本对白预览：不受分解锁定限制，任何进度都可试听对白语音 */}
-              <ScriptDialoguePreviewButton />
-              <Button
-                size="small"
-                disabled={isLocked}
-                onClick={handleRegenerateScriptOnly}
-                loading={isGeneratingScript}
-                icon={<RotateCcw size={12} />}
-                className="text-text-muted hover:text-accent-primary"
-              >
-                重新生成剧本
-              </Button>
+              <Select
+                value={textModel}
+                onChange={setTextModel}
+                disabled={isLocked || isGeneratingScript}
+                options={(textModels || []).map((m) => ({
+                  value: m.id,
+                  label: (
+                    <Tooltip title={m.description}>
+                      <span>{m.name}</span>
+                    </Tooltip>
+                  ),
+                  disabled: m.disabled,
+                }))}
+                size="small" popupMatchSelectWidth={false}
+              />
+              <ModelPriceTag model={(textModels || []).find(m => m.id === textModel)} />
+              <ScriptDeepThinkingSwitch />
             </div>
+            <ScriptReviewButton disabled={!script || currentStep >= 2} />
+            <ScriptDialoguePreviewButton />
+            <Button
+              size="small"
+              disabled={isLocked}
+              onClick={handleRegenerateScriptOnly}
+              loading={isGeneratingScript}
+              icon={<RotateCcw size={14} />}
+              className="text-text-muted hover:text-accent-primary border-border"
+            >
+              重新生成剧本
+            </Button>
+            <span className="text-xs text-text-muted">{script.length} 字符</span>
           </div>
         </div>
 

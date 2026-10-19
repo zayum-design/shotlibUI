@@ -50,6 +50,8 @@ import { userStorage } from '@/shared/utils/userScopedStorage';
   const { useWorkflowStore } = await import('./workflowStore');
   const loadModule = await import('./workflowStore.sync.load');
   const { markUnsaved, debouncedSave } = await import('./workflowStore.sync.save');
+  /** 重复片段探测:上次 episodes 的 id 签名(变化才检测,避免进度 tick 空转) */
+  let duplicateProbePrevSig = '';
 
   useWorkflowStore.subscribe((state) => {
     // 使用模块命名空间引用，每次读取当前值，避免闭包捕获固定值
@@ -60,6 +62,28 @@ import { userStorage } from '@/shared/utils/userScopedStorage';
     //（视频完成时保存爆发竞争最激烈，表现为每次生成完成必弹 409）。
     // 完成/提交等关键节点有显式保存（saveToServer）兜底，跳过期间不丢数据。
     if (state.episodes?.some((e) => e.isGenerating)) return;
+    // 重复片段探测:episodes 数组新增/重排时,同标题但不同 id 的条目即为
+    // 「双任务/占位错串」的源头(两个 id 各提交一次)。打印完整调用栈定位创建点
+    const sig = (state.episodes || []).map((e) => e.id).join(',');
+    if (sig !== duplicateProbePrevSig) {
+      duplicateProbePrevSig = sig;
+      const byTitle = new Map<string, string[]>();
+      for (const e of state.episodes || []) {
+        const t = (e.title || '').trim();
+        if (!t) continue;
+        const list = byTitle.get(t) || [];
+        list.push(e.id);
+        byTitle.set(t, list);
+      }
+      for (const [t, ids] of byTitle) {
+        if (ids.length > 1) {
+          console.error(
+            `[重复片段探测] 标题「${t}」有 ${ids.length} 个不同 id 条目: ${ids.join(' , ')}\n创建调用栈:`,
+            new Error('stack').stack,
+          );
+        }
+      }
+    }
     markUnsaved();
     debouncedSave(loadModule.isLoadingFromServer);
   });
@@ -124,7 +148,8 @@ if (typeof window !== 'undefined') {
             const { persistWorkflowState } = await import('./workflowStore.sync.persist');
             const { saveToServer } = await import('./workflowStore.sync.save');
             persistWorkflowState(projectId, episodeNumber, state);
-            saveToServer(state, episodeNumber);
+            // origin=auto：切后台触发的自动保存，409 冲突静默抑制弹窗（用户不可见场景不打扰）
+            saveToServer(state, episodeNumber, { origin: 'auto' });
           }
         } catch (e) {
           console.error('[workflowStore] visibilitychange save failed:', e);

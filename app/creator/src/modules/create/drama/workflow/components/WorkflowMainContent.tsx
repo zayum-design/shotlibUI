@@ -13,7 +13,6 @@ import { WorkflowSidebar } from '@/modules/create/drama/workflow/components/Work
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { AssetPromptReviewButton } from '@/modules/create/drama/workflow/components/AssetPromptReviewButton';
 import { EpisodePromptReviewButton } from '@/modules/create/drama/workflow/components/EpisodePromptReviewButton';
-import { ScriptReviewButton } from '@/modules/create/drama/workflow/components/ScriptReviewButton';
 import { ScriptDeepThinkingSwitch, EpisodeDeepThinkingSwitch } from '@/modules/create/drama/workflow/components/steps/ScriptInput';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
 import { message } from '@/shared/utils/message';
@@ -210,9 +209,29 @@ export const WorkflowMainContent: React.FC<WorkflowMainContentProps> = ({
                 isActive={true}
                 extra={
                   <div className="flex items-center gap-3 max-md:flex-wrap max-md:gap-2">
-                    {/* 剧本模型选择已移至步骤1底部生成剧本按钮前 */}
-                    {/* 校验修改剧本：第2集+ 同样可用（分解后锁定禁用） */}
-                    <ScriptReviewButton disabled={!script || currentStep >= 2} />
+                    {/* 剧本模型选择(重新生成故事按钮前;与步骤1生成剧本/生成的剧本工具行/底部分解共用 textModel,
+                        重新生成故事/剧本及后续分解都走同一模型;深度思考开关与生成剧本共用 scriptDeepThinking;
+                        校验修改剧本不在页头重复放置——生成的剧本工具行已有) */}
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-text-muted whitespace-nowrap">文本模型:</span>
+                      <Select
+                        value={textModel}
+                        onChange={setTextModel}
+                        disabled={currentStep >= 2 || isGeneratingScript}
+                        options={(textModels || []).map((m) => ({
+                          value: m.id,
+                          label: (
+                            <Tooltip title={m.description}>
+                              <span>{m.name}</span>
+                            </Tooltip>
+                          ),
+                          disabled: m.disabled,
+                        }))}
+                        size="small" popupMatchSelectWidth={false}
+                      />
+                      <ModelPriceTag model={(textModels || []).find(m => m.id === textModel)} />
+                      <ScriptDeepThinkingSwitch />
+                    </div>
                     <Button
                       size="small"
                       disabled={currentStep >= 2}
@@ -243,9 +262,6 @@ export const WorkflowMainContent: React.FC<WorkflowMainContentProps> = ({
                 extra={
                   <div className="flex items-center gap-3 max-md:flex-wrap max-md:gap-2">
                     {/* 剧本模型选择已移至步骤1底部生成剧本按钮前 */}
-                    {/* 校验修改按钮：对分解后角色/场景的提示词进行校验和修改（已生成片段后锁定禁用） */}
-                    <AssetPromptReviewButton disabled={episodesCount > 0 || !hasScriptSplitData} />
-
                     {/* 剧本分解模型选择(重新分解按钮前;与步骤2分解共用 textModel,
                         深度思考开关开启且模型为推理模型时，重新分解走 SSE 流式并逐行展示思考过程) */}
                     <div className="flex items-center gap-2">
@@ -299,6 +315,9 @@ export const WorkflowMainContent: React.FC<WorkflowMainContentProps> = ({
                     >
                       {episodesCount > 0 ? '已生成片段' : '重新分解'}
                     </Button>
+
+                    {/* 校验修改按钮：对分解后角色/场景的提示词进行校验和修改（已生成片段后锁定禁用），置于最右侧 */}
+                    <AssetPromptReviewButton disabled={episodesCount > 0 || !hasScriptSplitData} />
                   </div>
                 }
                 stepIcon={<Layers size={20} />}
@@ -319,10 +338,29 @@ export const WorkflowMainContent: React.FC<WorkflowMainContentProps> = ({
                 extra={
                   <div className="flex items-center gap-3 max-md:flex-wrap max-md:gap-2">
                     {/* 剧本模型选择已移至步骤1底部生成剧本按钮前 */}
-                    {/* 校验修改按钮：对片段/分镜提示词进行校验和修改（无片段时禁用） */}
-                    <EpisodePromptReviewButton disabled={episodesCount === 0} />
-                    {/* 深度思考开关：开启且模型为推理模型时，生成片段走流式并逐行展示思考（节拍覆盖/提示词一致性自检） */}
-                    <EpisodeDeepThinkingSwitch />
+                    {/* 片段生成模型选择(重新生成按钮前;与步骤4底部生成片段共用 textModel,
+                        深度思考开关开启且模型为推理模型时，生成片段走流式并逐行展示思考过程) */}
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-text-muted whitespace-nowrap">文本模型:</span>
+                      <Select
+                        value={textModel}
+                        onChange={setTextModel}
+                        disabled={isGeneratingEpisodes}
+                        options={(textModels || []).map((m) => ({
+                          value: m.id,
+                          label: (
+                            <Tooltip title={m.description}>
+                              <span>{m.name}</span>
+                            </Tooltip>
+                          ),
+                          disabled: m.disabled,
+                        }))}
+                        size="small" popupMatchSelectWidth={false}
+                      />
+                      <ModelPriceTag model={(textModels || []).find(m => m.id === textModel)} />
+                      {/* 深度思考开关：开启且模型为推理模型时，生成片段走流式并逐行展示思考（节拍覆盖/提示词一致性自检） */}
+                      <EpisodeDeepThinkingSwitch />
+                    </div>
                     <Button
                       type="primary"
                       size="small"
@@ -348,6 +386,9 @@ export const WorkflowMainContent: React.FC<WorkflowMainContentProps> = ({
                     >
                       {episodesCount === 0 ? '生成片段' : '重新生成'}
                     </Button>
+
+                    {/* 校验修改按钮：对片段/分镜提示词进行校验和修改（无片段时禁用），置于最右侧 */}
+                    <EpisodePromptReviewButton disabled={episodesCount === 0} />
                   </div>
                 }
                 stepIcon={<Clapperboard size={20} />}

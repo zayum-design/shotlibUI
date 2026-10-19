@@ -59,8 +59,14 @@ export interface BatchVideoQueueSliceActions {
 }
 
 export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQueueSliceState & BatchVideoQueueSliceActions {
+  // 版本标记:确认当前页面加载的是最新批量队列代码(排查多标签页时先核对这个)
+  console.info('[batchVideoQueue] fixes-20261019-4 已加载: 衍生分支getState最新快照(双任务根因修复)/启动锁/条目去重/完成-下一片段全链路快照日志');
   /** 本次页面会话的运行令牌：停止/重启时令牌 +1，旧循环在下一个检查点退出 */
   let runToken = 0;
+  /** 启动同步锁：startBatchVideoQueue 首个 await 落库前挡住连点/双击的并发进入
+   * （旧写法先查 running 再 await import(loadingStore) 才 persist，await 窗口内
+   * 第二次点击同样通过守卫 → 双队列对同一片段各提交一次，ComfyUI 出现 2 个任务） */
+  let startingQueue = false;
   /** 本会话已对哪条持久化队列弹过恢复确认（防 effect 重复触发反复弹窗） */
   const promptedQueues = new Set<string>();
 
@@ -100,6 +106,11 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       const ep = get().episodes.find((e) => e.id === episodeId);
       if (!ep || ep.deleted) return { ok: false, error: '片段不存在（可能已删除）' };
       if (!ep.isGenerating) {
+        // 占位错串排查:判定终态时打印该片段的视频字段全量——上一片段「刚写回成功」后
+        // 立刻对本片段做判定,若此处 url 指向别的片段的视频,说明写回阶段就把 url 放错了片段
+        console.log(
+          `[batchVideoQueue] waitDone 判定 episode=${episodeId} title=${ep.title} ok=${!!ep.generatedVideoUrl} url=${ep.generatedVideoUrl || '(无)'} generatedVideos=[${(ep.generatedVideos || []).map((v) => v.url.split('/').pop()).join(' | ') || '(空)'}]`,
+        );
         return ep.generatedVideoUrl ? { ok: true } : { ok: false, error: ep.videoTaskError || '生成失败' };
       }
       await new Promise((r) => setTimeout(r, 2000));
@@ -156,6 +167,12 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
 
   const runQueue = async (queue: BatchVideoQueue, resumed = false) => {
     const token = ++runToken;
+    // 排查日志:每次队列循环启动都打调用栈——双队列时第二个的启动点一目了然
+    console.log(
+      `[batchVideoQueue] runQueue 启动 resumed=${resumed} items=${queue.items.length} ` +
+      `currentIndex=${queue.currentIndex} status=${queue.status}\n启动调用栈:`,
+      new Error('trace').stack,
+    );
     setSkipPreview(true);
     let succeeded = 0;
     const failed: string[] = [];
@@ -186,6 +203,14 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
           }
         }
         const item = queue.items[queue.currentIndex];
+        // 占位错串排查:每条目开始处理前打印目标片段的当前视频字段——
+        // 「上一片段成功 → 本条目开始」之间若 url 已变异,变异发生在这两个时间点之间
+        {
+          const cur = get().episodes.find((e) => e.id === item.episodeId);
+          console.log(
+            `[batchVideoQueue] 处理条目 idx=${queue.currentIndex} episode=${item.episodeId} title=${item.title} isDerivative=${item.isDerivative} 当前url=${cur?.generatedVideoUrl ? cur.generatedVideoUrl.split('/').pop() : '(无)'} generatedVideos=${(cur?.generatedVideos || []).length}条`,
+          );
+        }
         // 用户已取消（未提交）：跳过不提交 API
         if (queue.cancelledIds?.includes(item.episodeId)) {
           advance();
@@ -247,7 +272,10 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
             if (item.isDerivative) {
               // 截上一片段视频尾帧耗时较长（后端下载视频+ffmpeg 截帧+上传素材库），
               // 期间条目显示阶段文案，让用户知道正在载入衍生参考而非卡死
-              tq.updateTask(entryId, { status: 'pending', metadata: { ...tq.tasks.find((t) => t.id === entryId)?.metadata, stage: '正在载入衍生参考视频…' } });
+              // 注意:必须用 useTaskQueueStore.getState() 取最新快照——上方 const tq 是 addTask 之前的
+              // 旧快照，tq.tasks 里还没有新条目,find 返回 undefined 后 spread 会把 metadata 覆盖成
+              // {stage:...} 丢掉 episodeId,导致 doGenerate 复用过滤失配、同片段建出第二个任务条目(双任务根因)
+              tq.updateTask(entryId, { status: 'pending', metadata: { ...useTaskQueueStore.getState().tasks.find((t) => t.id === entryId)?.metadata, stage: '正在载入衍生参考视频…' } });
               const prev = getPrevVisibleEpisode(get().episodes, item.episodeId);
               if (!prev?.generatedVideoUrl) {
                 tq.failTask(entryId, '上一片段视频未生成成功');
@@ -315,13 +343,38 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
     batchVideoQueue: null,
 
     startBatchVideoQueue: async (episodes) => {
-      const projectId = get().currentProjectId;
-      const episodeNumber = get().currentEpisodeNumber ?? 1;
-      if (!projectId || episodes.length === 0) return;
+      // 同步锁必须在任何 await 之前获取:双击/连点在旧实现的 await 窗口内都通过 running 守卫
+      if (startingQueue) {
+        console.warn('[batchVideoQueue] 队列正在启动中，忽略重复点击');
+        return;
+      }
+      startingQueue = true;
+      try {
+        const projectId = get().currentProjectId;
+        const episodeNumber = get().currentEpisodeNumber ?? 1;
+        if (!projectId || episodes.length === 0) return;
+        // 运行中防重入：旧循环与新队列并发会对同一片段各提交一次
+        const running = get().batchVideoQueue;
+        if (running?.status === 'running') {
+          console.warn('[batchVideoQueue] 队列已在运行，忽略重复启动');
+          return;
+        }
+      const seen = new Set<string>();
       const items: BatchVideoQueueItem[] = episodes
         .filter((e) => !e.deleted && !e.generatedVideoUrl)
+        .filter((e) => (seen.has(e.id) ? false : (seen.add(e.id), true)))
         .map((e) => ({ episodeId: e.id, title: e.title || '未命名片段', isDerivative: !!e.isDerivative }));
       if (items.length === 0) return;
+      // 排查日志:队列条目全量打印(双任务排查——同标题不同 id 的条目会各提交一次)
+      console.log(`[batchVideoQueue] 队列条目 ${items.length} 个: ${items.map((i) => `${i.title}(${i.episodeId.slice(0, 8)})`).join(' | ')}`);
+      // 占位错串排查:批量启动时打印每个片段当前的视频URL——若启动前 store 里
+      // 已存在「非本片段」的视频URL(历史错写残留),衍生选料会拿错参考视频
+      console.log(
+        `[batchVideoQueue] 启动时片段视频状态: ${get().episodes
+          .filter((e) => !e.deleted)
+          .map((e) => `${e.title}=${e.generatedVideoUrl ? e.generatedVideoUrl.split('/').pop() : '(无)'}`)
+          .join(' | ')}`,
+      );
       // 立即显示整页全局遮罩（与生成剧本同款），队列创建完成后自动关闭。
       // 任务条目由 generateEpisodeVideo 逐个提交时创建（按片段顺序逐个添加），不再预创建
       const { useLoadingStore } = await import('@/shared/stores/useLoadingStore');
@@ -343,6 +396,9 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       setTaskPanelOpen(true);
       message.success(`已加入 ${items.length} 个视频生成任务，将按片段顺序逐个生成（含衍生片段自动衔接）`);
       void runQueue(queue);
+      } finally {
+        startingQueue = false;
+      }
     },
 
     stopBatchVideoQueue: () => {
@@ -350,7 +406,18 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       if (!q || q.status !== 'running') return;
       runToken++;
       persist({ ...q, status: 'stopped' });
-      message.info('已停止批量生成队列（在跑的片段会继续完成，不再开始新片段）');
+      // 同时取消正在生成的片段：只停后续队列、在跑片段继续跑（真实 ComfyUI 要 15~30 分钟），
+      // 用户视角就是"停止没反应"。cancelEpisodeVideo 会停前端轮询 + 通知后端取消远端任务
+      const inflightId = q.items[q.currentIndex]?.episodeId;
+      const inflight = inflightId
+        ? get().episodes.find((e) => e.id === inflightId)
+        : undefined;
+      if (inflight?.isGenerating) {
+        get().cancelEpisodeVideo(inflightId!);
+        message.info('已停止批量生成（正在生成的片段已一并取消）');
+      } else {
+        message.info('已停止批量生成队列（不再开始新片段）');
+      }
     },
 
     cancelBatchVideoItem: (episodeId) => {

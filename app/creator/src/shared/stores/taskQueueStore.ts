@@ -329,6 +329,19 @@ export const useTaskQueueStore = create<TaskQueueState>((set, get) => ({
   },
 
   updateTask: (id, updates) => {
+    // 防御性合并:episode-video 条目的 metadata.episodeId 若被调用方以「陈旧快照 spread 出空
+    // metadata」的方式整体替换(双任务根因:batchVideoQueue 衍生分支曾用 addTask 前的旧 tq.tasks
+    // find 新条目失败,spread undefined 得 {stage}),此处自动改为浅合并,保住 episodeId 等关键字段
+    if (updates.metadata) {
+      const before = get().tasks.find((t) => t.id === id);
+      if (
+        before?.type === 'episode-video' &&
+        before.metadata?.episodeId &&
+        !(updates.metadata as Record<string, unknown>).episodeId
+      ) {
+        updates = { ...updates, metadata: { ...before.metadata, ...updates.metadata } };
+      }
+    }
     set((state) => ({
       tasks: state.tasks.map((t) =>
         t.id === id ? { ...t, ...updates, updatedAt: Date.now() } : t

@@ -13,8 +13,8 @@ interface ImportStepSelectModalProps {
   /** 旧格式（平铺单集）：无可选分集，仅展示单集步骤选择 */
   isLegacy?: boolean;
   onCancel: () => void;
-  /** selection：分集号 → 该集导入的最大步数 */
-  onConfirm: (selection: ImportSelection) => void;
+  /** selection：分集号 → 该集导入的最大步数；videoFlags：分集号 → 是否载入已生成视频（默认全 true） */
+  onConfirm: (selection: ImportSelection, videoFlags: Record<number, boolean>) => void;
 }
 
 /**
@@ -34,12 +34,15 @@ export const ImportStepSelectModal: React.FC<ImportStepSelectModalProps> = ({
   const [checked, setChecked] = useState<Set<number>>(new Set());
   // 每集选择的导入步数（默认该集的最大完成步数）
   const [steps, setSteps] = useState<Record<number, number>>({});
+  // 是否载入已生成的视频(每集独立设定,默认全部载入;false 则该集片段重置为未生成)
+  const [videoFlags, setVideoFlags] = useState<Record<number, boolean>>({});
 
-  // 每次打开时重置：全选分集，各集默认导入到其最大完成步数
+  // 每次打开时重置：全选分集，各集默认导入到其最大完成步数，默认载入视频
   useEffect(() => {
     if (!open) return;
     setChecked(new Set(episodes.map((e) => e.episodeNumber)));
     setSteps(Object.fromEntries(episodes.map((e) => [e.episodeNumber, e.stepCount])));
+    setVideoFlags(Object.fromEntries(episodes.map((e) => [e.episodeNumber, true])));
   }, [open, episodes]);
 
   const allChecked = episodes.length > 0 && checked.size === episodes.length;
@@ -86,7 +89,7 @@ export const ImportStepSelectModal: React.FC<ImportStepSelectModalProps> = ({
       }
     }
     if (Object.keys(selection).length === 0) return;
-    onConfirm(selection);
+    onConfirm(selection, videoFlags);
   };
 
   const footer = (
@@ -200,6 +203,22 @@ export const ImportStepSelectModal: React.FC<ImportStepSelectModalProps> = ({
                         </button>
                       );
                     })}
+                    {/* 该集导入到第 5 步且有视频数据时:独立选择是否载入已生成视频 */}
+                    {epStep >= 5 && ep.videoCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setVideoFlags((prev) => ({ ...prev, [ep.episodeNumber]: !(prev[ep.episodeNumber] ?? true) }))
+                        }
+                        title={(videoFlags[ep.episodeNumber] ?? true)
+                          ? '该集视频将随导入保留;点击改为不导入(片段重置为未生成)'
+                          : '该集视频不导入,片段重置为未生成;点击改为载入视频'}
+                        className="flex items-center gap-1 px-2 py-1 rounded-full text-xs border border-accent-primary/40 text-accent-primary bg-accent-primary/10 hover:border-accent-primary transition-colors"
+                      >
+                        {videoFlags[ep.episodeNumber] ?? true ? <CheckCircle2 size={12} /> : <Circle size={12} />}
+                        载入已生成视频×{ep.videoCount}
+                      </button>
+                    )}
                   </div>
                 )}
               </div>

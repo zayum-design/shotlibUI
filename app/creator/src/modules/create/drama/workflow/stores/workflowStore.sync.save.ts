@@ -78,11 +78,14 @@ function isConflictError(e: unknown): boolean {
 
 /** 带自动重试的 API 调用（409 冲突时重试 3 次，指数退避）。
  * options.onBeforeRetry：每次重试前执行（如 409 时重新拉取服务端版本号刷新本地基准），
- * 用于区分「本地版本残留过期」（刷新后重试可成功）与「真实跨端冲突」（刷新后仍 409） */
+ * 用于区分「本地版本残留过期」（刷新后重试可成功）与「真实跨端冲突」（刷新后仍 409）
+ * options.silentConflict：true 时重试耗尽后不弹「保存冲突」（用于防抖自动保存——
+ * 视频生成完成瞬间与其他端保存竞争最激烈，自动保存冲突静默留给下次变更重试，
+ * 用户无感知；手动保存仍弹窗让用户决策） */
 async function saveWithRetry<T>(
   label: string,
   saveFn: () => Promise<T>,
-  options?: { retryOnConflict?: boolean; onBeforeRetry?: () => Promise<void> },
+  options?: { retryOnConflict?: boolean; onBeforeRetry?: () => Promise<void>; silentConflict?: boolean },
 ): Promise<T | null> {
   const retryOnConflict = options?.retryOnConflict !== false;
   const maxRetries = 3;
@@ -113,8 +116,13 @@ async function saveWithRetry<T>(
   const errorMsg = lastError instanceof Error ? lastError.message : '未知错误';
   console.error(`[workflowStore] ${label} 保存失败:`, errorMsg);
 
-  if (isConflictError(lastError) && conflictCallback) {
+  if (isConflictError(lastError) && conflictCallback && !options?.silentConflict) {
     conflictCallback('数据已被其他会话修改，请刷新后重试');
+  } else if (isConflictError(lastError) && options?.silentConflict) {
+    // 自动保存来源：静默处理。hasUnsavedChanges 保持 true，后续任一变更会再次
+    // 触发防抖保存（届时版本基准已被 onBeforeRetry 刷新），数据最终落库
+    console.warn(`[workflowStore] ${label} 自动保存冲突（已静默抑制弹窗，等待下次变更重试）`);
+    markUnsaved();
   }
 
   return null;
@@ -123,7 +131,10 @@ async function saveWithRetry<T>(
 // ========== 保存函数：项目级 ==========
 
 /** 保存项目级字段到 creator_project_data */
-export async function saveProjectData(state: WorkflowState): Promise<boolean> {
+export async function saveProjectData(
+  state: WorkflowState,
+  options?: { silentConflict?: boolean },
+): Promise<boolean> {
   const projectId = state.currentProjectId;
   if (!projectId || projectId === 'default') return false;
 
@@ -136,7 +147,8 @@ export async function saveProjectData(state: WorkflowState): Promise<boolean> {
 
   const projectData = extractProjectData(state);
   const result = await saveWithRetry('项目数据', () =>
-    projectSyncApi.saveProjectData(projectId, { category, data: projectData })
+    projectSyncApi.saveProjectData(projectId, { category, data: projectData }),
+    { silentConflict: options?.silentConflict },
   );
   return result !== null;
 }
@@ -182,7 +194,10 @@ function applyAssetIdRemap(remap: Record<string, string>): void {
 }
 
 /** 保存角色/场景到 creator_drama_project_assets（按行存储） */
-export async function saveCharacterSceneAssets(state: WorkflowState): Promise<boolean> {
+export async function saveCharacterSceneAssets(
+  state: WorkflowState,
+  options?: { silentConflict?: boolean },
+): Promise<boolean> {
   const projectId = state.currentProjectId;
   if (!projectId || projectId === 'default') return false;
 
@@ -225,7 +240,9 @@ export async function saveCharacterSceneAssets(state: WorkflowState): Promise<bo
     const result = await saveWithRetry('角色/场景资产', () =>
       projectSyncApi.bulkSaveProjectAssets(projectId, {
         assets: [...characterItems, ...sceneItems, ...propItems],
-      })
+      }),
+      // 自动保存来源静默抑制 409 弹窗(衍生准备与保存竞态已由服务端版本重试化解)
+      { silentConflict: options?.silentConflict },
     );
     console.log('[ModelPersist] 保存角色/场景/道具资产:', {
       characters: (state.characters || []).map((c) => `${c.name}:${c.model}`),
@@ -244,7 +261,8 @@ export async function saveCharacterSceneAssets(state: WorkflowState): Promise<bo
     // 非 drama 模式保留原有 category 资产行保存方式
     const projectData = extractProjectData(state);
     const assetsResult = await saveWithRetry('项目资产', () =>
-      projectSyncApi.saveProjectAssets(projectId, { category, data: projectData })
+      projectSyncApi.saveProjectAssets(projectId, { category, data: projectData }),
+      { silentConflict: options?.silentConflict },
     );
     return assetsResult !== null;
   }
@@ -256,6 +274,7 @@ export async function saveCharacterSceneAssets(state: WorkflowState): Promise<bo
 export async function saveEpisodeData(
   state: WorkflowState,
   episodeNumber: number,
+  options?: { silentConflict?: boolean },
 ): Promise<boolean> {
   const projectId = state.currentProjectId;
   if (!projectId || projectId === 'default') return false;
@@ -314,8 +333,9 @@ export async function saveEpisodeData(
       {
         // 409 时先重新拉取服务端版本号再重试：新建分集后本地可能残留上一集的
         // 版本基准（如 v88 对服务端 v1），属于本地基准过期，刷新后即可保存成功；
-        // 刷新后仍 409 才是真实跨端冲突，走 conflictCallback
+        // 刷新后仍 409 才是真实跨端冲突，走 conflictCallback（自动保存来源静默抑制）
         retryOnConflict: true,
+        silentConflict: options?.silentConflict,
         onBeforeRetry: async () => {
           const res = await projectSyncApi.getDramaEpisode(episodeId!);
           const freshVersion = (res as any)?.data?.episodeData?.version;
@@ -352,7 +372,8 @@ export async function saveEpisodeData(
         category: 'script',
         data: { script: state.script },
         episode_number: episodeNumber,
-      })
+      }),
+      { silentConflict: options?.silentConflict },
     );
     scriptSaved = scriptResult !== null;
   }
@@ -366,7 +387,7 @@ export async function saveEpisodeData(
 async function saveToServerImpl(
   state: WorkflowState,
   episodeNumberOverride?: number,
-  options?: { force?: boolean },
+  options?: { force?: boolean; origin?: 'auto' | 'manual' },
 ): Promise<boolean> {
   if (!hasValidWorkflowData(state)) {
     console.log('[saveToServer] 状态无有效数据，跳过保存');
@@ -479,10 +500,11 @@ async function saveToServerImpl(
     }
   }
 
-  // 分层保存
-  const projectDataSaved = await saveProjectData(state);
-  const characterSceneSaved = await saveCharacterSceneAssets(state);
-  const episodeSaved = await saveEpisodeData(state, episodeNumber);
+  // 分层保存（自动保存来源 origin=auto：409 冲突重试耗尽后静默抑制弹窗）
+  const silentConflict = options?.origin === 'auto';
+  const projectDataSaved = await saveProjectData(state, { silentConflict });
+  const characterSceneSaved = await saveCharacterSceneAssets(state, { silentConflict });
+  const episodeSaved = await saveEpisodeData(state, episodeNumber, { silentConflict });
 
   // 保存分集列表元信息
   try {
@@ -590,7 +612,7 @@ let saveQueue: Promise<unknown> = Promise.resolve();
 export function saveToServer(
   state: WorkflowState,
   episodeNumberOverride?: number,
-  options?: { force?: boolean },
+  options?: { force?: boolean; origin?: 'auto' | 'manual' },
 ): Promise<boolean> {
   const run = saveQueue.then(() =>
     saveToServerSerial(state, episodeNumberOverride, options),
@@ -603,7 +625,7 @@ export function saveToServer(
 async function saveToServerSerial(
   state: WorkflowState,
   episodeNumberOverride?: number,
-  options?: { force?: boolean },
+  options?: { force?: boolean; origin?: 'auto' | 'manual' },
 ): Promise<boolean> {
   isSaving = true;
   try {
@@ -668,7 +690,8 @@ export function debouncedSave(isLoadingFromServer: boolean) {
 
     // 使用快照的 state 执行保存，而非最新 state
     console.log(`[debouncedSave] 执行保存, episode=${saveSnapshot.episodeNumber}`);
-    saveToServer(saveSnapshot.state, saveSnapshot.episodeNumber);
+    // origin=auto：防抖自动保存（含视频生成完成瞬间触发的保存）遇 409 静默重试抑制弹窗
+    saveToServer(saveSnapshot.state, saveSnapshot.episodeNumber, { origin: 'auto' });
     saveSnapshot = null;
   }, 1000);
 }
