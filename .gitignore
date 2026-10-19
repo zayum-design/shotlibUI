@@ -25,4 +25,5 @@ tests
 
 
 # comfyui-test
-comfyui-test/.dev-old/
+comfyui-test
+/.dev-old/
