@@ -1107,6 +1107,20 @@ export class EpisodesController {
     return result;
   }
 
+  @Post(':id/video-task/:taskId/cancel')
+  @ApiOperation({
+    summary: '取消视频生成任务',
+    description:
+      '尽力而为地取消远端任务（ComfyUI: /interrupt + 删除 history），失败不阻塞',
+  })
+  async cancelVideoTask(
+    @Param('id') id: string,
+    @Param('taskId') taskId: string,
+    @Query('modelId') modelId?: string,
+  ): Promise<any> {
+    return this.episodesService.cancelVideoTask(taskId, modelId);
+  }
+
   @Get(':id/video-task/:taskId')
   @ApiOperation({
     summary: '查询视频生成任务状态',

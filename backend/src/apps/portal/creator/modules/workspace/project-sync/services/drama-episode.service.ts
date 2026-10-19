@@ -999,21 +999,54 @@ export class DramaEpisodeService {
         const dataSize = this.calcDataSize(dataToSave);
 
         if (existing) {
-          const currentVersion = existing.version;
-          const updateResult = await assetRepo.update(
-            { id: existing.id, version: currentVersion },
+          // 乐观锁更新:读取(existingMap/liveNameRows)→更新之间存在竞态窗口
+          // (衍生片段准备尾帧场景 prepareDerivativeFirstFrame 与批量保存并发改同一行),
+          // 窗口内版本被推高会导致 affected===0 误报「已被其他会话修改」。
+          // 服务端按最新版本原地重试一次,重试仍失败才是真冲突
+          let updateResult = await assetRepo.update(
+            { id: existing.id, version: existing.version },
             {
               data: dataToSave,
               asset_key: item.asset_key || existing.asset_key,
-              version: currentVersion + 1,
+              version: existing.version + 1,
               edit_count: existing.edit_count + 1,
               last_editor_id: memberId,
               data_size: dataSize,
               updated_at: new Date(),
             },
           );
-
           if (updateResult.affected === 0) {
+            const fresh = await assetRepo.findOne({ where: { id: existing.id } });
+            if (fresh) {
+              console.warn(
+                `[bulkSaveProjectAssets] 资产 ${existing.id} 版本竞态(v${existing.version}→v${fresh.version}),按最新版本重试`,
+              );
+              updateResult = await assetRepo.update(
+                { id: fresh.id, version: fresh.version },
+                {
+                  data: dataToSave,
+                  asset_key: item.asset_key || fresh.asset_key,
+                  version: fresh.version + 1,
+                  edit_count: fresh.edit_count + 1,
+                  last_editor_id: memberId,
+                  data_size: dataSize,
+                  updated_at: new Date(),
+                },
+              );
+              if (updateResult.affected === 1) {
+                results.push({
+                  ...fresh,
+                  data: dataToSave,
+                  asset_key: item.asset_key || fresh.asset_key,
+                  version: fresh.version + 1,
+                  edit_count: fresh.edit_count + 1,
+                  last_editor_id: memberId,
+                  data_size: dataSize,
+                  updated_at: new Date(),
+                } as any);
+                continue;
+              }
+            }
             throw new ConflictException(
               `资产 ${existing.id} 已被其他会话修改，请刷新后重试`,
             );
@@ -1023,7 +1056,7 @@ export class DramaEpisodeService {
             ...existing,
             data: dataToSave,
             asset_key: item.asset_key || existing.asset_key,
-            version: currentVersion + 1,
+            version: existing.version + 1,
             edit_count: existing.edit_count + 1,
             last_editor_id: memberId,
             data_size: dataSize,

@@ -9,8 +9,12 @@
 #   ./dev.sh restart    强制重启
 #   ./dev.sh status     查看运行状态
 #   ./dev.sh logs       跟踪两端日志(Ctrl+C 退出)
+#   ./dev.sh reset-db   重置测试数据库(清空全部数据,后端启动时自动重建表)
 #
-# 前置:本机 PostgreSQL 已运行(5432);首次运行自动创建 shotlib_oss 库;
+# 数据库:默认使用独立测试库 shotlib_oss_test(与正式库 shotlib_oss 完全隔离,
+#       不污染真实数据;可用 DB_DATABASE 环境变量改名)。首次运行自动建库,
+#       表结构由后端 synchronize 自动创建。
+# 前置:本机 PostgreSQL 已运行(5432);
 #       后端配置在 backend/.env.development(首次自动从 .env.example 生成骨架,
 #       AI Key 需自行填写)。
 # =============================================================================
@@ -26,7 +30,7 @@ BACKEND_LOG="$RUN_DIR/backend.log"
 FRONTEND_LOG="$RUN_DIR/frontend.log"
 BACKEND_PORT=3001
 FRONTEND_PORT=5175
-DB_NAME="${DB_DATABASE:-shotlib_oss}"
+DB_NAME="${DB_DATABASE:-shotlib_oss_test}"
 
 # ---------- 工具函数 ----------
 
@@ -107,9 +111,12 @@ ensure_deps() {
 
 start_backend() {
   force_free_port "$BACKEND_PORT" "$BACKEND_PID_FILE" "后端"
-  log "启动后端  → http://localhost:$BACKEND_PORT (日志: $BACKEND_LOG)"
+  log "启动后端  → http://localhost:$BACKEND_PORT (日志: $BACKEND_LOG, 数据库: $DB_NAME)"
   (
     cd "$BACKEND_DIR"
+    # 后端连独立测试库(进程环境变量优先级高于 backend/.env.development;
+    # 用户名/密码等仍取 .env.development,不在这里覆盖)
+    export DB_DATABASE="$DB_NAME"
     nohup npm run start:dev > "$BACKEND_LOG" 2>&1 &
     echo $! > "$BACKEND_PID_FILE"
   )
@@ -180,11 +187,24 @@ cmd_logs() {
   tail -f "$BACKEND_LOG" "$FRONTEND_LOG" 2>/dev/null
 }
 
+# 重置测试库:删库重建(空库),重启后端使其自动建表
+cmd_reset_db() {
+  log "重置测试数据库 $DB_NAME ..."
+  cmd_stop
+  if psql -h localhost -lqt 2>/dev/null | cut -d'|' -f1 | grep -qw "$DB_NAME"; then
+    dropdb -h localhost "$DB_NAME" && log "已删除旧库 $DB_NAME"
+  fi
+  createdb -h localhost "$DB_NAME" || die "建库失败(检查 psql 连通性)"
+  log "已重建空库 $DB_NAME(后端启动时自动建表)"
+  cmd_start
+}
+
 case "${1:-start}" in
   start)   cmd_start ;;
   stop)    cmd_stop ;;
   restart) cmd_stop; cmd_start ;;
+  reset-db) cmd_reset_db ;;
   status)  cmd_status ;;
   logs)    cmd_logs ;;
-  *) echo "用法: $0 [start|stop|restart|status|logs]" >&2; exit 1 ;;
+  *) echo "用法: $0 [start|stop|restart|reset-db|status|logs]" >&2; exit 1 ;;
 esac

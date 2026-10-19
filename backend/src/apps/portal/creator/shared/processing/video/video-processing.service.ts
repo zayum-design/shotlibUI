@@ -281,6 +281,10 @@ export class VideoProcessingService {
     const response = await this.modelSDK.submit(sdkRequest);
 
     if (!response.success) {
+      // 排查日志:适配器/路由层的真实失败原因(success:false 时 error 结构全量打出)
+      this.logger.error(
+        `[generate] 提交失败 model=${modelId} mode=${mode}: ${JSON.stringify(response.error)?.slice(0, 800)}`,
+      );
       // 保留 taskId，便于前端在视频实际生成中时继续轮询
       const failedTaskId = (response as any)?.data?.taskId;
       const err: any = new Error(response.error?.message || '视频生成失败');
@@ -427,6 +431,37 @@ export class VideoProcessingService {
     } as any);
   }
 
+  /**
+   * 取消视频生成任务(尽力而为):
+   * 透传给适配器(如 ComfyUI 的 /interrupt + 删 history),失败不抛出——
+   * 远端任务可能已完成或已不存在,前端停止轮询后结果自然被丢弃
+   */
+  async cancelVideoTask(taskId: string, modelId?: string): Promise<boolean> {
+    const actualModelId =
+      modelId || this.modelMetadataService.getDefaultModelId('video') || '';
+    if (!actualModelId || !taskId) return false;
+    try {
+      return await this.modelSDK.cancel(taskId, actualModelId);
+    } catch (error: any) {
+      this.queryLogger.warn(
+        `[cancelVideoTask] 取消任务失败(按已取消处理): ${error?.message}`,
+      );
+      return false;
+    }
+  }
+
+  /**
+   * 完成态转存结果缓存:taskId → 转存后的 URL 列表。
+   * 前端轮询有 15s 客户端超时,超时后同 taskId 会再次查询——ComfyUI history 未被清理前
+   * 每次查询都会把同一产物重新下载转存成新的 OSS URL(哈希不同),前端两次写回同一任务
+   * 会把第一个 URL 当「历史视频」归档,衍生片段占位出现 2 个视频(实测根因)。
+   * 完成态结果 immutable,缓存后同 taskId 直接返回同一组 URL,转存与写回均幂等。
+   */
+  private completedProxyCache = new Map<
+    string,
+    { videoUrl?: string; videoUrls?: string[]; lastFrameUrl?: string }
+  >();
+
   async queryTaskStatus(
     taskId: string,
     modelId?: string,
@@ -434,6 +469,18 @@ export class VideoProcessingService {
     projectType?: string,
     projectId?: string,
   ): Promise<any> {
+    // 上限保护:防止长期运行内存膨胀(缓存仅在完成态写入,正常体量很小)
+    if (this.completedProxyCache.size > 500) this.completedProxyCache.clear();
+    const cached = this.completedProxyCache.get(taskId);
+    if (cached) {
+      this.queryLogger.log(`[queryTaskStatus] taskId=${taskId} 命中完成态转存缓存,直接返回已转存 URL`);
+      return {
+        videoUrl: cached.videoUrl,
+        videoUrls: cached.videoUrls,
+        lastFrameUrl: cached.lastFrameUrl,
+        status: 'completed',
+      };
+    }
     const actualModelId =
       modelId || this.modelMetadataService.getDefaultModelId('video') || '';
     const response = await this.modelSDK.query(taskId, actualModelId);
@@ -462,6 +509,14 @@ export class VideoProcessingService {
       this.queryLogger.warn(
         `[queryTaskStatus] 任务失败原始错误: ${typeof rawError === 'string' ? rawError : rawError?.message || JSON.stringify(rawError)}`,
       );
+    }
+    // 仅完成态入缓存:失败/运行中状态可能随后变化,不可缓存
+    if (response.data.status === 'completed' && proxiedUrls.length > 0) {
+      this.completedProxyCache.set(taskId, {
+        videoUrl: proxiedUrls[0],
+        videoUrls: proxiedUrls.length > 1 ? proxiedUrls : undefined,
+        lastFrameUrl,
+      });
     }
     return {
       videoUrl: proxiedUrls[0],

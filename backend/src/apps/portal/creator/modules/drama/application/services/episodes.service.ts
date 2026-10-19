@@ -295,9 +295,15 @@ export class EpisodesService {
       };
     } catch (error: any) {
       console.error(`[EpisodesService] 生成视频失败:`, error);
+      // 非可重试错误(配置类:缺节点/未配 baseUrl/缺参数等)透出真实原因——
+      // 统一掩码成「系统繁忙」会让配置问题看起来像瞬态故障,反复重试无意义
+      const surfacingMessage =
+        error?.retryable === false && error?.message
+          ? error.message
+          : '系统繁忙，请稍后再试';
       return {
         success: false,
-        message: '系统繁忙，请稍后再试',
+        message: surfacingMessage,
         data: {
           videoUrl: '',
           taskId: error?.taskId || '',
@@ -523,9 +529,14 @@ export class EpisodesService {
       };
     } catch (error: any) {
       console.error(`[EpisodesService] 使用首尾帧生成视频失败:`, error);
+      // 非可重试错误(配置类)透出真实原因,同 generateVideoWithReferences
+      const surfacingMessage =
+        error?.retryable === false && error?.message
+          ? error.message
+          : '系统繁忙，请稍后再试';
       return {
         success: false,
-        message: '系统繁忙，请稍后再试',
+        message: surfacingMessage,
         data: {
           videoUrl: '',
           taskId: error?.taskId || '',
@@ -569,6 +580,10 @@ export class EpisodesService {
     );
 
     try {
+      // 排查日志:提交入口关键参数(与后续错误日志用 episodeId/modelId 关联)
+      console.log(
+        `[提交诊断] video-with-references 入口 episodeId=${id} modelId=${modelId} ratio=${body.ratio || '16:9'} duration=${body.duration || 15} resolution=${body.resolution || '(未传)'} refImages=${body.referenceImageUrls?.length ?? 0} refVideos=${body.referenceVideos?.length ?? 0} promptLen=${(body.videoPrompt || '').length}`,
+      );
       const result = await this.videoProcessingService.processWithReferences({
         modelId,
         referenceImageUrls: body.referenceImageUrls,
@@ -617,19 +632,44 @@ export class EpisodesService {
       );
       console.error(`[EpisodesService] error message:`, error?.message);
       console.error(`[EpisodesService] error stack:`, error?.stack);
+      // 排查日志:Error 之外的抛出(字符串/对象)message/stack 都为空,必须序列化原样
+      console.error(
+        `[EpisodesService] error serialized:`,
+        (() => { try { return JSON.stringify(error)?.slice(0, 1000); } catch { return String(error); } })(),
+      );
       console.error(
         `[EpisodesService] error response:`,
         error?.response?.data || error?.response || '(no axios response)',
       );
+      // 非可重试错误(配置类)透出真实原因,同 generateVideoWithReferences
+      const surfacingMessage =
+        error?.retryable === false && error?.message
+          ? error.message
+          : '系统繁忙，请稍后再试';
       return {
         success: false,
-        message: '系统繁忙，请稍后再试',
+        message: surfacingMessage,
         data: {
           videoUrl: '',
           taskId: error?.taskId || '',
         },
       };
     }
+  }
+
+  /**
+   * 取消视频生成任务:尽力而为地通知厂商(ComfyUI /interrupt + 删 history),
+   * 失败不阻塞——前端已停止轮询,远端结果会被丢弃
+   */
+  async cancelVideoTask(
+    taskId: string,
+    modelId?: string,
+  ): Promise<{ cancelled: boolean }> {
+    const cancelled = await this.videoProcessingService.cancelVideoTask(
+      taskId,
+      modelId,
+    );
+    return { cancelled };
   }
 
   async queryVideoTaskStatus(

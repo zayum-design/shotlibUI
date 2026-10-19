@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# =============================================================================
+# shotlib 开源版「旧版/正式库」本地部署脚本(dev-old)
+#
+# 与 dev.sh 的区别:独立端口、独立 pid/日志目录、数据库指向正式库 shotlib_oss。
+# 用于本地同时跑「正式库环境」(dev-old.sh)和「隔离测试库环境」(dev.sh)。
+#
+# 用法:
+#   ./dev-old.sh            一键部署并启动后端(:3002) + 前端(:5176)
+#                           端口被占时强制关闭旧进程后重启
+#   ./dev-old.sh stop       停止两端
+#   ./dev-old.sh restart    强制重启
+#   ./dev-old.sh status     查看运行状态
+#   ./dev-old.sh logs       跟踪两端日志(Ctrl+C 退出)
+#
+# 数据库:指向正式库 shotlib_oss(注意:与线上/正式数据同源,勿随意 reset-db);
+#       表结构由后端 synchronize 自动创建。
+# 前置:本机 PostgreSQL 已运行(5432);
+#       后端配置在 backend/.env.development(首次自动从 .env.example 生成骨架,
+#       AI Key 需自行填写)。
+# =============================================================================
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+BACKEND_DIR="$ROOT/backend"
+FRONTEND_DIR="$ROOT/app/creator"
+RUN_DIR="$ROOT/.dev-old"
+BACKEND_PID_FILE="$RUN_DIR/backend.pid"
+FRONTEND_PID_FILE="$RUN_DIR/frontend.pid"
+BACKEND_LOG="$RUN_DIR/backend.log"
+FRONTEND_LOG="$RUN_DIR/frontend.log"
+BACKEND_PORT=3002
+FRONTEND_PORT=5176
+DB_NAME="${DB_DATABASE:-shotlib_oss}"
+
+# ---------- 工具函数 ----------
+
+log()  { echo "[dev-old.sh] $*"; }
+warn() { echo "[dev-old.sh] ⚠️  $*"; }
+die()  { echo "[dev-old.sh] ❌ $*" >&2; exit 1; }
+
+# 端口是否被占用(返回占用 PID,无则空)
+port_pid() { lsof -ti ":$1" 2>/dev/null || true; }
+
+# 强制释放端口:先杀 PID 文件记录的进程,再杀端口占用者
+force_free_port() {
+  local port="$1" pid_file="$2" name="$3"
+  local pid=""
+  if [[ -f "$pid_file" ]]; then
+    pid="$(cat "$pid_file" 2>/dev/null || true)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      log "停止 $name(pid=$pid)"
+      kill "$pid" 2>/dev/null || true
+      sleep 1
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+    rm -f "$pid_file"
+  fi
+  pid="$(port_pid "$port")"
+  if [[ -n "$pid" ]]; then
+    warn "$name 端口 $port 被进程 $pid 占用,强制关闭"
+    kill -9 $pid 2>/dev/null || true
+    sleep 1
+    [[ -z "$(port_pid "$port")" ]] || die "$name 端口 $port 仍被占用,请手动处理: lsof -i :$port"
+  fi
+}
+
+pid_alive() { [[ -n "$1" ]] && kill -0 "$1" 2>/dev/null; }
+
+# ---------- 环境检查 ----------
+
+check_node() {
+  command -v node >/dev/null || die "未安装 Node.js(需 20+)"
+  command -v npm >/dev/null || die "未安装 npm"
+  log "Node $(node -v) / npm $(npm -v)"
+}
+
+check_postgres() {
+  if ! nc -z localhost 5432 2>/dev/null; then
+    die "PostgreSQL 未运行(需 5432)。macOS: brew services start postgresql@16"
+  fi
+  if psql -h localhost -lqt 2>/dev/null | cut -d'|' -f1 | grep -qw "$DB_NAME"; then
+    log "数据库 $DB_NAME 已存在"
+  else
+    log "创建数据库 $DB_NAME ..."
+    createdb -h localhost "$DB_NAME" || die "建库失败(检查 psql 连通性)"
+    log "数据库 $DB_NAME 已创建(首次启动自动建表)"
+  fi
+}
+
+ensure_backend_env() {
+  if [[ ! -f "$BACKEND_DIR/.env.development" ]]; then
+    if [[ -f "$ROOT/.env.example" ]]; then
+      cp "$ROOT/.env.example" "$BACKEND_DIR/.env.development"
+      warn "已生成 backend/.env.development(骨架),请填写 AI 供应商 Key 后重新执行"
+      warn "当前可先运行:未填 Key 时对应模型不可用,其余功能正常"
+    else
+      die "缺少 .env.example"
+    fi
+  fi
+}
+
+ensure_deps() {
+  local dir="$1" name="$2"
+  if [[ ! -d "$dir/node_modules" ]]; then
+    log "安装 $name 依赖(npm install,首次较慢)..."
+    (cd "$dir" && npm install --no-audit --no-fund)
+  fi
+}
+
+# ---------- 启动 ----------
+
+start_backend() {
+  force_free_port "$BACKEND_PORT" "$BACKEND_PID_FILE" "后端"
+  log "启动后端  → http://localhost:$BACKEND_PORT (日志: $BACKEND_LOG, 数据库: $DB_NAME)"
+  (
+    cd "$BACKEND_DIR"
+    # 后端端口由 PORT 环境变量决定(优先级高于 .env.development 的 PORT=3001),
+    # 数据库连正式库(进程环境变量优先级高于 backend/.env.development;
+    # 用户名/密码等仍取 .env.development,不在这里覆盖)
+    export PORT="$BACKEND_PORT" DB_DATABASE="$DB_NAME"
+    nohup npm run start:dev > "$BACKEND_LOG" 2>&1 &
+    echo $! > "$BACKEND_PID_FILE"
+  )
+}
+
+start_frontend() {
+  force_free_port "$FRONTEND_PORT" "$FRONTEND_PID_FILE" "前端"
+  log "启动前端  → http://localhost:$FRONTEND_PORT (日志: $FRONTEND_LOG)"
+  (
+    cd "$FRONTEND_DIR"
+    # 关键:代理指向本脚本后端 3002,与 dev.sh 的 3001 隔离;
+    # vite.config.ts 中端口硬编码为 5175,用 CLI --port 覆盖并 strictPort 防止自动换端口
+    VITE_API_PROXY_TARGET="http://localhost:$BACKEND_PORT" \
+      nohup npm run dev -- --port "$FRONTEND_PORT" --strictPort > "$FRONTEND_LOG" 2>&1 &
+    echo $! > "$FRONTEND_PID_FILE"
+  )
+}
+
+# 等待端口就绪(最多 60s),失败不中止(留下日志供排查)
+wait_ready() {
+  local port="$1" name="$2"
+  for _ in $(seq 1 60); do
+    if nc -z localhost "$port" 2>/dev/null; then
+      log "$name 端口 $port 已就绪"
+      return 0
+    fi
+    sleep 1
+  done
+  warn "$name 端口 $port 60 秒内未就绪,请查看日志: ./dev-old.sh logs"
+  return 0
+}
+
+cmd_start() {
+  check_node
+  check_postgres
+  mkdir -p "$RUN_DIR"
+  ensure_backend_env
+  ensure_deps "$BACKEND_DIR" "后端"
+  ensure_deps "$FRONTEND_DIR" "前端"
+  start_backend
+  wait_ready "$BACKEND_PORT" "后端"
+  start_frontend
+  wait_ready "$FRONTEND_PORT" "前端"
+  echo
+  log "✅ 部署完成:"
+  log "   前端(创作平台): http://localhost:$FRONTEND_PORT"
+  log "   后端(API/Swagger): http://localhost:$BACKEND_PORT"
+  log "   数据库: $DB_NAME (自动建表)"
+  log "   管理: ./dev-old.sh stop | restart | status | logs"
+}
+
+cmd_stop() {
+  force_free_port "$BACKEND_PORT" "$BACKEND_PID_FILE" "后端"
+  force_free_port "$FRONTEND_PORT" "$FRONTEND_PID_FILE" "前端"
+  log "已停止"
+}
+
+cmd_status() {
+  local bp="" fp=""
+  [[ -f "$BACKEND_PID_FILE" ]] && bp="$(cat "$BACKEND_PID_FILE")"
+  [[ -f "$FRONTEND_PID_FILE" ]] && fp="$(cat "$FRONTEND_PID_FILE")"
+  pid_alive "$bp" && echo "后端   运行中 (pid=$bp, :$BACKEND_PORT)" || echo "后端   未运行 (:$BACKEND_PORT $(port_pid "$BACKEND_PORT" | grep -q . && echo '被其他进程占用' || echo '空闲'))"
+  pid_alive "$fp" && echo "前端   运行中 (pid=$fp, :$FRONTEND_PORT)" || echo "前端   未运行 (:$FRONTEND_PORT $(port_pid "$FRONTEND_PORT" | grep -q . && echo '被其他进程占用' || echo '空闲'))"
+  psql -h localhost -lqt 2>/dev/null | cut -d'|' -f1 | grep -qw "$DB_NAME" && echo "数据库 $DB_NAME 已存在" || echo "数据库 $DB_NAME 不存在"
+}
+
+cmd_logs() {
+  log "跟踪日志(Ctrl+C 退出;后端=蓝前缀,前端=黄前缀)"
+  tail -f "$BACKEND_LOG" "$FRONTEND_LOG" 2>/dev/null
+}
+
+case "${1:-start}" in
+  start)   cmd_start ;;
+  stop)    cmd_stop ;;
+  restart) cmd_stop; cmd_start ;;
+  status)  cmd_status ;;
+  logs)    cmd_logs ;;
+  *) echo "用法: $0 [start|stop|restart|status|logs](正式库环境无 reset-db,避免误删)" >&2; exit 1 ;;
+esac
