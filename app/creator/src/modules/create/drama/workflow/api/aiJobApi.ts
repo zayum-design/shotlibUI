@@ -67,6 +67,27 @@ export async function cancelQueueJobApi(
 }
 
 /**
+ * 一键清空本人的视频生成队列(停止批量的兜底)。
+ * 清扫:守卫等待队列全清 + 在途 IR 全部中止(省每段 20~95s) + Bull waiting/delayed
+ * 视频任务移除 + 活跃任务预置取消标记(其 Bull 重试在检查点被 discard,不再复活)。
+ * 场景:多次停止/重启批量后残留的「僵尸排队任务」(jobId 元数据丢失时逐个取消失效)。
+ */
+export async function clearVideoQueueApi(): Promise<
+  ApiResponse<{ cancelledWaiting: number; markedActive: number; removedBull: number }>
+> {
+  const resp = await fetch(buildUrl('/api/creator/queue/clear-video'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+  });
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(json?.message || `清空视频队列失败 HTTP ${resp.status}`);
+  }
+  return json;
+}
+
+/**
  * 通用轮询函数
  * @param jobId 任务ID
  * @param options 轮询选项

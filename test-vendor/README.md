@@ -47,6 +47,8 @@ COMFYUI_BASE_URL=http://127.0.0.1:8188
 | `MOCK_IMAGE_DELAY_MS` | `6000` | 图片任务"采样"时长 |
 | `MOCK_VIDEO_DELAY_MS` | `12000` | 视频任务"采样"时长(任务间另加 0~2s 错开) |
 | `MOCK_VIDEO_FRAMES` | `1` | 单帧视频帧数(播放器兼容差可调大,视觉仍是静帧) |
+| `MOCK_IR_DELAY_MS` | `4000` | MiniMax Context-IR 任务"优化"时长(真实 20~40s 的加速版) |
+| `MOCK_IR_FAIL` | 未设置 | 置 `1` 时 IR 任务直接 `failed`(验证后端失败路径) |
 | `MOCK_DATA_DIR` | `./data` | 视频缓存目录(图片不缓存,每次实时渲染) |
 | `PYTHON_PATH` / `FFMPEG_PATH` | `python3` / `ffmpeg` | 渲染依赖路径 |
 
@@ -59,8 +61,13 @@ COMFYUI_BASE_URL=http://127.0.0.1:8188
   `execution_interrupted`
 - **取消语义**:`POST /interrupt` 中断执行中的任务;`DELETE /history/:id` /
   `POST /history/delete` 删除记录(查询侧据此判"已取消")
-- **自定义节点探测**:`/object_info/*` 恒 404 → 后端走无 Context-IR 的降级路径,
-  不需要 MiniMax Key
+- **自定义节点探测**:`/object_info/*` 除 `GetVideoComponents` 外恒 404 —— H3 提示词优化已
+  后端本地化(`MinimaxH3IrService`),不再探测/注入 `MiniMaxH3ContextIR` 节点
+- **MiniMax Context-IR 模拟**:`POST /v2/h3_context_ir` + `GET /v2/query/video_generation/:id`
+  两个端点模拟 MiniMax 协议。把 `COMFYUI_BASE_URL` 与 `MINIMAX_API_BASE` 都指向本 mock
+  (任意非空 `MINIMAX_API_KEY` 即可),即可无 Key 验证 H3 本地 IR 全链路:
+  提交视频 → 适配器查 `minimaxh3_prompt_cache` 表 → miss 时 mock 4s 后返回
+  `[IR优化] 原提示词` → 工作流不再含 `context_ir` 节点
 
 ## 文件
 

@@ -7,6 +7,7 @@
 import { Modal } from 'antd';
 import type { StoreApi } from 'zustand';
 import * as workflowApi from '../api/workflowApi';
+import { resetMinimaxH3IrApi } from '../api/episodeApi';
 import { saveWorkflowStateToLocal } from '../utils/workflowUtils';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
@@ -27,6 +28,19 @@ type GetFn = StoreApi<WorkflowState>['getState'];
 
 /** 并发保护：防止 generateEpisodes 被快速多次点击触发多次 LLM 调用和数据覆盖 */
 let isGenerateEpisodesRunning = false;
+
+/** 会使 H3 Context-IR 优化失效的片段字段(提示词/首末帧变化;模型/分辨率变化不影响 IR 输入) */
+const PROMPT_INVALIDATE_FIELDS = [
+  'videoPrompt',
+  'firstLastFrameVideoPrompt',
+  'firstFramePrompt',
+  'lastFramePrompt',
+  'shots',
+  'firstFrameImageUrl',
+  'lastFrameImageUrl',
+  'firstFrameImageAssetId',
+  'lastFrameImageAssetId',
+];
 
 export interface EpisodeSliceActions {
   /** 取消片段的视频生成（二次确认后调用）：未提交移出批量队列，已提交停止轮询并清除任务状态 */
@@ -386,11 +400,33 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
     },
 
     updateEpisode: (id: string, updates: any) => {
+      // H3 Context-IR 失效检测:提示词相关字段实际变化且片段使用 H3 模型时,
+      // 重置该片段的优化状态(minimaxh3_prompt_cache ir_processed=false),下次生成重新优化。
+      // 批量/轮询期间的状态补丁(isGenerating/videoTaskStatus 等)不含这些字段,不会误触发。
+      const prevEpisode = get().episodes.find((ep) => ep.id === id);
+      const promptFieldChanged = prevEpisode
+        ? PROMPT_INVALIDATE_FIELDS.some(
+            (f) => f in updates && JSON.stringify((updates as any)[f]) !== JSON.stringify((prevEpisode as any)[f]),
+          )
+        : false;
+
       set((state) => ({
         episodes: state.episodes.map((ep) =>
           ep.id === id ? { ...ep, ...updates } : ep
         ),
       }));
+
+      if (promptFieldChanged) {
+        const ep = get().episodes.find((e) => e.id === id);
+        const model = get().videoModels.find((m) => m.id === ep?.model);
+        if (model?.supports?.context_ir === true) {
+          console.log(`[updateEpisode] H3 片段提示词/首末帧变更,重置 IR 状态 episode=${id} 变更字段=${PROMPT_INVALIDATE_FIELDS.filter((f) => f in updates)}`);
+          // fire-and-forget:即使失败,adapter 侧快照比对也会自动识别并重处理(双保险)
+          resetMinimaxH3IrApi(id).catch((e) =>
+            console.warn(`[updateEpisode] IR 重置请求失败(忽略,提交时有快照兜底) episode=${id}:`, e?.message),
+          );
+        }
+      }
 
       // 手动触发持久化，确保分集数据立即保存
       const projectId = get().currentProjectId;

@@ -30,6 +30,7 @@ import {
   GenerateVideoWithFramesResponse,
   GenerateVideoWithReferencesRequest,
   GenerateVideoWithReferencesResponse,
+  MinimaxH3IrPreprocessRequest,
   ComposeEpisodeVideosRequest,
 } from '../../application/dto/episode.dto';
 import { EpisodesService } from '../../application/services/episodes.service';
@@ -43,6 +44,7 @@ import { PollingMode } from '@/shared/ai/domain/types/task-status.enum';
 import { CostPolicy } from '@/shared/billing/cost-policy';
 import { AiGenerationUtilsService } from '@/shared/application/services/ai-generation-utils.service';
 import { CreatorLlmTaskService } from '@/shared/task-history/creator-llm-task.service';
+import { MinimaxH3IrService } from '@/shared/providers/comfyui/minimaxh3-ir.service';
 
 @Controller('api/creator/episode')
 @ApiTags('episodes')
@@ -59,6 +61,7 @@ export class EpisodesController {
     private readonly costPolicy: CostPolicy,
     private readonly utilsService: AiGenerationUtilsService,
     private readonly llmTaskService: CreatorLlmTaskService,
+    private readonly minimaxH3Ir: MinimaxH3IrService,
     private readonly videoComposeService: VideoComposeService,
     @Optional()
     @InjectQueue('creator-ai-generation')
@@ -106,7 +109,11 @@ export class EpisodesController {
   }
 
   /**
-   * 检查同一片段是否已有 running/polling 的视频生成任务
+   * 检查同一片段是否已有 running/polling 的视频生成任务。
+   * 防陈旧行误拦:llm_tasks 的 running 行由前端回写终态,前端中断/刷新会留下永久
+   * running 的陈旧行,把后续所有提交 429 拦死——故行存在时交叉核验 Bull 队列里
+   * 是否真有该片段的在途 job(active/waiting/delayed);没有则判定陈旧,自愈置
+   * cancelled 并放行本次提交。
    */
   private async checkDuplicateVideoTask(
     memberId: number,
@@ -118,6 +125,39 @@ export class EpisodesController {
       'episode-video',
     );
     if (existingTask) {
+      let hasLiveJob = true;
+      if (this.aiQueue) {
+        try {
+          const jobs = await this.aiQueue.getJobs([
+            'active',
+            'waiting',
+            'delayed',
+          ]);
+          hasLiveJob = jobs.some(
+            (j) =>
+              j?.data?.episodeId === episodeId &&
+              Number(j?.data?.memberId) === Number(memberId) &&
+              String(j?.name || '').startsWith('generate-video'),
+          );
+        } catch (e) {
+          // Bull 查询失败:保守起见维持拦截(下次提交再核验)
+          console.warn(
+            `[checkDuplicateVideoTask] Bull 交叉核验失败,保守拦截 episode=${episodeId}: ${e?.message}`,
+          );
+        }
+      }
+      if (!hasLiveJob) {
+        console.log(
+          `[checkDuplicateVideoTask] episode=${episodeId} 行#${existingTask.id} running 但 Bull 无在途 job → 判定陈旧行,自愈置 cancelled 并放行提交`,
+        );
+        await this.llmTaskService
+          .update(memberId, existingTask.id, {
+            status: 'cancelled',
+            error_message: '陈旧行自愈（Bull 无在途任务，自动放行）',
+          } as any)
+          .catch(() => {});
+        return;
+      }
       throw new HttpException(
         '该片段已有视频生成任务在运行，请等待完成后再试',
         HttpStatus.TOO_MANY_REQUESTS,
@@ -1105,6 +1145,77 @@ export class EpisodesController {
     );
 
     return result;
+  }
+
+  @Get('minimaxh3-ir/status')
+  @ApiOperation({
+    summary: '批量查询片段 IR 状态(任务面板 IR 条目轮询)',
+    description: 'processing=在途 / irProcessed=已完成入表 / error=最近失败原因',
+  })
+  async getMinimaxH3IrStatus(
+    @Query('episodeIds') episodeIds?: string,
+  ): Promise<any> {
+    const ids = (episodeIds || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 50);
+    const statuses = await this.minimaxH3Ir.statusForEpisodes(ids);
+    return { success: true, data: statuses };
+  }
+
+  @Get('minimaxh3-ir/logs')
+  @ApiOperation({
+    summary: 'IR 日志镜像(前端 console 实时观察后端 IR 链路)',
+    description: '增量返回 afterSeq 之后的服务端 IR 日志(环形缓冲 600 条)',
+  })
+  async getMinimaxH3IrLogs(
+    @Query('afterSeq') afterSeq?: string,
+  ): Promise<any> {
+    const result = this.minimaxH3Ir.recentLogs(Number(afterSeq) || 0);
+    return { success: true, data: result };
+  }
+
+  @Post(':id/minimaxh3-ir-reset')
+  @ApiOperation({
+    summary: '重置片段的 H3 Context-IR 优化状态',
+    description:
+      '片段提示词被修改时调用:minimaxh3_prompt_cache 行 ir_processed 置 false,下次生成视频重新优化。幂等,无副作用',
+  })
+  async resetMinimaxH3Ir(@Param('id') id: string): Promise<any> {
+    console.log(`[API] POST /api/creator/episode/${id}/minimaxh3-ir-reset`);
+    await this.minimaxH3Ir.resetByEpisode(id);
+    return { success: true };
+  }
+
+  @Post(':id/minimaxh3-ir-preprocess')
+  @ApiOperation({
+    summary: '预热片段的 H3 Context-IR 提示词优化',
+    description:
+      '批量生成前置:并行预热提示词优化,不扣积分、不建任务记录、不查防重;失败无害(提交视频时兜底)',
+  })
+  async preprocessMinimaxH3Ir(
+    @Param('id') id: string,
+    @Body() body: MinimaxH3IrPreprocessRequest,
+  ): Promise<any> {
+    if (!body.videoPrompt?.trim()) {
+      throw new HttpException('缺少提示词', HttpStatus.BAD_REQUEST);
+    }
+    const modelId = body.model || this.getDefaultVideoModelId();
+    console.log(
+      `[API] POST /api/creator/episode/${id}/minimaxh3-ir-preprocess model=${modelId} duration=${body.duration} ratio=${body.ratio || '(未传)'} promptLen=${body.videoPrompt.length}`,
+    );
+    const status = await this.minimaxH3Ir.preprocessEpisode({
+      episodeId: id,
+      modelId,
+      videoPrompt: body.videoPrompt,
+      duration: body.duration,
+      ratio: body.ratio,
+      firstFrameUrl: body.firstFrameUrl,
+      lastFrameUrl: body.lastFrameUrl,
+      referenceImageUrls: body.referenceImageUrls,
+    });
+    return { success: true, data: { status } };
   }
 
   @Post(':id/video-task/:taskId/cancel')

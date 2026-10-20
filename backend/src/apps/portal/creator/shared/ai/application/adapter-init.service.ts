@@ -12,6 +12,7 @@ import { AliyunImageAdapter } from '@/shared/providers/aliyun/aliyun-image.adapt
 import { MiniMaxAdapter } from '@/shared/providers/minimaxi/minimaxi.adapter';
 import { MiniMaxVideoAdapter } from '@/shared/providers/minimaxi/minimaxi-video.adapter';
 import { SunoAdapter } from '@/shared/providers/suno/suno.adapter';
+import { MinimaxH3IrService } from '@/shared/providers/comfyui/minimaxh3-ir.service';
 import type { BaseAdapter } from '@/shared/ai/domain/adapters/base.adapter';
 
 /**
@@ -36,6 +37,7 @@ export class AdapterInitService implements OnModuleInit {
     private readonly miniMaxAdapter: MiniMaxAdapter,
     private readonly miniMaxVideoAdapter: MiniMaxVideoAdapter,
     private readonly sunoAdapter: SunoAdapter,
+    private readonly minimaxH3Ir: MinimaxH3IrService,
   ) {}
 
   async onModuleInit() {
@@ -123,7 +125,8 @@ export class AdapterInitService implements OnModuleInit {
       const ComfyUIVideoAdapter = videoModule.ComfyUIVideoAdapter;
       const adapters: BaseAdapter[] = [
         new ComfyUIImageAdapter(),
-        new ComfyUIVideoAdapter(),
+        // 注入 MinimaxH3IrService:H3 Context-IR 本地化处理(minimaxh3_prompt_cache 专用表)
+        new ComfyUIVideoAdapter(this.minimaxH3Ir),
       ];
       for (const adapter of adapters) {
         try {

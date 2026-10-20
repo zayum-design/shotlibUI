@@ -12,7 +12,14 @@
 import { Modal } from 'antd';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { setSkipPreview, useWorkflowStore } from './workflowStore';
-import { getPrevVisibleEpisode } from './workflowStore.episode.video';
+import {
+  getPrevVisibleEpisode,
+  prepareVideoSubmitDeps,
+  buildEpisodeVideoSubmitRequest,
+  clearCancelledGenerationFlags,
+} from './workflowStore.episode.video';
+import { preprocessMinimaxH3IrApi, fetchMinimaxH3IrStatusApi } from '../api/episodeApi';
+import { clearVideoQueueApi } from '../api/aiJobApi';
 import type { WorkflowState } from './workflowStore';
 import { message } from '../../../../../shared/utils/message';
 
@@ -43,6 +50,52 @@ export interface BatchVideoQueue {
 const storageKey = (projectId: string, episodeNumber: number) =>
   `shotlib:batch-video-queue:${projectId}:${episodeNumber}`;
 
+/**
+ * 衍生链预检:按「未删除片段的列表序」串行模拟批量执行,找出注定失败的衍生条目。
+ * 规则与 runQueue 运行时判定一致(getPrevVisibleEpisode 取最近前序,要求其已有视频);
+ * 非衍生条目假定执行成功,为其后的衍生条目提供前序视频。
+ * 用途:预判失败的条目不入队/不建任务条目——否则「一点批量,任务历史全是
+ * 『上一片段视频未生成成功』的瞬时失败」(前序无视频的衍生条目排队去失败刷屏)。
+ */
+function precheckDerivativeChain(
+  episodes: Array<{ id: string; deleted?: boolean; generatedVideoUrl?: string; isDerivative?: boolean; title?: string }>,
+  items: BatchVideoQueueItem[],
+): { doomedIds: Set<string>; details: Array<{ title: string; reason: string }> } {
+  const doomedIds = new Set<string>();
+  const details: Array<{ title: string; reason: string }> = [];
+  const inQueue = new Set(items.map((i) => i.episodeId));
+  // prevHasVideo = 「紧邻的前一个未删除片段在本批结束后是否有视频」(串行模拟)。
+  // 初始 false:首个可见片段没有前序——若它标记衍生,运行时 prev 不存在必失败
+  let prevHasVideo = false;
+  const visible = episodes.filter((e) => !e.deleted);
+  visible.forEach((ep, idx) => {
+    if (ep.generatedVideoUrl) {
+      prevHasVideo = true;
+      return;
+    }
+    if (!inQueue.has(ep.id)) {
+      // 无视频、未删除、却不在本批(理论不该发生,防御:视为链断)
+      prevHasVideo = false;
+      return;
+    }
+    if (ep.isDerivative && !prevHasVideo) {
+      doomedIds.add(ep.id);
+      details.push({
+        title: ep.title || ep.id.slice(0, 8),
+        reason:
+          idx === 0
+            ? '首个片段却标记衍生(前序不存在,请关闭该片段的衍生开关)'
+            : '前序片段无视频(衍生链断开)',
+      });
+      // 该条目失败,不为后续提供前序视频
+      return;
+    }
+    // 本条可执行(非衍生,或前序就绪)——假定成功,链路恢复
+    prevHasVideo = true;
+  });
+  return { doomedIds, details };
+}
+
 export interface BatchVideoQueueSliceState {
   batchVideoQueue: BatchVideoQueue | null;
 }
@@ -60,7 +113,7 @@ export interface BatchVideoQueueSliceActions {
 
 export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQueueSliceState & BatchVideoQueueSliceActions {
   // 版本标记:确认当前页面加载的是最新批量队列代码(排查多标签页时先核对这个)
-  console.info('[batchVideoQueue] fixes-20261019-4 已加载: 衍生分支getState最新快照(双任务根因修复)/启动锁/条目去重/完成-下一片段全链路快照日志');
+  console.info('[batchVideoQueue] fixes-20261020-10 已加载: IR预热=任务面板条目(IR优化:片段N,轮询结算完成/失败)/H3预热覆盖全部片段含衍生/停止=一键清空后端队列/衍生链预检/全链路日志');
   /** 本次页面会话的运行令牌：停止/重启时令牌 +1，旧循环在下一个检查点退出 */
   let runToken = 0;
   /** 启动同步锁：startBatchVideoQueue 首个 await 落库前挡住连点/双击的并发进入
@@ -173,9 +226,21 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       `currentIndex=${queue.currentIndex} status=${queue.status}\n启动调用栈:`,
       new Error('trace').stack,
     );
+    // 续跑兜底预检:停止/刷新期间片段状态可能变化,剩余条目里衍生链断的照旧跳过(不建条目不刷失败)
+    const remainingItems = queue.items.slice(queue.currentIndex);
+    const preSkipped = precheckDerivativeChain(get().episodes, remainingItems);
+    if (preSkipped.doomedIds.size > 0) {
+      console.log(`[batchVideoQueue] 续跑预检跳过 ${preSkipped.doomedIds.size} 个衍生链断条目: ${preSkipped.details.map((d) => d.title).join(' | ')}`);
+      message.warning(`已跳过 ${preSkipped.doomedIds.size} 个衍生片段（前序片段无视频）：${preSkipped.details.map((d) => `「${d.title}」`).join('')}`);
+    }
     setSkipPreview(true);
+    // 残留取消标记清理:上一轮「停止批量」给剩余片段加的标记若未被消费,会让本轮
+    // 同片段 doGenerate 进门即被静默吞掉(不提交、队列空转、下游衍生连锁失败)
+    clearCancelledGenerationFlags(queue.items.map((i) => i.episodeId));
     let succeeded = 0;
     const failed: string[] = [];
+    // 运行时衍生链断(前序实际未生成)而静默跳过的片段——不建失败条目,队列结束统一汇总
+    const runtimeSkipped: string[] = [];
     const advance = () => {
       queue.currentIndex++;
       persist({ ...queue });
@@ -213,6 +278,13 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
         }
         // 用户已取消（未提交）：跳过不提交 API
         if (queue.cancelledIds?.includes(item.episodeId)) {
+          console.log(`[batchVideoQueue] 跳过条目(已取消) idx=${queue.currentIndex} ${item.title}`);
+          advance();
+          continue;
+        }
+        // 预检判定衍生链断（前序无视频,注定失败）：跳过不建条目不刷失败历史
+        if (preSkipped.doomedIds.has(item.episodeId)) {
+          console.log(`[batchVideoQueue] 跳过条目(衍生链断) idx=${queue.currentIndex} ${item.title}`);
           advance();
           continue;
         }
@@ -266,9 +338,11 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
               name: `生成视频: ${item.title}`,
               status: 'pending',
               modelVariant: get().episodes.find((e) => e.id === item.episodeId)?.model,
-              metadata: { episodeId: item.episodeId, projectId: queue.projectId },
+              // subId 必传:落库 creator_llm_tasks.sub_id,后端防重(429)按它生效
+              metadata: { episodeId: item.episodeId, subId: item.episodeId, projectId: queue.projectId },
             });
-            // 衍生片段：上一片段视频必须已生成成功，否则本条失败继续后续
+            // 衍生片段：上一片段视频必须已生成成功；前序无视频(实际未生成,如前序被
+            // 取消/失败)时静默跳过——移除条目而非记失败,避免连锁失败刷屏任务历史
             if (item.isDerivative) {
               // 截上一片段视频尾帧耗时较长（后端下载视频+ffmpeg 截帧+上传素材库），
               // 期间条目显示阶段文案，让用户知道正在载入衍生参考而非卡死
@@ -278,8 +352,9 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
               tq.updateTask(entryId, { status: 'pending', metadata: { ...useTaskQueueStore.getState().tasks.find((t) => t.id === entryId)?.metadata, stage: '正在载入衍生参考视频…' } });
               const prev = getPrevVisibleEpisode(get().episodes, item.episodeId);
               if (!prev?.generatedVideoUrl) {
-                tq.failTask(entryId, '上一片段视频未生成成功');
-                failed.push(`「${item.title}」：上一片段视频未生成成功`);
+                console.warn(`[batchVideoQueue] 运行时衍生链断,静默跳过 ${item.title}(前序=${prev?.title || '(无前序)'} 无视频,移除条目不记失败)`);
+                tq.removeTask(entryId);
+                runtimeSkipped.push(`「${item.title}」`);
                 advance();
                 continue;
               }
@@ -304,13 +379,17 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
         }
         const result = await waitEpisodeVideoDone(item.episodeId, token);
         if (token !== runToken) return;
-        if (result.ok) succeeded++;
-        else if (result.error === '已手动取消') {
+        if (result.ok) {
+          succeeded++;
+          console.log(`[batchVideoQueue] ✅条目成功 idx=${queue.currentIndex} ${item.title} (累计 ${succeeded}/${queue.items.length})`);
+        } else if (result.error === '已手动取消') {
           // 用户主动取消当前片段：跳过并继续后续片段（不触发失败熔断）
+          console.log(`[batchVideoQueue] 条目已取消(继续后续) idx=${queue.currentIndex} ${item.title}`);
           advance();
           continue;
         } else {
           failed.push(`「${item.title}」：${result.error}`);
+          console.error(`[batchVideoQueue] ❌条目失败(熔断停止队列) idx=${queue.currentIndex} ${item.title} 原因=${result.error}`);
           // 熔断：本片段生成失败即终止整个批量队列。后续衍生片段首帧依赖本片段视频，
           // 继续提交只会连锁失败并在前端堆积大量卡死的轮询（开源版 ComfyUI 批量雪崩根因）。
           advance();
@@ -325,6 +404,10 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       }
       queue.status = 'completed';
       persist({ ...queue });
+      console.log(`[batchVideoQueue] 队列结束: 成功 ${succeeded} 失败 ${failed.length} 运行时衍生跳过 ${runtimeSkipped.length}${runtimeSkipped.length > 0 ? `(${runtimeSkipped.join('')})` : ''}`);
+      if (runtimeSkipped.length > 0) {
+        message.warning(`已跳过 ${runtimeSkipped.length} 个衍生片段（前序片段未生成成功）：${runtimeSkipped.join('')}`);
+      }
       if (failed.length === 0) {
         message.success(`批量生成完成，共 ${succeeded} 个片段`);
       } else {
@@ -360,11 +443,23 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
           return;
         }
       const seen = new Set<string>();
-      const items: BatchVideoQueueItem[] = episodes
+      let items: BatchVideoQueueItem[] = episodes
         .filter((e) => !e.deleted && !e.generatedVideoUrl)
         .filter((e) => (seen.has(e.id) ? false : (seen.add(e.id), true)))
         .map((e) => ({ episodeId: e.id, title: e.title || '未命名片段', isDerivative: !!e.isDerivative }));
       if (items.length === 0) return;
+      // 衍生链预检:串行模拟批量执行,前序无视频的衍生条目注定失败——不入队、不建任务条目,
+      // 否则「一点批量,任务历史全是『上一片段视频未生成成功』的瞬时失败」刷屏
+      const precheck = precheckDerivativeChain(get().episodes, items);
+      if (precheck.doomedIds.size > 0) {
+        console.log(`[batchVideoQueue] 衍生链预检剔除 ${precheck.doomedIds.size} 个注定失败条目: ${precheck.details.map((d) => `${d.title}(${d.reason})`).join(' | ')}`);
+        items = items.filter((i) => !precheck.doomedIds.has(i.episodeId));
+        if (items.length === 0) {
+          message.warning('本次批量无可执行片段：衍生片段的前序片段均无视频（衍生链断开），请先生成首个片段或关闭衍生开关');
+          return;
+        }
+        message.warning(`已跳过 ${precheck.doomedIds.size} 个衍生片段（前序片段无视频）：${precheck.details.map((d) => `「${d.title}」`).join('')}`);
+      }
       // 排查日志:队列条目全量打印(双任务排查——同标题不同 id 的条目会各提交一次)
       console.log(`[batchVideoQueue] 队列条目 ${items.length} 个: ${items.map((i) => `${i.title}(${i.episodeId.slice(0, 8)})`).join(' | ')}`);
       // 占位错串排查:批量启动时打印每个片段当前的视频URL——若启动前 store 里
@@ -391,6 +486,113 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       };
       // 旧循环由令牌失效退出；同项目旧持久化记录被本条覆盖
       persist(queue);
+
+      // H3 Context-IR 并行预热(仅新启动,续跑不预热):IR 与 ComfyUI 不同,MiniMax 云端
+      // 支持多任务并发——批量开始即把全部片段(含衍生)的 IR 同时发出,20~95s/个的耗时
+      // 被并行化;视频仍由 runQueue 从片段1开始串行,轮到某段时 IR 大概率已完成入表,
+      // adapter 直接复用优化后提示词提交。衍生片段可预热:其 IR 输入(提示词文本+参考图)
+      // 此刻已完全确定——「向后延续<Video 1>」是固定引导语,上一片段视频 URL 只传给
+      // ComfyUI 参考视频槽,不进 IR 输入,快照必然一致。
+      const h3PrewarmItems = items.filter((it) => {
+        const ep = get().episodes.find((e) => e.id === it.episodeId);
+        const model = get().videoModels.find((m) => m.id === ep?.model);
+        return model?.supports?.context_ir === true;
+      });
+      if (h3PrewarmItems.length > 0) {
+        console.log(`[batchVideoQueue] H3 Context-IR 并行预热 ${h3PrewarmItems.length}/${items.length} 个片段(含衍生,MiniMax 云端并发): ${h3PrewarmItems.map((i) => i.title).join(' | ')}`);
+        const prewarmStartedAt = Date.now();
+        // IR 也是任务:预热即建历史任务条目(轮询 status 端点结算完成/失败)
+        const irEntryByEpisode = new Map<string, string>();
+        const settleIrEntries = async () => {
+          const running = [...irEntryByEpisode.entries()].filter(([epId]) => {
+            void epId;
+            const entryId = irEntryByEpisode.get(epId)!;
+            const t = useTaskQueueStore.getState().tasks.find((x) => x.id === entryId);
+            return t && (t.status === 'running' || t.status === 'polling');
+          });
+          if (running.length === 0) return;
+          const ids = running.map(([epId]) => epId);
+          try {
+            const resp = await fetchMinimaxH3IrStatusApi(ids);
+            const statuses = (resp as any)?.data || {};
+            for (const [epId, entryId] of running) {
+              const st = statuses[epId];
+              if (!st) continue;
+              const t0 = useTaskQueueStore.getState().tasks.find((x) => x.id === entryId);
+              const startedAt = t0?.createdAt || Date.now();
+              if (st.irProcessed && !st.processing) {
+                useTaskQueueStore.getState().completeTask(entryId, { ir: 'completed' }, Date.now() - startedAt);
+                console.log(`[batchVideoQueue] IR任务完成 ${t0?.name} episode=${epId.slice(0, 8)}`);
+                irEntryByEpisode.delete(epId);
+              } else if (!st.processing && st.error) {
+                useTaskQueueStore.getState().failTask(entryId, st.error, Date.now() - startedAt);
+                console.warn(`[batchVideoQueue] IR任务失败 ${t0?.name}: ${st.error}`);
+                irEntryByEpisode.delete(epId);
+              } else {
+                useTaskQueueStore.getState().incrementPollCount(entryId);
+              }
+            }
+          } catch {
+            // 状态查询瞬断:下一轮重试
+          }
+        };
+        void Promise.allSettled(
+          h3PrewarmItems.map(async (it) => {
+            const deps = prepareVideoSubmitDeps(get, it.episodeId);
+            if (!deps) {
+              console.warn(`[batchVideoQueue] 预热跳过 ${it.episodeId}: deps 构造失败`);
+              return;
+            }
+            const plan = buildEpisodeVideoSubmitRequest(deps, it.episodeId);
+            // 防御:空提示词不预热(后端会 400);NaN/Infinity 时长省略(后端按默认处理)
+            if (!plan.prewarm.videoPrompt?.trim()) {
+              console.warn(`[batchVideoQueue] 预热跳过 ${it.title}: 提示词为空`);
+              return;
+            }
+            const rawDur = Number(plan.prewarm.duration);
+            const body = {
+              ...plan.prewarm,
+              duration: Number.isFinite(rawDur) && rawDur > 0 ? rawDur : undefined,
+            };
+            // IR 任务条目:与视频条目并列出现在任务历史
+            const tq = useTaskQueueStore.getState();
+            const entryId = tq.addTask({
+              type: 'minimaxh3-ir',
+              name: `IR优化: ${it.title}`,
+              status: 'running',
+              modelVariant: body.model,
+              metadata: { episodeId: it.episodeId, projectId, projectType: 'drama' },
+            });
+            irEntryByEpisode.set(it.episodeId, entryId);
+            console.log(`[batchVideoQueue] 预热提交 ${it.title} mode=${plan.mode} promptLen=${body.videoPrompt.length} model=${body.model} duration=${body.duration} ratio=${body.ratio || '(默认)'} refImages=${body.referenceImageUrls?.length ?? 0}`);
+            const resp = await preprocessMinimaxH3IrApi(it.episodeId, body);
+            const status = resp?.data?.status;
+            console.log(`[batchVideoQueue] 预热响应 ${it.title}: status=${status ?? JSON.stringify(resp)}(视频轮到它时命中表则 0 等待)`);
+            if (status === 'cached') {
+              useTaskQueueStore.getState().completeTask(entryId, { ir: 'cached' }, Date.now() - (useTaskQueueStore.getState().tasks.find((x) => x.id === entryId)?.createdAt || Date.now()));
+              irEntryByEpisode.delete(it.episodeId);
+            } else if (status === 'skipped') {
+              useTaskQueueStore.getState().removeTask(entryId);
+              irEntryByEpisode.delete(it.episodeId);
+            }
+          }),
+        ).then((results) => {
+          const failed = results.filter((r) => r.status === 'rejected').length;
+          console.log(`[batchVideoQueue] 预热请求全部受理完成 用时=${Date.now() - prewarmStartedAt}ms 失败=${failed}(失败项提交时由 adapter 兜底重新 IR)`);
+          if (failed > 0) {
+            console.warn(`[batchVideoQueue] ${failed} 个 H3 预热请求失败(忽略,提交时将兜底处理)`);
+          }
+          // 状态轮询:全部 IR 条目终态后自动停止
+          const poller = setInterval(() => {
+            if (irEntryByEpisode.size === 0) {
+              clearInterval(poller);
+              return;
+            }
+            void settleIrEntries();
+          }, 3000);
+        });
+      }
+
       pageLoading.hide();
       const { setTaskPanelOpen } = useTaskQueueStore.getState();
       setTaskPanelOpen(true);
@@ -406,15 +608,34 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       if (!q || q.status !== 'running') return;
       runToken++;
       persist({ ...q, status: 'stopped' });
-      // 同时取消正在生成的片段：只停后续队列、在跑片段继续跑（真实 ComfyUI 要 15~30 分钟），
-      // 用户视角就是"停止没反应"。cancelEpisodeVideo 会停前端轮询 + 通知后端取消远端任务
-      const inflightId = q.items[q.currentIndex]?.episodeId;
-      const inflight = inflightId
-        ? get().episodes.find((e) => e.id === inflightId)
-        : undefined;
-      if (inflight?.isGenerating) {
-        get().cancelEpisodeVideo(inflightId!);
-        message.info('已停止批量生成（正在生成的片段已一并取消）');
+      // 一键清空后端视频队列(兜底):清扫僵尸 Bull 任务(jobId 元数据丢失时逐个取消
+      // 已失效)——守卫等待队列全清 + 在途 IR 中止 + waiting/delayed 视频任务移除 +
+      // 活跃任务预置取消标记(Bull 重试在检查点被 discard,不再复活/不再重复提交 ComfyUI)
+      clearVideoQueueApi()
+        .then((resp) => {
+          const d = (resp as any)?.data;
+          console.log(`[stopBatchVideoQueue] 后端队列已清空: 守卫等待=${d?.cancelledWaiting ?? '?'} 活跃预置取消=${d?.markedActive ?? '?'} Bull移除=${d?.removedBull ?? '?'} IR中止已触发`);
+        })
+        .catch((e) => {
+          console.warn(`[stopBatchVideoQueue] 后端清空请求失败(忽略,逐个取消兜底): ${e?.message}`);
+        });
+      // 终结队列「剩余全部」条目(含 currentIndex):cancelEpisodeVideo 已幂等——
+      // isGenerating 的在跑片段停轮询+通知后端取消远端任务/排队 job(只停队列不取消的话,
+      // 真实 ComfyUI 还要跑 15~30 分钟,"停止没反应");非 generating 的仅做本地终结
+      // (条目置 cancelled 落库/拦截瞬态重试/标记 cancelledIds),覆盖提交在途与重试等待竞态
+      const remaining = q.items.slice(q.currentIndex);
+      console.log(`[stopBatchVideoQueue] 停止令牌++(runToken=${runToken}) 剩余 ${remaining.length} 条(currentIndex=${q.currentIndex}, 总 ${q.items.length}): ${remaining.map((i, k) => `${q.currentIndex + k}.${i.title}${get().episodes.find((e) => e.id === i.episodeId)?.isGenerating ? '[生成中]' : '[未开始]'}`).join(' | ')}`);
+      let cancelledRunning = 0;
+      for (let i = q.currentIndex; i < q.items.length; i++) {
+        const itemId = q.items[i].episodeId;
+        if (get().episodes.find((e) => e.id === itemId)?.isGenerating) {
+          cancelledRunning++;
+        }
+        get().cancelEpisodeVideo(itemId);
+      }
+      console.log(`[stopBatchVideoQueue] 全量终结完成: 在跑取消 ${cancelledRunning} 个, 未开始本地终结 ${remaining.length - cancelledRunning} 个(条目置cancelled+落库/拦截重试/标记跳过)`);
+      if (cancelledRunning > 0) {
+        message.info(`已停止批量生成（${cancelledRunning} 个正在生成的片段已一并取消）`);
       } else {
         message.info('已停止批量生成队列（不再开始新片段）');
       }

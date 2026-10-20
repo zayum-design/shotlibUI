@@ -394,6 +394,59 @@ export async function generateEpisodeVideoWithReferencesApi(
 
 // ============ 视频任务查询 API ============
 
+/**
+ * POST /api/creator/episode/{id}/minimaxh3-ir-preprocess
+ * 预热片段的 H3 Context-IR 提示词优化(批量生成前置;不扣积分不建任务,失败无害)
+ */
+export async function preprocessMinimaxH3IrApi(
+  episodeId: string,
+  body: {
+    videoPrompt: string;
+    model?: string;
+    duration?: number;
+    ratio?: string;
+    firstFrameUrl?: string;
+    lastFrameUrl?: string;
+    referenceImageUrls?: string[];
+  },
+): Promise<ApiResponse<{ status: 'cached' | 'processing' | 'skipped' }>> {
+  const url = buildUrl(API_ENDPOINTS.EPISODE_MINIMAXH3_IR_PREPROCESS, { id: episodeId });
+
+  return apiRequest<ApiResponse<{ status: 'cached' | 'processing' | 'skipped' }>>(url, {
+    method: 'POST',
+    body: { ...body, projectId: getProjectId() },
+  });
+}
+
+/**
+ * GET /api/creator/episode/minimaxh3-ir/status?episodeIds=a,b,c
+ * 批量查询片段 IR 状态(任务面板 IR 条目轮询): processing/irProcessed/error
+ */
+export async function fetchMinimaxH3IrStatusApi(
+  episodeIds: string[],
+): Promise<
+  ApiResponse<Record<string, { processing: boolean; irProcessed: boolean; error?: string }>>
+> {
+  return apiRequest(`${API_ENDPOINTS.MINIMAXH3_IR_STATUS}?episodeIds=${episodeIds.join(',')}`, {
+    method: 'GET',
+  });
+}
+
+/**
+ * POST /api/creator/episode/{id}/minimaxh3-ir-reset
+ * 片段提示词修改后重置 H3 Context-IR 优化状态(下次生成重新优化)。幂等
+ */
+export async function resetMinimaxH3IrApi(
+  episodeId: string,
+): Promise<ApiResponse<{ success: boolean }>> {
+  const url = buildUrl(API_ENDPOINTS.EPISODE_MINIMAXH3_IR_RESET, { id: episodeId });
+
+  return apiRequest<ApiResponse<{ success: boolean }>>(url, {
+    method: 'POST',
+    body: { projectId: getProjectId() },
+  });
+}
+
 export interface QueryVideoTaskResponse {
   videoUrl: string;
   videoUrls?: string[];

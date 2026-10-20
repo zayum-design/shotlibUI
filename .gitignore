@@ -27,3 +27,6 @@ tests
 # comfyui-test
 comfyui-test
 /.dev-old/
+
+# test-vendor 运行时产物(mock 任务表/渲染的视频图片,重启可重建)
+test-vendor/data/

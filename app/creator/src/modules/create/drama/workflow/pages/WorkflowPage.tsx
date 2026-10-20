@@ -20,6 +20,8 @@ import { useWorkflowNavigation } from '@/modules/create/drama/workflow/hooks/use
 import { useWorkflowImport } from '@/modules/create/drama/workflow/hooks/useWorkflowImport';
 import { usePreviewRequest } from '@/shared/hooks/usePreviewRequest';
 import { PreviewRequestModal } from '@/shared/components/ui/PreviewRequestModal';
+// 副作用导入:启动后端 IR 日志的控制台镜像(dev 专属,[IR后端] 前缀实时镜像到 Console)
+import '@/shared/utils/irConsoleMirror';
 import { buildUrl, apiRequest } from '@/shared/config/api';
 import { useProjectStore } from '@/shared/stores/projectStore';
 import { useApiPreviewStore } from '@/shared/stores/apiPreviewStore';

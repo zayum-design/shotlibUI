@@ -75,6 +75,8 @@ export interface VideoWithFramesRequest extends ResumeHooks {
   tools?: Array<{ type: string; [key: string]: any }>;
   referenceVideos?: string[];
   referenceAudios?: string[];
+  /** 片段ID:ComfyUI 适配器据此读写 minimaxh3_prompt_cache 专用表(H3 Context-IR) */
+  episodeId?: string;
   memberId?: number;
   projectType?: string;
   projectId?: string;
@@ -105,6 +107,8 @@ export interface VideoWithReferencesRequest extends ResumeHooks {
   firstFrameUrl?: string;
   lastFrameUrl?: string;
   parameters?: Record<string, any>;
+  /** 片段ID:ComfyUI 适配器据此读写 minimaxh3_prompt_cache 专用表(H3 Context-IR) */
+  episodeId?: string;
   memberId?: number;
   projectType?: string;
   projectId?: string;
@@ -185,6 +189,15 @@ export class VideoProcessingService {
       }
     }
     return result;
+  }
+
+  /**
+   * 公开出口:为提示词追加反 AI 味指令与视频禁止项(实现见 withAntiAiDirective)。
+   * 供 MinimaxH3IrService 构造与视频提交完全一致的 IR 入参提示词,
+   * 保证专用表快照与 adapter 侧现算值一致(指纹防重,幂等)。
+   */
+  appendVideoPromptDirectives(prompt: string): string {
+    return this.withAntiAiDirective(prompt);
   }
 
   async generate(
@@ -299,6 +312,10 @@ export class VideoProcessingService {
       const failedTaskId = (response as any)?.data?.taskId;
       const err: any = new Error(response.error?.message || '视频生成失败');
       err.taskId = failedTaskId;
+      // retryable 必须透传:episodes.service 靠它区分「配置类失败透真实原因」与
+      // 「瞬态失败掩码系统繁忙」——丢失后 IR 404/缺节点等配置问题全被掩成
+      // 「系统繁忙」,看起来像瞬态故障,排障被严重误导(2026-10-20 排障实录)
+      err.retryable = response.error?.retryable;
       throw err;
     }
 
@@ -339,9 +356,12 @@ export class VideoProcessingService {
       ratio?: string;
       duration?: number;
       resolution?: string;
+      episodeId?: string;
     };
     const parameters = {
       ...request.parameters,
+      // 片段ID(存在时):ComfyUI 适配器据此读写 minimaxh3_prompt_cache 专用表
+      episodeId: requestData.episodeId,
       // 透传 ratio/duration/resolution 到模型 SDK（火山引擎需要显式指定比例与分辨率）
       ratio: requestData.ratio,
       duration: requestData.duration,
@@ -417,6 +437,8 @@ export class VideoProcessingService {
       parameters: {
         referenceVideos: request.referenceVideos,
         referenceAudios: request.referenceAudios,
+        // 片段ID:ComfyUI 适配器据此读写 minimaxh3_prompt_cache 专用表
+        episodeId: request.episodeId,
       },
       memberId: request.memberId,
       projectType: request.projectType,
@@ -443,7 +465,11 @@ export class VideoProcessingService {
       duration: request.duration,
       resolution: request.resolution,
       seed: request.seed,
-      parameters: request.parameters,
+      parameters: {
+        ...request.parameters,
+        // 片段ID:ComfyUI 适配器据此读写 minimaxh3_prompt_cache 专用表
+        episodeId: request.episodeId,
+      },
       memberId: request.memberId,
       projectType: request.projectType,
       projectId: request.projectId,

@@ -42,6 +42,10 @@ export const API_ENDPOINTS = {
   EPISODE_VIDEO_WITH_REFERENCES:
     "/api/creator/episode/{id}/video-with-references",
   EPISODE_VIDEO_TASK: "/api/creator/episode/{id}/video-task/{taskId}",
+  EPISODE_MINIMAXH3_IR_RESET: "/api/creator/episode/{id}/minimaxh3-ir-reset",
+  EPISODE_MINIMAXH3_IR_PREPROCESS: "/api/creator/episode/{id}/minimaxh3-ir-preprocess",
+  MINIMAXH3_IR_LOGS: "/api/creator/episode/minimaxh3-ir/logs",
+  MINIMAXH3_IR_STATUS: "/api/creator/episode/minimaxh3-ir/status",
   EPISODE_FIRST_FRAME: "/api/creator/episode/{id}/first-frame",
   EPISODE_LAST_FRAME: "/api/creator/episode/{id}/last-frame",
   EPISODE_COMPOSE: "/api/creator/episode/compose",

@@ -7,8 +7,10 @@
  * - query(prompt_id):GET /history → 映射 TaskStatus,完成的产物转 /view 地址
  * 刷新恢复:上层持久化 {providerId:'comfyui', modelId, taskId:prompt_id} 后直接 poll。
  *
- * MiniMax Key 从环境变量 MINIMAX_API_KEY 读取(仅用于可选的 Context-IR 提示词优化,
- * 未配置时直接使用原始提示词,不影响生成)。
+ * MiniMax H3 提示词二次优化(Context-IR)已后端本地化(见 minimaxh3-ir.service.ts):
+ * submit() 提交前调用,结果存 minimaxh3_prompt_cache 专用表(一行一片段,提示词修改即失效),
+ * 不再向工作流注入 MiniMaxH3ContextIR 自定义节点,优化不占 ComfyUI 队列/GPU。
+ * MiniMax Key 从环境变量 MINIMAX_API_KEY 读取,未配置时直接使用原始提示词(正常降级)。
  */
 import { Injectable, Logger } from '@nestjs/common';
 import * as fs from 'fs';
@@ -39,7 +41,6 @@ import {
   hasClassNode,
   isPromptInQueue,
   joinComfyUrl,
-  probeClassNode,
   submitPrompt,
   uploadImage,
 } from './comfyui-api';
@@ -49,12 +50,7 @@ import {
   resolveSize,
   resolveVariantWorkflow,
 } from './comfyui-shared';
-
-/**
- * shotlib 自定义节点类名(comfyui-nodes/shotlib-h3-context-ir):
- * 服务器安装后,提示词优化在 ComfyUI 节点内完成,云端优化与 H3 采样一条工作流串行
- */
-const CONTEXT_IR_NODE = 'MiniMaxH3ContextIR';
+import { MinimaxH3IrService } from './minimaxh3-ir.service';
 
 @Injectable()
 export class ComfyUIVideoAdapter extends BaseAdapter {
@@ -67,6 +63,14 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     pollingMode: PollingMode.CLIENT_SIDE,
     enabled: true,
   };
+
+  /**
+   * @param minimaxH3Ir MinimaxH3IrService(可选):H3 Context-IR 本地化处理。
+   * 由 adapter-init 手工实例化时传入;未传入(单测/降级)时跳过本地优化,直接用原始提示词。
+   */
+  constructor(private readonly minimaxH3Ir?: MinimaxH3IrService) {
+    super();
+  }
 
   protected createErrorParser(): ComfyUIErrorParser {
     return new ComfyUIErrorParser();
@@ -194,53 +198,43 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
       );
     }
 
-    // MiniMax H3 提示词优化:统一在 ComfyUI 节点内完成 —— 服务器安装了 shotlib 自定义
-    // 节点 MiniMaxH3ContextIR(comfyui-nodes/shotlib-h3-context-ir)时,云端优化作为
-    // 工作流的一个环节,优化完成后直接进入 H3 采样,后端不参与、不阻塞等待。
-    // 节点未安装/未配置 Key 时直接用原始提示词(自建 H3 不依赖 MiniMax Key,属正常降级)
-    let irNodeParams: {
-      apiKey: string;
-      ratio?: string;
-      duration: number;
-      isFl2v: boolean;
-      isR2v: boolean;
-    } | null = null;
-    const minimaxApiKey = (process.env.MINIMAX_API_KEY || '').trim();
-    if (supports?.context_ir && minimaxApiKey) {
-      const isFl2v = !!template['load_first'];
-      const isR2v = !!template['r2v'];
-      const p = (request.parameters || {}) as Record<string, unknown>;
-      const ratioParam =
-        (typeof p.ratio === 'string' && p.ratio) ||
-        (typeof p.aspectRatio === 'string' && p.aspectRatio) ||
-        undefined;
-      // Context-IR 支持的画幅;纯文生视频必填且不能为 adaptive,首尾帧恒为 adaptive(不传)
-      const H3_RATIOS = ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'];
-      const ratio = isFl2v
-        ? undefined
-        : ratioParam && H3_RATIOS.includes(ratioParam)
-          ? ratioParam
-          : isR2v
-            ? undefined
-            : '16:9';
-      // Context-IR 允许的时长范围 4~15 秒
-      const irDuration = Math.min(15, Math.max(4, Math.round(durationSec)));
-
-      const probe = await probeClassNode(fetcher, baseUrl, CONTEXT_IR_NODE);
-      if (probe.installed) {
-        logger.log(
-          `服务器已安装 ${CONTEXT_IR_NODE},提示词优化将在 ComfyUI 节点内执行`,
-        );
-        irNodeParams = { apiKey: minimaxApiKey, ratio, duration: irDuration, isFl2v, isR2v };
-      } else {
-        logger.warn(
-          `服务器未安装 ${CONTEXT_IR_NODE} 自定义节点` +
-            '(comfyui-nodes/shotlib-h3-context-ir),跳过提示词优化,使用原始提示词' +
-            `;探测详情: ${probe.detail}(200 空对象=目录在但启动未注册,需重启 ComfyUI;404=路由不存在)`,
+    // MiniMax H3 提示词优化:后端本地化完成(minimaxh3-ir.service)——提交前查
+    // minimaxh3_prompt_cache 专用表(一行一片段),命中直接复用,未命中调 MiniMax Context-IR
+    // 并入表;提示词修改(ir_processed=false 或快照不一致)自动重新优化。不再向工作流注入
+    // MiniMaxH3ContextIR 自定义节点,优化不占 ComfyUI 队列/GPU。失败为硬失败,不回退原文。
+    if (supports?.context_ir) {
+      const irEnabled = MinimaxH3IrService.isEnabled();
+      const irKeyConfigured = !!(process.env.MINIMAX_API_KEY || '').trim();
+      const irDecision = `[IR判定] model=${request.modelId} 开关=${irEnabled ? '开' : '关(默认,MINIMAXH3_IR_ENABLED)'} service=${this.minimaxH3Ir ? '已接入' : '未接入'} MINIMAX_API_KEY=${irKeyConfigured ? '已配置' : '未配置'} → ${irEnabled && this.minimaxH3Ir && irKeyConfigured ? '本地IR处理' : '跳过优化用原始提示词'}`;
+      // note():后端日志 + 镜像缓冲(前端 console 实时可见)双写
+      if (this.minimaxH3Ir) this.minimaxH3Ir.note(irDecision);
+      else logger.log(irDecision);
+      if (irEnabled && this.minimaxH3Ir && irKeyConfigured) {
+        const p = (request.parameters || {}) as Record<string, unknown>;
+        const episodeId =
+          typeof p.episodeId === 'string' && p.episodeId ? p.episodeId : undefined;
+        if (!episodeId) {
+          this.minimaxH3Ir.note('[IR判定] parameters.episodeId 缺失,本次优化结果不会写入专用表');
+        }
+        const irStartedAt = Date.now();
+        prompt = await this.minimaxH3Ir.resolveForSubmit({
+          episodeId,
+          modelId: request.modelId,
+          videoPrompt: prompt,
+          duration: durationSec,
+          ratio:
+            (typeof p.ratio === 'string' && p.ratio) ||
+            (typeof p.aspectRatio === 'string' && p.aspectRatio) ||
+            undefined,
+          firstFrameUrl: request.input.firstFrameUrl,
+          lastFrameUrl: request.input.lastFrameUrl,
+          referenceImageUrls: request.input.referenceImageUrls,
+          imageUrl: request.input.imageUrl,
+        });
+        this.minimaxH3Ir.note(
+          `[IR接入] 优化完成 用时=${Date.now() - irStartedAt}ms 优化后promptLen=${prompt.length} 预览=${prompt.replace(/\s+/g, ' ').slice(0, 100)}`,
         );
       }
-    } else if (supports?.context_ir) {
-      logger.log('未配置 MINIMAX_API_KEY,跳过提示词优化,使用原始提示词');
     }
 
     // 参考生视频(r2v):先取料参考图(单张失败不拖垮整单,见下方重编号),
@@ -385,47 +379,6 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
           r2vNode.inputs[`ref_videos.ref_video_${i}`] = [compId, 0];
           r2vNode.inputs[`ref_video_audios.ref_video_audio_${i}`] = [compId, 1];
         }
-      }
-    }
-
-    // 注入 Context-IR 节点(节点侧提示词优化):生成节点的 prompt 改接本节点输出,
-    // ComfyUI 按依赖顺序先执行云端优化、后执行 H3 采样,「先优化、后生成」串行完成。
-    // 注意:api_key 会明文写入工作流并保留在 history 中 —— ComfyUI 服务器是用户自建
-    // 环境,风险与后端直发 Authorization 头同级;介意时可在服务器设 MINIMAX_API_KEY
-    // 环境变量(节点支持输入留空读环境变量)。
-    if (irNodeParams) {
-      // Context-IR 的参考媒体:首尾帧模式传首/尾帧原图 URL,参考模式传参考图 URL
-      const imageUrls = irNodeParams.isFl2v
-        ? [
-            request.input.firstFrameUrl || request.input.imageUrl || '',
-            request.input.lastFrameUrl || '',
-          ]
-        : irNodeParams.isR2v
-          ? (request.input.referenceImageUrls || []).filter((u) => !!u)
-          : [];
-      const imageRoles = irNodeParams.isFl2v
-        ? ['first_frame', 'last_frame']
-        : imageUrls.map(() => 'reference_image');
-      // 生成节点 = 注入后 prompt 仍为字符串的那个节点(t2v/fl2v 的 i2v、r2v 的 r2v)
-      const genNode = Object.values(workflow).find(
-        (n) => typeof n.inputs.prompt === 'string' && n.inputs.prompt === prompt,
-      );
-      if (genNode) {
-        workflow['context_ir'] = {
-          class_type: CONTEXT_IR_NODE,
-          inputs: {
-            prompt,
-            duration: irNodeParams.duration,
-            ratio: irNodeParams.ratio || '',
-            api_key: irNodeParams.apiKey,
-            image_urls: imageUrls.filter(Boolean).join('\n'),
-            image_roles: imageRoles.join('\n'),
-            fallback_on_error: true,
-          },
-        };
-        genNode.inputs.prompt = ['context_ir', 0];
-      } else {
-        logger.warn('工作流中未找到提示词生成节点,跳过节点侧提示词优化,使用原始提示词');
       }
     }
 

@@ -1,0 +1,54 @@
+import { Entity, PrimaryGeneratedColumn, Column, CreateDateColumn, UpdateDateColumn, Index } from 'typeorm';
+
+/**
+ * MiniMax H3 Context-IR 提示词优化专用表(minimaxh3 前缀,厂商隔离)
+ *
+ * 一行一个片段:adapter 提交视频前本地调 MiniMax Context-IR 优化提示词,结果落本表。
+ * - ir_processed=true 且 提示词快照/变体/时长/画幅 与本次提交一致 → 直接复用 processed_prompt
+ * - 片段提示词被修改(前端调 reset 端点,或快照比对不一致) → ir_processed=false,下次生成重新优化
+ * 表由 TypeORM synchronize 自动创建,无 migration。
+ */
+@Entity('minimaxh3_prompt_cache', { comment: 'MiniMax H3 Context-IR 片段提示词优化状态表' })
+@Index('idx_minimaxh3_prompt_cache_episode', ['episode_id'], { unique: true })
+export class MinimaxH3PromptCacheEntity {
+  @PrimaryGeneratedColumn({ comment: 'ID' })
+  id: number;
+
+  /** 片段ID(一行一片段) */
+  @Column({ type: 'varchar', length: 100, name: 'episode_id' })
+  episode_id: string;
+
+  /** 模型变体 id(minimax-h3-*);切换模型视为失效条件之一 */
+  @Column({ type: 'varchar', length: 64, name: 'model_variant' })
+  model_variant: string;
+
+  /** adapter 视角最终提示词快照(IR 输入:含反AI后缀+标签转换);提交时与现算值比对 */
+  @Column({ type: 'text', name: 'prompt_snapshot' })
+  prompt_snapshot: string;
+
+  /** IR 优化结果(ir_processed=true 时有效;false 时保留仅供排查) */
+  @Column({ type: 'text', name: 'processed_prompt', nullable: true })
+  processed_prompt: string | null;
+
+  /** 是否已优化;片段提示词修改时重置为 false,下次生成重新走 IR */
+  @Column({ type: 'boolean', name: 'ir_processed', default: false })
+  ir_processed: boolean;
+
+  /** 生效时长快照(秒,已夹取 4~15) */
+  @Column({ type: 'int', name: 'duration' })
+  duration: number;
+
+  /** 生效画幅快照(fl2v/r2v 为 adaptive 存空串) */
+  @Column({ type: 'varchar', length: 20, name: 'ratio', default: '' })
+  ratio: string;
+
+  /** 参考媒体签名(sha1(url+role 序列));换首/尾帧/参考图同样触发重新优化 */
+  @Column({ type: 'varchar', length: 64, name: 'images_sig', default: '' })
+  images_sig: string;
+
+  @CreateDateColumn({ type: 'timestamp', name: 'created_at', comment: '创建时间' })
+  created_at: Date;
+
+  @UpdateDateColumn({ type: 'timestamp', name: 'updated_at', comment: '更新时间' })
+  updated_at: Date;
+}

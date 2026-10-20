@@ -28,6 +28,7 @@ export {
   GenerateVideoWithFramesResponse,
   GenerateVideoWithReferencesRequest,
   GenerateVideoWithReferencesResponse,
+  MinimaxH3IrPreprocessRequest,
 } from './episode-video.dto';
 
 // 角色信息 DTO（包含头像）

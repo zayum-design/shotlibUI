@@ -283,6 +283,8 @@ export class EpisodesService {
           ratio: body.ratio, // 透传项目比例，避免模型使用默认值
           resolution: body.resolution, // 透传分辨率（480p/720p/1080p），避免模型默认 720p
           fps: 24,
+          // 片段ID:ComfyUI 适配器据此读写 minimaxh3_prompt_cache 专用表(H3 Context-IR)
+          episodeId: id,
           // 注意：不要在此硬编码 width/height——尺寸统一由适配器按
           // ratio + resolution 经 resolveSize 解析，显式宽高会永久覆盖画幅
           parameters: {
@@ -530,6 +532,8 @@ export class EpisodesService {
         tools: body.tools,
         referenceVideos: body.referenceVideos,
         referenceAudios: body.referenceAudios,
+        // 片段ID:ComfyUI 适配器据此读写 minimaxh3_prompt_cache 专用表(H3 Context-IR)
+        episodeId: id,
         memberId,
         projectType: 'drama',
         projectId,
@@ -630,6 +634,8 @@ export class EpisodesService {
         referenceAudios: body.referenceAudios,
         firstFrameUrl: body.firstFrameUrl,
         lastFrameUrl: body.lastFrameUrl,
+        // 片段ID:ComfyUI 适配器据此读写 minimaxh3_prompt_cache 专用表(H3 Context-IR)
+        episodeId: id,
         parameters: {
           referenceAudioMap: body.referenceAudioMap,
         },

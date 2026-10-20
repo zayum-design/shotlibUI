@@ -46,6 +46,8 @@ fs.mkdirSync(path.join(DATA_DIR, 'video'), { recursive: true });
 
 /** @type {Map<string, Task>} */
 const tasks = new Map();
+/** MiniMax Context-IR 模拟任务(task_id → {prompt, fail, finishAt}) */
+const irTasks = new Map();
 let queueCounter = 0;
 
 /** 任务持久化:与真实 ComfyUI 一致,重启后 history 产物仍可下载
@@ -302,6 +304,10 @@ const server = http.createServer(async (req, res) => {
   const method = req.method || 'GET';
   reap();
 
+  // MiniMax Context-IR 模拟:配合 MINIMAX_API_BASE 指向本 mock,无 Key 验证后端本地 IR 链路。
+  // MOCK_IR_DELAY_MS 默认 4000(模拟真实 20~40s 的加速版);MOCK_IR_FAIL=1 时任务直接 failed(验证失败路径)
+  const IR_DELAY_MS = Number(process.env.MOCK_IR_DELAY_MS || 4000);
+
   // 全局请求日志:排查「请求到底到没到 mock」一目了然
   if (url.pathname !== '/system_stats') {
     console.log(`[mock] ${method} ${url.pathname}`);
@@ -311,6 +317,29 @@ const server = http.createServer(async (req, res) => {
     // 健康检查
     if (method === 'GET' && url.pathname === '/system_stats') {
       return sendJson(res, 200, { system: { os: 'mock' }, devices: [] });
+    }
+    // MiniMax Context-IR 提交(后端 MinimaxH3IrService 本地化处理后调用的就是这两个端点)
+    if (method === 'POST' && url.pathname === '/v2/h3_context_ir') {
+      const body = JSON.parse((await readBody(req)).toString('utf-8') || '{}');
+      const taskId = crypto.randomUUID();
+      const text = (body.content || []).find((c) => c.type === 'text');
+      const images = (body.content || []).filter((c) => c.type === 'image_url');
+      irTasks.set(taskId, {
+        prompt: text?.text || '',
+        fail: process.env.MOCK_IR_FAIL === '1',
+        finishAt: Date.now() + IR_DELAY_MS,
+      });
+      console.log(`[mock] IR 任务 ${taskId} ratio=${body.ratio || '(adaptive)'} dur=${body.duration} imgs=${images.length} prompt=${(text?.text || '').slice(0, 40)}`);
+      return sendJson(res, 200, { task_id: taskId });
+    }
+    // MiniMax Context-IR 轮询(processing → succeeded/failed)
+    if (method === 'GET' && url.pathname.startsWith('/v2/query/video_generation/')) {
+      const id = decodeURIComponent(url.pathname.slice('/v2/query/video_generation/'.length));
+      const t = irTasks.get(id);
+      if (!t) return sendJson(res, 404, { error: 'task not found' });
+      if (Date.now() < t.finishAt) return sendJson(res, 200, { task: { status: 'processing' } });
+      if (t.fail) return sendJson(res, 200, { task: { status: 'failed' } });
+      return sendJson(res, 200, { task: { status: 'succeeded', content: { prompt: `[IR优化] ${t.prompt}` } } });
     }
     // 自定义节点探测:MiniMaxH3ContextIR 恒未安装(后端走无 Context-IR 的降级路径,不需要 Key);
     // GetVideoComponents 是 ComfyUI ≥0.3x 核心节点(参考视频拆帧依赖),必须报已安装,

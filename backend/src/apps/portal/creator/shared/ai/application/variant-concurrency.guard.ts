@@ -190,6 +190,47 @@ export class VariantConcurrencyGuard {
   }
 
   /**
+   * 预置取消标记(不经等待队列):供「运行中任务的尽力取消」——当前执行无法即时中止,
+   * 但 Bull 若因后续失败重试,acquire 检查点会消费该标记并 discard,不再复活。
+   */
+  markCancelled(jobId: string): void {
+    this.cancelledJobs.add(jobId);
+    this.logger.log(`[markCancelled] job=${jobId} 已预置取消标记`);
+  }
+
+  /**
+   * 一键清空(停止批量的兜底):唤醒并标记取消全部等待者(no-op release,
+   * 处理器在取消检查点自行中止);同时给「正在运行」的 jobId 预置取消标记——
+   * 活跃任务无法即时中止,但其 IR 已被 clear-video 端点联动中止(epoch),
+   * 抛错后 Bull 重试会在 acquire 检查点消费到该标记并被 discard,不再复活。
+   * 场景:多次停止/重启批量后 jobId 元数据丢失或 Bull 任务跨重启重新投递,
+   * 产生「僵尸排队任务」——占并发名额、醒来后又提交 ComfyUI 造成重复任务。
+   * @returns { cancelledWaiting: 清空的等待者数, markedActive: 预置取消标记的活跃数 }
+   */
+  cancelAllPending(): { cancelledWaiting: number; markedActive: number } {
+    let cancelledWaiting = 0;
+    for (const [variantId, queue] of this.waitQueues) {
+      for (const entry of queue) {
+        if (entry.jobId) this.cancelledJobs.add(entry.jobId);
+        entry.resolve(true); // no-op release:处理器醒来走取消检查点
+        cancelledWaiting++;
+      }
+      this.waitQueues.delete(variantId);
+    }
+    let markedActive = 0;
+    for (const jobId of this.activeJobs) {
+      if (!this.cancelledJobs.has(jobId)) {
+        this.cancelledJobs.add(jobId);
+        markedActive++;
+      }
+    }
+    this.logger.log(
+      `[cancelAllPending] 清空等待队列 ${cancelledWaiting} 个,预置活跃取消标记 ${markedActive} 个`,
+    );
+    return { cancelledWaiting, markedActive };
+  }
+
+  /**
    * 查询某 job 在并发队列中的状态（供前端展示排队位置/预估耗时）
    * 注意：仅单实例准确；多实例下跨实例排队的 job 可能返回 unknown
    */

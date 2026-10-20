@@ -105,6 +105,59 @@ export class GenerateVideoResponse {
 // ========== 使用首尾帧生成视频 DTO ==========
 
 /**
+ * MiniMax H3 Context-IR 提示词预热请求 DTO(批量生成前置,不扣积分不建任务)
+ */
+export class MinimaxH3IrPreprocessRequest {
+  @ApiProperty({ description: '视频生成提示词(与提交视频时一致)' })
+  @IsString()
+  videoPrompt: string;
+
+  @ApiProperty({ description: '使用的视频模型', required: false })
+  @IsOptional()
+  @IsString()
+  model?: string;
+
+  @ApiProperty({ description: '视频时长（秒）', required: false })
+  @IsOptional()
+  @IsNumber()
+  duration?: number;
+
+  @ApiProperty({ description: '视频比例', required: false })
+  @IsOptional()
+  @IsString()
+  ratio?: string;
+
+  @ApiProperty({ description: '首帧图片URL', required: false })
+  @IsOptional()
+  @IsString()
+  firstFrameUrl?: string;
+
+  @ApiProperty({ description: '尾帧图片URL', required: false })
+  @IsOptional()
+  @IsString()
+  lastFrameUrl?: string;
+
+  @ApiProperty({
+    description: '参考图片URL列表',
+    required: false,
+    type: [String],
+  })
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  referenceImageUrls?: string[];
+
+  @ApiProperty({
+    example: 'a1b2c3d4',
+    description: '项目ID（前端统一附带；全局管道 forbidNonWhitelisted，DTO 必须声明）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  projectId?: string;
+}
+
+/**
  * 使用首尾帧生成视频请求 DTO
  */
 export class GenerateVideoWithFramesRequest {

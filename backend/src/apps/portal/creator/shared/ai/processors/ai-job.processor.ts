@@ -896,8 +896,9 @@ export class AiJobProcessor {
     }
     this.logger.log(`[Job ${job.id}] Starting generate-video for ${episodeId}`);
     const startTime = Date.now();
+    // 重启恢复钩子提到 try 外:catch 需据 resumeTaskId 判定「恢复失败」并 discard 终止重试
+    const videoResumeHooks = await this.buildVideoResumeHooks(job);
     try {
-      const videoResumeHooks = await this.buildVideoResumeHooks(job);
       const result = await this.episodesService.generateVideo(
         episodeId,
         {
@@ -930,6 +931,14 @@ export class AiJobProcessor {
         `[Job ${job.id}] generate-video failed: ${error.message}`,
       );
       await this.refundOnJobFailure(job);
+      // 恢复路径失败(resumeTaskId 指向的远端任务已不存在,如 ComfyUI history 被清/
+      // mock 重启):Bull 重试只会反复恢复同一死 taskId,白占并发槽——discard 终止
+      if (videoResumeHooks?.resumeTaskId) {
+        await job.discard().catch(() => {});
+        this.logger.warn(
+          `[Job ${job.id}] 恢复失败(resumeTaskId=${videoResumeHooks.resumeTaskId.slice(0, 8)}…远端任务不存在),已 discard 终止重试`,
+        );
+      }
       throw error;
     } finally {
       release();
@@ -1069,8 +1078,9 @@ export class AiJobProcessor {
       `[Job ${job.id}] Starting generate-video-with-frames for ${episodeId}`,
     );
     const startTime = Date.now();
+    // 重启恢复钩子提到 try 外:catch 需据 resumeTaskId 判定「恢复失败」并 discard 终止重试
+    const videoResumeHooks = await this.buildVideoResumeHooks(job);
     try {
-      const videoResumeHooks = await this.buildVideoResumeHooks(job);
       const result = await this.episodesService.generateVideoWithFrames(
         episodeId,
         {
@@ -1133,6 +1143,13 @@ export class AiJobProcessor {
         `[Job ${job.id}] generate-video-with-frames failed: ${error.message}`,
       );
       await this.refundOnJobFailure(job);
+      // 恢复路径失败(resumeTaskId 指向的远端任务已不存在):discard 终止 Bull 重试
+      if (videoResumeHooks?.resumeTaskId) {
+        await job.discard().catch(() => {});
+        this.logger.warn(
+          `[Job ${job.id}] 恢复失败(resumeTaskId=${videoResumeHooks.resumeTaskId.slice(0, 8)}…远端任务不存在),已 discard 终止重试`,
+        );
+      }
       throw error;
     } finally {
       release();
@@ -1190,8 +1207,9 @@ export class AiJobProcessor {
       `[Job ${job.id}] Starting generate-video-with-references for ${episodeId}`,
     );
     const startTime = Date.now();
+    // 重启恢复钩子提到 try 外:catch 需据 resumeTaskId 判定「恢复失败」并 discard 终止重试
+    const videoResumeHooks = await this.buildVideoResumeHooks(job);
     try {
-      const videoResumeHooks = await this.buildVideoResumeHooks(job);
       const result = await this.episodesService.generateVideoWithReferences(
         episodeId,
         {
@@ -1266,6 +1284,14 @@ export class AiJobProcessor {
         `[Job ${job.id}] generate-video-with-references failed: ${error.message}`,
       );
       await this.refundOnJobFailure(job);
+      // 恢复路径失败(resumeTaskId 指向的远端任务已不存在,如 ComfyUI history 被清/
+      // mock 重启):Bull 重试只会反复恢复同一死 taskId,白占并发槽——discard 终止
+      if (videoResumeHooks?.resumeTaskId) {
+        await job.discard().catch(() => {});
+        this.logger.warn(
+          `[Job ${job.id}] 恢复失败(resumeTaskId=${videoResumeHooks.resumeTaskId.slice(0, 8)}…远端任务不存在),已 discard 终止重试`,
+        );
+      }
       throw error;
     } finally {
       release();

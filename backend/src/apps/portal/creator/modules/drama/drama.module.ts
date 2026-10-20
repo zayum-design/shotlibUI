@@ -27,6 +27,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { CreatorDramaEpisodeEntity } from '../workspace/project-sync/entities/creator-drama-episode.entity';
 import { CreatorDramaEpisodeDataEntity } from '../workspace/project-sync/entities/creator-drama-episode-data.entity';
 import { CreatorLlmTaskModule } from '@/shared/task-history/creator-llm-task.module';
+import { MinimaxH3IrModule } from '@/shared/providers/comfyui/minimaxh3-ir.module';
 
 const redisEnabled = process.env.REDIS_ENABLED !== 'false';
 
@@ -46,6 +47,7 @@ const redisEnabled = process.env.REDIS_ENABLED !== 'false';
     VideoMockModule,
     CreatorAiQueueModule,
     CreatorLlmTaskModule,
+    MinimaxH3IrModule,
     TypeOrmModule.forFeature([
       CreatorDramaEpisodeEntity,
       CreatorDramaEpisodeDataEntity,

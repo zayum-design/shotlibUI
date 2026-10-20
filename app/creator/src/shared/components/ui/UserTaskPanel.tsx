@@ -53,6 +53,7 @@ const taskTypeLabels: Record<string, string> = {
   'prop-image': '道具图像',
   'episode-generate': '片段生成',
   'episode-video': '片段视频',
+  'minimaxh3-ir': 'IR提示词优化',
   'first-frame': '首帧生成',
   'last-frame': '尾帧生成',
   'frame-expand': '首帧/尾帧扩图',

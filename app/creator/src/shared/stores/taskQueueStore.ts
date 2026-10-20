@@ -27,12 +27,29 @@ function backendTaskToEntry(task: LlmTask): TaskEntry {
   }
 
   // 页面刷新后，后端的 running/polling 任务实际上已不可恢复，标记为 failed
-  // 避免 stale 的 running 任务导致前端按钮永久禁用
+  // 避免 stale 的 running 任务导致前端按钮永久禁用。
+  // 细分:带 jobId/videoJobId/videoTaskId 的保留 failed(recoverInterruptedTasks
+  // 可凭 ID 查 Bull/远端续跑);无任务ID 的(取消时未落库 ID/早期中断)映射为 cancelled——
+  // 它们永远无法恢复,展示成失败只会每次刷新都制造「任务中断」噪音残留
   let status = task.status;
   let error = task.error_message || undefined;
   if (status === 'running' || status === 'polling') {
-    status = 'failed';
-    error = '页面刷新，任务中断';
+    const req = (task.request_data || {}) as Record<string, unknown>;
+    const hasRecoverableId = !!(
+      req.jobId ||
+      req.videoJobId ||
+      req.videoTaskId ||
+      req.taskId
+    );
+    if (hasRecoverableId) {
+      status = 'failed';
+      error = '页面刷新，任务中断';
+      console.log(`[backendTaskToEntry] 后端行#${task.id} ${task.task_type} running→failed(带任务ID,可恢复续跑)`);
+    } else {
+      status = 'cancelled';
+      error = '页面刷新前中断（无任务ID，不可恢复）';
+      console.log(`[backendTaskToEntry] 后端行#${task.id} ${task.task_type} ${task.status}→cancelled(无任务ID,不可恢复,不再显示中断失败)`);
+    }
   }
 
   return {
@@ -171,6 +188,7 @@ export type TaskType =
   | 'prop-image'
   | 'episode-generate'
   | 'episode-video'
+  | 'minimaxh3-ir'
   | 'first-frame'
   | 'last-frame'
   | 'frame-expand'
@@ -361,6 +379,24 @@ export const useTaskQueueStore = create<TaskQueueState>((set, get) => ({
         t.id === id ? { ...t, ...updates, updatedAt: Date.now() } : t
       ),
     }));
+    // 置 cancelled 时同步后端(与 cancelTask/completeTask/failTask 的回写通道对齐):
+    // 后端 processor 不回写 llm_tasks,若只改本地,停止批量后行停留 running,
+    // 刷新后被 backendTaskToEntry 载入成「页面刷新,任务中断」失败残留
+    if (updates.status === 'cancelled') {
+      const task = get().tasks.find((t) => t.id === id);
+      const backendId = task?.metadata?.backendId as number | undefined;
+      if (backendId) {
+        console.log(`[updateTask] cancelled 落库 ${task?.name}(backendId=${backendId}) → 后端行 running→cancelled`);
+        updateLlmTask(backendId, {
+          status: 'cancelled',
+          error_message: typeof updates.error === 'string' ? updates.error : '已手动取消',
+        }).catch((e) => {
+          console.warn(`[updateTask] cancelled 落库失败(backendId=${backendId},忽略): ${e?.message}`);
+        });
+      } else {
+        console.log(`[updateTask] cancelled ${task?.name} 无 backendId(条目尚未落库),仅本地生效`);
+      }
+    }
   },
 
   completeTask: (id, result, durationMs) => {
@@ -443,10 +479,18 @@ export const useTaskQueueStore = create<TaskQueueState>((set, get) => ({
         });
         const json = await resp.json().catch(() => ({}));
         if (!resp.ok) {
-          return {
-            success: false,
-            message: json?.message || '任务已开始生成，无法取消',
-          };
+          // 400/404 = 后端任务已结束/不存在(典型:页面刷新恢复出来的陈旧条目)——
+          // 视为已终结,落穿到下方本地置 cancelled + 落库,把「已结束」当失败
+          // 弹错会让条目状态永远得不到同步,恢复循环里反复出现(任务错乱,2026-10-20)
+          if (resp.status !== 400 && resp.status !== 404) {
+            return {
+              success: false,
+              message: json?.message || '任务已开始生成，无法取消',
+            };
+          }
+          console.info(
+            `[cancelTask] 后端任务已结束/不存在(${resp.status}),本地同步置 cancelled: taskId=${id} jobId=${jobId}`,
+          );
         }
       } catch {
         return { success: false, message: '取消请求失败，请稍后重试' };
@@ -553,6 +597,7 @@ async function recoverInterruptedTasks() {
 
       const jobData = json?.data?.data || json?.data;
       const jobState = jobData?.state;
+      console.log(`[recoverInterruptedTasks] ${task.name} jobId=${jobId.slice(0, 8)}… 后端状态=${jobState || '(未知)'} → ${jobState === 'completed' ? '完成结算' : jobState === 'failed' ? '失败结算' : jobState ? '恢复轮询' : '保持failed'}`);
 
       if (jobState === 'completed') {
         const result = jobData?.result?.data;

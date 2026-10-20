@@ -50,7 +50,7 @@ const VIDEO_SUBMIT_RETRY_DELAY_MS = 30000;
 
 // 修复版本标记:验证浏览器加载的是最新代码(排查时请确认 Console 有本行)
 // 修复版本标记:验证浏览器加载的是最新代码(排查时请确认 Console 有本行)
-console.info('[workflowStore.episode.video] fixes-20261020-13 已加载: 含VIDEO-WRITE-TRAP写回陷阱/孤儿taskId清除/缓存载入消杀(sanitizeCachedEpisodes,断load振荡)/过期轮询守卫/恢复路径无主观测守卫/导入清除残留条目与队列/任务条目20s对账');
+console.info('[workflowStore.episode.video] fixes-20261020-17 已加载: 失败提示节流(防antd通知风暴击穿React)/取消标记残留清理/取消幂等化/停止竞态检查点/取消落库/全链路日志');
 
 /**
  * 瞬态传输错误判定：HTTP 5xx（含后端重启窗口 vite 代理返回的空 502，浏览器只见
@@ -64,6 +64,24 @@ const isTransientVideoSubmitError = (errMsg: string): boolean =>
   errMsg.includes('Network request failed') ||
   errMsg.includes('Load failed') ||
   errMsg.includes('fetch failed');
+
+/** 视频生成提交 API 超时：后端可能同步等待 Bull 任务，需给足时间(模块级:共享 builder 也引用) */
+const VIDEO_GENERATION_API_TIMEOUT = 2 * 60 * 60 * 1000; // 2小时
+
+/**
+ * 失败提示节流:批量连续失败(如 429 循环)会在数秒内触发十几次 message.error/Modal,
+ * antd 通知的 raf 定时器随之爆炸(实测 React「Maximum update depth exceeded」整树崩溃,
+ * 之后 createLlmTask/logStore 全挂)——同文案 3s 内只弹一次。
+ */
+const recentErrorToasts = new Map<string, number>();
+function throttledError(content: string): void {
+  const now = Date.now();
+  const last = recentErrorToasts.get(content) || 0;
+  if (now - last < 3000) return;
+  recentErrorToasts.set(content, now);
+  if (recentErrorToasts.size > 50) recentErrorToasts.clear();
+  message.error(content);
+}
 
 /** 停止指定片段的模拟进度计时器 */
 function stopVideoProgressTimer(episodeId: string) {
@@ -99,6 +117,272 @@ export function getPrevVisibleEpisode<T extends { id: string; deleted?: boolean;
   const idx = visible.findIndex((e) => e.id === episodeId);
   return idx > 0 ? visible[idx - 1] : undefined;
 }
+
+/**
+ * 清除片段的残留取消标记(供新一轮批量/续跑启动时调用)。
+ * 停止批量会给剩余片段加 CANCELLED_GENERATIONS;若提交早已返回(无人消费标记),
+ * 标记会残留到下一次生成——同片段新一轮 doGenerate 进门即被静默吞掉(不提交、
+ * 队列空转、下游衍生连锁失败),这是「停止后再批量,任务错乱」的根因之一。
+ */
+export function clearCancelledGenerationFlags(episodeIds: string[]): void {
+  let cleared = 0;
+  for (const id of episodeIds) {
+    if (CANCELLED_GENERATIONS.delete(id)) cleared++;
+  }
+  if (cleared > 0) {
+    console.log(`[cancelFlags] 新一轮队列启动,清除 ${cleared} 个残留取消标记(否则首轮提交会被静默吞掉)`);
+  }
+}
+
+/** 视频提交上下文：generateEpisodeVideo 与 H3 批量预热共用的构造依赖(单一来源) */
+export interface VideoSubmitDeps {
+  episode: any;
+  characters: any[];
+  scenes: any[];
+  generationMode: string;
+  videoModels: any[];
+  replaceUrlWithAssetId: (url: string) => string;
+  buildUniversalReferenceRequestLocal: (passThroughAssetIdMap?: Map<string, string>) => any;
+  /** 外部传入的 assetIdMap(排查日志/参考请求透传用) */
+  assetIdMap?: Map<string, string>;
+}
+
+/**
+ * 构造视频提交上下文(原 generateEpisodeVideo 内的模型回退/合规映射/参考请求构造,
+ * 逻辑逐行搬移,保证 doGenerate 与批量预热走同一份实现):
+ * - 30s 片段的模型时长上限回退
+ * - 合规 assetIdMap 缓存构建(compliance 厂商)与 replaceUrlWithAssetId
+ * - buildUniversalReferenceRequestLocal(reference 模式提示词/参考媒体现算)
+ */
+export function prepareVideoSubmitDeps(
+  get: () => any,
+  episodeId: string,
+  assetIdMap?: Map<string, string>,
+): VideoSubmitDeps | null {
+  const { episodes, characters, scenes } = get();
+  const episode = episodes.find((e: any) => e.id === episodeId);
+  if (!episode) return null;
+
+  const videoModels = get().videoModels;
+  // 片段总时长 30s 时校验视频模型的时长上限（model.json duration.max），不支持则自动回退到可用长片段模型
+  const episodeMaxDuration = get().episodeMaxDuration || 15;
+  if (episodeMaxDuration > 15) {
+    const cfg = videoModels.find((m: any) => m.id === episode.model);
+    if ((cfg?.duration?.max ?? 15) < episodeMaxDuration) {
+      const fallback = videoModels.find((m: any) => !m.disabled && (m.duration?.max ?? 15) >= episodeMaxDuration);
+      if (!fallback) {
+        message.error('30s 片段仅支持 seedance2.5 模型，请先在片段卡片上切换视频模型');
+        return null;
+      }
+      get().updateEpisode(episodeId, { model: fallback.id });
+      episode.model = fallback.id;
+    }
+  }
+  const currentModelConfig = videoModels.find((m: any) => m.id === episode.model);
+  // 合规判定与资产 URL 构造均由厂商 helper 提供（Seedance 专属，不在此硬编码标志/scheme）
+  const complianceHelpers = getComplianceHelpers(currentModelConfig?.provider);
+  const needsCompliance = complianceHelpers?.isComplianceRequired(currentModelConfig) ?? false;
+
+  // 如果外部未传入 assetIdMap，从缓存自动构建 fallback map
+  // （imageUrl → 厂商合规 assetId，从 image_asset.data 缓存读取）
+  let effectiveAssetIdMap = assetIdMap;
+  if (needsCompliance && (!effectiveAssetIdMap || effectiveAssetIdMap.size === 0)) {
+    const { characters: allChars } = get();
+    effectiveAssetIdMap = new Map<string, string>();
+    for (const char of allChars) {
+      // 合规 dialog 只审头像（形象照/多视图已去除人脸、不送审），仅头像进映射
+      for (const img of (char.avatarImages || [])) {
+        const imgData = img.assetId ? projectSyncApi.getCachedImageData(img.assetId) : undefined;
+        const compliance = imgData ? readAnyCompliance(imgData) : undefined;
+        if (compliance?.assetId && img.imageUrl && !effectiveAssetIdMap.has(img.imageUrl)) {
+          effectiveAssetIdMap.set(img.imageUrl, compliance.assetId);
+        }
+      }
+    }
+    // 首尾帧图：同样从缓存读合规 assetId，供首尾帧模式 firstFrameUrl/lastFrameUrl 替换为 asset://
+    for (const f of [
+      { assetId: episode.firstFrameImageAssetId, imageUrl: episode.firstFrameImageUrl },
+      { assetId: episode.lastFrameImageAssetId, imageUrl: episode.lastFrameImageUrl },
+    ]) {
+      if (!f.assetId || !f.imageUrl) continue;
+      const imgData = projectSyncApi.getCachedImageData(f.assetId);
+      const compliance = imgData ? readAnyCompliance(imgData) : undefined;
+      if (compliance?.assetId && !effectiveAssetIdMap.has(f.imageUrl)) {
+        effectiveAssetIdMap.set(f.imageUrl, compliance.assetId);
+      }
+    }
+    // 分镜参考附件图（!<ref type="image">）：assetKey → 缓存合规 assetId，
+    // 供 replaceRefAssetTags 把附件 URL 替换为 asset://（合规过一次后再次生成无需重开 dialog）
+    for (const s of episode.shots || []) {
+      for (const a of s.referenceAssets || []) {
+        if (a.type !== 'image' || !a.assetKey || !a.assetId) continue;
+        const imgData = projectSyncApi.getCachedImageData(a.assetKey);
+        const compliance = imgData ? readAnyCompliance(imgData) : undefined;
+        if (compliance?.assetId && !effectiveAssetIdMap.has(a.assetId)) {
+          effectiveAssetIdMap.set(a.assetId, compliance.assetId);
+        }
+      }
+    }
+  }
+
+  const replaceUrlWithAssetId = (url: string): string => {
+    if (!needsCompliance || !url || !effectiveAssetIdMap || effectiveAssetIdMap.size === 0 || !complianceHelpers) return url;
+    return complianceHelpers.resolveReferenceUrl(url, undefined, effectiveAssetIdMap);
+  };
+
+  const generationMode = episode.videoGenerationMode || 'reference_image';
+
+  const buildUniversalReferenceRequestLocal = (passThroughAssetIdMap?: Map<string, string>) => {
+    const currentEpisodeNumber = get().currentEpisodeNumber ?? 1;
+    const episodeCharacters = filterCharacterPortraitsByEpisode(characters, currentEpisodeNumber);
+    // 优先使用传入的 assetIdMap，其次使用自动构建的 effectiveAssetIdMap
+    const finalAssetIdMap = passThroughAssetIdMap || effectiveAssetIdMap;
+    // 衍生片段：上一片段视频作为视频延长任务的 reference_video（视频1）提交。
+    // 传公网 URL 即可——官方延长示例即用公网 URL；asset:// 仅真人人像(LivenessFace)素材强制，
+    // AIGC 组视频资产用作 reference_video 会被火山判为 internal error（实测 500），不再使用
+    const isDerivative = hasDerivativeFirstFrameRef(episode, scenes);
+    const derivativePrevVideoUrl = isDerivative
+      ? (getPrevVisibleEpisode(get().episodes, episodeId)?.generatedVideoUrl || '')
+      : '';
+    return buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, finalAssetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl, get().currentEpisodeNumber ?? 1);
+  };
+
+  return { episode, characters, scenes, generationMode, videoModels, replaceUrlWithAssetId, buildUniversalReferenceRequestLocal, assetIdMap };
+}
+
+/** 视频提交计划：invoke 为真实提交;prewarm 为 H3 Context-IR 预热端点参数(与 invoke 同源构造) */
+export interface EpisodeVideoSubmitPlan {
+  mode: 'video' | 'frames' | 'references';
+  invoke: () => Promise<any>;
+  prewarm: {
+    videoPrompt: string;
+    model?: string;
+    duration?: number;
+    ratio?: string;
+    firstFrameUrl?: string;
+    lastFrameUrl?: string;
+    referenceImageUrls?: string[];
+  };
+}
+
+/**
+ * 构造视频提交计划(原 doGenerate 内的 API 调用构造,逐行搬移)。
+ * doGenerate 调 invoke(); 批量预热调 prewarm —— 参数与真实提交字节级一致。
+ */
+export function buildEpisodeVideoSubmitRequest(
+  deps: VideoSubmitDeps,
+  episodeId: string,
+): EpisodeVideoSubmitPlan {
+  const { episode, characters, scenes, videoModels, replaceUrlWithAssetId, buildUniversalReferenceRequestLocal, assetIdMap } = deps;
+  const generationMode = deps.generationMode;
+
+  if (generationMode === 'first_last_frame') {
+    const rawPrompt = (episode.firstLastFrameVideoPrompt || episode.videoPrompt || '')
+      .replace(/@<role\s+character-id="[^"]+">([^<]*)<img[^>]*><\/role>/g, '$1')
+      .replace(/@<role\s+character-id="[^"]+">([^<]*)<\/role>/g, '$1')
+      .replace(/#<scene\s+scene-id="[^"]+">([^<]*)<img[^>]*><\/scene>/g, '$1')
+      .replace(/#<scene\s+scene-id="[^"]+">([^<]*)<\/scene>/g, '$1')
+      .replace(/<img[^>]*>/g, '')
+      .replace(/\[图\d+\]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    // 提交时统一追加约束后缀（剥离旧后缀防重复，含方言禁令），并前置表演指令
+    const actingPrefix = buildActingPrefix(characters, episode);
+    const videoPrompt = withVideoPromptSuffix(`${actingPrefix}\n\n${rawPrompt}`);
+    const selectedModel = videoModels.find((m: any) => m.id === episode.model);
+    const supports = selectedModel?.supports || {};
+    const hasFirstFrame = !!supports.first_frame;
+    const hasLastFrame = !!supports.last_frame;
+    const hasGenerateAudio = !!supports.generate_audio;
+    const fallbackModel = videoModels.find((m: any) => m.supports?.first_frame);
+    const frameSupportedModel = hasFirstFrame && selectedModel ? selectedModel.id : fallbackModel?.id || '';
+    const videoDuration = episode.videoDuration || 5;
+    const canUseLastFrame = episode.lastFrameImageUrl && hasLastFrame;
+    const canUseAudio = hasGenerateAudio;
+    const ratio = getCurrentProjectAspectRatio();
+
+    if (episode.firstFrameImageUrl && canUseLastFrame) {
+      const firstFrameUrl = replaceUrlWithAssetId(episode.firstFrameImageUrl);
+      const lastFrameUrl = replaceUrlWithAssetId(episode.lastFrameImageUrl!);
+      return {
+        mode: 'frames',
+        invoke: () => workflowApi.generateEpisodeVideoWithFramesApi(
+          episodeId, videoPrompt, firstFrameUrl, lastFrameUrl, frameSupportedModel,
+          canUseAudio, ratio, videoDuration, { resolution: episode.videoResolution },
+          true, VIDEO_GENERATION_API_TIMEOUT,
+        ),
+        prewarm: { videoPrompt, model: frameSupportedModel, duration: videoDuration, ratio, firstFrameUrl, lastFrameUrl },
+      };
+    } else if (episode.firstFrameImageUrl) {
+      const firstFrameUrl = replaceUrlWithAssetId(episode.firstFrameImageUrl);
+      return {
+        mode: 'frames',
+        invoke: () => workflowApi.generateEpisodeVideoWithFramesApi(
+          episodeId, videoPrompt, firstFrameUrl, undefined, frameSupportedModel,
+          canUseAudio, ratio, videoDuration, { resolution: episode.videoResolution },
+          true, VIDEO_GENERATION_API_TIMEOUT,
+        ),
+        prewarm: { videoPrompt, model: frameSupportedModel, duration: videoDuration, ratio, firstFrameUrl },
+      };
+    } else {
+      return {
+        mode: 'video',
+        invoke: () => workflowApi.generateEpisodeVideoApi(
+          episodeId, videoPrompt, frameSupportedModel, videoDuration,
+          undefined, true, VIDEO_GENERATION_API_TIMEOUT, undefined, episode.videoResolution,
+        ),
+        prewarm: { videoPrompt, model: frameSupportedModel, duration: videoDuration },
+      };
+    }
+  } else {
+    const refData = buildUniversalReferenceRequestLocal(assetIdMap);
+    console.log(`[buildEpisodeVideoSubmitRequest] buildUniversalReferenceRequest done, referenceModel=${refData.referenceModel}, originalModel=${refData.originalModel}, refImages=${refData.referenceImages.length}, refAudios=${refData.referenceAudios.length}, totalDuration=${refData.totalDuration}`);
+    console.log(`[buildEpisodeVideoSubmitRequest] processedPrompt(first 200):`, (refData.processedPrompt || '').substring(0, 200));
+    const ratio = getCurrentProjectAspectRatio();
+
+    if (refData.referenceImages.length === 0 && refData.referenceAudios.length === 0 && refData.referenceVideos.length === 0) {
+      return {
+        mode: 'video',
+        invoke: () => workflowApi.generateEpisodeVideoApi(
+          episodeId, refData.processedPrompt, episode.model, refData.totalDuration,
+          undefined, true, VIDEO_GENERATION_API_TIMEOUT, ratio, episode.videoResolution,
+        ),
+        prewarm: { videoPrompt: refData.processedPrompt, model: episode.model, duration: refData.totalDuration, ratio },
+      };
+    } else {
+      const referenceImageUrls = refData.referenceImages.map(replaceUrlWithAssetId);
+      // 衍生片段：首帧引导语（延续视频1=上一片段视频，视频延长任务）插入【分镜时间线】之前，
+      // 紧贴镜头内容；全能参考不支持 first_frame 角色与参考图混用。
+      // 「向后延续」为官方文档要求的时间延长任务关键词（文档：提示词需表达向前/向后延长、延续、续写意图）
+      const isDerivative = hasDerivativeFirstFrameRef(episode, scenes);
+      const derivativeGuidance = isDerivative ? '向后延续<Video 1>，画面无缝延续，' : '';
+      const finalPrompt = withDerivativeGuidance(refData.processedPrompt, derivativeGuidance);
+      console.log('[buildEpisodeVideoSubmitRequest] referenceImageUrls after replace:', referenceImageUrls);
+      console.log('[buildEpisodeVideoSubmitRequest] derivativeGuidance:', derivativeGuidance || '(none)');
+      console.log('[buildEpisodeVideoSubmitRequest] referenceVideos submitted:', refData.referenceVideos);
+      return {
+        mode: 'references',
+        invoke: () => workflowApi.generateEpisodeVideoWithReferencesApi(
+          episodeId, finalPrompt, referenceImageUrls, refData.referenceModel, ratio, refData.totalDuration,
+          refData.referenceAudios.length > 0 || Object.keys(refData.referenceAudioMap).length > 0 || refData.referenceVideos.length > 0
+            ? {
+                resolution: episode.videoResolution,
+                referenceVideos: refData.referenceVideos.length > 0 ? refData.referenceVideos : undefined,
+                referenceAudios: refData.referenceAudios.length > 0 ? refData.referenceAudios : undefined,
+                referenceAudioMap: Object.keys(refData.referenceAudioMap).length > 0 ? refData.referenceAudioMap : undefined,
+              }
+            : { resolution: episode.videoResolution },
+          true, VIDEO_GENERATION_API_TIMEOUT,
+        ),
+        prewarm: {
+          videoPrompt: finalPrompt, model: refData.referenceModel,
+          duration: refData.totalDuration, ratio, referenceImageUrls,
+        },
+      };
+    }
+  }
+}
+
 
 /**
  * 视频生成完成后建行到项目资产库
@@ -147,9 +431,6 @@ export interface EpisodeVideoSliceActions {
 }
 
 export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSliceActions {
-  // 视频生成提交 API 超时：后端可能同步等待 Bull 任务，需给足时间
-  const VIDEO_GENERATION_API_TIMEOUT = 2 * 60 * 60 * 1000; // 2小时
-
   /**
    * 启动模拟进度计时器（幂等：已在运行则跳过，保证 Bull→视频任务两阶段进度连续不回退）
    * 计时器检测到任务结束（isGenerating=false 或 progress>=100）会自动停止，避免泄露
@@ -291,9 +572,17 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
     /** 取消片段的视频生成（二次确认后调用）：未提交移出批量队列，已提交停止轮询并清除任务状态 */
     cancelEpisodeVideo: (episodeId: string): void => {
       const ep = get().episodes.find((e) => e.id === episodeId);
-      if (!ep || !ep.isGenerating) return;
+      if (!ep) {
+        console.warn(`[cancelEpisodeVideo] episode=${episodeId} 不存在,跳过`);
+        return;
+      }
+      // 幂等取消:不再以 isGenerating 早退——停止批量需要对「剩余全部」条目调用本方法,
+      // 覆盖瞬态重试等待期(提交失败后条目被置回 polling、episode 已非 generating,
+      // 早退会漏掉 CANCELLED_GENERATIONS 标记,重试稍后复活成残留)。非 generating 时
+      // 仅跳过远端取消与状态清理,本地终结(条目取消/重试拦截/队列标记)照常执行。
+      const wasGenerating = !!ep.isGenerating;
       const videoTaskId = ep.videoTaskId;
-      if (videoTaskId) {
+      if (wasGenerating && videoTaskId) {
         CANCELLED_VIDEO_POLLS.add(`${episodeId}:${videoTaskId}`);
         // 通知后端取消远端任务（ComfyUI /interrupt + 删 history），尽力而为不阻塞——
         // 此前只停前端轮询，远端任务继续占着串行队列槽位跑几十分钟
@@ -309,7 +598,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
       // Phase 1（Bull 排队中、尚未拿到 videoTaskId）：同步通知后端取消排队任务——
       // 否则停止批量后，已排队未提交模型的 job 拿到并发许可后照常提交 ComfyUI，
       // 占住许可跑满轮询超时（30 分钟），后续任务全部堵死（「停止→重启批量→永远排队」根因之一）
-      if (!videoTaskId) {
+      if (wasGenerating && !videoTaskId) {
         const videoJobId = useTaskQueueStore.getState().tasks.find(
           (t) => t.type === 'episode-video' && (t.metadata?.episodeId === episodeId || t.metadata?.subId === episodeId),
         )?.metadata?.videoJobId as string | undefined;
@@ -320,30 +609,35 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
           });
         }
       }
-      // 拦截可能挂起的瞬态重试，并释放重入锁
+      // 拦截可能挂起的瞬态重试，并释放重入锁（无条件:重试等待期 episode 可能已非 generating）
       CANCELLED_GENERATIONS.add(episodeId);
       GENERATING_EPISODES.delete(episodeId);
       stopVideoProgressTimer(episodeId);
-      // 任务抽屉条目置 cancelled
+      // 任务抽屉条目置 cancelled（updateTask 咽喉点会同步后端 llm_tasks,防刷新载入残留）
       const tq = useTaskQueueStore.getState();
-      for (const t of tq.tasks.filter(
+      const settleEntries = tq.tasks.filter(
         (t) => t.type === 'episode-video' && (t.metadata?.episodeId === episodeId || t.metadata?.subId === episodeId),
-      )) {
+      );
+      for (const t of settleEntries) {
         if (t.status === 'pending' || t.status === 'running' || t.status === 'polling') {
+          console.log(`[cancelEpisodeVideo] 条目终结 ${t.name}(id=${t.id.slice(0, 12)} backendId=${t.metadata?.backendId ?? '-'} ${t.status}→cancelled)`);
           tq.updateTask(t.id, { status: 'cancelled', error: '已手动取消' });
         }
       }
+      console.log(`[cancelEpisodeVideo] 本地终结完成 episode=${ep.title || episodeId}: 匹配条目 ${settleEntries.length} 个(活跃已置cancelled)/重试拦截标记已加/队列跳过标记已加${wasGenerating ? '/片段状态已清' : '(非generating,跳过远端取消与状态清)'}`);
       // 批量队列中未提交的条目标记取消（runQueue 跳过，不再提交 API）
       get().cancelBatchVideoItem(episodeId);
-      // 清除片段生成状态；videoTaskError 标记「已手动取消」供批量队列识别为跳过而非失败
-      set((state) => ({
-        episodes: state.episodes.map((e) =>
-          e.id === episodeId
-            ? { ...e, isGenerating: false, videoGenerationProgress: 0, videoTaskId: undefined, videoTaskStatus: undefined, videoTaskError: '已手动取消' }
-            : e
-        ),
-      }));
-      console.log(`[cancelEpisodeVideo] 已取消片段 ${ep.title || episodeId} 的视频生成（taskId=${videoTaskId || '未提交'}）`);
+      if (wasGenerating) {
+        // 清除片段生成状态；videoTaskError 标记「已手动取消」供批量队列识别为跳过而非失败
+        set((state) => ({
+          episodes: state.episodes.map((e) =>
+            e.id === episodeId
+              ? { ...e, isGenerating: false, videoGenerationProgress: 0, videoTaskId: undefined, videoTaskStatus: undefined, videoTaskError: '已手动取消' }
+              : e
+          ),
+        }));
+      }
+      console.log(`[cancelEpisodeVideo] 已取消片段 ${ep.title || episodeId} 的视频生成（taskId=${videoTaskId || '未提交'}, wasGenerating=${wasGenerating}）`);
     },
 
 
@@ -455,7 +749,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
     },
 
     generateEpisodeVideo: async (episodeId: string, assetIdMap?: Map<string, string>) => {
-      const { episodes, characters, scenes } = get();
+      const { episodes } = get();
       const episode = episodes.find((e) => e.id === episodeId);
       console.log(`[generateEpisodeVideo] ENTRY episodeId=${episodeId}, found=${!!episode}, mode=${episode?.videoGenerationMode}, model=${episode?.model}, shots=${episode?.shots?.length ?? 0}, assetIdMapSize=${assetIdMap?.size ?? 0}`);
       if (!episode) {
@@ -463,108 +757,23 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         return;
       }
 
-      const videoModels = get().videoModels;
-      // 片段总时长 30s 时校验视频模型的时长上限（model.json duration.max），不支持则自动回退到可用长片段模型
-      const episodeMaxDuration = get().episodeMaxDuration || 15;
-      if (episodeMaxDuration > 15) {
-        const cfg = videoModels.find((m) => m.id === episode.model);
-        if ((cfg?.duration?.max ?? 15) < episodeMaxDuration) {
-          const fallback = videoModels.find((m) => !m.disabled && (m.duration?.max ?? 15) >= episodeMaxDuration);
-          if (!fallback) {
-            message.error('30s 片段仅支持 seedance2.5 模型，请先在片段卡片上切换视频模型');
-            return;
-          }
-          get().updateEpisode(episodeId, { model: fallback.id });
-          episode.model = fallback.id;
-        }
+      // 提交上下文(模型回退/合规映射/参考请求构造)抽为共享助手 prepareVideoSubmitDeps:
+      // generateEpisodeVideo 与 H3 批量预热走同一份实现,保证预热参数与真实提交一致
+      const deps = prepareVideoSubmitDeps(get, episodeId, assetIdMap);
+      if (!deps) {
+        console.error('[generateEpisodeVideo] prepareVideoSubmitDeps 未找到片段, 返回');
+        return;
       }
-      const currentModelConfig = videoModels.find((m) => m.id === episode.model);
-      // 合规判定与资产 URL 构造均由厂商 helper 提供（Seedance 专属，不在此硬编码标志/scheme）
-      const complianceHelpers = getComplianceHelpers(currentModelConfig?.provider);
-      const needsCompliance = complianceHelpers?.isComplianceRequired(currentModelConfig) ?? false;
+      const { generationMode } = deps;
 
-      // 如果外部未传入 assetIdMap，从缓存自动构建 fallback map
-      // （imageUrl → 厂商合规 assetId，从 image_asset.data 缓存读取）
-      let effectiveAssetIdMap = assetIdMap;
-      if (needsCompliance && (!effectiveAssetIdMap || effectiveAssetIdMap.size === 0)) {
-        const { characters: allChars } = get();
-        effectiveAssetIdMap = new Map<string, string>();
-        let totalImgs = 0;
-        let withAssetId = 0;
-        let cachedImgs = 0;
-        let complianceImgs = 0;
-        for (const char of allChars) {
-          // 合规 dialog 只审头像（形象照/多视图已去除人脸、不送审），仅头像进映射
-          for (const img of (char.avatarImages || [])) {
-            totalImgs++;
-            if (img.assetId) withAssetId++;
-            const imgData = img.assetId ? projectSyncApi.getCachedImageData(img.assetId) : undefined;
-            if (imgData) cachedImgs++;
-            const compliance = imgData ? readAnyCompliance(imgData) : undefined;
-            if (compliance?.assetId) complianceImgs++;
-            if (compliance?.assetId && img.imageUrl && !effectiveAssetIdMap.has(img.imageUrl)) {
-              effectiveAssetIdMap.set(img.imageUrl, compliance.assetId);
-            }
-          }
-        }
-        // 首尾帧图：同样从缓存读合规 assetId，供首尾帧模式 firstFrameUrl/lastFrameUrl 替换为 asset://
-        for (const f of [
-          { assetId: episode.firstFrameImageAssetId, imageUrl: episode.firstFrameImageUrl },
-          { assetId: episode.lastFrameImageAssetId, imageUrl: episode.lastFrameImageUrl },
-        ]) {
-          if (!f.assetId || !f.imageUrl) continue;
-          const imgData = projectSyncApi.getCachedImageData(f.assetId);
-          const compliance = imgData ? readAnyCompliance(imgData) : undefined;
-          if (compliance?.assetId && !effectiveAssetIdMap.has(f.imageUrl)) {
-            effectiveAssetIdMap.set(f.imageUrl, compliance.assetId);
-          }
-        }
-        // 分镜参考附件图（!<ref type="image">）：assetKey → 缓存合规 assetId，
-        // 供 replaceRefAssetTags 把附件 URL 替换为 asset://（合规过一次后再次生成无需重开 dialog）
-        for (const s of episode.shots || []) {
-          for (const a of s.referenceAssets || []) {
-            if (a.type !== 'image' || !a.assetKey || !a.assetId) continue;
-            const imgData = projectSyncApi.getCachedImageData(a.assetKey);
-            const compliance = imgData ? readAnyCompliance(imgData) : undefined;
-            if (compliance?.assetId && !effectiveAssetIdMap.has(a.assetId)) {
-              effectiveAssetIdMap.set(a.assetId, compliance.assetId);
-            }
-          }
-        }
-        console.log(`[generateEpisodeVideo] 缓存诊断: totalImgs=${totalImgs}, withAssetId=${withAssetId}, cachedImgs=${cachedImgs}, complianceImgs=${complianceImgs}, mapSize=${effectiveAssetIdMap.size}`);
-        if (effectiveAssetIdMap.size > 0) {
-          console.log(`[generateEpisodeVideo] 自动构建 assetIdMap: ${effectiveAssetIdMap.size} 个条目`);
-        }
-      }
-
-      const replaceUrlWithAssetId = (url: string): string => {
-        if (!needsCompliance || !url || !effectiveAssetIdMap || effectiveAssetIdMap.size === 0 || !complianceHelpers) return url;
-        return complianceHelpers.resolveReferenceUrl(url, undefined, effectiveAssetIdMap);
-      };
-
-      const generationMode = episode.videoGenerationMode || 'reference_image';
       const previewRequestData = get().getEpisodeVideoPreviewData(episodeId);
 
-      const buildUniversalReferenceRequestLocal = (passThroughAssetIdMap?: Map<string, string>) => {
-        const currentEpisodeNumber = get().currentEpisodeNumber ?? 1;
-        const episodeCharacters = filterCharacterPortraitsByEpisode(characters, currentEpisodeNumber);
-        // 优先使用传入的 assetIdMap，其次使用自动构建的 effectiveAssetIdMap
-        const finalAssetIdMap = passThroughAssetIdMap || effectiveAssetIdMap;
-        // 衍生片段：上一片段视频作为视频延长任务的 reference_video（视频1）提交。
-        // 传公网 URL 即可——官方延长示例即用公网 URL；asset:// 仅真人人像(LivenessFace)素材强制，
-        // AIGC 组视频资产用作 reference_video 会被火山判为 internal error（实测 500），不再使用
-        const isDerivative = hasDerivativeFirstFrameRef(episode, scenes);
-        const derivativePrevVideoUrl = isDerivative
-          ? (getPrevVisibleEpisode(get().episodes, episodeId)?.generatedVideoUrl || '')
-          : '';
-        return buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, finalAssetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl, get().currentEpisodeNumber ?? 1);
-      };
-
       const doGenerate = async (submitAttempt = 0) => {
-        // 用户已取消：拦截瞬态重试的延迟重提交
+        // 用户已取消：拦截瞬态重试的延迟重提交(正常一轮即消费;命中即说明标记跨轮残留——
+        // 新一轮批量启动时应已被 clearCancelledGenerationFlags 清掉,这里再命中属异常,强日志)
         if (CANCELLED_GENERATIONS.has(episodeId)) {
           CANCELLED_GENERATIONS.delete(episodeId);
-          console.log(`[generateEpisodeVideo/doGenerate] episode ${episodeId} 已取消，跳过重试提交`);
+          console.warn(`[generateEpisodeVideo/doGenerate] ⛔取消标记命中,本轮提交被吞并直接返回(episode=${episodeId} attempt=${submitAttempt};若这是新一轮批量首个片段,说明残留标记未被启动清理,队列将空转到下一片段)`);
           return;
         }
         // 瞬态重试前的状态反查：第一次提交可能实际已到达 ComfyUI 并创建任务、
@@ -604,7 +813,10 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             name: `生成视频: ${episode.title || '片段'}`,
             status: 'running',
             modelVariant: episode.model,
-            metadata: { episodeId, projectId: get().currentProjectId },
+            // subId 必传:落库 creator_llm_tasks.sub_id,后端 checkDuplicateVideoTask
+            // 按它查 running 防同片段重复提交(缺失时 429 防重完全失效,重复 job 各自
+            // 提交 ComfyUI 造成远端多任务——2026-10-20 实测根因)
+            metadata: { episodeId, subId: episodeId, projectId: get().currentProjectId },
           });
         }
 
@@ -666,134 +878,37 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         let jobId: string | undefined;
 
         try {
-          if (generationMode === 'first_last_frame') {
-            const rawPrompt = (episode.firstLastFrameVideoPrompt || episode.videoPrompt || '')
-              .replace(/@<role\s+character-id="[^"]+">([^<]*)<img[^>]*><\/role>/g, '$1')
-              .replace(/@<role\s+character-id="[^"]+">([^<]*)<\/role>/g, '$1')
-              .replace(/#<scene\s+scene-id="[^"]+">([^<]*)<img[^>]*><\/scene>/g, '$1')
-              .replace(/#<scene\s+scene-id="[^"]+">([^<]*)<\/scene>/g, '$1')
-              .replace(/<img[^>]*>/g, '')
-              .replace(/\[图\d+\]/g, '')
-              .replace(/\s+/g, ' ')
-              .trim();
-            // 提交时统一追加约束后缀（剥离旧后缀防重复，含方言禁令），并前置表演指令
-            const actingPrefix = buildActingPrefix(characters, episode);
-            const videoPrompt = withVideoPromptSuffix(`${actingPrefix}\n\n${rawPrompt}`);
-            const selectedModel = videoModels.find((m) => m.id === episode.model);
-            const supports = selectedModel?.supports || {};
-            const hasFirstFrame = !!supports.first_frame;
-            const hasLastFrame = !!supports.last_frame;
-            const hasGenerateAudio = !!supports.generate_audio;
-            const fallbackModel = videoModels.find((m) => m.supports?.first_frame);
-            const frameSupportedModel = hasFirstFrame && selectedModel ? selectedModel.id : fallbackModel?.id || '';
-            const videoDuration = episode.videoDuration || 5;
-            const canUseLastFrame = episode.lastFrameImageUrl && hasLastFrame;
-            const canUseAudio = hasGenerateAudio;
+          // 构造提交计划(与 H3 批量预热共用同一构造,参数字节级一致)并执行真实提交
+          const submitPlan = buildEpisodeVideoSubmitRequest(deps, episodeId);
+          console.log(`[generateEpisodeVideo/doGenerate] 提交 ${submitPlan.mode} episode=${episodeId} 条目=${taskId.slice(0, 12)} promptLen=${submitPlan.prewarm.videoPrompt.length} model=${submitPlan.prewarm.model}`);
+          response = await submitPlan.invoke();
+          console.log(`[generateEpisodeVideo/doGenerate] ${submitPlan.mode} 提交响应:`, response);
 
-            console.log(`[generateEpisodeVideo/doGenerate] try block ENTER, generationMode=${generationMode}, episode.model=${episode.model}, needsCompliance=${needsCompliance}`);
-
-            if (episode.firstFrameImageUrl && canUseLastFrame) {
-              const firstFrameUrl = replaceUrlWithAssetId(episode.firstFrameImageUrl);
-              const lastFrameUrl = replaceUrlWithAssetId(episode.lastFrameImageUrl!);
-              response = await workflowApi.generateEpisodeVideoWithFramesApi(
-                episodeId,
-                videoPrompt,
-                firstFrameUrl,
-                lastFrameUrl,
-                frameSupportedModel,
-                canUseAudio,
-                getCurrentProjectAspectRatio(),
-                videoDuration,
-                { resolution: episode.videoResolution },
-                true,
-                VIDEO_GENERATION_API_TIMEOUT,
-              );
-            } else if (episode.firstFrameImageUrl) {
-              const firstFrameUrl = replaceUrlWithAssetId(episode.firstFrameImageUrl);
-              response = await workflowApi.generateEpisodeVideoWithFramesApi(
-                episodeId,
-                videoPrompt,
-                firstFrameUrl,
-                undefined,
-                frameSupportedModel,
-                canUseAudio,
-                getCurrentProjectAspectRatio(),
-                videoDuration,
-                { resolution: episode.videoResolution },
-                true,
-                VIDEO_GENERATION_API_TIMEOUT,
-              );
-            } else {
-              response = await workflowApi.generateEpisodeVideoApi(
-                episodeId,
-                videoPrompt,
-                frameSupportedModel,
-                videoDuration,
-                undefined,
-                true,
-                VIDEO_GENERATION_API_TIMEOUT,
-                undefined,
-                episode.videoResolution,
-              );
+          // 停止竞态检查点:提交在途期间用户点了「停止批量/取消」(cancelEpisodeVideo 已置
+          // CANCELLED_GENERATIONS 并把条目/片段清为取消态)——此刻返回的 jobId/videoTaskId
+          // 属于应取消的任务,不得据此把条目翻回 polling 启动轮询(停止失效/任务复活的根因);
+          // 改为尽力取消远端任务后按已取消终结
+          if (CANCELLED_GENERATIONS.has(episodeId)) {
+            CANCELLED_GENERATIONS.delete(episodeId);
+            const cancelData = (response?.data || {}) as any;
+            const cancelJobId = cancelData.jobId as string | undefined;
+            const cancelVideoTaskId = cancelData.taskId as string | undefined;
+            if (cancelVideoTaskId) {
+              workflowApi.cancelVideoTaskApi(episodeId, cancelVideoTaskId, episode.model, get().currentProjectId).catch(() => {});
+            } else if (cancelJobId) {
+              workflowApi.cancelQueueJobApi(cancelJobId).catch(() => {});
             }
-          } else {
-            const refData = buildUniversalReferenceRequestLocal(assetIdMap);
-            console.log(`[generateEpisodeVideo/doGenerate] buildUniversalReferenceRequest done, referenceModel=${refData.referenceModel}, originalModel=${refData.originalModel}, refImages=${refData.referenceImages.length}, refAudios=${refData.referenceAudios.length}, totalDuration=${refData.totalDuration}`);
-            console.log(`[generateEpisodeVideo/doGenerate] processedPrompt(first 200):`, (refData.processedPrompt || '').substring(0, 200));
-
-            if (refData.referenceImages.length === 0 && refData.referenceAudios.length === 0 && refData.referenceVideos.length === 0) {
-              console.log(`[generateEpisodeVideo/doGenerate] NO references, calling generateEpisodeVideoApi (plain) with model=${episode.model}`);
-              response = await workflowApi.generateEpisodeVideoApi(
-                episodeId,
-                refData.processedPrompt,
-                episode.model,
-                refData.totalDuration,
-                undefined,
-                true,
-                VIDEO_GENERATION_API_TIMEOUT,
-                getCurrentProjectAspectRatio(),
-                episode.videoResolution,
-              );
-              console.log(`[generateEpisodeVideo/doGenerate] generateEpisodeVideoApi response:`, response);
-            } else {
-              console.log('[generateEpisodeVideo] assetIdMap size:', assetIdMap?.size);
-              if (assetIdMap) {
-                console.log('[generateEpisodeVideo] assetIdMap keys:', Array.from(assetIdMap.keys()));
-                console.log('[generateEpisodeVideo] refData.referenceImages:', refData.referenceImages);
-              }
-              const referenceImageUrls = refData.referenceImages.map(replaceUrlWithAssetId);
-              // 衍生片段：首帧引导语（延续视频1=上一片段视频，视频延长任务）插入【分镜时间线】之前，
-              // 紧贴镜头内容；全能参考不支持 first_frame 角色与参考图混用。
-              // 「向后延续」为官方文档要求的时间延长任务关键词（文档：提示词需表达向前/向后延长、延续、续写意图）
-              const isDerivative = hasDerivativeFirstFrameRef(episode, scenes);
-              const derivativeGuidance = isDerivative ? '向后延续<Video 1>，画面无缝延续，' : '';
-              const finalPrompt = withDerivativeGuidance(refData.processedPrompt, derivativeGuidance);
-              console.log('[generateEpisodeVideo] referenceImageUrls after replace:', referenceImageUrls);
-              console.log('[generateEpisodeVideo] derivativeGuidance:', derivativeGuidance || '(none)');
-              // 占位错串排查:打印实际提交的参考视频 URL——衍生片段这里必须是上一片段的视频,
-              // 与后端 [ComfyUI] r2v 参考视频注入 日志对比可定位错串环节(前端选料/后端注入)
-              console.log('[generateEpisodeVideo] referenceVideos submitted:', refData.referenceVideos);
-              console.log(`[generateEpisodeVideo/doGenerate] calling generateEpisodeVideoWithReferencesApi, refImageCount=${referenceImageUrls.length}, model=${refData.referenceModel}, ratio=${getCurrentProjectAspectRatio()}, duration=${refData.totalDuration}`);
-              response = await workflowApi.generateEpisodeVideoWithReferencesApi(
-                episodeId,
-                finalPrompt,
-                referenceImageUrls,
-                refData.referenceModel,
-                getCurrentProjectAspectRatio(),
-                refData.totalDuration,
-                refData.referenceAudios.length > 0 || Object.keys(refData.referenceAudioMap).length > 0 || refData.referenceVideos.length > 0
-                  ? {
-                      resolution: episode.videoResolution,
-                      referenceVideos: refData.referenceVideos.length > 0 ? refData.referenceVideos : undefined,
-                      referenceAudios: refData.referenceAudios.length > 0 ? refData.referenceAudios : undefined,
-                      referenceAudioMap: Object.keys(refData.referenceAudioMap).length > 0 ? refData.referenceAudioMap : undefined,
-                    }
-                  : { resolution: episode.videoResolution },
-                true,
-                VIDEO_GENERATION_API_TIMEOUT,
-              );
-              console.log(`[generateEpisodeVideo/doGenerate] generateEpisodeVideoWithReferencesApi response:`, response);
-            }
+            useTaskQueueStore.getState().updateTask(taskId, { status: 'cancelled', error: '已手动取消' });
+            stopVideoProgressTimer(episodeId);
+            set((state) => ({
+              episodes: state.episodes.map((e) =>
+                e.id === episodeId
+                  ? { ...e, isGenerating: false, videoGenerationProgress: 0, videoTaskId: undefined, videoTaskStatus: undefined, videoTaskError: '已手动取消' }
+                  : e
+              ),
+            }));
+            console.log(`[generateEpisodeVideo/doGenerate] ⛔停止竞态拦截: 提交在途期间已被取消,不启动轮询(episode=${episodeId} 远端jobId=${cancelJobId || '-'} 远端taskId=${cancelVideoTaskId || '-'} 条目=${taskId.slice(0, 12)})`);
+            return;
           }
 
           const responseData = response.data as any;
@@ -924,7 +1039,8 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
               content: '输入图片可能包含真实人物或敏感内容，请更换参考图片后再试。',
             });
           } else {
-            message.error(errMsg || '视频生成失败，请稍后重试');
+            // 节流:429/瞬态失败循环时防 antd 通知风暴击穿 React(Maximum update depth 根因)
+            throttledError(errMsg || '视频生成失败，请稍后重试');
           }
           failTask(taskId, errMsg, Date.now() - taskStartTime);
           set((state) => ({

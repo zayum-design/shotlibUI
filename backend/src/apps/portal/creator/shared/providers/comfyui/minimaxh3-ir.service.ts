@@ -1,0 +1,618 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
+import { createHash } from 'crypto';
+import { MinimaxH3PromptCacheEntity } from './entities/minimaxh3-prompt-cache.entity';
+import { ModelConfigService } from '../model-config.service';
+import { VideoProcessingService } from '@/shared/processing/video/video-processing.service';
+import { loadWorkflowTemplate } from './comfyui-shared';
+
+/**
+ * MiniMax H3 Context-IR 提示词优化(后端本地化处理,厂商隔离)
+ *
+ * 把 ComfyUI 自定义节点 MiniMaxH3ContextIR(comfyui-nodes/shotlib-h3-context-ir)的功能
+ * 搬进厂商层:comfyui-video.adapter submit() 提交前调用 resolveForSubmit() 在本地完成优化,
+ * 结果存 minimaxh3_prompt_cache 专用表(一行一片段,ir_processed 标志 + 提示词快照):
+ * - 命中(已优化且快照/变体/时长/画幅一致) → 直接复用,不占用 ComfyUI 工作流与 GPU 排队
+ * - 未命中 → 调 MiniMax API → 写表;片段提示词修改(reset 端点或快照不一致)→ 重新优化
+ *
+ * API 协议与 Python 节点一致(comfyui-test/shotlib-h3-context-ir/__init__.py):
+ *   POST {MINIMAX_API_BASE||https://api.minimax.cn}/v2/h3_context_ir  → { task_id }
+ *   GET  {base}/v2/query/video_generation/{task_id}  3s × 200 轮询
+ *   succeeded → task.content.prompt;failed/cancelled/超时 → 硬失败,不回退原始提示词
+ *
+ * IR 入参提示词必须与 adapter 最终提交完全一致:
+ * videoPrompt → appendVideoPromptDirectives(反AI后缀,指纹防重幂等) → r2v 标签转换(幂等)。
+ * adapter 与预热端点都经同一 assembleMinimaxH3IrInputs,快照必然一致。
+ */
+
+/** 原始入参(adapter 的 request 字段或预热端点 body,均未经反AI后缀/标签转换) */
+export interface MinimaxH3IrRawInput {
+  /** 片段ID;缺失(非 drama 链路)时只做本地优化不读写专用表 */
+  episodeId?: string;
+  modelId: string;
+  videoPrompt: string;
+  duration?: number;
+  ratio?: string;
+  firstFrameUrl?: string;
+  lastFrameUrl?: string;
+  referenceImageUrls?: string[];
+  /** fl2v 首帧兜底(对应 adapter 的 input.imageUrl) */
+  imageUrl?: string;
+}
+
+/** 组装后的 IR 输入与失效比对所需的快照 */
+export interface MinimaxH3IrInputs {
+  prompt: string;
+  ratio?: string;
+  duration: number;
+  imageUrls: string[];
+  imageRoles: string[];
+  /** 参考媒体签名:换首/尾帧/参考图同样视为失效(与 prompt 修改同等语义) */
+  imagesSig: string;
+}
+
+// 单次 HTTP 超时与轮询参数(与 Python 节点一致:IR 通常 20~40s,高峰留足 10 分钟)
+const HTTP_TIMEOUT_MS = 60_000;
+const POLL_INTERVAL_MS = 3_000;
+const POLL_MAX_ATTEMPTS = 200;
+// Context-IR 支持的画幅(与适配器 H3_RATIOS 一致);空串=adaptive
+const H3_RATIOS = ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'];
+// Context-IR 参考图上限(实测超 9 张报 400: invalid params, reference 场景参考图最多 9 张 (2013));
+// 仅截 IR 输入,ComfyUI 生成仍用全量参考图
+const MAX_IR_REFERENCE_IMAGES = 9;
+
+/**
+ * 组装 IR 输入(单一来源):与 comfyui-video.adapter.ts submit() 的
+ * 反AI后缀、标签转换、ratio/duration 决策、参考媒体组装逐项对齐。
+ */
+export function assembleMinimaxH3IrInputs(opts: {
+  isFl2v: boolean;
+  isR2v: boolean;
+  prompt: string;
+  duration?: number;
+  ratio?: string;
+  firstFrameUrl?: string;
+  lastFrameUrl?: string;
+  referenceImageUrls?: string[];
+  imageUrl?: string;
+}): MinimaxH3IrInputs {
+  // 1) prompt 由调用方先经 appendVideoPromptDirectives(反AI后缀,指纹防重幂等)处理;
+  //    本纯函数只做确定性转换,便于单测与双端复用。
+  let prompt = (opts.prompt || '').trim();
+  // 2) 标签转换(与适配器一致;<Video N>/<Picture N> 幂等)
+  if (opts.isR2v) {
+    prompt = prompt
+      .replace(/\[视频(\d+)\]/g, '<Video $1>')
+      .replace(/\[图(\d+)\]/g, '<Picture $1>');
+  }
+  // 3) ratio 决策:fl2v/r2v 恒 adaptive 不传;t2v 非法值回退 16:9
+  const ratioParam = (opts.ratio || '').trim();
+  const ratio = opts.isFl2v
+    ? undefined
+    : ratioParam && H3_RATIOS.includes(ratioParam)
+      ? ratioParam
+      : opts.isR2v
+        ? undefined
+        : '16:9';
+  // 4) duration 夹取 4~15
+  const duration = Math.min(15, Math.max(4, Math.round(Number(opts.duration) || 5)));
+  // 5) 参考媒体(与适配器 L398-408 一致,含 fl2v 的 imageUrl 兜底;roles 保持原表达式语义);
+  //    r2v 超过 MiniMax IR 上限 9 张时截取前 9 张(角色形象照在前,优先保留)
+  const imageUrls = opts.isFl2v
+    ? [opts.firstFrameUrl || opts.imageUrl || '', opts.lastFrameUrl || ''].filter(Boolean)
+    : opts.isR2v
+      ? (opts.referenceImageUrls || []).filter(Boolean).slice(0, MAX_IR_REFERENCE_IMAGES)
+      : [];
+  const imageRoles = opts.isFl2v
+    ? ['first_frame', 'last_frame']
+    : imageUrls.map(() => 'reference_image');
+  const imagesSig = createHash('sha1')
+    .update(
+      imageUrls
+        .map((url, i) => `${url}${imageRoles[i] || ''}`)
+        .join('\n'),
+    )
+    .digest('hex');
+  return { prompt, ratio, duration, imageUrls, imageRoles, imagesSig };
+}
+
+@Injectable()
+export class MinimaxH3IrService {
+  private readonly logger = new Logger('MinimaxH3IrService');
+  /** 进程内单飞:同 episodeId(或同提示词)并发只调一次 MiniMax,其余 await 同一 Promise */
+  private readonly inflight = new Map<string, Promise<string>>();
+  /** 每片段最近一次 IR 失败原因(供前端 IR 任务条目 failTask 展示) */
+  private readonly lastErrorByEpisode = new Map<string, string>();
+  /** 被单独取消的片段(运行中任务尽力取消联动):其 IR 轮询下一拍中止 */
+  private readonly abortedEpisodes = new Set<string>();
+  /** 强日志开关:默认开(测试期),MINIMAXH3_IR_DEBUG=false 时只保留关键节点日志 */
+  private readonly debug =
+    (process.env.MINIMAXH3_IR_DEBUG || '').trim().toLowerCase() !== 'false';
+
+  // ===== 控制台镜像(前端 console 实时观察后端 IR 链路) =====
+  /** 全局递增序号(前端按 afterSeq 增量拉取) */
+  private static mirrorSeq = 0;
+  /** 最近日志环形缓冲(容量 600 条,足够一整段 IR 全链路) */
+  private readonly mirrorBuffer: Array<{
+    seq: number;
+    ts: string;
+    level: string;
+    msg: string;
+  }> = [];
+
+  /** 单条日志双写:打后端日志 + 进镜像缓冲(前端经 GET minimaxh3-ir/logs 轮询镜像到 console) */
+  private emit(level: 'log' | 'warn', message: string): void {
+    const logger = this.logger;
+    if (level === 'warn') logger.warn(message);
+    else logger.log(message);
+    this.mirrorBuffer.push({
+      seq: ++MinimaxH3IrService.mirrorSeq,
+      ts: new Date().toISOString(),
+      level,
+      msg: message,
+    });
+    if (this.mirrorBuffer.length > 600) {
+      this.mirrorBuffer.splice(0, this.mirrorBuffer.length - 600);
+    }
+  }
+
+  /** 增量拉取镜像日志;head=当前缓冲最新序号(前端据此检测后端重启并重置游标) */
+  recentLogs(afterSeq = 0): {
+    entries: Array<{ seq: number; ts: string; level: string; msg: string }>;
+    head: number;
+  } {
+    const entries = this.mirrorBuffer.filter((e) => e.seq > afterSeq);
+    const head = this.mirrorBuffer.length
+      ? this.mirrorBuffer[this.mirrorBuffer.length - 1].seq
+      : 0;
+    return { entries, head };
+  }
+
+  /** 外部模块(如适配器)的 IR 相关日志也进镜像 */
+  note(message: string): void {
+    this.emit('log', message);
+  }
+
+  // ===== 一键清空联动 =====
+  /** 清空纪元(静态):clear-video 端点触发 +1,所有在途 IR 轮询检测到变化即中止 */
+  private static clearEpoch = 0;
+
+  /**
+   * 一键清空联动:中止全部在途 IR(下一轮询拍生效)。被中止的 IR 抛错 →
+   * 处理器退款 → Bull 重试 → 守卫 acquire 检查点消费预置取消标记 → discard,
+   * 不再复活、不再提交 ComfyUI。
+   */
+  abortAllInflight(): void {
+    MinimaxH3IrService.clearEpoch++;
+    this.emit(
+      'warn',
+      `[IR中止] 一键清空触发,clearEpoch=${MinimaxH3IrService.clearEpoch},全部在途 IR 轮询将在下一拍中止`,
+    );
+  }
+
+  /**
+   * 单片段尽力取消(任务面板取消运行中任务联动):其 IR 轮询下一拍中止。
+   * 新一轮 resolveForSubmit 会清除该标记,不影响下次生成。
+   */
+  abortEpisode(episodeId: string): void {
+    this.abortedEpisodes.add(episodeId);
+    this.emit(
+      'warn',
+      `[IR中止] 片段取消联动 episode=${episodeId},其 IR 轮询将在下一拍中止`,
+    );
+  }
+
+  /**
+   * 批量查询各片段的 IR 状态(前端 IR 任务条目轮询用):
+   * processing=在途(inflight) / irProcessed=已完成入表(可直接复用) / error=最近失败原因
+   */
+  async statusForEpisodes(
+    episodeIds: string[],
+  ): Promise<
+    Record<string, { processing: boolean; irProcessed: boolean; error?: string }>
+  > {
+    const out: Record<string, { processing: boolean; irProcessed: boolean; error?: string }> = {};
+    for (const id of episodeIds) {
+      const row = await this.repo.findOne({ where: { episode_id: id } });
+      const error = this.lastErrorByEpisode.get(id);
+      out[id] = {
+        processing: this.inflight.has(id),
+        irProcessed: !!row?.ir_processed,
+        ...(error ? { error } : {}),
+      };
+    }
+    return out;
+  }
+
+  constructor(
+    @InjectRepository(MinimaxH3PromptCacheEntity)
+    private readonly repo: Repository<MinimaxH3PromptCacheEntity>,
+    private readonly modelConfig: ModelConfigService,
+    private readonly videoProcessing: VideoProcessingService,
+  ) {
+    this.logger.log(
+      `[MinimaxH3IrService] fixes-20261020-8 已加载: IR默认关闭/全链路强日志+控制台镜像+一键清空&单片段中止(运行中任务尽力取消联动)/参考图>9截断/片段IR状态查询`,
+    );
+    this.logger.log(
+      `[MinimaxH3IrService] 当前状态: ${MinimaxH3IrService.isEnabled() ? '✅已开启' : '⛔默认关闭(原始提示词直出;官方 minimaxi 渠道不受影响,始终自带 IR)'}`,
+    );
+  }
+
+  /** 调试日志(带统一前缀;debug 关闭时跳过细节输出) */
+  private dbg(message: string, ...args: any[]): void {
+    if (!this.debug) return;
+    this.emit('log', `[调试] ${message}${args.length ? ` ${args.join(' ')}` : ''}`);
+  }
+
+  private preview(text: string, len = 120): string {
+    const t = (text || '').replace(/\s+/g, ' ');
+    return t.length > len ? `${t.slice(0, len)}…(${text.length}字)` : `${t}(${text.length}字)`;
+  }
+
+  /**
+   * 总开关:MINIMAXH3_IR_ENABLED 真值(1/true/on)时开启 comfyui H3 的 Context-IR
+   * 提示词优化。默认关闭——官方 minimaxi 渠道生成自带 IR,自建 H3 默认原始提示词
+   * 直出,需要云端优化时显式打开。
+   */
+  static isEnabled(): boolean {
+    const v = (process.env.MINIMAXH3_IR_ENABLED || '').trim().toLowerCase();
+    return v === '1' || v === 'true' || v === 'on';
+  }
+
+  /**
+   * 是否适用于本地 IR 处理:
+   * 总开关开启 + comfyui provider 的变体 + supports.context_ir === true + 已配置 MINIMAX_API_KEY。
+   * 任一不满足都不处理(适配器侧直接用原始提示词)。
+   */
+  isH3IrModel(modelId: string): boolean {
+    if (!MinimaxH3IrService.isEnabled()) return false;
+    const keyConfigured = !!(process.env.MINIMAX_API_KEY || '').trim();
+    if (!keyConfigured) return false;
+    if (this.modelConfig.findProviderByVariantId(modelId) !== 'comfyui') {
+      return false;
+    }
+    const supports = this.modelConfig.findVariant(modelId)?.supports;
+    return supports?.context_ir === true;
+  }
+
+  /**
+   * adapter submit() 调用:返回优化后的提示词(原样替换 prompt)。
+   * episodeId 存在 → 查/写专用表;缺失(非 drama 链路) → 只做本地优化不缓存。
+   * IR 失败抛错(硬失败,不回退原始提示词,与节点语义一致)。
+   */
+  async resolveForSubmit(raw: MinimaxH3IrRawInput): Promise<string> {
+    const startedAt = Date.now();
+    this.dbg(
+      `[resolveForSubmit] 入参 episode=${raw.episodeId || '(无)'} model=${raw.modelId} ` +
+        `duration=${raw.duration} ratio=${raw.ratio || '(未传)'} ` +
+        `firstFrame=${raw.firstFrameUrl ? '有' : '无'} lastFrame=${raw.lastFrameUrl ? '有' : '无'} ` +
+        `refImages=${raw.referenceImageUrls?.length ?? 0} imageUrl兜底=${raw.imageUrl ? '有' : '无'}`,
+    );
+    this.dbg(`[resolveForSubmit] 原始提示词(全文 ${raw.videoPrompt.length}字):\n${raw.videoPrompt}`);
+
+    const { modelId, inputs } = this.buildInputs(raw);
+    this.dbg(
+      `[resolveForSubmit] 组装完成 prompt=${this.preview(inputs.prompt)} ratio=${inputs.ratio || '(adaptive)'} ` +
+        `duration=${inputs.duration} imagesSig=${inputs.imagesSig.slice(0, 12)} 参考图=${inputs.imageUrls.length}张`,
+    );
+    inputs.imageUrls.forEach((u, i) => this.dbg(`[resolveForSubmit]   参考图[${i}] role=${inputs.imageRoles[i]} url=${u.slice(0, 80)}`));
+
+    if (!raw.episodeId) {
+      this.emit(
+        'warn',
+        `[IR] episodeId 缺失(model=${modelId}),做本地优化但不读写专用表`,
+      );
+      const optimized = await this.callContextIrApi(inputs, raw.episodeId);
+      this.dbg(`[resolveForSubmit] 无表模式完成 用时=${Date.now() - startedAt}ms`);
+      return optimized;
+    }
+
+    const row = await this.repo.findOne({
+      where: { episode_id: raw.episodeId },
+    });
+    if (row) {
+      this.dbg(
+        `[resolveForSubmit] 表行存在 id=${row.id} ir_processed=${row.ir_processed} ` +
+          `model=${row.model_variant} duration=${row.duration} ratio=${row.ratio || '(空)'} sig=${row.images_sig.slice(0, 12)} ` +
+          `updated_at=${row.updated_at}`,
+      );
+      const missReasons: string[] = [];
+      if (!row.ir_processed) missReasons.push('ir_processed=false(提示词/帧被修改后未重新优化)');
+      if (row.prompt_snapshot !== inputs.prompt) missReasons.push('prompt_snapshot 与现算不一致');
+      if (row.model_variant !== modelId) missReasons.push(`变体不同(表=${row.model_variant} 现=${modelId})`);
+      if (row.duration !== inputs.duration) missReasons.push(`时长不同(表=${row.duration} 现=${inputs.duration})`);
+      if ((row.ratio || '') !== (inputs.ratio || '')) missReasons.push(`画幅不同(表=${row.ratio || '(空)'} 现=${inputs.ratio || '(空)'})`);
+      if (row.images_sig !== inputs.imagesSig) missReasons.push('参考媒体签名不同(换了首/尾帧/参考图)');
+      if (missReasons.length === 0) {
+        this.emit('log', `[IR复用] episode=${raw.episodeId} 命中已优化结果,跳过 MiniMax 调用`);
+        return row.processed_prompt!;
+      }
+      this.dbg(`[resolveForSubmit] 表行不可用,重新优化: ${missReasons.join('; ')}`);
+    } else {
+      this.dbg(`[resolveForSubmit] 表无 episode=${raw.episodeId} 记录,首次优化`);
+    }
+
+    // 单飞:同 episode 并发(预热与提交竞态/Bull 重试)共享同一个 Promise
+    const key = raw.episodeId;
+    let pending = this.inflight.get(key);
+    if (pending) {
+      this.dbg(`[resolveForSubmit] inflight 命中 episode=${key},并发共享同一 Promise`);
+    }
+    if (!pending) {
+      pending = this.callContextIrApi(inputs, raw.episodeId)
+        .then(async (optimized) => {
+          await this.upsertRow(raw.episodeId!, modelId, inputs, optimized);
+          this.lastErrorByEpisode.delete(key);
+          this.emit(
+            'log',
+            `[IR完成] episode=${raw.episodeId} 用时=${Date.now() - startedAt}ms 优化后长度=${optimized.length}`,
+          );
+          this.dbg(`[IR完成] 优化后提示词: ${this.preview(optimized)}`);
+          return optimized;
+        })
+        .catch((e) => {
+          this.lastErrorByEpisode.set(key, e?.message || String(e));
+          throw e;
+        })
+        .finally(() => this.inflight.delete(key));
+      this.inflight.set(key, pending);
+      this.dbg(`[resolveForSubmit] inflight 新建 episode=${key}`);
+    }
+    return pending;
+  }
+
+  /**
+   * 预热端点调用:返回状态而不阻塞。
+   * skipped=非 H3 模型/无 Key;cached=已优化且快照一致;processing=已在后台优化。
+   */
+  async preprocessEpisode(raw: MinimaxH3IrRawInput): Promise<
+    'skipped' | 'cached' | 'processing'
+  > {
+    this.dbg(
+      `[preprocessEpisode] 入参 episode=${raw.episodeId} model=${raw.modelId} duration=${raw.duration} ratio=${raw.ratio || '(未传)'}`,
+    );
+    if (!this.isH3IrModel(raw.modelId)) {
+      this.dbg(`[preprocessEpisode] → skipped(model=${raw.modelId} 非 H3 IR 模型或无 MINIMAX_API_KEY)`);
+      return 'skipped';
+    }
+    const { modelId, inputs } = this.buildInputs(raw);
+    if (raw.episodeId) {
+      const row = await this.repo.findOne({
+        where: { episode_id: raw.episodeId },
+      });
+      const rowProcessed = row ? row.ir_processed : undefined;
+      if (this.isRowUsable(row, modelId, inputs)) {
+        this.dbg(`[preprocessEpisode] → cached(episode=${raw.episodeId} 已优化且快照一致)`);
+        return 'cached';
+      }
+      this.dbg(`[preprocessEpisode] 表行不可用或不存在(ir_processed=${rowProcessed}),后台优化`);
+    }
+    this.warmUp(raw);
+    this.dbg(`[preprocessEpisode] → processing(后台优化中,不阻塞响应)`);
+    return 'processing';
+  }
+
+  /** 批量预热用:不 await 结果,异常内部消化(视频任务提交时会兜底重新优化) */
+  warmUp(raw: MinimaxH3IrRawInput): void {
+    void this.resolveForSubmit(raw).catch((e) =>
+      this.emit(
+        'warn',
+        `warmUp 失败(忽略,视频任务将兜底处理): episode=${raw.episodeId || '(无)'} ${e?.message || e}`,
+      ),
+    );
+  }
+
+  /**
+   * 片段提示词修改时重置:ir_processed=false,下次生成重新走 IR。
+   * 行不存在时静默返回(首次生成时自然建表)。
+   */
+  async resetByEpisode(episodeId: string): Promise<void> {
+    const row = await this.repo.findOne({ where: { episode_id: episodeId } });
+    if (!row) {
+      this.dbg(`[resetByEpisode] episode=${episodeId} 无表行(首次生成尚未优化),无需重置`);
+      return;
+    }
+    if (!row.ir_processed) {
+      this.dbg(`[resetByEpisode] episode=${episodeId} 已是 ir_processed=false,幂等跳过`);
+      return;
+    }
+    row.ir_processed = false;
+    await this.repo.save(row);
+    this.emit('log', `[IR重置] episode=${episodeId} ir_processed: true→false,下次生成将重新优化`);
+  }
+
+  /** 行可用条件:已优化标志 + 快照/变体/时长/画幅/参考媒体签名全部一致 */
+  private isRowUsable(
+    row: MinimaxH3PromptCacheEntity | null | undefined,
+    modelId: string,
+    inputs: MinimaxH3IrInputs,
+  ): row is MinimaxH3PromptCacheEntity {
+    return (
+      !!row &&
+      row.ir_processed &&
+      row.prompt_snapshot === inputs.prompt &&
+      row.model_variant === modelId &&
+      row.duration === inputs.duration &&
+      (row.ratio || '') === (inputs.ratio || '') &&
+      row.images_sig === inputs.imagesSig
+    );
+  }
+
+  /** 追加反AI后缀(幂等)后组装 IR 输入;模板键判定与适配器同源(loadWorkflowTemplate) */
+  private buildInputs(raw: MinimaxH3IrRawInput): {
+    modelId: string;
+    inputs: MinimaxH3IrInputs;
+  } {
+    const variant = this.modelConfig.findVariant(raw.modelId);
+    if (!variant?.workflow) {
+      throw new Error(`ComfyUI 变体 ${raw.modelId} 未配置工作流模板`);
+    }
+    const template = loadWorkflowTemplate(variant.workflow);
+    const isFl2v = !!template['load_first'];
+    const isR2v = !!template['r2v'];
+    const withDirectives =
+      this.videoProcessing.appendVideoPromptDirectives(raw.videoPrompt);
+    const inputs = assembleMinimaxH3IrInputs({
+      isFl2v,
+      isR2v,
+      prompt: withDirectives,
+      duration: raw.duration,
+      ratio: raw.ratio,
+      firstFrameUrl: raw.firstFrameUrl,
+      lastFrameUrl: raw.lastFrameUrl,
+      referenceImageUrls: raw.referenceImageUrls,
+      imageUrl: raw.imageUrl,
+    });
+    const rawRefCount = (raw.referenceImageUrls || []).filter(Boolean).length;
+    if (isR2v && rawRefCount > inputs.imageUrls.length) {
+      this.emit(
+        'warn',
+        `[IR组装] episode=${raw.episodeId || '(无)'} 参考图 ${rawRefCount} 张超过 MiniMax IR 上限 ${inputs.imageUrls.length} 张已截取(截断仅影响 IR 上下文,ComfyUI 生成仍用全量参考图)`,
+      );
+    }
+    return { modelId: raw.modelId, inputs };
+  }
+
+  /** 优化成功后 upsert 专用表(episode_id 唯一,重复写覆盖) */
+  private async upsertRow(
+    episodeId: string,
+    modelId: string,
+    inputs: MinimaxH3IrInputs,
+    optimized: string,
+  ): Promise<void> {
+    const existing = await this.repo.findOne({ where: { episode_id: episodeId } });
+    const row = existing || this.repo.create({ episode_id: episodeId });
+    row.model_variant = modelId;
+    row.prompt_snapshot = inputs.prompt;
+    row.processed_prompt = optimized;
+    row.ir_processed = true;
+    row.duration = inputs.duration;
+    row.ratio = inputs.ratio || '';
+    row.images_sig = inputs.imagesSig;
+    await this.repo.save(row);
+    this.dbg(
+      `[upsertRow] episode=${episodeId} 已写入 id=${row.id} ir_processed=true ` +
+        `snapshot=${this.preview(inputs.prompt, 60)} duration=${inputs.duration} ratio=${inputs.ratio || '(空)'} sig=${inputs.imagesSig.slice(0, 12)}`,
+    );
+  }
+
+  /** 照搬 Python 节点:提交任务 + 轮询结果 */
+  private async callContextIrApi(
+    inputs: MinimaxH3IrInputs,
+    episodeId?: string,
+  ): Promise<string> {
+    const key = (process.env.MINIMAX_API_KEY || '').trim();
+    const base = (process.env.MINIMAX_API_BASE || 'https://api.minimax.cn').replace(
+      /\/+$/,
+      '',
+    );
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${key}`,
+    };
+    const content: Array<Record<string, unknown>> = [
+      { type: 'text', text: inputs.prompt },
+    ];
+    inputs.imageUrls.forEach((url, i) =>
+      content.push({
+        type: 'image_url',
+        image_url: { url },
+        role: inputs.imageRoles[i],
+      }),
+    );
+    const body: Record<string, unknown> = {
+      model: 'MiniMax-H3',
+      content,
+      duration: inputs.duration,
+    };
+    if (inputs.ratio) body.ratio = inputs.ratio;
+
+    // 新一轮 IR 尝试清除该片段的取消标记(上一次尽力取消只对旧轮询生效,不影响本次)
+    if (episodeId) this.abortedEpisodes.delete(episodeId);
+    // 完整提交内容(全文):提示词逐字、每张参考图 url+role、duration/ratio——排障时
+    // 与 MiniMax 控制台的任务详情可直接比对;Authorization 只打脱敏尾 4 位,防泄漏
+    this.dbg(
+      `[IR提交] POST ${base}/v2/h3_context_ir 完整请求体:\n${JSON.stringify(body, null, 2)}`,
+    );
+    const submit = await this.httpJson(`${base}/v2/h3_context_ir`, {
+      method: 'POST',
+      headers,
+      body,
+    });
+    this.dbg(`[IR提交] 响应原文: ${JSON.stringify(submit)}`);
+    const taskId = submit?.task_id;
+    if (!taskId) {
+      throw new Error(
+        `Context-IR 未返回任务 ID: ${JSON.stringify(submit)?.slice(0, 300)}`,
+      );
+    }
+    this.emit(
+      'log',
+      `[IR提交] task_id=${taskId} base=${base} key=****${key.slice(-4)} ratio=${inputs.ratio || '(adaptive)'} duration=${inputs.duration} 参考图=${inputs.imageUrls.length}张 提示词=${inputs.prompt.length}字`,
+    );
+
+    const pollStartedAt = Date.now();
+    const epochAtStart = MinimaxH3IrService.clearEpoch;
+    for (let i = 0; i < POLL_MAX_ATTEMPTS; i++) {
+      // 一键清空中止:队列被清空后本 IR 结果已无消费者,继续轮询纯浪费(每段 20~95s)
+      if (MinimaxH3IrService.clearEpoch !== epochAtStart) {
+        throw new Error('IR 已中止(视频队列被一键清空)');
+      }
+      // 单片段取消联动(运行中任务尽力取消):下一拍即中止,不再等 20~95s
+      if (episodeId && this.abortedEpisodes.has(episodeId)) {
+        throw new Error('IR 已中止(片段任务被取消)');
+      }
+      await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+      const data = await this.httpJson(
+        `${base}/v2/query/video_generation/${taskId}`,
+        { method: 'GET', headers },
+      );
+      const task = data?.task || {};
+      // 每次轮询都打:序号/已等待/响应原文(succeeded 时原文含完整优化结果)
+      this.dbg(
+        `[IR轮询] 第${i + 1}/${POLL_MAX_ATTEMPTS}次 已等待=${Date.now() - pollStartedAt}ms GET /v2/query/video_generation/${taskId} 响应原文: ${JSON.stringify(data)}`,
+      );
+      if (task.status === 'succeeded') {
+        const optimized = (task.content?.prompt || '').toString().trim();
+        if (optimized) {
+          this.dbg(`[IR轮询] 优化后提示词(全文 ${optimized.length}字):\n${optimized}`);
+          return optimized;
+        }
+        throw new Error('Context-IR 返回空 prompt');
+      }
+      if (task.status === 'failed' || task.status === 'cancelled') {
+        throw new Error(`Context-IR 任务${task.status}`);
+      }
+    }
+    throw new Error(
+      `Context-IR 轮询超时(>${(POLL_MAX_ATTEMPTS * POLL_INTERVAL_MS) / 1000}秒)`,
+    );
+  }
+
+  /** 发起 HTTP 请求并解析 JSON;非 2xx 抛出带响应体摘要的错误(与 Python 节点行为一致) */
+  private async httpJson(
+    url: string,
+    opts: {
+      method: 'POST' | 'GET';
+      headers: Record<string, string>;
+      body?: unknown;
+    },
+  ): Promise<any> {
+    const resp = await fetch(url, {
+      method: opts.method,
+      headers: opts.headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+    });
+    const text = await resp.text();
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}: ${text.slice(0, 300)}`);
+    }
+    try {
+      return text ? JSON.parse(text) : {};
+    } catch {
+      throw new Error(`响应非 JSON: ${text.slice(0, 300)}`);
+    }
+  }
+}

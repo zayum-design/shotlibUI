@@ -1,5 +1,6 @@
 import type { StoreApi } from 'zustand';
 import * as workflowApi from '../api/workflowApi';
+import { resetMinimaxH3IrApi } from '../api/episodeApi';
 import type { AssetPromptChanges, AssetPromptChangeItem, EpisodePromptChanges, EpisodePromptChangeItem, MissingCharacterInput, ReviewScriptResponse, ReviewStreamEvent, ReviewEpisodesStreamEvent } from '../api/scriptApi';
 import { completeCharactersApi } from '../api/scriptApi';
 import { saveWorkflowStateToLocal } from '../utils/workflowUtils';
@@ -1517,6 +1518,20 @@ applyEpisodePromptChanges: async (items: EpisodePromptChangeItem[]) => {
   ];
 
   set({ episodes });
+
+  // H3 Context-IR 失效:修改/新增片段中的 H3 片段提示词已变更(set 直写不经 updateEpisode),
+  // 重置其优化状态,下次生成重新优化;即使失败也有 adapter 侧快照比对兜底
+  const h3TouchedIds = new Set<string>();
+  for (const u of items) {
+    if (u.action === 'update' || !u.action) h3TouchedIds.add(u.episodeId);
+  }
+  for (const ep of episodes) {
+    if (!h3TouchedIds.has(ep.id)) continue;
+    const model = get().videoModels.find((m) => m.id === (ep as any).model);
+    if (model?.supports?.context_ir === true) {
+      resetMinimaxH3IrApi(ep.id).catch(() => {});
+    }
+  }
 
   // 立即持久化（localStorage + 云端）
   const projectId = get().currentProjectId || 'default';

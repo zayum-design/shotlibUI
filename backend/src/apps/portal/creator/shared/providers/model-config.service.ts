@@ -32,6 +32,8 @@ export interface VariantConfig {
   concurrent_limit?: number; // 同时运行任务数限制（视频/音乐模型）
   ipm?: number; // 每分钟图片数限制（图片模型）
   record_tokens?: boolean; // 是否记录厂商实际消耗的 tokens
+  /** ComfyUI 变体专用:工作流模板 key(workflows/<key>.json) */
+  workflow?: string;
 }
 
 /** 速率限制配置（带默认值） */
@@ -347,6 +349,20 @@ export class ModelConfigService {
       );
       if (variant) {
         return config.id;
+      }
+    }
+    return undefined;
+  }
+
+  /** 获取变体原始配置对象(含 workflow/supports 等全部字段),未找到返回 undefined */
+  findVariant(variantId: string): VariantConfig | undefined {
+    const configs = this.getAllModelConfigs();
+    for (const config of configs) {
+      const variant = config.variants?.find(
+        (v) => v.id === variantId && v.enabled,
+      );
+      if (variant) {
+        return variant;
       }
     }
     return undefined;

@@ -14,6 +14,7 @@ import { InjectQueue } from '@nestjs/bull';
 import { CurrentUser } from '@core/common/decorators/current-user.decorator';
 import { VariantConcurrencyGuard } from './application/variant-concurrency.guard';
 import { AiAssetProxyService } from '@/shared/upload/ai-asset-proxy.service';
+import { MinimaxH3IrService } from '@/shared/providers/comfyui/minimaxh3-ir.service';
 import {
   collectOutputUrls,
   getPromptHistory,
@@ -39,6 +40,7 @@ export class QueueStatusController {
   constructor(
     private readonly concurrencyGuard: VariantConcurrencyGuard,
     private readonly aiAssetProxyService: AiAssetProxyService,
+    private readonly minimaxH3Ir: MinimaxH3IrService,
     @InjectQueue('creator-ai-generation') private readonly queue: Queue,
   ) {}
 
@@ -260,18 +262,102 @@ export class QueueStatusController {
 
     if (state === 'active') {
       const cancelled = this.concurrencyGuard.cancelWaiting(String(job.id));
-      if (!cancelled) {
-        throw new HttpException(
-          '任务已开始生成，无法取消',
-          HttpStatus.BAD_REQUEST,
-        );
+      if (cancelled) {
+        return { success: true, message: '排队任务已取消' };
       }
-      return { success: true, message: '排队任务已取消' };
+      // 运行中任务尽力取消(不再直接 400 拒绝):
+      // 1. 预置守卫取消标记——Bull 若因后续失败重试,acquire 检查点消费后 discard 不复活
+      // 2. 中止该片段在途 IR(下一轮询拍生效,省 20~95s)
+      // 3. 凭 job.progress 持久化的 taskId 通知 ComfyUI 中断远端任务(/interrupt + 删 history)
+      this.concurrencyGuard.markCancelled(String(job.id));
+      const episodeId = job.data?.episodeId as string | undefined;
+      if (episodeId) this.minimaxH3Ir.abortEpisode(episodeId);
+      // 注意:bull v4 的 job.progress() 是同步取值(非 Promise),不可 .catch——
+      // await 一个普通值无害,但调用 .catch 会 TypeError(500),整个取消链路断掉
+      let progress: { taskId?: string } | null = null;
+      try {
+        progress = (await job.progress()) as { taskId?: string } | null;
+      } catch {
+        progress = null;
+      }
+      let remoteInterrupted = false;
+      if (progress?.taskId) {
+        try {
+          const base = getComfyBaseUrl().replace(/\/$/, '');
+          await comfyFetcher(`${base}/interrupt`, { method: 'POST', timeout: 10000 });
+          await comfyFetcher(`${base}/history/${encodeURIComponent(progress.taskId)}`, {
+            method: 'DELETE',
+            timeout: 10000,
+          });
+          remoteInterrupted = true;
+        } catch {
+          // 远端中断尽力而为:失败时任务将自然结束(轮询侧查询到已删除即失败)
+        }
+      }
+      console.log(
+        `[cancelJob] 运行中任务尽力取消 job=${job.id} episode=${episodeId || '-'} taskId=${progress?.taskId || '-'} 远端中断=${remoteInterrupted}`,
+      );
+      return {
+        success: true,
+        message: remoteInterrupted
+          ? '已请求取消：远端任务已中断，任务即将结束'
+          : '已请求取消：正在中止提示词优化，远端任务无法召回时将自然结束',
+      };
     }
 
-    throw new HttpException(
-      state === 'completed' ? '任务已完成，无需取消' : '任务已结束，无法取消',
-      HttpStatus.BAD_REQUEST,
+    // 幂等语义:取消一个已终态(completed/failed)的任务不算错误——
+    // 前端停止/恢复流程会对陈旧条目逐个 cancel,这里返回 400 会让前端把
+    // 「任务已结束」当失败弹错,条目状态永远得不到同步(任务错乱观感,2026-10-20 排障)
+    console.log(
+      `[cancelJob] 任务已终态,按幂等成功处理 job=${job.id} state=${state}`,
     );
+    return {
+      success: true,
+      message:
+        state === 'completed' ? '任务已完成，无需取消' : '任务已结束，状态已同步',
+    };
+  }
+
+  /**
+   * 一键清空视频生成队列(停止批量的兜底)。
+   * 场景:多次停止/重启批量后,任务条目元数据丢失(jobId 找不回)或 Bull 任务跨
+   * 重启重新投递,产生「僵尸排队任务」——占并发名额、各自醒来跑 IR 再提交
+   * ComfyUI 造成重复任务。本端点一次清扫本人全部视频任务:
+   * 1. 守卫等待队列全部清空(处理器检查点自行中止,不计费)
+   * 2. 全部在途 IR 中止(下一轮询拍生效,省下每段 20~95s)
+   * 3. Bull waiting/delayed 的视频任务移除
+   * 4. 活跃任务预置取消标记:IR 中止抛错退款后 Bull 若重试,会在 acquire
+   *    检查点消费标记被 discard,不再复活
+   * 已提交到 ComfyUI 的远端任务无法召回(尽力而为范围)。
+   */
+  @Post('clear-video')
+  @HttpCode(HttpStatus.OK)
+  async clearVideoQueue(@CurrentUser('id') memberId: number) {
+    const guardResult = this.concurrencyGuard.cancelAllPending();
+    this.minimaxH3Ir.abortAllInflight();
+    let removedBull = 0;
+    let skippedNotMine = 0;
+    const jobs = await this.queue.getJobs(['waiting', 'delayed']);
+    for (const job of jobs) {
+      if (!job) continue;
+      if (typeof job.name === 'string' && !job.name.startsWith('generate-video')) continue;
+      if (Number(job.data?.memberId) !== Number(memberId)) {
+        skippedNotMine++;
+        continue;
+      }
+      try {
+        await job.remove();
+        removedBull++;
+      } catch {
+        // 已被处理器领取:守卫的取消标记兜底(acquire 检查点中止)
+      }
+    }
+    console.log(
+      `[clear-video] memberId=${memberId} 守卫清空等待=${guardResult.cancelledWaiting} 活跃预置取消=${guardResult.markedActive} Bull移除=${removedBull}(他人任务跳过=${skippedNotMine}) IR中止纪元+1`,
+    );
+    return {
+      success: true,
+      data: { ...guardResult, removedBull, skippedNotMine },
+    };
   }
 }
