@@ -1,7 +1,6 @@
 import { useEffect, useState, useCallback, useRef, type ComponentType } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
 import { Modal, message } from 'antd';
-import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { WorkflowPageHeader } from '@/modules/create/drama/workflow/components/WorkflowPageHeader';
 import { WorkflowEpisodeTabs } from '@/modules/create/drama/workflow/components/WorkflowEpisodeTabs';
 import { WorkflowMainContent } from '@/modules/create/drama/workflow/components/WorkflowMainContent';
@@ -14,6 +13,7 @@ import { loadWorkflowFromCache } from '@/modules/create/drama/workflow/stores/wo
 import { saveGuard } from '@/modules/create/drama/workflow/utils/workflowSaveGuard';
 import { getEpisodeVideoUrl } from '@/modules/create/drama/workflow/utils/workflowUtils';
 import { useEpisodeManager } from '@/modules/create/drama/workflow/hooks/useEpisodeManager';
+import { useRegisterDramaTaskHandlers } from '@/modules/create/drama/workflow/hooks/useRegisterDramaTaskHandlers';
 import { useWorkflowSync } from '@/modules/create/drama/workflow/hooks/useWorkflowSync';
 import { createProjectTabGuard, type ProjectTabGuard } from '@/modules/create/drama/workflow/utils/projectTabGuard';
 import { useWorkflowNavigation } from '@/modules/create/drama/workflow/hooks/useWorkflowNavigation';
@@ -193,26 +193,8 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId]);
 
-  // 注册任务抽屉「重试」回调：失败/中断的视频任务点击重试时按片段重新提交生成
-  // （此前仅即时创作页注册，工作流页重试无响应）
-  useEffect(() => {
-    useTaskQueueStore.getState().setRetryVideoTaskHandler(async (task) => {
-      const episodeId = task.metadata?.episodeId as string | undefined;
-      if (!episodeId) {
-        message.warning('该任务缺少片段信息，无法重试');
-        return;
-      }
-      const ep = useWorkflowStore.getState().episodes.find((e) => e.id === episodeId);
-      if (!ep) {
-        message.warning('该片段不在当前分集中，请切换到对应分集后重试');
-        return;
-      }
-      await useWorkflowStore.getState().generateEpisodeVideo(episodeId);
-    });
-    return () => {
-      useTaskQueueStore.getState().setRetryVideoTaskHandler(undefined);
-    };
-  }, []);
+  // 注册任务抽屉 handler：视频重试 / IR 重试 / 批量跳过（含移动端同 hook 挂载）
+  useRegisterDramaTaskHandlers();
 
   // 注册保存冲突回调
   useEffect(() => {

@@ -109,11 +109,17 @@ export interface BatchVideoQueueSliceActions {
   cancelBatchVideoItem: (episodeId: string) => void;
   /** 页面挂载时调用：检测到未完成的持久化队列则弹确认，经用户同意后才恢复续跑 */
   resumeBatchVideoQueueIfNeeded: () => void;
+  /**
+   * 重试某片段的 IR 优化（任务面板 IR 失败条目的「重试」按钮）：
+   * 复用/新建 IR 任务条目 → 按当前片段状态重建预热 body → 重新提交优化。
+   * 返回是否已受理（在途/无片段等返回 false 并提示）。
+   */
+  retryIrTask: (episodeId: string) => Promise<boolean>;
 }
 
 export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQueueSliceState & BatchVideoQueueSliceActions {
   // 版本标记:确认当前页面加载的是最新批量队列代码(排查多标签页时先核对这个)
-  console.info('[batchVideoQueue] fixes-20261020-10 已加载: IR预热=任务面板条目(IR优化:片段N,轮询结算完成/失败)/H3预热覆盖全部片段含衍生/停止=一键清空后端队列/衍生链预检/全链路日志');
+  console.info('[batchVideoQueue] fixes-20261020-11 已加载: 条目失败不熔断(继续后续+任务历史重试按钮)/跳过按钮(运行中条目,复用cancelEpisodeVideo)/IR条目生命周期提取共享(预热+手动重试)/IR预热=任务面板条目(轮询结算)/H3预热覆盖全部片段含衍生/停止=一键清空后端队列/衍生链预检/全链路日志');
   /** 本次页面会话的运行令牌：停止/重启时令牌 +1，旧循环在下一个检查点退出 */
   let runToken = 0;
   /** 启动同步锁：startBatchVideoQueue 首个 await 落库前挡住连点/双击的并发进入
@@ -122,6 +128,119 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
   let startingQueue = false;
   /** 本会话已对哪条持久化队列弹过恢复确认（防 effect 重复触发反复弹窗） */
   const promptedQueues = new Set<string>();
+
+  // ===== H3 Context-IR 任务条目生命周期（批量预热与面板「重试」共用出口） =====
+  /** episodeId → IR 任务条目id；模块级共享，全部条目终态后共享轮询自动停止 */
+  const irEntryByEpisode = new Map<string, string>();
+  /** 共享的 IR 条目结算轮询（懒启动，3s 一拍；无在途条目时自我清理） */
+  let irPoller: ReturnType<typeof setInterval> | null = null;
+
+  /** 结算所有在途 IR 条目：查后端 status 端点，终态落任务条目，在途计 pollCount + 重试进度 */
+  const settleIrEntries = async () => {
+    const running = [...irEntryByEpisode.entries()].filter(([, entryId]) => {
+      const t = useTaskQueueStore.getState().tasks.find((x) => x.id === entryId);
+      return t && (t.status === 'running' || t.status === 'polling');
+    });
+    if (running.length === 0) return;
+    const ids = running.map(([epId]) => epId);
+    try {
+      const resp = await fetchMinimaxH3IrStatusApi(ids);
+      const statuses = (resp as any)?.data || {};
+      for (const [epId, entryId] of running) {
+        const st = statuses[epId];
+        if (!st) continue;
+        const t0 = useTaskQueueStore.getState().tasks.find((x) => x.id === entryId);
+        const startedAt = t0?.createdAt || Date.now();
+        if (st.irProcessed && !st.processing) {
+          useTaskQueueStore.getState().completeTask(entryId, { ir: 'completed' }, Date.now() - startedAt);
+          console.log(`[batchVideoQueue] IR任务完成 ${t0?.name} episode=${epId.slice(0, 8)}`);
+          irEntryByEpisode.delete(epId);
+        } else if (!st.processing && st.error) {
+          useTaskQueueStore.getState().failTask(entryId, st.error, Date.now() - startedAt);
+          console.warn(`[batchVideoQueue] IR任务失败 ${t0?.name}: ${st.error}`);
+          irEntryByEpisode.delete(epId);
+        } else {
+          // 在途（含后端自动重试中）：把重试进度写进条目 metadata，面板轮询区可展示
+          useTaskQueueStore.getState().updateTask(entryId, {
+            metadata: {
+              ...useTaskQueueStore.getState().tasks.find((x) => x.id === entryId)?.metadata,
+              irAttempts: st.attempts,
+            },
+          });
+          useTaskQueueStore.getState().incrementPollCount(entryId);
+        }
+      }
+    } catch {
+      // 状态查询瞬断:下一轮重试
+    }
+  };
+
+  /** 懒启动共享结算轮询（幂等） */
+  const ensureIrPoller = () => {
+    if (irPoller) return;
+    irPoller = setInterval(() => {
+      if (irEntryByEpisode.size === 0) {
+        if (irPoller) {
+          clearInterval(irPoller);
+          irPoller = null;
+        }
+        return;
+      }
+      void settleIrEntries();
+    }, 3000);
+  };
+
+  /**
+   * 发起一个 IR 优化任务条目（预热与「重试」共用出口）：
+   * 建/复用条目 → 提交 preprocess → 注册共享轮询至终态结算。
+   * 提交即失败（网络/400）直接 failTask（旧实现条目会永远挂在 running，无兜底）；
+   * 返回条目 id，无法发起返回 null。
+   */
+  const launchIrEntry = async (
+    episodeId: string,
+    title: string,
+    body: Parameters<typeof preprocessMinimaxH3IrApi>[1],
+    projectId: string,
+    reuseEntryId?: string,
+  ): Promise<string | null> => {
+    const tq = useTaskQueueStore.getState();
+    let entryId = reuseEntryId;
+    if (!entryId) {
+      entryId = tq.addTask({
+        type: 'minimaxh3-ir',
+        name: `IR优化: ${title}`,
+        status: 'running',
+        modelVariant: body.model,
+        metadata: { episodeId, projectId, projectType: 'drama' },
+      });
+    } else {
+      // 复用旧失败条目：重置为在途，backendId 延续（updateTask 仅 cancelled 同步后端，
+      // running 态短暂不一致属已知 cosmetic 限制，终态 complete/fail 会纠正落库记录）
+      tq.updateTask(entryId, { status: 'running', error: undefined, pollCount: 0 });
+    }
+    irEntryByEpisode.set(episodeId, entryId);
+    ensureIrPoller();
+    console.log(`[batchVideoQueue] IR优化提交 ${title} promptLen=${body.videoPrompt.length} model=${body.model} duration=${body.duration} ratio=${body.ratio || '(默认)'} refImages=${body.referenceImageUrls?.length ?? 0} 复用条目=${!!reuseEntryId}`);
+    try {
+      const resp = await preprocessMinimaxH3IrApi(episodeId, body);
+      const status = resp?.data?.status;
+      console.log(`[batchVideoQueue] IR优化响应 ${title}: status=${status ?? JSON.stringify(resp)}`);
+      if (status === 'cached') {
+        useTaskQueueStore.getState().completeTask(entryId, { ir: 'cached' }, Date.now() - (useTaskQueueStore.getState().tasks.find((x) => x.id === entryId)?.createdAt || Date.now()));
+        irEntryByEpisode.delete(episodeId);
+      } else if (status === 'skipped') {
+        useTaskQueueStore.getState().removeTask(entryId);
+        irEntryByEpisode.delete(episodeId);
+      }
+      return entryId;
+    } catch (e: any) {
+      // 提交即失败：条目直接结算失败（出现重试按钮），不再等轮询
+      useTaskQueueStore.getState().failTask(entryId, e?.message || 'IR 优化提交失败', 0);
+      irEntryByEpisode.delete(episodeId);
+      console.warn(`[batchVideoQueue] IR优化提交失败 ${title}: ${e?.message}`);
+      return null;
+    }
+  };
 
   const persist = (queue: BatchVideoQueue | null) => {
     set({ batchVideoQueue: queue });
@@ -207,11 +326,23 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       '已手动取消',
     ]);
     for (const t of tq.tasks) {
+      const matchesEpisode =
+        t.metadata?.episodeId === episodeId || t.metadata?.subId === episodeId;
+      if (!matchesEpisode) continue;
       if (
         t.type === 'episode-video' &&
         (t.status === 'failed' || t.status === 'cancelled') &&
-        (t.metadata?.episodeId === episodeId || t.metadata?.subId === episodeId) &&
         INTERRUPT_ERRORS.has(t.error || '')
+      ) {
+        tq.removeTask(t.id);
+        continue;
+      }
+      // 陈旧 IR 失败条目 + IR 原因失败的视频条目：重新批量/提交时一并清掉——
+      // 否则任务历史会残留上一轮的 Context-IR 失败记录(该片段即将重新优化/生成)
+      if (
+        t.status === 'failed' &&
+        /Context-IR/i.test(t.error || '') &&
+        (t.type === 'minimaxh3-ir' || t.type === 'episode-video')
       ) {
         tq.removeTask(t.id);
       }
@@ -389,16 +520,15 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
           continue;
         } else {
           failed.push(`「${item.title}」：${result.error}`);
-          console.error(`[batchVideoQueue] ❌条目失败(熔断停止队列) idx=${queue.currentIndex} ${item.title} 原因=${result.error}`);
-          // 熔断：本片段生成失败即终止整个批量队列。后续衍生片段首帧依赖本片段视频，
-          // 继续提交只会连锁失败并在前端堆积大量卡死的轮询（开源版 ComfyUI 批量雪崩根因）。
+          console.error(`[batchVideoQueue] ❌条目失败(继续后续片段) idx=${queue.currentIndex} ${item.title} 原因=${result.error}`);
+          // 2026-10-20 治理:不再熔断整个队列(此前「一片段失败→全队列停止」表现为
+          // 「所有任务卡住」)。失败条目留在任务历史(带重试按钮),队列继续后续片段;
+          // 衍生片段前序无视频时,下方运行时衍生链检查会静默跳过,不连锁刷屏。
+          if (failed.length === 1) {
+            message.warning(`片段「${item.title}」生成失败，已继续后续片段（可在任务历史中点「重试」）`);
+          }
           advance();
-          queue.status = 'stopped';
-          persist({ ...queue });
-          message.warning(
-            `片段「${item.title}」生成失败，已停止批量生成。可刷新页面后继续剩余片段，或修复该片段后重新批量生成。`,
-          );
-          return;
+          continue;
         }
         advance();
       }
@@ -501,41 +631,6 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       if (h3PrewarmItems.length > 0) {
         console.log(`[batchVideoQueue] H3 Context-IR 并行预热 ${h3PrewarmItems.length}/${items.length} 个片段(含衍生,MiniMax 云端并发): ${h3PrewarmItems.map((i) => i.title).join(' | ')}`);
         const prewarmStartedAt = Date.now();
-        // IR 也是任务:预热即建历史任务条目(轮询 status 端点结算完成/失败)
-        const irEntryByEpisode = new Map<string, string>();
-        const settleIrEntries = async () => {
-          const running = [...irEntryByEpisode.entries()].filter(([epId]) => {
-            void epId;
-            const entryId = irEntryByEpisode.get(epId)!;
-            const t = useTaskQueueStore.getState().tasks.find((x) => x.id === entryId);
-            return t && (t.status === 'running' || t.status === 'polling');
-          });
-          if (running.length === 0) return;
-          const ids = running.map(([epId]) => epId);
-          try {
-            const resp = await fetchMinimaxH3IrStatusApi(ids);
-            const statuses = (resp as any)?.data || {};
-            for (const [epId, entryId] of running) {
-              const st = statuses[epId];
-              if (!st) continue;
-              const t0 = useTaskQueueStore.getState().tasks.find((x) => x.id === entryId);
-              const startedAt = t0?.createdAt || Date.now();
-              if (st.irProcessed && !st.processing) {
-                useTaskQueueStore.getState().completeTask(entryId, { ir: 'completed' }, Date.now() - startedAt);
-                console.log(`[batchVideoQueue] IR任务完成 ${t0?.name} episode=${epId.slice(0, 8)}`);
-                irEntryByEpisode.delete(epId);
-              } else if (!st.processing && st.error) {
-                useTaskQueueStore.getState().failTask(entryId, st.error, Date.now() - startedAt);
-                console.warn(`[batchVideoQueue] IR任务失败 ${t0?.name}: ${st.error}`);
-                irEntryByEpisode.delete(epId);
-              } else {
-                useTaskQueueStore.getState().incrementPollCount(entryId);
-              }
-            }
-          } catch {
-            // 状态查询瞬断:下一轮重试
-          }
-        };
         void Promise.allSettled(
           h3PrewarmItems.map(async (it) => {
             const deps = prepareVideoSubmitDeps(get, it.episodeId);
@@ -554,42 +649,11 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
               ...plan.prewarm,
               duration: Number.isFinite(rawDur) && rawDur > 0 ? rawDur : undefined,
             };
-            // IR 任务条目:与视频条目并列出现在任务历史
-            const tq = useTaskQueueStore.getState();
-            const entryId = tq.addTask({
-              type: 'minimaxh3-ir',
-              name: `IR优化: ${it.title}`,
-              status: 'running',
-              modelVariant: body.model,
-              metadata: { episodeId: it.episodeId, projectId, projectType: 'drama' },
-            });
-            irEntryByEpisode.set(it.episodeId, entryId);
-            console.log(`[batchVideoQueue] 预热提交 ${it.title} mode=${plan.mode} promptLen=${body.videoPrompt.length} model=${body.model} duration=${body.duration} ratio=${body.ratio || '(默认)'} refImages=${body.referenceImageUrls?.length ?? 0}`);
-            const resp = await preprocessMinimaxH3IrApi(it.episodeId, body);
-            const status = resp?.data?.status;
-            console.log(`[batchVideoQueue] 预热响应 ${it.title}: status=${status ?? JSON.stringify(resp)}(视频轮到它时命中表则 0 等待)`);
-            if (status === 'cached') {
-              useTaskQueueStore.getState().completeTask(entryId, { ir: 'cached' }, Date.now() - (useTaskQueueStore.getState().tasks.find((x) => x.id === entryId)?.createdAt || Date.now()));
-              irEntryByEpisode.delete(it.episodeId);
-            } else if (status === 'skipped') {
-              useTaskQueueStore.getState().removeTask(entryId);
-              irEntryByEpisode.delete(it.episodeId);
-            }
+            await launchIrEntry(it.episodeId, it.title, body, projectId);
           }),
         ).then((results) => {
           const failed = results.filter((r) => r.status === 'rejected').length;
-          console.log(`[batchVideoQueue] 预热请求全部受理完成 用时=${Date.now() - prewarmStartedAt}ms 失败=${failed}(失败项提交时由 adapter 兜底重新 IR)`);
-          if (failed > 0) {
-            console.warn(`[batchVideoQueue] ${failed} 个 H3 预热请求失败(忽略,提交时将兜底处理)`);
-          }
-          // 状态轮询:全部 IR 条目终态后自动停止
-          const poller = setInterval(() => {
-            if (irEntryByEpisode.size === 0) {
-              clearInterval(poller);
-              return;
-            }
-            void settleIrEntries();
-          }, 3000);
+          console.log(`[batchVideoQueue] 预热请求全部受理完成 用时=${Date.now() - prewarmStartedAt}ms 失败=${failed}(提交即失败的条目已标失败可点重试;视频轮到该片段时 adapter 仍会兜底 IR)`);
         });
       }
 
@@ -681,6 +745,65 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
           message.info('已停止未完成的批量生成队列');
         },
       });
+    },
+
+    retryIrTask: async (episodeId) => {
+      const ep = get().episodes.find((e) => e.id === episodeId);
+      if (!ep || ep.deleted) {
+        message.warning('片段不存在（可能已删除），无法重试 IR 优化');
+        return false;
+      }
+      // 在途 IR（本轮批量预热/正在重试中）：不重复提交，避免双任务条目
+      // （后端 inflight 单飞兜底，这里只是前置提示，让按钮点击有明确反馈）
+      const activeIr = useTaskQueueStore.getState().tasks.find(
+        (t) =>
+          t.type === 'minimaxh3-ir' &&
+          t.metadata?.episodeId === episodeId &&
+          ['pending', 'running', 'polling'].includes(t.status),
+      );
+      if (activeIr) {
+        message.info('该片段正在优化中，请稍候…');
+        return false;
+      }
+      const deps = prepareVideoSubmitDeps(get, episodeId);
+      if (!deps) {
+        message.warning('构造 IR 优化参数失败，请检查片段配置');
+        return false;
+      }
+      const plan = buildEpisodeVideoSubmitRequest(deps, episodeId);
+      if (!plan.prewarm.videoPrompt?.trim()) {
+        message.warning('片段提示词为空，无法重试 IR 优化');
+        return false;
+      }
+      const rawDur = Number(plan.prewarm.duration);
+      const body = {
+        ...plan.prewarm,
+        duration: Number.isFinite(rawDur) && rawDur > 0 ? rawDur : undefined,
+      };
+      // 复用最近的失败 IR 条目（backendId/落库记录延续），没有则新建
+      const failedIr = useTaskQueueStore
+        .getState()
+        .tasks.filter(
+          (t) =>
+            t.type === 'minimaxh3-ir' &&
+            t.metadata?.episodeId === episodeId &&
+            t.status === 'failed',
+        )
+        .sort((a, b) => b.createdAt - a.createdAt)[0];
+      const projectId = get().currentProjectId;
+      if (!projectId) {
+        message.warning('项目未加载，无法重试');
+        return false;
+      }
+      console.log(`[batchVideoQueue] retryIrTask 手动重试 IR episode=${episodeId.slice(0, 8)} title=${ep.title} 复用条目=${failedIr?.id || '(新建)'}`);
+      const entryId = await launchIrEntry(
+        episodeId,
+        ep.title || '未命名片段',
+        body,
+        projectId,
+        failedIr?.id,
+      );
+      return !!entryId;
     },
   };
 }

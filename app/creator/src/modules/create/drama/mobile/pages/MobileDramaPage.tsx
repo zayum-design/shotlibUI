@@ -17,9 +17,11 @@ import {
   Loader2,
 } from 'lucide-react';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
+import { useRegisterDramaTaskHandlers } from '@/modules/create/drama/workflow/hooks/useRegisterDramaTaskHandlers';
 import { useMobileDrama } from '../hooks/useMobileDrama';
 import MobileTicketGate from '../components/MobileTicketGate';
 import MobileEpisodeCard from '../components/MobileEpisodeCard';
+import MobileMergePreviewFab from '../components/MobileMergePreviewFab';
 
 const MobileDramaView: React.FC = () => {
   const { projectId } = useParams<{ projectId: string }>();
@@ -27,6 +29,10 @@ const MobileDramaView: React.FC = () => {
     loading, error, projectName, episodeNumbers, activeEpisode,
     switching, generatingLocked, loadEpisode,
   } = useMobileDrama(projectId || '');
+
+  // 移动端独立路由：任务抽屉的短剧 handler（视频重试/IR 重试/批量跳过）在此注册，
+  // 与 WorkflowPage 共用同一 hook，卸载时统一置空
+  useRegisterDramaTaskHandlers();
 
   const script = useWorkflowStore((s) => s.script);
   const characters = useWorkflowStore((s) => s.characters);
@@ -203,6 +209,9 @@ const MobileDramaView: React.FC = () => {
           </section>
         )}
       </main>
+
+      {/* 合并预览浮动按钮：至少 1 个片段就绪时显示（连续播放已就绪片段） */}
+      <MobileMergePreviewFab />
     </div>
   );
 };

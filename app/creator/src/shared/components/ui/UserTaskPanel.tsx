@@ -1,5 +1,5 @@
 import { useState, useMemo } from 'react';
-import { Drawer, Button, Card, Tag, Empty, Image } from 'antd';
+import { Drawer, Button, Card, Tag, Empty, Image, Popconfirm } from 'antd';
 import { motion } from 'framer-motion';
 import {
   X,
@@ -17,6 +17,7 @@ import {
   Download,
   RefreshCw,
   Square,
+  SkipForward,
 } from 'lucide-react';
 import { useTaskQueueStore, type TaskEntry, type TaskType, type TaskStatus } from '../../stores/taskQueueStore';
 import { message } from '../../utils/message';
@@ -232,7 +233,7 @@ interface TaskCardProps {
 }
 
 const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
-  const { removeTask, retryVideoTaskHandler, cancelTask, completeTask } = useTaskQueueStore();
+  const { removeTask, retryVideoTaskHandler, retryIrTaskHandler, skipVideoTaskHandler, cancelTask, completeTask } = useTaskQueueStore();
   const [isRetrying, setIsRetrying] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
   const isActive = task.status === 'pending' || task.status === 'running' || task.status === 'polling';
@@ -299,6 +300,24 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
       task.metadata?.videoJobId ||
       task.metadata?.videoTaskId
     );
+
+  /** IR 优化失败条目：handler 由短剧工作流注册（未注册=当前不在短剧上下文，不显示） */
+  const canRetryIr =
+    task.status === 'failed' &&
+    task.type === 'minimaxh3-ir' &&
+    !!retryIrTaskHandler &&
+    !!task.metadata?.episodeId;
+
+  /**
+   * 跳过按钮：仅批量生成队列 running 中的视频条目。归属校验不能在这里做
+   * （isEpisodeInRunningBatchQueue 依赖 workflowStore，动态 import 是 async），
+   * 交给 handler 内部判断；handler 未注册（非短剧上下文）时不显示。
+   */
+  const canSkip =
+    (task.status === 'running' || task.status === 'polling') &&
+    task.type === 'episode-video' &&
+    !!skipVideoTaskHandler &&
+    !!task.metadata?.episodeId;
 
   // ComfyUI 图片任务超时重试。两类入口：
   // 1) error 里直接带 promptId（适配器超时消息）→ 直接查 ComfyUI history 取产物
@@ -420,6 +439,31 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
       await retryVideoTaskHandler(task);
     } finally {
       setIsRetrying(false);
+    }
+  };
+
+  /** H3 Context-IR 失败条目的重试：由短剧工作流注册的 handler 重新发起优化 */
+  const handleRetryIr = async () => {
+    if (!retryIrTaskHandler || isRetrying) return;
+    setIsRetrying(true);
+    try {
+      await retryIrTaskHandler(task);
+    } finally {
+      setIsRetrying(false);
+    }
+  };
+
+  /**
+   * 批量生成队列「跳过」：handler 内部复用 cancelEpisodeVideo（停轮询+尽力取消远端），
+   * 队列收到「已手动取消」即继续下一任务。归属校验（是否 running 批量队列）在 handler 内做。
+   */
+  const handleSkip = async () => {
+    if (!skipVideoTaskHandler || isCancelling) return;
+    setIsCancelling(true);
+    try {
+      await skipVideoTaskHandler(task);
+    } finally {
+      setIsCancelling(false);
     }
   };
 
@@ -564,6 +608,41 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
             >
               重试
             </Button>
+          )}
+
+          {canRetryIr && (
+            <Button
+              type="text"
+              size="small"
+              loading={isRetrying}
+              icon={<RefreshCw size={14} />}
+              className="text-text-secondary hover:text-accent-primary flex-shrink-0"
+              onClick={handleRetryIr}
+              title="重新发起 H3 Context-IR 提示词优化"
+            >
+              重试
+            </Button>
+          )}
+
+          {canSkip && (
+            <Popconfirm
+              title="跳过该片段？"
+              description="跳过将取消该片段的远程生成并继续下一任务"
+              okText="跳过"
+              cancelText="取消"
+              onConfirm={handleSkip}
+            >
+              <Button
+                type="text"
+                size="small"
+                loading={isCancelling}
+                icon={<SkipForward size={14} />}
+                className="text-text-secondary hover:text-accent-primary flex-shrink-0"
+                title="跳过：取消该片段的远程生成并继续下一任务"
+              >
+                跳过
+              </Button>
+            </Popconfirm>
           )}
 
           <Button

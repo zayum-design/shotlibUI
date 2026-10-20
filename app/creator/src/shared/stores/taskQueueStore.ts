@@ -248,8 +248,12 @@ interface TaskQueueState {
   historyLoading: boolean;
   /** 后端历史任务是否已完成首次载入（无论成功与否） */
   historyLoaded: boolean;
-  /** 视频任务重试回调（由具体页面注册，例如即时创作页） */
+  /** 视频任务重试回调（由具体页面注册，例如即时创作页/短剧工作流页） */
   retryVideoTaskHandler?: (task: TaskEntry) => void | Promise<void>;
+  /** H3 Context-IR 优化任务重试回调（由短剧工作流注册）：失败 IR 条目的「重试」按钮 */
+  retryIrTaskHandler?: (task: TaskEntry) => void | Promise<void>;
+  /** 批量生成队列「跳过」回调（由短剧工作流注册）：运行中视频条目跳过并继续下一任务 */
+  skipVideoTaskHandler?: (task: TaskEntry) => void | Promise<void>;
 
   // Actions
   addTask: (task: Omit<TaskEntry, 'id' | 'createdAt' | 'updatedAt' | 'pollCount'>) => string;
@@ -266,6 +270,8 @@ interface TaskQueueState {
   setTaskPanelOpen: (open: boolean) => void;
   setUserTaskPanelOpen: (open: boolean) => void;
   setRetryVideoTaskHandler: (handler?: (task: TaskEntry) => void | Promise<void>) => void;
+  setRetryIrTaskHandler: (handler?: (task: TaskEntry) => void | Promise<void>) => void;
+  setSkipVideoTaskHandler: (handler?: (task: TaskEntry) => void | Promise<void>) => void;
 }
 
 /** 根据任务类型推断项目类型 */
@@ -565,6 +571,14 @@ export const useTaskQueueStore = create<TaskQueueState>((set, get) => ({
 
   setRetryVideoTaskHandler: (handler) => {
     set({ retryVideoTaskHandler: handler });
+  },
+
+  setRetryIrTaskHandler: (handler) => {
+    set({ retryIrTaskHandler: handler });
+  },
+
+  setSkipVideoTaskHandler: (handler) => {
+    set({ skipVideoTaskHandler: handler });
   },
 }));
 

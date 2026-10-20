@@ -310,6 +310,8 @@ export interface WorkflowState {
   /** 把片段标记为批量队列已取消：未提交的条目 runQueue 将跳过 */
   cancelBatchVideoItem: (episodeId: string) => void;
   resumeBatchVideoQueueIfNeeded: () => void;
+  /** 手动重试某片段的 H3 Context-IR 提示词优化（任务抽屉 IR 失败条目「重试」按钮） */
+  retryIrTask: (episodeId: string) => Promise<boolean>;
   /** [Step5] 合并当前分集已生成的片段视频为完整短片 */
   composeEpisodeVideos: () => Promise<void>;
   checkPendingVideoTasks: () => void;
