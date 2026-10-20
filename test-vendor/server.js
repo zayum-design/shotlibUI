@@ -399,6 +399,34 @@ const server = http.createServer(async (req, res) => {
       }
       return sendJson(res, 200, { queue_running: running, queue_pending: pending });
     }
+    // 删除队列条目(与真实 ComfyUI 一致:POST /queue body {delete:[prompt_id]} 或 {clear:true})
+    // 后端「尽力取消/一键清空」靠它召回排队中的任务——缺了它,停止后 mock 队列里的
+    // 任务照样滞留执行,与真实服务器行为不一致(dev 测不出远端堆积问题)
+    if (method === 'POST' && url.pathname === '/queue') {
+      const body = JSON.parse((await readBody(req)).toString('utf-8') || '{}');
+      let removedCount = 0;
+      if (body.clear) {
+        for (const task of tasks.values()) {
+          if (task.status === 'queued' || task.status === 'running') {
+            task.status = 'error';
+            task.error = 'execution_interrupted';
+            removedCount++;
+          }
+        }
+      } else if (Array.isArray(body.delete)) {
+        for (const id of body.delete) {
+          const task = tasks.get(String(id));
+          if (task && (task.status === 'queued' || task.status === 'running')) {
+            task.status = 'error';
+            task.error = 'execution_interrupted';
+            removedCount++;
+          }
+        }
+      }
+      if (removedCount > 0) saveTasks();
+      console.log(`[mock] 队列删除: kind=${body.clear ? 'clear' : 'delete'} 移除=${removedCount}`);
+      return sendJson(res, 200, {});
+    }
     // 单条 history(未完成返回 404,与真实服务器一致)
     if (method === 'GET' && url.pathname.startsWith('/history/')) {
       const id = decodeURIComponent(url.pathname.slice('/history/'.length));

@@ -1020,6 +1020,41 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             get().pollVideoTaskStatus(episodeId, preservedTaskId, taskId);
             return;
           }
+          // 429 防重拦截 → 接管在途任务而非失败:同片段已有任务在运行(典型:停止
+          // 瞬间在途的提交成为后端孤儿 job,前端条目已被停止流程终结、无人轮询;
+          // 新批量提交被防重正确拦截)。反查 job-by-episode 接管轮询——批量队列
+          // 不熔断、条目显示「生成中」,产物照常回流(build 版排障 2026-10-20:
+          // 此前表现为「失败/轮询0次」,用户感知为任务错乱+反复 429)
+          if (error?.status === 429 || errMsg.includes('已有视频生成任务在运行')) {
+            try {
+              const token = document.cookie.match(/(?:^| )member_token=([^;]+)/)?.[1];
+              const resp = await fetch(
+                buildUrl(`/api/creator/queue/job-by-episode/${episodeId}`),
+                { headers: token ? { Authorization: `Bearer ${token}` } : {} },
+              );
+              if (resp.ok) {
+                const json = await resp.json();
+                const foundJobId = (json?.data?.data || json?.data)?.jobId;
+                if (foundJobId) {
+                  console.warn(`[generateEpisodeVideo] 429 拦截但存在在途任务 jobId=${foundJobId}，转为接管轮询(不判失败)`);
+                  useTaskQueueStore.getState().updateTask(taskId, {
+                    status: 'polling',
+                    error: undefined,
+                    metadata: { ...useTaskQueueStore.getState().tasks.find((t) => t.id === taskId)?.metadata, videoJobId: String(foundJobId) },
+                  });
+                  set((state) => ({
+                    episodes: state.episodes.map((e) =>
+                      e.id === episodeId ? { ...e, isGenerating: true, videoTaskError: undefined } : e
+                    ),
+                  }));
+                  get().resumeBullVideoPolling(taskId, String(foundJobId), episodeId);
+                  return;
+                }
+              }
+            } catch (probeErr: any) {
+              console.warn(`[generateEpisodeVideo] 429 接管反查失败(按失败处理): ${probeErr?.message}`);
+            }
+          }
           // 瞬态传输错误：任务可能实际已提交成功、只是响应在网关/代理层丢失（典型场景：
           // 生成过程中刷新页面或后端重启，vite 代理在后端不可达窗口返回空 502）。
           // 延迟自动重试提交（有上限），而不是立即标失败；重试前把任务标记 polling，

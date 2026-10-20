@@ -256,11 +256,14 @@ export class ComfyUIImageAdapter extends BaseAdapter {
         );
       }
       if (entry.status?.status_str === 'error') {
+        // retryable=false:与视频 adapter 同理(2026-10-20 build 版排障)——
+        // error 是任务终态,轮询层 retryable=true 会被 PollingManager 当
+        // 「查询瞬态失败」无限续轮询,占并发槽+防重 429 死锁
         const err = new ModelException(
           `ComfyUI 执行失败: ${JSON.stringify(entry.status.messages ?? entry.status).slice(0, 500)}`,
           'COMFYUI_EXEC_ERROR',
           500,
-          true,
+          false,
         );
         return this.buildErrorResponse(err, {
           modelId: request.modelId,

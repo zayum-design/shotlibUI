@@ -470,9 +470,16 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
           timestamp: new Date().toISOString(),
         },
         error: {
-          code: 'COMFYUI_EXEC_ERROR',
+          code: oom ? 'COMFYUI_OOM' : 'COMFYUI_EXEC_ERROR',
           message: `[ComfyUI] 任务执行失败: ${message}${oom ? '(建议:降低分辨率或时长后重试)' : ''}`,
-          retryable: !oom,
+          // retryable 必须 false:error 是任务的「终态」而非「查询瞬态失败」——
+          // PollingManager 对 retryable=true 的语义是「查询失败但不终止,继续轮询」,
+          // 会把已被中断/失败的任务无限续轮询到 30 分钟超时,期间 Bull job 一直
+          // active 占并发槽,同片段新提交被防重 429 死锁(build 版真实 ComfyUI
+          // 实测:中断后 history 残留 error 记录,每 10s 一拍空转;test-vendor
+          // 因 DELETE history 会清干净走 CANCELLED 路径,故 dev 不复现。
+          // 「是否重新提交」的重试决策属于 Bull/上层,不属于轮询层。2026-10-20)
+          retryable: false,
         },
       };
     }

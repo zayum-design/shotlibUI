@@ -268,7 +268,11 @@ export class QueueStatusController {
       // 运行中任务尽力取消(不再直接 400 拒绝):
       // 1. 预置守卫取消标记——Bull 若因后续失败重试,acquire 检查点消费后 discard 不复活
       // 2. 中止该片段在途 IR(下一轮询拍生效,省 20~95s)
-      // 3. 凭 job.progress 持久化的 taskId 通知 ComfyUI 中断远端任务(/interrupt + 删 history)
+      // 3. 凭 job.progress 持久化的 taskId 通知 ComfyUI 中断远端任务:
+      //    /interrupt(中断 running)+ 删 history + **删 queue 条目**(/queue {delete})
+      //    第三步不可缺:interrupt 只对正在执行的任务生效,queue_pending 里排队的
+      //    任务删不掉——多轮停止后僵尸任务在远端越积越多,新任务全排在后面
+      //    (build 版实测:排队第 19 位,视频迟迟不返回的另一半根因,2026-10-20)
       this.concurrencyGuard.markCancelled(String(job.id));
       const episodeId = job.data?.episodeId as string | undefined;
       if (episodeId) this.minimaxH3Ir.abortEpisode(episodeId);
@@ -289,6 +293,15 @@ export class QueueStatusController {
             method: 'DELETE',
             timeout: 10000,
           });
+          // 清除远端队列条目(running + pending 一并):ComfyUI 协议 POST /queue
+          // body {delete:[prompt_id]}。comfyFetcher 不支持 body,用原生 fetch;
+          // 失败不阻断——轮询侧凭 history/queue 双查兜底
+          await fetch(`${base}/queue`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ delete: [progress?.taskId] }),
+            signal: AbortSignal.timeout(10000),
+          }).catch(() => null);
           remoteInterrupted = true;
         } catch {
           // 远端中断尽力而为:失败时任务将自然结束(轮询侧查询到已删除即失败)
@@ -352,12 +365,51 @@ export class QueueStatusController {
         // 已被处理器领取:守卫的取消标记兜底(acquire 检查点中止)
       }
     }
+    // 已提交远端的活跃任务同样尽力召回:interrupt + 删 history + 删 queue 条目。
+    // 此前只预置取消标记不清远端,排队中的任务(remote queue_pending)会在远端
+    // 一直滞留执行——多轮停止后僵尸堆积、新任务排长队(2026-10-20 build 版实测)
+    let recalledRemote = 0;
+    try {
+      const base = getComfyBaseUrl().replace(/\/$/, '');
+      const activeJobs = await this.queue.getJobs(['active']);
+      for (const job of activeJobs) {
+        if (!job) continue;
+        if (typeof job.name === 'string' && !job.name.startsWith('generate-video')) continue;
+        if (Number(job.data?.memberId) !== Number(memberId)) continue;
+        // bull v4 job.progress() 为同步取值(非 Promise),不可 .catch
+        let taskId: string | undefined;
+        try {
+          taskId = ((job.progress() as unknown as { taskId?: string }) || {}).taskId;
+        } catch {
+          taskId = undefined;
+        }
+        if (!taskId) continue;
+        try {
+          await fetch(`${base}/queue`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ delete: [taskId] }),
+            signal: AbortSignal.timeout(10000),
+          }).catch(() => null);
+          await comfyFetcher(`${base}/interrupt`, { method: 'POST', timeout: 10000 }).catch(() => null);
+          await comfyFetcher(`${base}/history/${encodeURIComponent(taskId)}`, {
+            method: 'DELETE',
+            timeout: 10000,
+          }).catch(() => null);
+          recalledRemote++;
+        } catch {
+          // 单个任务召回失败不阻断其余
+        }
+      }
+    } catch (e) {
+      console.warn(`[clear-video] 远端召回遍历失败(忽略): ${(e as Error)?.message}`);
+    }
     console.log(
-      `[clear-video] memberId=${memberId} 守卫清空等待=${guardResult.cancelledWaiting} 活跃预置取消=${guardResult.markedActive} Bull移除=${removedBull}(他人任务跳过=${skippedNotMine}) IR中止纪元+1`,
+      `[clear-video] memberId=${memberId} 守卫清空等待=${guardResult.cancelledWaiting} 活跃预置取消=${guardResult.markedActive} Bull移除=${removedBull}(他人任务跳过=${skippedNotMine}) 远端召回=${recalledRemote} IR中止纪元+1`,
     );
     return {
       success: true,
-      data: { ...guardResult, removedBull, skippedNotMine },
+      data: { ...guardResult, removedBull, skippedNotMine, recalledRemote },
     };
   }
 }
