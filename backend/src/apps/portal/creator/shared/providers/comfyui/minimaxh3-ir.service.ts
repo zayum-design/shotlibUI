@@ -19,7 +19,8 @@ import { loadWorkflowTemplate } from './comfyui-shared';
  * API 协议与 Python 节点一致(comfyui-test/shotlib-h3-context-ir/__init__.py):
  *   POST {MINIMAX_API_BASE||https://api.minimax.cn}/v2/h3_context_ir  → { task_id }
  *   GET  {base}/v2/query/video_generation/{task_id}  3s × 200 轮询
- *   succeeded → task.content.prompt;failed/cancelled/超时 → 硬失败,不回退原始提示词
+ *   succeeded → task.content.prompt;failed/cancelled/超时 → 自动重试(默认 3 次,
+ *   退避 5s/15s,429/5xx/任务 failed 可重试,其余 4xx 直接失败),仍失败为硬失败不回退原文。
  *
  * IR 入参提示词必须与 adapter 最终提交完全一致:
  * videoPrompt → appendVideoPromptDirectives(反AI后缀,指纹防重幂等) → r2v 标签转换(幂等)。
@@ -56,6 +57,16 @@ export interface MinimaxH3IrInputs {
 const HTTP_TIMEOUT_MS = 60_000;
 const POLL_INTERVAL_MS = 3_000;
 const POLL_MAX_ATTEMPTS = 200;
+// 失败自动重试:MiniMax 偶发抖动/排队拒绝(429)/任务被云端判 failed 时,重新提交新
+// IR 任务再试。次数与基准退避可由环境变量覆盖(退避按 2^(n-1) 翻倍:默认 5s→15s)
+const IR_MAX_RETRY_TIMES = (() => {
+  const n = parseInt((process.env.MINIMAXH3_IR_RETRY_TIMES || '').trim(), 10);
+  return Number.isFinite(n) && n >= 1 ? Math.min(n, 5) : 3;
+})();
+const IR_RETRY_DELAY_BASE_MS = (() => {
+  const n = parseInt((process.env.MINIMAXH3_IR_RETRY_DELAY_MS || '').trim(), 10);
+  return Number.isFinite(n) && n >= 0 ? n : 5000;
+})();
 // Context-IR 支持的画幅(与适配器 H3_RATIOS 一致);空串=adaptive
 const H3_RATIOS = ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'];
 // Context-IR 参考图上限(实测超 9 张报 400: invalid params, reference 场景参考图最多 9 张 (2013));
@@ -124,6 +135,8 @@ export class MinimaxH3IrService {
   private readonly inflight = new Map<string, Promise<string>>();
   /** 每片段最近一次 IR 失败原因(供前端 IR 任务条目 failTask 展示) */
   private readonly lastErrorByEpisode = new Map<string, string>();
+  /** 每片段当前 IR 进程的第几次尝试(1 起,终态清理;status 端点 attempts 字段展示重试进度) */
+  private readonly attemptsByEpisode = new Map<string, number>();
   /** 被单独取消的片段(运行中任务尽力取消联动):其 IR 轮询下一拍中止 */
   private readonly abortedEpisodes = new Set<string>();
   /** 强日志开关:默认开(测试期),MINIMAXH3_IR_DEBUG=false 时只保留关键节点日志 */
@@ -206,20 +219,29 @@ export class MinimaxH3IrService {
   /**
    * 批量查询各片段的 IR 状态(前端 IR 任务条目轮询用):
    * processing=在途(inflight) / irProcessed=已完成入表(可直接复用) / error=最近失败原因
+   * / attempts=在途任务当前第几次尝试(重试进度展示,终态无此字段)
    */
   async statusForEpisodes(
     episodeIds: string[],
   ): Promise<
-    Record<string, { processing: boolean; irProcessed: boolean; error?: string }>
+    Record<
+      string,
+      { processing: boolean; irProcessed: boolean; error?: string; attempts?: number }
+    >
   > {
-    const out: Record<string, { processing: boolean; irProcessed: boolean; error?: string }> = {};
+    const out: Record<
+      string,
+      { processing: boolean; irProcessed: boolean; error?: string; attempts?: number }
+    > = {};
     for (const id of episodeIds) {
       const row = await this.repo.findOne({ where: { episode_id: id } });
       const error = this.lastErrorByEpisode.get(id);
+      const attempts = this.attemptsByEpisode.get(id);
       out[id] = {
         processing: this.inflight.has(id),
         irProcessed: !!row?.ir_processed,
         ...(error ? { error } : {}),
+        ...(this.inflight.has(id) && attempts ? { attempts } : {}),
       };
     }
     return out;
@@ -232,7 +254,7 @@ export class MinimaxH3IrService {
     private readonly videoProcessing: VideoProcessingService,
   ) {
     this.logger.log(
-      `[MinimaxH3IrService] fixes-20261020-8 已加载: IR默认关闭/全链路强日志+控制台镜像+一键清空&单片段中止(运行中任务尽力取消联动)/参考图>9截断/片段IR状态查询`,
+      `[MinimaxH3IrService] fixes-20261020-9 已加载: IR默认关闭/失败自动重试3次(429/5xx/任务failed可重试,4xx直败,退避5s起)/重试进度attempts字段/全链路强日志+控制台镜像+一键清空&单片段中止(运行中任务尽力取消联动)/参考图>9截断/片段IR状态查询`,
     );
     this.logger.log(
       `[MinimaxH3IrService] 当前状态: ${MinimaxH3IrService.isEnabled() ? '✅已开启' : '⛔默认关闭(原始提示词直出;官方 minimaxi 渠道不受影响,始终自带 IR)'}`,
@@ -307,7 +329,6 @@ export class MinimaxH3IrService {
       this.dbg(`[resolveForSubmit] 无表模式完成 用时=${Date.now() - startedAt}ms`);
       return optimized;
     }
-
     const row = await this.repo.findOne({
       where: { episode_id: raw.episodeId },
     });
@@ -344,6 +365,7 @@ export class MinimaxH3IrService {
         .then(async (optimized) => {
           await this.upsertRow(raw.episodeId!, modelId, inputs, optimized);
           this.lastErrorByEpisode.delete(key);
+          this.attemptsByEpisode.delete(key);
           this.emit(
             'log',
             `[IR完成] episode=${raw.episodeId} 用时=${Date.now() - startedAt}ms 优化后长度=${optimized.length}`,
@@ -353,6 +375,8 @@ export class MinimaxH3IrService {
         })
         .catch((e) => {
           this.lastErrorByEpisode.set(key, e?.message || String(e));
+          // 终态:清重试进度(attempts 只在在途时有意义,status 端点按 inflight 门槛展示)
+          this.attemptsByEpisode.delete(key);
           throw e;
         })
         .finally(() => this.inflight.delete(key));
@@ -497,8 +521,76 @@ export class MinimaxH3IrService {
     );
   }
 
-  /** 照搬 Python 节点:提交任务 + 轮询结果 */
+  /**
+   * 提交任务 + 轮询结果(含自动重试,最多 IR_MAX_RETRY_TIMES 次)。
+   * 每次 attempt 重新 POST 一个新 IR 任务——MiniMax 侧 failed/cancelled 是终态,
+   * 重试无意义,必须重新提交。失败是否可重试见 isIrRetryable。
+   */
   private async callContextIrApi(
+    inputs: MinimaxH3IrInputs,
+    episodeId?: string,
+  ): Promise<string> {
+    const maxAttempts = IR_MAX_RETRY_TIMES;
+    const epochAtStart = MinimaxH3IrService.clearEpoch;
+    let lastError: Error | null = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (episodeId) this.attemptsByEpisode.set(episodeId, attempt);
+      if (attempt > 1) {
+        // 中止标记优先于重试:一键清空/片段取消后不再重新提交(与轮询拍内的检查同语义)
+        if (MinimaxH3IrService.clearEpoch !== epochAtStart) {
+          throw new Error('IR 已中止(视频队列被一键清空)');
+        }
+        if (episodeId && this.abortedEpisodes.has(episodeId)) {
+          throw new Error('IR 已中止(片段任务被取消)');
+        }
+        const delayMs = IR_RETRY_DELAY_BASE_MS * Math.pow(2, attempt - 2);
+        this.emit(
+          'warn',
+          `[IR重试] episode=${episodeId || '(无)'} 第${attempt}/${maxAttempts}次 ` +
+            `${delayMs}ms 后重新提交 上次原因=${lastError?.message}`,
+        );
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+      try {
+        return await this.callContextIrApiOnce(inputs, episodeId);
+      } catch (e) {
+        lastError = e as Error;
+        const retryable = this.isIrRetryable(lastError);
+        if (!retryable || attempt === maxAttempts) {
+          // 终态失败:错误带重试次数后缀,前端 IR 条目据此展示「已自动重试N次」
+          const suffix =
+            attempt > 1 ? `(已自动重试${attempt - 1}次)` : '';
+          throw new Error(`${lastError.message}${suffix}`);
+        }
+        this.emit(
+          'warn',
+          `[IR重试] episode=${episodeId || '(无)'} 第${attempt}次失败(可重试): ${lastError.message}`,
+        );
+      }
+    }
+    throw lastError!;
+  }
+
+  /**
+   * 错误是否值得自动重试:
+   * - HTTP 429(限流)/5xx/网络错误/超时 → 可重试;
+   * - 其余 4xx(参数类错误,如参考图超限/内容审核拒绝)重试无意义 → 直接失败。
+   * 任务状态 failed/cancelled/轮询超时 → 可重试(重新提交新任务)。
+   */
+  private isIrRetryable(e: Error): boolean {
+    const m = (e?.message || '').trim();
+    const http = m.match(/^HTTP\s+(\d{3})/);
+    if (http) {
+      const code = Number(http[1]);
+      if (code === 429) return true;
+      if (code >= 400 && code < 500) return false;
+      return true; // 5xx
+    }
+    return true;
+  }
+
+  /** 单次 IR 提交 + 轮询(照搬 Python 节点;不含重试) */
+  private async callContextIrApiOnce(
     inputs: MinimaxH3IrInputs,
     episodeId?: string,
   ): Promise<string> {
