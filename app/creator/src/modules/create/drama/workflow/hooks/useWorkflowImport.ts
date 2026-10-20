@@ -10,6 +10,7 @@ import {
   cancelDebouncedSave,
 } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { clearEpisodeDataVersion } from '@/modules/create/drama/workflow/stores/workflowStore.sync.save';
+import { purgeVideoTaskEntriesForImport } from '@/modules/create/drama/workflow/stores/workflowStore.episode.video';
 import { getEpisodeDataKey, getProjectAssetsKey } from '@/modules/create/drama/workflow/utils/workflowUtils';
 import { saveGuard } from '@/modules/create/drama/workflow/utils/workflowSaveGuard';
 import { userStorage } from '@/shared/utils/userScopedStorage';
@@ -755,6 +756,44 @@ export function useWorkflowImport(options: UseWorkflowImportOptions) {
           return;
         }
 
+        // 关键修复：导入会复用导出文件里的项目/片段 id——旧会话残留的批量视频队列
+        // （localStorage 持久化，key 含 projectId）会在导入完成后弹「继续生成」确认，
+        // 确认后 runQueue 会对刚导入（已按要求清除视频）的片段重新提交生成，
+        // 表现为「导入时选择了不要视频，片段却莫名其妙出现视频」。导入即作废旧队列。
+        // 内存中在跑的队列循环一并停止（令牌失效，旧循环下个检查点退出）
+        useWorkflowStore.getState().stopBatchVideoQueue();
+        try {
+          const queuePrefix = `shotlib:batch-video-queue:${projectId}:`;
+          for (let i = localStorage.length - 1; i >= 0; i--) {
+            const key = localStorage.key(i);
+            if (key && key.startsWith(queuePrefix)) {
+              console.warn(`[导入] 清理残留批量视频队列: ${key}`);
+              localStorage.removeItem(key);
+            }
+          }
+        } catch { /* localStorage 不可用时忽略 */ }
+
+        // 关键修复②：清除任务抽屉里属于本项目/这些片段的残留 episode-video 条目。
+        // 导入复用导出文件的项目/片段 id，而旧会话的任务条目（localStorage 持久化）
+        // 会在加载时被 checkPendingVideoTasks 恢复机制接回同 id 片段——恢复会置
+        // isGenerating=true + videoTaskId，过期写回守卫被合法绕过，轮询从 ComfyUI
+        // history 拿旧任务完成态把视频写回（实测：导入「不载入视频」后片段 1/2 的
+        // 视频以「生成完成」姿态出现，服务端无视频，写入者即恢复后的旧轮询）。
+        // 注意：必须在 filter/apply 之前清，恢复订阅随时可能触发。
+        try {
+          const importedEpisodeIds = new Set<string>();
+          const collectIds = (epData: any) => {
+            for (const e of epData?.episodes || []) {
+              if (e?.id) importedEpisodeIds.add(e.id);
+            }
+          };
+          for (const epData of Object.values(rawData?.episodesData || {})) collectIds(epData);
+          collectIds(rawData?.currentEpisodeData);
+          purgeVideoTaskEntriesForImport(projectId, importedEpisodeIds);
+        } catch (e) {
+          console.warn('[导入] 清理残留视频任务条目失败（继续导入）:', e);
+        }
+
         // 按所选分集与每集步骤过滤数据
         const data = filterImportDataBySelection(rawData, selection, videoFlags);
 
@@ -1211,6 +1250,12 @@ async function applyV2ProjectData(
       activePropIds: targetEpisodeData.activePropIds ?? [],
       episodes: targetEpisodeData.episodes ?? [],
     });
+    // 排障追踪：导入写入 store 的片段中带视频的数量（选择「不载入视频」时应为 0）
+    {
+      const withVideo = (targetEpisodeData.episodes ?? []).filter((e: any) => e?.generatedVideoUrl || (e?.generatedVideos || []).length > 0);
+      // eslint-disable-next-line no-console
+      console.error(`[LOAD-TRACE] 导入 setState: 片段 ${(targetEpisodeData.episodes ?? []).length} 个，其中带视频 ${withVideo.length} 个`, withVideo.map((e: any) => `${e.title}(${e.id.slice(0, 8)})`));
+    }
 
     const __diagAfterSet = useWorkflowStore.getState();
     console.log('[导入诊断-B] setState后立即读取 store', {

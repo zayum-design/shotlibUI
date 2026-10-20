@@ -24,6 +24,20 @@ export interface ScriptGenerationOptions {
   creationMode?: string;
 }
 
+/** 短视频创意生成选项（创意模块 idea-generation） */
+export interface CreativeIdeaOptions {
+  /** 创意主题/方向（一句话概念/产品/现象/完整故事文本） */
+  topic: string;
+  /** 短视频类型 id（对应 presets/creative/video-types.json 的 types[].id） */
+  videoType?: string;
+  /** 子类型指引文案（由 controller 从预设 subTypes[].promptHint 解析后注入） */
+  subTypeHint?: string;
+  /** 时长契约文案（由 controller 从预设 durationTiers[].promptGuide 解析后注入） */
+  durationGuide?: string;
+  /** 目标平台口吻文案（由 controller 从预设 platforms[].promptHint 解析后注入） */
+  platformGuide?: string;
+}
+
 export interface ScriptParsingOptions {
   script: string;
   /** 前面分集已确立的角色清单（name+age），供解析时判定同名角色是否跨年龄桶，

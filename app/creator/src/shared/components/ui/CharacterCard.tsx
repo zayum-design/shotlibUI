@@ -233,16 +233,9 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
     }
   };
 
-  // 多视图/形象照必须带头像参考生成:文生图模型(image_to_image!==true)不可选,
-  // 这里过滤出参考图(图生图)模型;当前选中值(可能来自头像模型,是文生图)不在列表时回退
-  const refImageModels = useMemo(
-    () => imageModels.filter((m) => m.supports?.image_to_image === true),
-    [imageModels],
-  );
-  const effectiveViewsModel =
-    refImageModels.length > 0 && !refImageModels.some((m) => m.id === selectedViewsModel)
-      ? refImageModels[0].id
-      : selectedViewsModel;
+  // 下拉框恢复全量图片模型(文生图+图生图):纯文生图模型不支持消费头像参考
+  // (adapter 按 supports.image_to_image 静默丢弃),由 CharacterFullBodySection 在选项上标注提示
+  const effectiveViewsModel = selectedViewsModel;
 
   const handleGenerateViews = async () => {
     // 使用当前显示的头像作为参考

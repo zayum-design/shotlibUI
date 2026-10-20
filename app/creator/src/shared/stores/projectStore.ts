@@ -27,6 +27,8 @@ async function cleanupProjectCache(projectId: string) {
     `shotlib_instant_${projectId}`,
     `shotlib_music_${projectId}`,
     `shotlib_mv_${projectId}`,
+    // 创意模块 step1 类型/主题选择缓存（短视频创意）
+    `shotlib_creative_${projectId}`,
   ];
 
   // 1. 清理 localStorage（遍历所有 key，匹配项目 ID 相关的 key）
@@ -180,7 +182,8 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       }
 
       // 项目创建成功后，自动创建第1个分集
-      if (category === 'drama') {
+      // drama 与 creative(短视频创意，单集成片) 共用同一分集机制，drama 行为不变
+      if (category === 'drama' || category === 'creative') {
         try {
           const episodeRes = await projectSyncApi.createDramaEpisode({
             project_id: id,

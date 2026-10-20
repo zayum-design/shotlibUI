@@ -32,6 +32,17 @@ import {
 import { CreatorDramaEpisodeEntity } from '../../../workspace/project-sync/entities/creator-drama-episode.entity';
 import { CreatorDramaEpisodeDataEntity } from '../../../workspace/project-sync/entities/creator-drama-episode-data.entity';
 
+/**
+ * Bull 队列处理器传入的重启防重参数（非 API 入参）：
+ * - resumeTaskId：服务端重启导致 Bull job 被重新投递时，凭上一轮已提交的远端 taskId
+ *   续轮询，绝不重复提交模型（防同片段双任务/重复计费）
+ * - onTaskId：提交成功拿到 taskId 后立即回调，处理器持久化到 job.progress
+ */
+export interface VideoResumeHooks {
+  resumeTaskId?: string;
+  onTaskId?: (taskId: string) => void | Promise<void>;
+}
+
 @Injectable()
 export class EpisodesService {
   /**
@@ -252,6 +263,8 @@ export class EpisodesService {
     body: GenerateVideoRequest,
     memberId?: number,
     projectId?: string,
+    /** Bull 处理器传入：重启防重（上一轮 taskId 续跑）+ taskId 持久化回调 */
+    resume?: VideoResumeHooks,
   ): Promise<GenerateVideoResponse> {
     console.log(
       `[API] POST /api/creator/episode/${id}/video - 模型: ${body.model || 'SVD'}, 片段ID: ${id}`,
@@ -281,6 +294,8 @@ export class EpisodesService {
         memberId,
         projectType: 'drama',
         projectId,
+        resumeTaskId: resume?.resumeTaskId,
+        onTaskId: resume?.onTaskId,
       };
 
       const result = await this.videoProcessingService.process(request);
@@ -483,6 +498,8 @@ export class EpisodesService {
     projectId?: string,
     /** 轮询模式：不传默认 SERVER_SIDE（队列处理器用）；无队列同步回退传 CLIENT_SIDE 立即返回 taskId */
     pollingMode?: PollingMode,
+    /** Bull 处理器传入：重启防重（上一轮 taskId 续跑）+ taskId 持久化回调 */
+    resume?: VideoResumeHooks,
   ): Promise<GenerateVideoWithFramesResponse> {
     console.log(
       `[API] POST /api/creator/episode/${id}/video-with-frames - 模型: ${body.model || this.getDefaultVideoModelId()}, 片段ID: ${id}`,
@@ -517,6 +534,8 @@ export class EpisodesService {
         projectType: 'drama',
         projectId,
         pollingMode,
+        resumeTaskId: resume?.resumeTaskId,
+        onTaskId: resume?.onTaskId,
       } as any);
 
       return {
@@ -552,6 +571,8 @@ export class EpisodesService {
     projectId?: string,
     /** 轮询模式：不传默认 SERVER_SIDE（队列处理器用）；无队列同步回退传 CLIENT_SIDE 立即返回 taskId */
     pollingMode?: PollingMode,
+    /** Bull 处理器传入：重启防重（上一轮 taskId 续跑）+ taskId 持久化回调 */
+    resume?: VideoResumeHooks,
   ): Promise<GenerateVideoWithReferencesResponse> {
     let modelId = body.model || this.getDefaultVideoModelId();
     // 全能参考模式（references_to_video）要求模型支持 reference_image 能力。
@@ -613,6 +634,8 @@ export class EpisodesService {
           referenceAudioMap: body.referenceAudioMap,
         },
         pollingMode,
+        resumeTaskId: resume?.resumeTaskId,
+        onTaskId: resume?.onTaskId,
       });
       console.log(
         `[EpisodesService] processWithReferences OK, videoUrl=${result.videoUrl ? 'YES' : 'NO'}, taskId=${result.taskId || '(none)'}`,

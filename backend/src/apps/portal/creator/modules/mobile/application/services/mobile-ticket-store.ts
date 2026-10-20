@@ -23,6 +23,8 @@ export class MobileTicketStore {
           host: process.env.REDIS_HOST || 'localhost',
           port: parseInt(process.env.REDIS_PORT || '6379', 10),
           password: process.env.REDIS_PASSWORD || undefined,
+          // 与 Bull 队列同逻辑库：dev.sh(:1)/build.sh(:2) 隔离票据 keyspace
+          db: parseInt(process.env.REDIS_DB || '0', 10),
           maxRetriesPerRequest: 2,
           enableReadyCheck: false,
           lazyConnect: true,

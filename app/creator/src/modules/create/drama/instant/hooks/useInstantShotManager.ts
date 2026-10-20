@@ -93,7 +93,8 @@ export function useInstantShotManager({
           // 异步模式：轮询任务状态
           const jobId = jobData.jobId;
           const pollResult = await workflowApi.pollJobStatus<{ text?: string }>(jobId, {
-            onPoll: () => {
+
+            taskEntryId: taskId,            onPoll: () => {
               incrementPollCount(taskId);
               const task = useTaskQueueStore.getState().tasks.find((t) => t.id === taskId);
               if (task?.status === 'cancelled') {
@@ -513,8 +514,10 @@ export function useInstantShotManager({
           if (jobData?.jobId) {
             const jobId = jobData.jobId;
             const pollResult = await workflowApi.pollJobStatus<{ images?: string[]; imageUrl?: string }>(jobId, {
+
+              taskEntryId: taskId,
               interval: 3000,
-              maxWaitTime: 15 * 60 * 1000,
+              maxWaitTime: 60 * 60 * 1000,
               onPoll: () => incrementPollCount(taskId),
             });
 

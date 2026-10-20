@@ -75,8 +75,9 @@ export function createFrameSlice(set: SetFn, get: GetFn) {
 	        const jobId = jobData.jobId;
 
 	        const pollResult = await workflowApi.pollJobStatus<workflowApi.GenerateFrameImageResponse>(jobId, {
-	          interval: 3000,
-	          maxWaitTime: 15 * 60 * 1000, // 15 分钟:ComfyUI 图片任务含队列等待,5 分钟实测不够(图已出但前端先超时)
+
+	          taskEntryId: taskId,	          interval: 3000,
+	          maxWaitTime: 60 * 60 * 1000, // 15 分钟:ComfyUI 图片任务含队列等待,5 分钟实测不够(图已出但前端先超时)
 	          onPoll: (attempt) => {
 	            incrementPollCount(taskId);
 	          },
@@ -267,8 +268,9 @@ export function createFrameSlice(set: SetFn, get: GetFn) {
 	        const jobId = jobData.jobId;
 
 	        const pollResult = await workflowApi.pollJobStatus<workflowApi.GenerateFrameImageResponse>(jobId, {
-	          interval: 3000,
-	          maxWaitTime: 15 * 60 * 1000, // 15 分钟:ComfyUI 图片任务含队列等待,5 分钟实测不够(图已出但前端先超时)
+
+	          taskEntryId: taskId,	          interval: 3000,
+	          maxWaitTime: 60 * 60 * 1000, // 15 分钟:ComfyUI 图片任务含队列等待,5 分钟实测不够(图已出但前端先超时)
 	          onPoll: (attempt) => {
 	            incrementPollCount(taskId);
 	          },

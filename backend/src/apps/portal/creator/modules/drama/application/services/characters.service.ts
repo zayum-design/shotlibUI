@@ -175,6 +175,46 @@ export class CharactersService {
   }
 
   /**
+   * 按厂商能力剔除模板内嵌的负面词行（厂商目录规范，标志在各 model.json supports）：
+   * - supports.negative_prompt === false（如 ComfyUI 工作流无负面词节点、阿里云部分变体）时，
+   *   模板末尾内嵌的「负面提示词（Negative Prompt）：...」行必须剔除——该厂商没有负面词
+   *   通道，内嵌文本会被当作正文指令执行（Qwen-Image 实测把 "half body, cropped,
+   *   close-up, portrait" 当生成指令，直接输出头像特写图）；
+   *   negativePrompt 参数仍照常传递，由 adapter 按 supports 自行决定是否消费
+   * - 其余厂商保持原样（内嵌负面词是给无负面词参数模型的指令式约定）
+   *
+   * 注意：必须在拼接用户提示词/尾注之前对【模板】调用——拼接后用户文本与
+   * 负面词行连为一体，对成品 prompt 按行剔除会连带吃掉用户提示词与尾注。
+   */
+  private stripInlineNegativeFromTemplate(
+    template: string,
+    modelId: string,
+  ): string {
+    const supports = this.modelMetadataService.getVariantSupports(modelId);
+    if (supports?.negative_prompt !== false) return template;
+    // 负面词行是模板最后一行（md 加载后 trim 过），锚定串尾只剔该行
+    return template.replace(/\n?负面提示词（Negative Prompt）：[^\n]*$/, '');
+  }
+
+  /**
+   * 该模型能否消费参考图（厂商能力，读各 model.json supports）：
+   * - image_to_image === true 或显式声明 reference_image_max_count>=1 时可以
+   *   （图生图工作流 / 多参考图 API）；
+   * - 纯文生图（如 ComfyUI qwen-image-t2i，工作流无图片输入节点）不能——
+   *   adapter 会静默丢弃参考图，业务层须同步裁剪参考图与提示词中的「图1」引用，
+   *   否则提示词引用了模型根本看不到的图，输出不可控
+   * - supports 读不到时保守返回 true（沿用原行为，参考图照常传递）
+   */
+  private canConsumeReferenceImage(modelId: string): boolean {
+    const supports = this.modelMetadataService.getVariantSupports(modelId);
+    if (!supports) return true;
+    return (
+      supports.image_to_image === true ||
+      Number(supports.reference_image_max_count) >= 1
+    );
+  }
+
+  /**
    * 组装参考图列表(仅角色头像,单张):
    * 头像锁定头部轮廓/发型/体型一致性;无脸约束由提示词尾注承担。
    * 不支持图生图的模型由 adapter 层自动忽略参考图,业务层无需裁剪。
@@ -198,11 +238,20 @@ export class CharactersService {
     aspectRatio?: string;
   } {
     const modelId = body.model || this.getDefaultImageModelId();
-    const basePrompt = this.prompts['FULLBODY'].replace('{{variation}}', '1');
-    // 参考头像(单张):头部轮廓/发型/体型一致性;输出无脸(尾注约束)
-    const referenceImages = this.buildViewReferenceImages(
-      body.referenceAvatarUrl,
+    // 按厂商标准化:无负面词通道的厂商(ComfyUI/阿里云部分变体)先剔除模板内嵌负面词行
+    const basePrompt = this.stripInlineNegativeFromTemplate(
+      this.prompts['FULLBODY'].replace('{{variation}}', '1'),
+      modelId,
     );
+    // 纯文生图厂商(ComfyUI qwen-image-t2i)消费不了参考图:同步裁剪参考图,
+    // 否则 adapter 静默丢弃图、提示词却还在引用「图1」,输出不可控
+    const refCapable = this.canConsumeReferenceImage(modelId);
+    const referenceImages = refCapable
+      ? this.buildViewReferenceImages(body.referenceAvatarUrl)
+      : undefined;
+    if (body.referenceAvatarUrl && !refCapable) {
+      console.log(`[CharactersService] 模型 ${modelId} 不支持参考图,已裁剪头像参考(纯文生图)`);
+    }
     const note = buildFacelessViewsNote(
       !!referenceImages,
       this.modelMetadataService.getReferenceNoteStyle(modelId),
@@ -229,9 +278,10 @@ export class CharactersService {
     aspectRatio?: string;
   } {
     const modelId = body.model || this.getDefaultImageModelId();
-    const basePrompt = this.prompts['REGENERATE'].replace(
-      '{{variation}}',
-      String(index + 1),
+    // 按厂商标准化:无负面词通道的厂商(ComfyUI/阿里云部分变体)先剔除模板内嵌负面词行
+    const basePrompt = this.stripInlineNegativeFromTemplate(
+      this.prompts['REGENERATE'].replace('{{variation}}', String(index + 1)),
+      modelId,
     );
     // 重生成场景无头像可参:纯无脸+构图硬约束
     const note = buildFacelessViewsNote(
@@ -278,14 +328,24 @@ export class CharactersService {
     }
 
     // 加载短剧角色形象图系统提示词
-    const systemPrompt = this.loadPortraitPrompt('CHARACTER_PORTRAIT');
-    // 参考头像(单张,含年龄变体头像由前端解析后传入):头部一致性;输出无脸
-    const referenceImages = this.buildViewReferenceImages(body.avatarUrl);
+    // 按厂商标准化:无负面词通道的厂商(ComfyUI/阿里云部分变体)先剔除模板内嵌负面词行
+    const portraitModelId = body.model || this.getDefaultImageModelId();
+    const systemPrompt = this.stripInlineNegativeFromTemplate(
+      this.loadPortraitPrompt('CHARACTER_PORTRAIT'),
+      portraitModelId,
+    );
+    // 纯文生图厂商(ComfyUI qwen-image-t2i)消费不了参考图:同步裁剪参考图,
+    // 否则 adapter 静默丢弃图、提示词却还在引用「图1」,输出不可控
+    const refCapable = this.canConsumeReferenceImage(portraitModelId);
+    const referenceImages = refCapable
+      ? this.buildViewReferenceImages(body.avatarUrl)
+      : undefined;
+    if (body.avatarUrl && !refCapable) {
+      console.log(`[CharactersService] 模型 ${portraitModelId} 不支持参考图,已裁剪头像参考(纯文生图)`);
+    }
     const note = buildFacelessViewsNote(
       !!referenceImages,
-      this.modelMetadataService.getReferenceNoteStyle(
-        body.model || this.getDefaultImageModelId(),
-      ),
+      this.modelMetadataService.getReferenceNoteStyle(portraitModelId),
     );
     const userPortraitPrompt = sanitizeUserPrompt(
       body.portraitPrompt,
@@ -321,7 +381,17 @@ export class CharactersService {
     const avatarUrls: string[] = [];
     const avatarAssetIds: string[] = [];
     // 参考头像（可选）：年龄变体头像等需要与主头像保持面部一致的场景使用
-    const referenceAvatarUrl = body.referenceAvatarUrl;
+    // 纯文生图厂商消费不了参考图（adapter 静默丢弃），这里按能力裁剪并记日志
+    const refCapable = this.canConsumeReferenceImage(modelId);
+    const referenceAvatarUrl =
+      refCapable && body.referenceAvatarUrl
+        ? body.referenceAvatarUrl
+        : undefined;
+    if (body.referenceAvatarUrl && !refCapable) {
+      console.log(
+        `[CharactersService] 模型 ${modelId} 不支持参考图,头像生成已裁剪参考头像(纯文生图)`,
+      );
+    }
     if (referenceAvatarUrl) {
       console.log(
         `[CharactersService] 头像生成使用参考头像: ${referenceAvatarUrl}`,

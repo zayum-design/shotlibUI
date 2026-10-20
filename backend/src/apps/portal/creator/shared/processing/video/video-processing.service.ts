@@ -10,6 +10,7 @@ import { AiAssetProxyService } from '@/shared/upload/ai-asset-proxy.service';
 import { CostPolicy } from '@/shared/billing/cost-policy';
 import { PromptLoaderService } from '@/shared/ai/application/services/prompt-loader.service';
 import { UnifiedModelRequest } from '@/shared/ai/domain/types/unified-request.type';
+import { UnifiedModelResponse } from '@/shared/ai/domain/types/unified-response.type';
 import { PollingMode } from '@/shared/ai/domain/types/task-status.enum';
 
 export type VideoGenerationMode =
@@ -18,7 +19,22 @@ export type VideoGenerationMode =
   | 'frames_to_video'
   | 'references_to_video';
 
-export interface UnifiedVideoRequest {
+/** 视频任务服务端轮询配置（submit SERVER_SIDE 与重启续跑 resumeTaskId 共用） */
+const VIDEO_POLLING_CONFIG = {
+  interval: 10000, // 10秒轮询间隔
+  maxAttempts: 180, // 最多180次
+  timeout: 1800000, // 30分钟超时
+};
+
+/** 重启恢复/任务ID 回调（Bull 处理器传参，非 API 入参） */
+interface ResumeHooks {
+  /** 上一轮已提交的远端 taskId：设置后跳过提交，直接续轮询（防重启重复提交模型） */
+  resumeTaskId?: string;
+  /** 提交成功拿到 taskId 后立即回调（处理器持久化到 job.progress 用） */
+  onTaskId?: (taskId: string) => void | Promise<void>;
+}
+
+export interface UnifiedVideoRequest extends ResumeHooks {
   modelId: string;
   mode: VideoGenerationMode;
   prompt: string;
@@ -37,7 +53,7 @@ export interface UnifiedVideoRequest {
   pollingMode?: PollingMode;
 }
 
-export interface VideoWithFramesRequest {
+export interface VideoWithFramesRequest extends ResumeHooks {
   modelId: string;
   firstFrameUrl: string;
   lastFrameUrl?: string;
@@ -66,7 +82,7 @@ export interface VideoWithFramesRequest {
   pollingMode?: PollingMode;
 }
 
-export interface VideoWithReferencesRequest {
+export interface VideoWithReferencesRequest extends ResumeHooks {
   modelId: string;
   referenceImageUrls: string[];
   prompt: string;
@@ -202,11 +218,8 @@ export class VideoProcessingService {
           },
           options: {
             pollingMode: request.pollingMode || PollingMode.SERVER_SIDE,
-            pollingConfig: {
-              interval: 10000, // 10秒轮询间隔
-              maxAttempts: 180, // 最多180次
-              timeout: 1800000, // 30分钟超时
-            },
+            pollingConfig: { ...VIDEO_POLLING_CONFIG },
+            onTaskId: request.onTaskId,
           },
         };
         break;
@@ -233,11 +246,8 @@ export class VideoProcessingService {
           },
           options: {
             pollingMode: request.pollingMode || PollingMode.SERVER_SIDE,
-            pollingConfig: {
-              interval: 10000, // 10秒轮询间隔
-              maxAttempts: 180, // 最多180次
-              timeout: 1800000, // 30分钟超时
-            },
+            pollingConfig: { ...VIDEO_POLLING_CONFIG },
+            onTaskId: request.onTaskId,
           },
         };
         break;
@@ -256,7 +266,7 @@ export class VideoProcessingService {
             duration: request.duration,
             ...request.parameters,
           },
-          options: { pollingMode: PollingMode.CLIENT_SIDE },
+          options: { pollingMode: PollingMode.CLIENT_SIDE, onTaskId: request.onTaskId },
         };
         break;
 
@@ -273,12 +283,12 @@ export class VideoProcessingService {
             resolution: request.resolution,
             ...request.parameters,
           },
-          options: { pollingMode: PollingMode.CLIENT_SIDE },
+          options: { pollingMode: PollingMode.CLIENT_SIDE, onTaskId: request.onTaskId },
         };
         break;
     }
 
-    const response = await this.modelSDK.submit(sdkRequest);
+    const response = await this.submitOrResume(request, sdkRequest, modelId, 'generate');
 
     if (!response.success) {
       // 排查日志:适配器/路由层的真实失败原因(success:false 时 error 结构全量打出)
@@ -347,10 +357,18 @@ export class VideoProcessingService {
         videoUrl: requestData.inputVideo,
       },
       parameters,
-      options: { pollingMode: PollingMode.CLIENT_SIDE },
+      options: {
+        pollingMode: PollingMode.CLIENT_SIDE,
+        onTaskId: (request as unknown as ResumeHooks).onTaskId,
+      },
     };
 
-    const response = await this.modelSDK.submit(sdkRequest);
+    const response = await this.submitOrResume(
+      request as unknown as ResumeHooks,
+      sdkRequest,
+      modelId,
+      'process',
+    );
 
     if (!response.success) {
       // 保留 taskId，便于前端在视频实际生成中时继续轮询
@@ -404,6 +422,8 @@ export class VideoProcessingService {
       projectType: request.projectType,
       projectId: request.projectId,
       pollingMode: request.pollingMode,
+      resumeTaskId: request.resumeTaskId,
+      onTaskId: request.onTaskId,
     } as any);
   }
 
@@ -428,7 +448,40 @@ export class VideoProcessingService {
       projectType: request.projectType,
       projectId: request.projectId,
       pollingMode: request.pollingMode,
+      resumeTaskId: request.resumeTaskId,
+      onTaskId: request.onTaskId,
     } as any);
+  }
+
+  /**
+   * 提交或重启续跑：
+   * - 正常路径：modelSDK.submit（提交模型 + 按 pollingMode 轮询）
+   * - resumeTaskId 存在（Bull 处理器在 job.progress 里持久化了上一轮提交的远端 taskId，
+   *   即服务端重启导致 job 被重新投递）：跳过提交，直接续轮询同一远端任务——
+   *   绝不重复提交模型（防同片段双任务、重复计费、双视频写回）
+   */
+  private async submitOrResume(
+    hooks: ResumeHooks,
+    sdkRequest: UnifiedModelRequest,
+    modelId: string,
+    logPrefix: string,
+  ): Promise<UnifiedModelResponse> {
+    if (!hooks.resumeTaskId) {
+      return this.modelSDK.submit(sdkRequest);
+    }
+    this.logger.log(
+      `[${logPrefix}] 重启恢复: 凭既有 taskId=${hooks.resumeTaskId} 续轮询，跳过重复提交`,
+    );
+    try {
+      return await this.modelSDK.waitForCompletion(hooks.resumeTaskId, modelId, {
+        ...VIDEO_POLLING_CONFIG,
+      });
+    } catch (err: any) {
+      // 续轮询失败仍保留 taskId，与提交失败路径一致，前端可凭 taskId 继续轮询
+      const resumeErr: any = new Error(err?.message || '视频生成续轮询失败');
+      resumeErr.taskId = hooks.resumeTaskId;
+      throw resumeErr;
+    }
   }
 
   /**

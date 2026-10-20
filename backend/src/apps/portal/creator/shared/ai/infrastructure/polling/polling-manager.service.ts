@@ -56,6 +56,19 @@ export class PollingManagerService {
         const response = await this.modelRouter.queryAsyncTask(taskId, modelId);
 
         if (!response.success) {
+          // 厂商明确标记不可重试的失败（典型：ComfyUI 任务已取消/已中断/已丢失）
+          // 必须立即终止——继续轮询会让已取消的任务空转占住并发许可直到超时
+          // （实测：取消后每 10s 轮询一次「任务已取消或丢失」，空转 30 分钟卡死整个队列）
+          if (response.error?.retryable === false) {
+            this.logger.warn(
+              `[PollingManager] 不可重试失败，终止轮询: taskId=${taskId}, reason=${response.error?.message}`,
+            );
+            throw new AsyncTaskFailedException(
+              taskId,
+              modelId,
+              response.error?.message || '任务失败（不可重试）',
+            );
+          }
           this.logger.warn(
             `[PollingManager] 查询失败: ${response.error?.message}`,
           );

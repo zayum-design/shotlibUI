@@ -8,15 +8,21 @@
 # 修改源码不会自动重启/重新编译,改了代码需重新执行 ./build.sh restart。
 #
 # 用法:
-#   ./build.sh            构建并启动后端(:3001) + 前端(:5175),端口被占时强制释放
+#   ./build.sh            构建并启动后端(:3002) + 前端(:5176),端口被占时强制释放
 #   ./build.sh run        跳过构建,直接用已有 dist 启动(首次须先 build 过一次)
 #   ./build.sh stop       停止两端
 #   ./build.sh restart    重新构建并启动
 #   ./build.sh status     查看运行状态
 #   ./build.sh logs       跟踪两端日志(Ctrl+C 退出)
 #
-# 前置:本机 PostgreSQL 已运行(5432);首次自动创建 shotlib_oss 库;
+# 前置:本机 PostgreSQL 已运行(5432);首次自动创建 shotlib_local_build 库
+#       (与 dev.sh 的 shotlib_local_dev、旧测试库 shotlib_oss_test 完全隔离,
+#       build 版是稳定运行环境,dev 折腾不影响它;可用 DB_DATABASE 改名);
+#       表结构由后端 synchronize 自动创建。
+#       本机 Redis 已运行(6379);使用逻辑库 db=2(Bull 队列/缓存/手机票据与
+#       dev.sh 的 db=1 隔离,互不捞对方残留的排队任务;可用 REDIS_DB 改名)。
 #       后端配置在 backend/.env(首次自动从 .env.development 复制)。
+# 端口:后端 :3002、前端 :5176(与 dev.sh 的 3001/5175 分开,两端可同时运行)。
 # =============================================================================
 set -euo pipefail
 
@@ -28,9 +34,11 @@ BACKEND_PID_FILE="$RUN_DIR/backend.pid"
 FRONTEND_PID_FILE="$RUN_DIR/frontend.pid"
 BACKEND_LOG="$RUN_DIR/backend.log"
 FRONTEND_LOG="$RUN_DIR/frontend.log"
-BACKEND_PORT=3001
-FRONTEND_PORT=5175
-DB_NAME="${DB_DATABASE:-shotlib_oss}"
+BACKEND_PORT=3002
+FRONTEND_PORT=5176
+DB_NAME="${DB_DATABASE:-shotlib_local_build}"
+# Redis 逻辑库:与 dev.sh(db=1)隔离,防止互相处理对方残留的 Bull 任务
+REDIS_DB_INDEX="${REDIS_DB:-2}"
 
 # ---------- 工具函数 ----------
 
@@ -134,12 +142,23 @@ start_backend() {
   log "启动后端(生产模式) → http://localhost:$BACKEND_PORT (日志: $BACKEND_LOG)"
   (
     cd "$BACKEND_DIR"
+    # PORT 必须注入: backend/.env 写死 PORT=3001(dev 的端口),不覆盖则 build 后端
+    # 会错绑到 3001——与 dev 后端同端口互抢(macOS SO_REUSEADDR 下后启动者暗中接管,
+    # 前端 5176 代理到 3002 却无任何监听,页面 API 全部 ECONNREFUSED)。
     # CORS_ALLOWED_ORIGINS 必须注入:生产模式白名单默认只有 shotlib.com 域名,
-    # vite preview 代理会透传 Origin(http://localhost:5175),不注入则所有 API
+    # vite preview 代理会透传 Origin(http://localhost:5176),不注入则所有 API
     # 被 CORS 拒绝(页面能打开但角色/场景/道具/片段数据全空)。
+    # DB_DATABASE 必须注入:.env 里写的是旧库名,不覆盖会连错库
+    # (统一使用稳定环境库 shotlib_local_build,与 dev.sh 的 shotlib_local_dev 隔离,
+    # 可用 DB_DATABASE 环境变量改名)。
+    # REDIS_DB 必须注入:逻辑库 db=2,与 dev.sh(db=1)的队列/缓存/票据 keyspace 隔离,
+    # 防止 dev 后端捞走 build 残留的排队任务(反之亦然)。
     # 进程环境变量优先级高于 .env 文件,仅影响 build.sh 启动的实例。
     NODE_ENV=production \
-      CORS_ALLOWED_ORIGINS="http://localhost:$FRONTEND_PORT,http://localhost:5174,http://localhost:5173" \
+      PORT="$BACKEND_PORT" \
+      CORS_ALLOWED_ORIGINS="http://localhost:$FRONTEND_PORT,http://localhost:5175,http://localhost:5174,http://localhost:5173" \
+      DB_DATABASE="$DB_NAME" \
+      REDIS_DB="$REDIS_DB_INDEX" \
       nohup node dist/src/main.js > "$BACKEND_LOG" 2>&1 &
     echo $! > "$BACKEND_PID_FILE"
   )
@@ -150,8 +169,11 @@ start_frontend() {
   log "启动前端(vite preview) → http://localhost:$FRONTEND_PORT (日志: $FRONTEND_LOG)"
   (
     cd "$FRONTEND_DIR"
-    # 关键:代理指向开源版后端 3001,而非商业版默认 3000
+    # 关键:代理指向开源版 build 版后端 3002,而非商业版默认 3000 / dev 版 3001。
+    # VITE_PREVIEW_PORT 必须注入: vite.config.ts 的 preview.port 支持环境变量覆盖
+    # (默认 5175 与 dev.sh 冲突),不注入则 preview 仍会占 5175 与 dev 前端互杀。
     VITE_API_PROXY_TARGET="http://localhost:$BACKEND_PORT" \
+      VITE_PREVIEW_PORT="$FRONTEND_PORT" \
       nohup npm run preview > "$FRONTEND_LOG" 2>&1 &
     echo $! > "$FRONTEND_PID_FILE"
   )

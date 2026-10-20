@@ -58,13 +58,10 @@ export const CharacterFullBodySection: React.FC<CharacterFullBodySectionProps> =
   const resolvedFullBodyUrl = useResolvedImageUrl(fullBodyImage?.assetId, fullBodyImage?.imageUrl);
   const hasFullBodyResolved = !!resolvedFullBodyUrl;
 
-  // 多视图必须带头像参考生成:文生图模型(image_to_image!==true)不下发可选;
-  // 当前选中值不在过滤列表时回退到首个参考图模型(选中值可能来自头像模型,是文生图)
-  const refImageModels = imageModels.filter((m) => m.supports?.image_to_image === true);
-  const effectiveViewsModel =
-    refImageModels.length > 0 && !refImageModels.some((m) => m.id === selectedViewsModel)
-      ? refImageModels[0].id
-      : selectedViewsModel;
+  // 下拉框恢复全量图片模型(文生图+图生图):纯文生图模型不支持消费头像参考
+  // (adapter 按 supports.image_to_image 静默丢弃),选择时给出提示,由用户自行权衡
+  const refImageModels = imageModels;
+  const effectiveViewsModel = selectedViewsModel;
 
   return (
     <>
@@ -130,8 +127,19 @@ export const CharacterFullBodySection: React.FC<CharacterFullBodySectionProps> =
           options={refImageModels.map((m) => ({
             value: m.id,
             label: (
-              <Tooltip title={m.description}>
-                <span>{m.name}</span>
+              <Tooltip
+                title={
+                  m.supports?.image_to_image === true
+                    ? m.description
+                    : `${m.description || m.name}（文生图：不使用头像参考，仅按描述生成）`
+                }
+              >
+                <span>
+                  {m.name}
+                  {m.supports?.image_to_image !== true && (
+                    <span className="text-text-muted text-xs ml-1">·文生图</span>
+                  )}
+                </span>
               </Tooltip>
             ),
             disabled: m.disabled,

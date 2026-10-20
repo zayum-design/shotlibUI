@@ -9,10 +9,12 @@
 import { ConfigProvider, theme, App as AntApp, Modal, message } from 'antd';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useEffect, useState, type ReactNode } from 'react';
-import { Plus, Trash2, ArrowLeft } from 'lucide-react';
+import { Plus, Trash2, ArrowLeft, Lightbulb } from 'lucide-react';
 import { Button } from 'antd';
 import { useProjectStore } from '@/shared/stores/projectStore';
 import { WorkflowPage } from '@/modules/create/drama/workflow/pages';
+import { CreativeWorkflowPage } from '@/modules/create/creative/pages/CreativeWorkflowPage';
+import { CreativeEntryPage } from '@/modules/create/creative/pages/CreativeEntryPage';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { useThemeStore } from '@/shared/stores/themeStore';
 import { bindMessage } from '@/shared/utils/message';
@@ -220,6 +222,15 @@ function DramaEntryPage() {
             <div className="flex items-center gap-3">
               {view === 'active' && (
                 <Button
+                  size="large"
+                  icon={<Lightbulb size={18} />}
+                  onClick={() => navigate('/create/creative')}
+                >
+                  创意视频
+                </Button>
+              )}
+              {view === 'active' && (
+                <Button
                   type="primary"
                   size="large"
                   icon={<Plus size={18} />}
@@ -290,11 +301,10 @@ function App() {
   const { theme: currentTheme } = useThemeStore();
   const location = useLocation();
 
-  // 从 pathname 解析 drama workflow 的 projectId（而非 useParams，避免与 zustand 更新竞态）
-  const paramProjectId = (() => {
-    const m = location.pathname.match(/\/create\/drama\/workflow\/([^\/]+)/);
-    return m?.[1];
-  })();
+  // 从 pathname 解析 drama/creative workflow 的 projectId（而非 useParams，避免与 zustand 更新竞态）
+  const workflowMatch = location.pathname.match(/\/create\/(drama|creative)\/workflow\/([^\/]+)/);
+  const workflowCategory = workflowMatch?.[1];
+  const paramProjectId = workflowMatch?.[2];
 
   // 从 URL pathname 同步项目 ID 到 store
   // 用 useLocation.pathname 替代 useParams，确保每次 effect 执行时读取的是当前真实 URL，
@@ -321,8 +331,10 @@ function App() {
     },
   };
 
-  // 仅根据 URL 判断：有 projectId 时显示工作流页面，否则显示短剧项目入口页
+  // 仅根据 URL 判断：有 projectId 时显示工作流页面，否则显示项目入口页
+  // （drama 走短剧入口；/create/creative 前缀走创意短视频入口）
   const showWorkflowPage = !!paramProjectId;
+  const isCreativeEntry = location.pathname.startsWith('/create/creative');
 
   if (!showWorkflowPage) {
     return (
@@ -331,7 +343,7 @@ function App() {
         <ConfigProvider theme={antdTheme}>
           <AntApp>
             <MessageBinder>
-              <DramaEntryPage />
+              {isCreativeEntry ? <CreativeEntryPage /> : <DramaEntryPage />}
             </MessageBinder>
           </AntApp>
         </ConfigProvider>
@@ -339,7 +351,7 @@ function App() {
     );
   }
 
-  // 有项目时显示 WorkflowPage
+  // 有项目时显示 WorkflowPage（creative 项目走创意工作流薄封装，step1 为创意输入面板）
   return (
     <>
       {/* 升级维护全屏遮罩:任意 API 收到 503 MAINTENANCE 时接管界面 */}
@@ -347,7 +359,7 @@ function App() {
       <ConfigProvider theme={antdTheme}>
         <AntApp>
           <MessageBinder>
-            <WorkflowPage />
+            {workflowCategory === 'creative' ? <CreativeWorkflowPage /> : <WorkflowPage />}
           </MessageBinder>
         </AntApp>
       </ConfigProvider>

@@ -42,9 +42,16 @@ import {
   resolveVariantWorkflow,
 } from './comfyui-shared';
 
-/** 轮询:间隔 3s,上限 15 分钟(图片任务量级) */
+/** 轮询:间隔 3s。上限默认 60 分钟——自建 GPU 有排队/大图场景,15 分钟实测不够
+ * (任务实际完成了但轮询先放弃,产物留在服务器 history);可用环境变量
+ * COMFYUI_IMAGE_POLL_TIMEOUT_MIN 按机器算力调整 */
 const POLL_INTERVAL_MS = 3000;
-const POLL_MAX_ATTEMPTS = 300;
+const POLL_MAX_ATTEMPTS = (() => {
+  const min = parseInt(process.env.COMFYUI_IMAGE_POLL_TIMEOUT_MIN || '', 10);
+  return Number.isFinite(min) && min > 0
+    ? Math.ceil((min * 60 * 1000) / POLL_INTERVAL_MS)
+    : 1200; // 默认 60 分钟
+})();
 /** 轮询期间容忍的连续网络错误次数(超过才放弃;服务器任务仍在执行,放弃后结果留 history) */
 const MAX_CONSECUTIVE_POLL_ERRORS = 5;
 /**
@@ -145,7 +152,19 @@ export class ComfyUIImageAdapter extends BaseAdapter {
       height,
       seed: numberParam(request, 'seed', randomSeed()),
       steps: numberParam(request, 'steps', 30),
-      denoise: numberParam(request, 'denoise', 0.85),
+      // 按 operation 区分默认去噪(参考图生图 vs 真编辑):
+      // - generate+参考图(多视图/形象照/年龄变体头像):Qwen-Image-Edit 工作流,
+      //   参考图必须只通过 image token 做条件——denoise=1.0 让 latent 从纯噪声起步;
+      //   若用编辑强度(0.85),VAEEncode 底图会保留参考图构图,实测头像参考直接
+      //   输出头像、三视图永远出不来(业务语义是 Seedream 式 reference_images 参考
+      //   生图,不是"修改这张图")
+      // - edit(画布/图片编辑):0.85 保持底图结构做真实编辑
+      // 业务侧仍可用 parameters.denoise 显式覆盖
+      denoise: numberParam(
+        request,
+        'denoise',
+        request.operation === 'edit' ? 0.85 : 1.0,
+      ),
     };
 
     // 图生图:上传参考图并替换 LoadImage 占位符
@@ -170,6 +189,26 @@ export class ComfyUIImageAdapter extends BaseAdapter {
     }
 
     const workflow = injectWorkflow(template, params);
+
+    // 参考图生图(denoise>=1.0):latent 尺寸必须按目标画幅走 EmptyLatentImage——
+    // 否则 latent 来自 VAEEncode(参考图),输出尺寸恒等于参考图尺寸(头像 1:1),
+    // 三视图/形象照要求的 16:9 宽高注不进去,实测输出 1:1;
+    // 真编辑(denoise<1.0):保持 VAEEncode,输出尺寸=底图尺寸(编辑语义)
+    if ((params.denoise ?? 1) >= 1.0) {
+      const emptyLatentId = Object.entries(workflow).find(
+        ([, node]) => node.class_type === 'EmptyLatentImage',
+      )?.[0];
+      const sampler = Object.values(workflow).find(
+        (node) => node.class_type === 'KSampler',
+      );
+      if (emptyLatentId && sampler) {
+        (sampler.inputs as Record<string, unknown>).latent_image = [
+          emptyLatentId,
+          0,
+        ];
+      }
+    }
+
     const { prompt_id } = await submitPrompt(fetcher, baseUrl, workflow);
 
     // 轮询 history 直到完成(提交即入队,记录可能延迟出现)
@@ -228,6 +267,23 @@ export class ComfyUIImageAdapter extends BaseAdapter {
           processingTime: Date.now() - startedAt,
         });
       }
+    }
+
+    // 超时前最后一查:轮询期间服务器可能刚好跑完(尤其自建 GPU 排队场景,
+    // 任务实际完成但最后一次轮询没赶上),能取到产物就按成功返回,不再误报超时
+    try {
+      const finalEntry = await getPromptHistory(fetcher, baseUrl, prompt_id);
+      if (finalEntry?.status?.completed) {
+        const urls = collectOutputUrls(baseUrl, finalEntry);
+        if (urls.length > 0) {
+          return this.buildSuccessResponse(
+            { urls, status: TaskStatus.COMPLETED },
+            { modelId: request.modelId, processingTime: Date.now() - startedAt },
+          );
+        }
+      }
+    } catch {
+      // 最后一查网络失败不阻塞,按原超时路径报错
     }
 
     throw new ModelException(

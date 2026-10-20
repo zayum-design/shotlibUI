@@ -119,8 +119,10 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             const jobId = jobData.jobId;
 
             const pollResult = await workflowApi.pollJobStatus<workflowApi.GenerateAvatarResponse>(jobId, {
+
+              taskEntryId: taskId,
               interval: 3000,
-              maxWaitTime: 15 * 60 * 1000,
+              maxWaitTime: 60 * 60 * 1000,
               onPoll: (attempt) => {
                 incrementPollCount(taskId);
               },
@@ -308,8 +310,10 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
 
         if (jobData?.jobId) {
           const pollResult = await workflowApi.pollJobStatus<workflowApi.GenerateAvatarResponse>(jobData.jobId, {
+
+            taskEntryId: taskId,
             interval: 3000,
-            maxWaitTime: 15 * 60 * 1000,
+            maxWaitTime: 60 * 60 * 1000,
             onPoll: () => incrementPollCount(taskId),
           });
           if (!pollResult.success) {
@@ -422,8 +426,10 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             const jobId = jobData.jobId;
 
             const pollResult = await workflowApi.pollJobStatus<workflowApi.GenerateCharacterViewsResponse>(jobId, {
+
+              taskEntryId: taskId,
               interval: 3000,
-              maxWaitTime: 15 * 60 * 1000,
+              maxWaitTime: 60 * 60 * 1000,
               onPoll: (attempt) => {
                 incrementPollCount(taskId);
               },
@@ -526,8 +532,8 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
       }
 
       const filteredGlobalPrompt = era?.globalPrompt && !String(era.globalPrompt).startsWith('undefined') ? era.globalPrompt : undefined;
-      // args 单点：doGenerate 与 triggerPreview 共用（多视图固定 16:9；形象照固定 9:16）
-      const aspectRatio = isMultiView ? '16:9' : '9:16';
+      // args 单点：doGenerate 与 triggerPreview 共用（多视图/形象照均固定 16:9）
+      const aspectRatio = '16:9';
       const currentEpisodeNumber = get().currentEpisodeNumber ?? 1;
 
       const doGenerate = async () => {
@@ -574,8 +580,10 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             const jobId = jobData.jobId;
 
             const pollResult = await workflowApi.pollJobStatus<workflowApi.RegenerateViewResponse>(jobId, {
+
+              taskEntryId: taskId,
               interval: 3000,
-              maxWaitTime: 15 * 60 * 1000,
+              maxWaitTime: 60 * 60 * 1000,
               onPoll: (attempt) => {
                 incrementPollCount(taskId);
               },
@@ -738,8 +746,10 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           if (jobData?.jobId) {
             const jobId = jobData.jobId;
             const pollResult = await workflowApi.pollJobStatus(jobId, {
+
+              taskEntryId: taskId,
               interval: 3000,
-              maxWaitTime: 15 * 60 * 1000,
+              maxWaitTime: 60 * 60 * 1000,
               onPoll: () => incrementPollCount(taskId),
             });
             if (!pollResult.success) {

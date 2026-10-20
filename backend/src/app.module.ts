@@ -82,6 +82,9 @@ import { ResponseInterceptor } from './core/common/interceptors/response.interce
                 host: configService.get('REDIS_HOST') || 'localhost',
                 port: parseInt(configService.get('REDIS_PORT') || '6379', 10),
                 password: configService.get('REDIS_PASSWORD') || undefined,
+                // Redis 逻辑库索引：本地 dev.sh(:1)/build.sh(:2) 用不同库隔离
+                // Bull 队列与缓存/票据 keyspace，互不捞对方残留任务；未设置默认 0（线上）
+                db: parseInt(configService.get('REDIS_DB') || '0', 10),
               },
               defaultJobOptions: {
                 removeOnComplete: 100,

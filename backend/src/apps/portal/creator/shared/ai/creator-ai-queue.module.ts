@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { BullModule } from '@nestjs/bull';
 import { QueueStatusController } from './queue-status.controller';
+import { UploadModule } from '@/shared/upload/upload.module';
 
 const redisEnabled = process.env.REDIS_ENABLED !== 'false';
 
@@ -12,7 +13,7 @@ const redisEnabled = process.env.REDIS_ENABLED !== 'false';
 @Module({
   imports: [
     ...(redisEnabled
-      ? [BullModule.registerQueue({ name: 'creator-ai-generation' })]
+      ? [BullModule.registerQueue({ name: 'creator-ai-generation' }), UploadModule]
       : []),
   ],
   controllers: [...(redisEnabled ? [QueueStatusController] : [])],

@@ -30,9 +30,10 @@ export default defineConfig({
     proxy: apiProxy,
   },
   // vite preview(开源版 build.sh 生产模式)与 dev server 共用同一套代理
+  // 端口支持 VITE_PREVIEW_PORT 覆盖:build.sh 传 5176 与 dev.sh(5175)同时运行
   preview: {
     host: '0.0.0.0',
-    port: 5175,
+    port: parseInt(process.env.VITE_PREVIEW_PORT || '5175', 10),
     proxy: apiProxy,
   },
 })

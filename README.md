@@ -85,12 +85,15 @@ docker compose up -d --build
 ./dev.sh logs       # 跟踪日志
 ```
 
+dev 环境默认使用**独立开发库 `shotlib_local_dev`**(首次自动建库建表)与
+**Redis 逻辑库 db1**(Bull 队列/缓存/手机票据),与 build 环境完全隔离。
+
 生产构建模式(`build.sh`,与 dev.sh 对应):先把双端编译成产物,
 再以后端 dist + 前端 vite preview 方式运行,适合验证生产构建行为
 (路径别名、assets 拷贝、静态导出等):
 
 ```bash
-./build.sh            # 构建并启动(后端:3001 前端:5175),端口被占时强制释放
+./build.sh            # 构建并启动(后端:3002 前端:5176),端口被占时强制释放
 ./build.sh run        # 跳过构建,直接用已有 dist 启动(首次须先 build 过一次)
 ./build.sh stop       # 停止两端
 ./build.sh restart    # 重新构建并启动
@@ -98,8 +101,13 @@ docker compose up -d --build
 ./build.sh logs       # 跟踪两端日志(Ctrl+C 退出)
 ```
 
-前置同 dev.sh(本机 PostgreSQL,首次自动建 `shotlib_oss` 库;后端配置在
-`backend/.env`,首次自动从 `.env.development` 复制)。注意:与 dev.sh 不同,
+build 环境默认使用**独立稳定库 `shotlib_local_build`**(首次自动建库建表)与
+**Redis 逻辑库 db2**。两端端口/数据库/队列空间完全隔离,**可同时运行互不干扰**
+(dev 折腾不影响 build 稳定环境)。改库名/Redis 库可用 `DB_DATABASE`/`REDIS_DB`
+环境变量覆盖;旧数据所在库 `shotlib_oss_test` 不受影响,可随时切回。
+
+前置同 dev.sh(本机 PostgreSQL;后端配置在 `backend/.env`,
+首次自动从 `.env.development` 复制)。注意:与 dev.sh 不同,
 修改源码不会自动重编,改了代码需重新执行 `./build.sh restart`。
 
 手动方式:

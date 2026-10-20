@@ -343,15 +343,17 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
       const freshScenes = freshState.scenes;
 
       // 合规前置检查（与批量生成共用同一套门禁逻辑，见 videoComplianceCheck.ts）
-      const { hasUncompliant } = checkEpisodeVideoCompliance({
+      const { needsCompliance, hasUncompliant } = checkEpisodeVideoCompliance({
         episode: freshEpisode,
         characters,
         scenes: freshScenes,
         videoModels,
         currentEpisodeNumber: currentEpisodeNumber ?? 1,
       });
-      // 存在未完成合规入库的图片，或衍生片段（对话框内展示视频延长素材供用户审查确认）→ 打开合规检查对话框
-      if (hasUncompliant || hasDerivativeFirstFrameRef(freshEpisode, freshScenes)) {
+      // 仅当当前视频模型需要合规（厂商注册表判定，读厂商 model.json 的 requires_compliance）时
+      // 才弹合规审查对话框；comfyUI 等自托管模型（requires_compliance=false）跳过对话框直接生成
+      // （衍生片段的尾帧注入 prepareDerivativeFirstFrame 已在上方自动完成，不受影响）
+      if (needsCompliance && (hasUncompliant || hasDerivativeFirstFrameRef(freshEpisode, freshScenes))) {
         setComplianceDialogOpen(true);
         return;
       }

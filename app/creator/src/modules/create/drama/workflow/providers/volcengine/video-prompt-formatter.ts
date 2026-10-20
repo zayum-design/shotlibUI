@@ -54,6 +54,8 @@ export function formatVolcengineVideoPrompt(
     // 优先使用形象照作为装束参考，其次使用多视图
     if (portraitNum) {
       parts.push(`穿衣穿搭造型、装束样式严格遵守 [图${portraitNum}]`);
+      // 形象照参考：发型完全参照形象图（发型是角色辨识度高频漂移点）
+      parts.push(`角色发型完全参考 [图${portraitNum}]，全程保持一致不得改动`);
     } else if (costumeNum) {
       parts.push(`穿衣穿搭造型、装束样式严格遵守 [图${costumeNum}]`);
     }
@@ -107,7 +109,7 @@ export function formatVolcengineVideoPrompt(
       .replace(/@<portrait\s+[^>]*character-id="([^"]+)"[^>]*>([^<]*)<\/portrait>/g, (_m, charId: string, name: string) => {
         const num = charIdToPortraitImageNum?.get(charId);
         if (num && !charIdToFaceImageNum.has(charId)) {
-          return `${name.trim()}，穿衣穿搭造型、装束样式严格遵守 [图${num}]`;
+          return `${name.trim()}，穿衣穿搭造型、装束样式严格遵守 [图${num}]，角色发型完全参考 [图${num}]，全程保持一致不得改动`;
         }
         return name;
       })

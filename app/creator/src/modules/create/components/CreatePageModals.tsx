@@ -41,8 +41,8 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
       footer={null}
     >
       <div className="py-4 space-y-6">
-        {/* 创作模式选择（广告片固定为即时创作） */}
-        {activeTab !== 'advertisement' && (
+        {/* 创作模式选择（广告片固定为即时创作；创意短视频固定为剧本工作流） */}
+        {activeTab !== 'advertisement' && activeTab !== 'creative' && (
           <div>
             <label className="block text-sm font-medium text-text-secondary mb-3">
               选择创作模式

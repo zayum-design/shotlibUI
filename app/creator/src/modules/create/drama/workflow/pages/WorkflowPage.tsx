@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useRef } from 'react';
+import { useEffect, useState, useCallback, useRef, type ComponentType } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
 import { Modal, message } from 'antd';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
@@ -7,6 +7,7 @@ import { WorkflowEpisodeTabs } from '@/modules/create/drama/workflow/components/
 import { WorkflowMainContent } from '@/modules/create/drama/workflow/components/WorkflowMainContent';
 import { GlobalAssetsModal } from '@/modules/create/drama/workflow/components/GlobalAssetsModal';
 import { useWorkflowStore, setWorkflowPreviewRequestCallback, loadWorkflowFromServer as loadFromServer, setSaveConflictCallback, getUnsavedChanges } from '@/modules/create/drama/workflow/stores/workflowStore';
+import { sanitizeCachedEpisodes } from '@/modules/create/drama/workflow/stores/workflowStore.episode.video';
 import { setEpisodeDataVersion } from '@/modules/create/drama/workflow/stores/workflowStore.sync.save';
 import { flush as flushSave, clearEpisodeDataVersion } from '@/modules/create/drama/workflow/stores/workflowStore.sync.save';
 import { loadWorkflowFromCache } from '@/modules/create/drama/workflow/stores/workflowStore.storage';
@@ -63,7 +64,22 @@ const steps = [
   },
 ];
 
-export function WorkflowPage() {
+interface WorkflowPageProps {
+  /**
+   * 可选：覆盖左侧步骤条定义（标题/描述/图标）。
+   * 不传时走模块内默认 steps，drama 渲染路径逐字节不变（零干扰原则）。
+   */
+  stepsOverride?: typeof steps;
+  /**
+   * 可选：替换 step1 面板组件（如创意模块的 CreativeIdeaInput）。
+   * 不传时渲染现有 ScriptInput。
+   */
+  stepZeroComponent?: ComponentType<{ onStepChange: (step: number) => void }>;
+}
+
+export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageProps = {}) {
+  // 步骤条定义：默认走模块内 steps，仅 creative 薄封装传入覆盖（drama 恒为默认）
+  const stepList = stepsOverride ?? steps;
   const {
     currentStep, setCurrentStep, script,
     parseScript, isParsingScript, isGeneratingScript, generateEpisodes,
@@ -488,8 +504,21 @@ export function WorkflowPage() {
       // 先从缓存读取（秒开）
       const cachedData = await loadWorkflowFromCache(projectId, targetEpisode);
       if (cachedData && Object.keys(cachedData).length > 0) {
+        // 排障追踪：缓存里的在途生成标记（videoTaskId）数量——缓存残留是幽灵恢复的燃料
+        {
+          const eps = (cachedData as any).episodes || [];
+          const withTask = eps.filter((e: any) => e?.videoTaskId).map((e: any) => `${e.title}(${String(e.videoTaskId).slice(0, 8)})`);
+          if (withTask.length > 0) {
+            // eslint-disable-next-line no-console
+            console.warn(`[LOAD-TRACE] 缓存载入 episodes ${eps.length} 个，其中带 videoTaskId ${withTask.length} 个:`, withTask);
+          }
+        }
         useWorkflowStore.setState({
           ...cachedData,
+          // 缓存消杀：剥离无主的在途生成标记（历史幽灵写回 autosave 进缓存的旧
+          // taskId/isGenerating）——不剥离的话 load 效应每次重跑都会重新注入，
+          // 与清除逻辑形成永动振荡；正规在途生成（processing/任务条目认领）不受影响
+          episodes: sanitizeCachedEpisodes((cachedData as any).episodes || []),
           currentProjectId: projectId,
           currentEpisodeNumber: targetEpisode,
           isSimplifiedMode: targetEpisode !== 1,
@@ -504,6 +533,25 @@ export function WorkflowPage() {
       console.log('[WorkflowPage] 开始调用 loadWorkflowFromServer...');
       const result = await loadFromServer(projectId, 'drama', targetEpisode);
       if (result) {
+        // 排障追踪：服务端返回的 episodes 情况
+        {
+          const srvEps = (result.episodeData as any)?.episodes;
+          // eslint-disable-next-line no-console
+          console.log(`[LOAD-TRACE] 服务端返回 episodes: ${Array.isArray(srvEps) ? `${srvEps.length} 个（带taskId ${srvEps.filter((e: any) => e?.videoTaskId).length} 个）` : '缺失(undefined)——缓存 episodes 将残留!'}`);
+        }
+        // 关键防线：服务端未返回 episodes 时，缓存残留的 episodes 里的在途标记
+        // （videoTaskId/isGenerating）必须剥离——否则 checkPendingVideoTasks 会把
+        // 旧 taskId 恢复成幽灵生成，从 ComfyUI history 把旧视频写回（实测根因）
+        if (!(result.episodeData as any)?.episodes) {
+          const eps = (useWorkflowStore.getState().episodes || []).map((e: any) =>
+            e.videoTaskId || e.isGenerating
+              ? { ...e, videoTaskId: undefined, isGenerating: false, videoTaskStatus: undefined, videoTaskError: undefined, videoGenerationProgress: 0 }
+              : e,
+          );
+          useWorkflowStore.setState({ episodes: eps });
+          // eslint-disable-next-line no-console
+          console.warn('[WorkflowPage] 服务端未返回 episodes，已剥离缓存 episodes 的在途生成标记（防幽灵恢复）');
+        }
         // 恢复乐观锁版本基准：否则刷新后首次保存不带 expectedVersion 盲写，
         // 服务端中间版本变化无法感知（本会话被其他写入污染时尤为危险）
         if (typeof result.episodeDataVersion === 'number') {
@@ -789,12 +837,13 @@ export function WorkflowPage() {
       <WorkflowMainContent
         isSimplifiedMode={isSimplifiedMode}
         currentEpisode={currentEpisode}
-        steps={steps}
+        steps={stepList}
         currentStep={currentStep}
         localCurrentStep={localCurrentStep}
         setLocalCurrentStep={setLocalCurrentStep}
         getStepStatus={getStepStatus}
         onStepClick={handleStepClick}
+        stepZeroComponent={stepZeroComponent}
         script={script}
         hasScriptSplitData={hasScriptSplitData}
         hasEpisodesData={hasEpisodesData}

@@ -54,12 +54,12 @@ def parse_ts(value: str) -> str:
     return value or '-'
 
 
-def draw_wrapped(draw: ImageDraw.ImageDraw, text: str, xy, font,
-                 max_width: int, fill, line_gap: int = 8):
-    """按像素宽度逐字换行(中文友好),返回结束 y 坐标。
+def wrap_lines(draw: ImageDraw.ImageDraw, text: str, font,
+               max_width: int) -> list:
+    """按像素宽度逐字折行(中文友好),返回物理行列表(不绘制)。
     提示词可能含 \\n(视频链路会追加多行后缀),textlength 不支持多行文本,
     先拆成物理行再逐行折行。"""
-    x, y = xy
+    lines = []
     for physical_line in (text or '').split('\n'):
         line = ''
         for ch in physical_line:
@@ -67,12 +67,20 @@ def draw_wrapped(draw: ImageDraw.ImageDraw, text: str, xy, font,
             if draw.textlength(candidate, font=font) <= max_width or not line:
                 line = candidate
             else:
-                draw.text((x, y), line, font=font, fill=fill)
-                y += font.size + line_gap
+                lines.append(line)
                 line = ch
         if line:
-            draw.text((x, y), line, font=font, fill=fill)
-            y += font.size + line_gap
+            lines.append(line)
+    return lines or ['']
+
+
+def draw_wrapped(draw: ImageDraw.ImageDraw, text: str, xy, font,
+                 max_width: int, fill, line_gap: int = 8):
+    """逐行绘制折行文本,返回结束 y 坐标。基于 wrap_lines 的纯绘制封装。"""
+    x, y = xy
+    for line in wrap_lines(draw, text, font, max_width):
+        draw.text((x, y), line, font=font, fill=fill)
+        y += font.size + line_gap
     return y
 
 
@@ -112,50 +120,76 @@ def main() -> int:
     margin = int(48 * scale)
     title_font = load_font(int(52 * scale))
     label_font = load_font(int(30 * scale))
-    body_font = load_font(int(34 * scale))
     small_font = load_font(int(26 * scale))
 
     y = margin
-    # 顶部标题带
+    # 顶部标题带(压低高度,把空间让给提示词)
     kind_label = 'IMAGE 图片' if args.kind == 'image' else 'VIDEO 视频'
-    draw.rectangle([margin, y, width - margin, y + int(72 * scale)], fill=accent)
-    draw.text((margin + int(16 * scale), y + int(12 * scale)),
+    draw.rectangle([margin, y, width - margin, y + int(56 * scale)], fill=accent)
+    draw.text((margin + int(16 * scale), y + int(13 * scale)),
               f'{kind_label} · {args.vendor}',
               font=label_font, fill=(10, 16, 30))
-    y += int(72 * scale) + int(28 * scale)
+    y += int(56 * scale) + int(16 * scale)
 
-    # 提示词区块
+    # ---- 先测量底部区块(信息行 + 参考附件)的精确高度,给提示词腾出空间 ----
+    # 信息压缩成两行 + 附件内联:480p 小画布也能给提示词留出足够高度
+    info_lines = [
+        (f'提交 {parse_ts(args.submitted_at)} · '
+         f'渲染 {parse_ts(args.render_at)}'),
+        (f'任务 {args.task_id or "-"} · '
+         f'尺寸 {args.width}×{args.height}'),
+    ]
+    ref_text = ('参考附件:' + '、'.join(args.ref)) if args.ref else '参考附件: (无)'
+    row_h = small_font.size + int(8 * scale)
+    ref_lines = wrap_lines(draw, ref_text, small_font, width - margin * 2)
+    bottom_h = len(info_lines) * row_h + int(8 * scale) \
+        + len(ref_lines) * (small_font.size + 4)
+
+    # 提示词区块:标签行 + 可用高度(画布底留 margin,与底部区块再留 16px 间距)
     draw.text((margin, y), '提示词 Prompt', font=label_font, fill=accent)
-    y += int(40 * scale)
-    y = draw_wrapped(draw, args.prompt or '(空)',
-                     (margin, y), body_font, width - margin * 2, fg)
+    y += int(32 * scale)
+    available = height - margin - bottom_h - y - int(16 * scale)
+
+    # 自适应字号:视频提示词很长(角色前缀 + 分镜时间线,常 500+ 字),
+    # 从小号候选里选「能完整放下」的最大字号;图片提示词短,从大号开始
+    size_candidates = [26, 24, 22, 20, 18, 16, 14] if args.kind == 'video' \
+        else [34, 30, 28, 26, 24, 22, 20, 18]
+    line_gap = 4
+    prompt_text = args.prompt or '(空)'
+    prompt_font = None
+    prompt_lines = None
+    for size in size_candidates:
+        font = load_font(max(10, int(size * scale)))
+        lines = wrap_lines(draw, prompt_text, font, width - margin * 2)
+        if len(lines) * (font.size + line_gap) <= available:
+            prompt_font = font
+            prompt_lines = lines
+            break
+    truncated = prompt_font is None
+    if truncated:
+        # 最小字号也放不下:截断到可用行数(末行留给截断标记),保证不压底部信息
+        prompt_font = load_font(max(10, int(size_candidates[-1] * scale)))
+        max_lines = max(1, int(available // (prompt_font.size + line_gap)) - 1)
+        prompt_lines = wrap_lines(draw, prompt_text, prompt_font,
+                                  width - margin * 2)[:max_lines]
+
+    for line in prompt_lines:
+        draw.text((margin, y), line, font=prompt_font, fill=fg)
+        y += prompt_font.size + line_gap
+    if truncated:
+        draw.text((margin, y), '⋯(提示词过长,已截断)', font=prompt_font, fill=fg_dim)
+        y += prompt_font.size + line_gap
     y += int(16 * scale)
 
-    # 信息行
-    info_lines = [
-        ('生成时间(提交)', parse_ts(args.submitted_at)),
-        ('实时渲染时间', parse_ts(args.render_at)),
-        ('任务号', args.task_id or '-'),
-        ('尺寸', f'{args.width}×{args.height}'),
-    ]
-    for label, value in info_lines:
-        draw.text((margin, y), f'{label}: ', font=small_font, fill=fg_dim)
-        offset = draw.textlength(f'{label}: ', font=small_font)
-        draw.text((margin + offset, y), value, font=small_font, fill=fg)
-        y += int(38 * scale)
+    # 信息行(时间/任务号已合并为两行,详细字段不丢)
+    for line in info_lines:
+        draw.text((margin, y), line, font=small_font, fill=fg)
+        y += row_h
 
-    # 参考附件
+    # 参考附件(内联一行起,过长自动折行)
     y += int(8 * scale)
-    draw.text((margin, y), '参考附件:', font=small_font, fill=fg_dim)
-    y += int(38 * scale)
-    if args.ref:
-        for ref in args.ref:
-            y = draw_wrapped(draw, '• ' + ref, (margin + int(16 * scale), y),
-                             small_font, width - margin * 2 - int(16 * scale),
-                             fg_dim, line_gap=4)
-    else:
-        draw.text((margin + int(16 * scale), y), '(无)',
-                  font=small_font, fill=fg_dim)
+    y = draw_wrapped(draw, ref_text, (margin, y), small_font,
+                     width - margin * 2, fg_dim, line_gap=4)
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     img.save(args.out, 'PNG')

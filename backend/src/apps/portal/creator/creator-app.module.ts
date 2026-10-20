@@ -1,6 +1,7 @@
 import { Module, DynamicModule, Injectable } from '@nestjs/common';
 import { networkInterfaces } from 'os';
 import { DramaModule } from './modules/drama/drama.module';
+import { CreativeModule } from './modules/creative/creative.module';
 import { ModelRegistryModule } from '@/shared/model-registry/model-registry.module';
 import { ImageProcessingModule } from '@/shared/processing/image/image-processing.module';
 import { TextProcessingModule } from '@/shared/processing/text/text-processing.module';
@@ -52,6 +53,8 @@ export class CreatorAppModule {
   static registerAsync(): DynamicModule {
     const modules = [
       DramaModule,
+      // 创意模块(短视频创作 step1:类型预设+创意生成;成片链路复用 DramaModule 端点)
+      CreativeModule,
       ModelRegistryModule,
       ImageProcessingModule,
       TextProcessingModule,

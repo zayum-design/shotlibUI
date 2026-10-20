@@ -510,6 +510,8 @@ ${topic}
         message.info('剧本生成任务已提交，正在排队处理...');
 
         const pollResult = await workflowApi.pollJobStatus<{ script: string; summary?: string }>(jobId, {
+
+          taskEntryId: taskId,
           interval: 2000,
           maxWaitTime: 10 * 60 * 1000,
           onPoll: (attempt) => {
@@ -777,6 +779,8 @@ reviewScript: async (
     if (jobData?.jobId) {
       message.info(`${taskLabel}任务已提交，正在排队处理...`);
       const pollResult = await workflowApi.pollJobStatus<ReviewScriptResponse>(jobData.jobId, {
+
+        taskEntryId: taskId,
         interval: 2000,
         maxWaitTime: 10 * 60 * 1000,
         onPoll: () => {
@@ -1055,6 +1059,8 @@ reviewAssetPrompts: async (mode: 'review' | 'modify', requirement?: string) => {
     if (jobData?.jobId) {
       message.info(`${taskLabel}任务已提交，正在排队处理...`);
       const pollResult = await workflowApi.pollJobStatus<{ mode: 'review' | 'modify'; report?: string; changes?: AssetPromptChanges }>(jobData.jobId, {
+
+        taskEntryId: taskId,
         interval: 2000,
         maxWaitTime: 10 * 60 * 1000,
         onPoll: () => {
@@ -1297,6 +1303,8 @@ reviewEpisodePrompts: async (mode: 'review' | 'modify', requirement?: string) =>
     if (jobData?.jobId) {
       message.info(`${taskLabel}任务已提交，正在排队处理...`);
       const pollResult = await workflowApi.pollJobStatus<{ mode: 'review' | 'modify'; report?: string; changes?: EpisodePromptChanges }>(jobData.jobId, {
+
+        taskEntryId: taskId,
         interval: 2000,
         // 20 分钟：单次 LLM 调用可达 5 分钟以上，队列配置 attempts=3 自动重试，
         // 一次失败重试即需 ~10 分钟，10 分钟上限会导致前端先超时、任务后完成（结果丢失）
@@ -1609,6 +1617,8 @@ parseScript: async (options?: { replace?: boolean; deepThinking?: boolean }) => 
           const jobId = jobData.jobId;
 
           const pollResult = await workflowApi.pollJobStatus(jobId, {
+
+            taskEntryId: taskId,
             interval: 3000,
             // 10 分钟：与后端 parseScript 的 600s 超时匹配（推理模型 maxTokens 36000 生成需 300-500s）
             maxWaitTime: 10 * 60 * 1000,

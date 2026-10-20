@@ -39,16 +39,10 @@ export function useCharacterPortrait({
   const [generatedPortraitAssetId, setGeneratedPortraitAssetId] = useState<string>('');
   const [selectedPortraitModel, setSelectedPortraitModel] = useState(character.model);
 
-  // 形象照必须带头像参考生成:文生图模型(image_to_image!==true)在此过滤,
-  // 仅保留参考图(图生图)模型;当前选中值不在过滤列表时回退到首个参考图模型
-  const refImageModels = useMemo(
-    () => (imageModels || []).filter((m) => m.supports?.image_to_image === true),
-    [imageModels],
-  );
-  const effectivePortraitModel =
-    refImageModels.length > 0 && !refImageModels.some((m) => m.id === selectedPortraitModel)
-      ? refImageModels[0].id
-      : selectedPortraitModel;
+  // 下拉框恢复全量图片模型(文生图+图生图):纯文生图模型不支持消费头像参考
+  // (adapter 按 supports.image_to_image 静默丢弃),由调用方在选项上标注提示
+  const refImageModels = useMemo(() => imageModels || [], [imageModels]);
+  const effectivePortraitModel = selectedPortraitModel;
 
   // 初值竞态修复:characters 从缓存/后端异步加载后 character.model 才有值,
   // useState 初值不会跟随更新——用 effect 同步,否则下拉显示空/旧模型

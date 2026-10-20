@@ -1,6 +1,6 @@
 import type { CharacterImage } from './index';
 
-export type ProjectCategory = 'drama' | 'advertisement' | 'music' | 'novel' | 'mv2' | 'advertisement2' | 'multi-agent';
+export type ProjectCategory = 'drama' | 'creative' | 'advertisement' | 'music' | 'novel' | 'mv2' | 'advertisement2' | 'multi-agent';
 export type ProjectType = 'script' | 'instant';
 export type AspectRatio = '9:16' | '16:9' | '1:1' | '21:9';
 

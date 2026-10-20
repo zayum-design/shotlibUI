@@ -4,6 +4,7 @@ import type { Job } from 'bull';
 import { AIModelService } from '../application/ai-model.service';
 import { CharactersService } from '@/modules/drama/application/services/characters.service';
 import { EpisodesService } from '@/modules/drama/application/services/episodes.service';
+import type { VideoResumeHooks } from '@/modules/drama/application/services/episodes.service';
 import { ImageProcessingService } from '@/shared/processing/image/image-processing.service';
 import { VideoProcessingService } from '@/shared/processing/video/video-processing.service';
 import { TextProcessingService } from '@/shared/processing/text/text-processing.service';
@@ -26,6 +27,16 @@ interface GenerateScriptJobData {
   genreGuide?: string;
   genreHooks?: string;
   creationMode?: string;
+}
+
+/** 创意模块：短视频创意生成任务（创意模块独立 taskType，不占用 drama-script 计费） */
+interface GenerateCreativeIdeaJobData {
+  modelId: string;
+  topic: string;
+  videoType?: string;
+  subTypeHint?: string;
+  durationGuide?: string;
+  platformGuide?: string;
 }
 
 interface ParseScriptJobData {
@@ -354,6 +365,36 @@ export class AiJobProcessor {
     } catch (error: any) {
       this.logger.error(
         `[Job ${job.id}] Script generation failed: ${error.message}`,
+      );
+      throw error;
+    }
+  }
+
+  @Process('generate-creative-idea')
+  async handleGenerateCreativeIdea(job: Job<GenerateCreativeIdeaJobData>) {
+    const { modelId, topic, videoType, subTypeHint, durationGuide, platformGuide } =
+      job.data;
+    this.logger.log(
+      `[Job ${job.id}] Starting creative-idea generation, model: ${modelId}, type: ${videoType || 'koubo'}, topic: ${topic.substring(0, 50)}...`,
+    );
+    const startTime = Date.now();
+    try {
+      const { script, summary } =
+        await this.aiModelService.generateCreativeIdea(modelId, {
+          topic,
+          videoType,
+          subTypeHint,
+          durationGuide,
+          platformGuide,
+        });
+      const duration = Date.now() - startTime;
+      this.logger.log(
+        `[Job ${job.id}] creative-idea generation completed in ${duration}ms, script length: ${script.length}, summary length: ${summary.length}`,
+      );
+      return { success: true, data: { script, summary }, duration };
+    } catch (error: any) {
+      this.logger.error(
+        `[Job ${job.id}] creative-idea generation failed: ${error.message}`,
       );
       throw error;
     }
@@ -847,11 +888,16 @@ export class AiJobProcessor {
     // 取消检查点：job 在守卫排队期间被用户取消时，立即释放并中止（不提交模型、不计费）
     if (this.concurrencyGuard.consumeCancellation(job.id as string)) {
       release();
+      // discard() 标记 job 不再重试：全局 defaultJobOptions.attempts=3 会把
+      // 「任务已被用户取消」判定为失败并重试——已取消的任务会复活、重新提交模型、
+      // 重新占用并发许可（实测根因：取消成功 30s 后任务又跑起来，队列被僵尸任务堵死）
+      await job.discard();
       throw new Error('任务已被用户取消');
     }
     this.logger.log(`[Job ${job.id}] Starting generate-video for ${episodeId}`);
     const startTime = Date.now();
     try {
+      const videoResumeHooks = await this.buildVideoResumeHooks(job);
       const result = await this.episodesService.generateVideo(
         episodeId,
         {
@@ -862,6 +908,7 @@ export class AiJobProcessor {
         },
         memberId,
         projectId,
+        videoResumeHooks,
       );
 
       // SERVER_SIDE 轮询已完成，记录 tokens
@@ -1012,6 +1059,10 @@ export class AiJobProcessor {
     // 取消检查点：job 在守卫排队期间被用户取消时，立即释放并中止（不提交模型、不计费）
     if (this.concurrencyGuard.consumeCancellation(job.id as string)) {
       release();
+      // discard() 标记 job 不再重试：全局 defaultJobOptions.attempts=3 会把
+      // 「任务已被用户取消」判定为失败并重试——已取消的任务会复活、重新提交模型、
+      // 重新占用并发许可（实测根因：取消成功 30s 后任务又跑起来，队列被僵尸任务堵死）
+      await job.discard();
       throw new Error('任务已被用户取消');
     }
     this.logger.log(
@@ -1019,6 +1070,7 @@ export class AiJobProcessor {
     );
     const startTime = Date.now();
     try {
+      const videoResumeHooks = await this.buildVideoResumeHooks(job);
       const result = await this.episodesService.generateVideoWithFrames(
         episodeId,
         {
@@ -1033,6 +1085,8 @@ export class AiJobProcessor {
         },
         memberId,
         projectId,
+        undefined,
+        videoResumeHooks,
       );
 
       if (!result.success) {
@@ -1113,6 +1167,10 @@ export class AiJobProcessor {
     // 取消检查点：job 在守卫排队期间被用户取消时，立即释放并中止（不提交模型、不计费）
     if (this.concurrencyGuard.consumeCancellation(job.id as string)) {
       release();
+      // discard() 标记 job 不再重试：全局 defaultJobOptions.attempts=3 会把
+      // 「任务已被用户取消」判定为失败并重试——已取消的任务会复活、重新提交模型、
+      // 重新占用并发许可（实测根因：取消成功 30s 后任务又跑起来，队列被僵尸任务堵死）
+      await job.discard();
       throw new Error('任务已被用户取消');
     }
     console.log(
@@ -1133,6 +1191,7 @@ export class AiJobProcessor {
     );
     const startTime = Date.now();
     try {
+      const videoResumeHooks = await this.buildVideoResumeHooks(job);
       const result = await this.episodesService.generateVideoWithReferences(
         episodeId,
         {
@@ -1150,6 +1209,8 @@ export class AiJobProcessor {
         },
         memberId,
         projectId,
+        undefined,
+        videoResumeHooks,
       );
 
       if (!result.success) {
@@ -1209,6 +1270,39 @@ export class AiJobProcessor {
     } finally {
       release();
     }
+  }
+
+  /**
+   * 服务端重启防重（视频任务共用）：
+   * Bull 会把中断的 active job 在原实例崩溃/重启后重新投递（attemptsMade+1）。
+   * 若上一轮已成功提交模型，taskId 已持久化在 job.progress（Redis，跨重启存活）——
+   * 返回 { resumeTaskId } 让下游跳过提交、直接续轮询同一远端任务；
+   * 否则返回 onTaskId 回调，下游提交成功后立即把 taskId 写回 job.progress。
+   * 杜绝「正在生成第 1 集，重启服务端后又提交一次」的重复计费/双任务问题。
+   */
+  private async buildVideoResumeHooks(job: Job<unknown>): Promise<VideoResumeHooks> {
+    let resumeTaskId: string | undefined;
+    try {
+      const prev = await job.progress();
+      if (prev && typeof prev === 'object') {
+        resumeTaskId = (prev as { taskId?: string }).taskId;
+      }
+    } catch {
+      resumeTaskId = undefined;
+    }
+    if (resumeTaskId) {
+      this.logger.log(
+        `[Job ${job.id}] 重启恢复: 凭既有 taskId=${resumeTaskId} 续轮询，不重复提交模型`,
+      );
+      return { resumeTaskId };
+    }
+    return {
+      onTaskId: (taskId: string) => {
+        // 持久化到 Redis（job hash），服务端重启后 job 被重新投递时凭此续跑。
+        // 注意 bull v4 的写 API 是重载的 progress(value)，bullmq 的 updateProgress 不存在
+        void job.progress({ taskId }).catch(() => {});
+      },
+    };
   }
 
   /**
@@ -1343,6 +1437,10 @@ export class AiJobProcessor {
     // 取消检查点：job 在守卫排队期间被用户取消时，立即释放并中止（不提交模型、不计费）
     if (this.concurrencyGuard.consumeCancellation(job.id as string)) {
       release();
+      // discard() 标记 job 不再重试：全局 defaultJobOptions.attempts=3 会把
+      // 「任务已被用户取消」判定为失败并重试——已取消的任务会复活、重新提交模型、
+      // 重新占用并发许可（实测根因：取消成功 30s 后任务又跑起来，队列被僵尸任务堵死）
+      await job.discard();
       throw new Error('任务已被用户取消');
     }
     this.logger.log(`[Job ${job.id}] Starting generate-music`);

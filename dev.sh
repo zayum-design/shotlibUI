@@ -11,10 +11,13 @@
 #   ./dev.sh logs       跟踪两端日志(Ctrl+C 退出)
 #   ./dev.sh reset-db   重置测试数据库(清空全部数据,后端启动时自动重建表)
 #
-# 数据库:默认使用独立测试库 shotlib_oss_test(与正式库 shotlib_oss 完全隔离,
-#       不污染真实数据;可用 DB_DATABASE 环境变量改名)。首次运行自动建库,
+# 数据库:默认使用独立开发库 shotlib_local_dev(与 build.sh 的 shotlib_local_build、
+#       旧测试库 shotlib_oss_test 完全隔离,不污染稳定环境数据;
+#       可用 DB_DATABASE 环境变量改名)。首次运行自动建库,
 #       表结构由后端 synchronize 自动创建。
-# 前置:本机 PostgreSQL 已运行(5432);
+# Redis: 使用逻辑库 db=1(Bull 队列/缓存/手机票据与 build.sh 的 db=2 隔离,
+#       互不捞对方残留的排队任务;可用 REDIS_DB 环境变量改名)。
+# 前置:本机 PostgreSQL 已运行(5432);本机 Redis 已运行(6379);
 #       后端配置在 backend/.env.development(首次自动从 .env.example 生成骨架,
 #       AI Key 需自行填写)。
 # =============================================================================
@@ -30,7 +33,9 @@ BACKEND_LOG="$RUN_DIR/backend.log"
 FRONTEND_LOG="$RUN_DIR/frontend.log"
 BACKEND_PORT=3001
 FRONTEND_PORT=5175
-DB_NAME="${DB_DATABASE:-shotlib_oss_test}"
+DB_NAME="${DB_DATABASE:-shotlib_local_dev}"
+# Redis 逻辑库:与 build.sh(db=2)隔离,防止互相处理对方残留的 Bull 任务
+REDIS_DB_INDEX="${REDIS_DB:-1}"
 
 # ---------- 工具函数 ----------
 
@@ -114,9 +119,13 @@ start_backend() {
   log "启动后端  → http://localhost:$BACKEND_PORT (日志: $BACKEND_LOG, 数据库: $DB_NAME)"
   (
     cd "$BACKEND_DIR"
-    # 后端连独立测试库(进程环境变量优先级高于 backend/.env.development;
+    # 后端连独立开发库(进程环境变量优先级高于 backend/.env.development;
     # 用户名/密码等仍取 .env.development,不在这里覆盖)
     export DB_DATABASE="$DB_NAME"
+    # PORT 注入:.env 里写死的端口若被改,dev 会错绑——显式与 BACKEND_PORT 对齐
+    export PORT="$BACKEND_PORT"
+    # Redis 逻辑库 db=1:与 build.sh(db=2)的队列/缓存/票据 keyspace 完全隔离
+    export REDIS_DB="$REDIS_DB_INDEX"
     nohup npm run start:dev > "$BACKEND_LOG" 2>&1 &
     echo $! > "$BACKEND_PID_FILE"
   )

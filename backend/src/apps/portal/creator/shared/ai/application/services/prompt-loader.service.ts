@@ -4,6 +4,7 @@ import * as path from 'path';
 import {
   getPromptTypeEntry,
   SCRIPT_MODE_OVERLAYS,
+  CREATIVE_TYPE_OVERLAYS,
 } from '../../prompt-type.registry';
 
 /**
@@ -153,6 +154,16 @@ export class PromptLoaderService {
   loadScriptModeOverlay(mode?: string): string {
     const key = (mode || 'drama') as keyof typeof SCRIPT_MODE_OVERLAYS;
     const rel = SCRIPT_MODE_OVERLAYS[key] ?? SCRIPT_MODE_OVERLAYS.drama;
+    return this.loadSharedTemplate(rel);
+  }
+
+  /**
+   * 加载短视频类型叠加层（creative/workflow/types/{KOUBO|...}）。
+   * 未知类型回退到 koubo（口播），供创意模块 idea-generation 注入 {{typeGuide}}。
+   */
+  loadCreativeTypeOverlay(type?: string): string {
+    const key = (type || 'koubo') as keyof typeof CREATIVE_TYPE_OVERLAYS;
+    const rel = CREATIVE_TYPE_OVERLAYS[key] ?? CREATIVE_TYPE_OVERLAYS.koubo;
     return this.loadSharedTemplate(rel);
   }
 

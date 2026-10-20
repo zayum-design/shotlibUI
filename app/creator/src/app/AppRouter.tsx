@@ -20,6 +20,10 @@ const AppRouter = () => {
         {/* 工作流页面（无 projectId 时回退到入口页） */}
         <Route path="/workflow" element={<App key="workflow" />} />
         <Route path="/create/drama/workflow/:projectId" element={<App key="drama-workflow" />} />
+        <Route path="/create/creative/workflow/:projectId" element={<App key="creative-workflow" />} />
+
+        {/* 创意短视频项目入口 */}
+        <Route path="/create/creative" element={<App key="creative" />} />
 
         {/* 短剧即时创作页面 */}
         <Route path="/create/drama/instant" element={<InstantCreatePage key="drama-instant" />} />

@@ -208,7 +208,9 @@ export async function saveCharacterSceneAssets(
     if (project) category = project.category;
   } catch { /* ignore */ }
 
-  const isDramaMode = ['drama', 'advertisement', 'novel'].includes(category);
+  // creative（短视频创意）与 drama 共用同一套按行资产存储，同样走 character/scene/prop 行落库；
+  // 仅追加 'creative' 成员，drama/advertisement/novel 项目判定结果不变
+  const isDramaMode = ['drama', 'advertisement', 'novel', 'creative'].includes(category);
 
   if (isDramaMode) {
     // 关键修复：写入 orderIndex 记录分解时的展示顺序。

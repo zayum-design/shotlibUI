@@ -21,6 +21,7 @@ import {
 import { useTaskQueueStore, type TaskEntry, type TaskType, type TaskStatus } from '../../stores/taskQueueStore';
 import { message } from '../../utils/message';
 import { parseVisualPromptToText } from './visualPromptEditorUtils';
+import { loggedFetch } from '../../config/api';
 
 const taskStatusColors: Record<TaskStatus, string> = {
   pending: 'default',
@@ -119,6 +120,17 @@ function truncateText(text: string, maxLen = 200): string {
   return text.slice(0, maxLen) + '...';
 }
 
+/**
+ * 从 ComfyUI 超时错误消息里解析 promptId。
+ * 适配器超时格式：`ComfyUI 图片任务超时(N 分钟): {promptId}`；
+ * 轮询拿到的 failedReason 即该消息原文。解析不到返回 undefined。
+ */
+function extractComfyPromptId(error: string | undefined): string | undefined {
+  if (!error) return undefined;
+  const m = error.match(/ComfyUI 图片任务超时\([\d.]+ 分钟\):\s*([A-Za-z0-9_-]+)/);
+  return m?.[1];
+}
+
 /** 从 result 中提取可展示的内容 */
 function extractResultContent(result: unknown): {
   kind: 'image' | 'video' | 'audio' | 'text' | 'none';
@@ -190,12 +202,36 @@ function extractResultContent(result: unknown): {
 
 // ==================== 任务卡片 ====================
 
+/** 远程任务 ID 展示：截断显示 + 悬停看完整 ID + 点击复制 */
+const RemoteIdChip: React.FC<{ label: string; id: string }> = ({ label, id }) => {
+  const [copied, setCopied] = useState(false);
+  return (
+    <span
+      className="flex items-center gap-1 cursor-pointer hover:text-accent-primary"
+      title={`${label}: ${id}（点击复制完整 ID）`}
+      onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(id);
+          setCopied(true);
+          setTimeout(() => setCopied(false), 1500);
+        } catch {
+          // 剪贴板不可用时仅展示
+        }
+      }}
+    >
+      <FileText size={11} />
+      {label} {id.length > 12 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id}
+      {copied && <span className="text-accent-success">已复制</span>}
+    </span>
+  );
+};
+
 interface TaskCardProps {
   task: TaskEntry;
 }
 
 const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
-  const { removeTask, retryVideoTaskHandler, cancelTask } = useTaskQueueStore();
+  const { removeTask, retryVideoTaskHandler, cancelTask, completeTask } = useTaskQueueStore();
   const [isRetrying, setIsRetrying] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
   const isActive = task.status === 'pending' || task.status === 'running' || task.status === 'polling';
@@ -262,6 +298,119 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
       task.metadata?.videoJobId ||
       task.metadata?.videoTaskId
     );
+
+  // ComfyUI 图片任务超时重试。两类入口：
+  // 1) error 里直接带 promptId（适配器超时消息）→ 直接查 ComfyUI history 取产物
+  // 2) metadata.jobId（pollJobStatus 轮询开始时写回）→ 先反查 Bull 任务：
+  //    已完成→取结果；已失败→从 failedReason 解析 promptId 再取产物；
+  //    仍在跑→提示稍后再试（前端轮询超时≠服务器停止生成）
+  const comfyPromptId = extractComfyPromptId(task.error);
+  const jobId = task.metadata?.jobId as string | undefined;
+  const canRetryComfyImage = task.status === 'failed' && !!(comfyPromptId || jobId);
+
+  /** 远程任务 ID：已提交模型执行的任务展示（ComfyUI prompt_id / 厂商 taskId） */
+  const remoteTaskId = task.metadata?.videoTaskId as string | undefined;
+  /** Bull 队列任务 ID（后端异步任务；视频任务拿到远端 taskId 前的队列标识） */
+  const bullJobId = (task.metadata?.videoJobId || task.metadata?.jobId) as string | undefined;
+
+  /** 从 Bull job 结果数据里收集图片 URL（各生成接口字段名不一） */
+  const collectImageUrls = (data: unknown): string[] => {
+    if (!data || typeof data !== 'object') return [];
+    const d = data as Record<string, unknown>;
+    const candidates = [d.images, d.imageUrls, d.avatarUrls, d.portraitUrls, d.fullBodyUrls, d.sceneImageUrls, d.propImageUrls];
+    for (const c of candidates) {
+      if (Array.isArray(c) && c.length > 0 && typeof c[0] === 'string') return c as string[];
+    }
+    for (const key of ['imageUrl', 'url']) {
+      if (typeof d[key] === 'string' && d[key]) return [d[key] as string];
+    }
+    return [];
+  };
+
+  /** 用 promptId 查 ComfyUI history 取回产物并按成功结算；返回是否已处理 */
+  const recoverByPromptId = async (promptId: string): Promise<boolean> => {
+    const resp = await loggedFetch('/api/creator/queue/comfyui-recover', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ promptId }),
+      // 产物需经资产代理转存(内网 /view → 公网 URL)，大图转存可能超默认 180s
+      timeout: 300000,
+      source: 'api-request',
+    });
+    // 全局响应拦截器包装为 {code,message,data:{success,data}}，需解包两层
+    const body = await resp.json().catch(() => ({}));
+    const json = body?.data ?? {};
+    if (!resp.ok || !json?.success) {
+      // RUNNING：服务器尚未完成，保留失败态供下次再试
+      message.warning(json?.message || body?.message || '取回失败，请稍后重试');
+      return true;
+    }
+    const urls = (json.data?.urls || []) as string[];
+    if (urls.length === 0) {
+      message.warning('任务产物为空，请重新生成');
+      return true;
+    }
+    completeTask(task.id, { imageUrls: urls });
+    message.success('已取回生成图片');
+    return true;
+  };
+
+  const handleRetryComfyImage = async () => {
+    if (isRetrying) return;
+    setIsRetrying(true);
+    try {
+      // 入口 1：error 自带 promptId
+      if (comfyPromptId) {
+        await recoverByPromptId(comfyPromptId);
+        return;
+      }
+      // 入口 2：反查 Bull 任务
+      if (!jobId) {
+        message.warning('该任务缺少任务标识，无法重试');
+        return;
+      }
+      const resp = await loggedFetch(`/api/creator/queue/job/${jobId}`, {
+        source: 'api-request',
+      });
+      // 全局响应拦截器包装为 {code,message,data:{success,data}}，需解包两层
+      const body = await resp.json().catch(() => ({}));
+      const json = body?.data ?? {};
+      if (!resp.ok || !json?.success) {
+        // 任务已被队列清理(removeOnComplete 上限)：error 里也没有 promptId 时无能为力
+        message.warning('任务记录已被清理，请重新生成');
+        return;
+      }
+      const job = json.data;
+      if (job.state === 'completed') {
+        const data = job.result?.data;
+        const urls = collectImageUrls(data);
+        if (urls.length > 0) {
+          completeTask(task.id, { imageUrls: urls });
+          message.success('任务已完成，已取回图片');
+        } else {
+          // 结果结构无法解析出图片：原样结算，抽屉结果区兜底展示
+          completeTask(task.id, data ?? {});
+          message.success('任务已完成');
+        }
+        return;
+      }
+      if (job.state === 'failed') {
+        const pid = extractComfyPromptId(job.failedReason);
+        if (pid) {
+          await recoverByPromptId(pid);
+        } else {
+          message.warning(`任务已失败：${job.failedReason || '未知原因'}`);
+        }
+        return;
+      }
+      // active / waiting / delayed：服务器仍在生成（前端超时≠停止）
+      message.info('任务仍在生成中，请稍后再点重试');
+    } catch {
+      message.error('网络错误，请稍后重试');
+    } finally {
+      setIsRetrying(false);
+    }
+  };
 
   const handleRetry = async () => {
     if (!retryVideoTaskHandler || isRetrying) return;
@@ -366,6 +515,9 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
                     预计还需约 {q.etaSeconds}s
                   </span>
                 ) : null}
+                {/* 已提交执行的任务：展示远程任务 ID（点击复制，供对照 ComfyUI/后端任务） */}
+                {remoteTaskId && <RemoteIdChip label="任务" id={remoteTaskId} />}
+                {bullJobId && <RemoteIdChip label="队列" id={bullJobId} />}
               </div>
             </div>
           </div>
@@ -382,6 +534,20 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
               title="取消排队中的任务（未提交模型，不会计费）"
             >
               取消
+            </Button>
+          )}
+
+          {canRetryComfyImage && (
+            <Button
+              type="text"
+              size="small"
+              loading={isRetrying}
+              icon={<RefreshCw size={14} />}
+              className="text-text-secondary hover:text-accent-primary flex-shrink-0"
+              onClick={handleRetryComfyImage}
+              title="重新查询 ComfyUI 服务器取回产物（任务可能已生成完成）"
+            >
+              重试
             </Button>
           )}
 
@@ -517,9 +683,24 @@ export const UserTaskPanel: React.FC = () => {
         if (filter === 'all') return true;
         return getTaskMediaType(task.type) === filter;
       })
-      // 生成顺序倒序：越晚创建的任务越靠前（createdAt 降序）。
-      // 此前更新任务状态会改变顺序（updatedAt 参与隐式排序），导致「排序是乱的」
-      .sort((a, b) => b.createdAt - a.createdAt);
+      // 排序：等待中的任务置顶（未开始的 pending 与并发守卫排队中 queued 排最前），
+      // 正在执行/轮询的次之，已完成/失败/取消的沉底；组内按创建时间倒序——
+      // 批量生成时「排队中」一目了然，不需要在终态任务里翻找
+      .sort((a, b) => {
+        const rank = (t: TaskEntry) => {
+          if (t.status === 'pending') return 0;
+          const tq = t.metadata?.queue as { state?: string } | undefined;
+          if (
+            (t.status === 'running' || t.status === 'polling') &&
+            tq?.state === 'queued'
+          ) {
+            return 0;
+          }
+          if (t.status === 'running' || t.status === 'polling') return 1;
+          return 2;
+        };
+        return rank(a) - rank(b) || b.createdAt - a.createdAt;
+      });
   }, [tasks, filter]);
 
   const counts = useMemo(() => {

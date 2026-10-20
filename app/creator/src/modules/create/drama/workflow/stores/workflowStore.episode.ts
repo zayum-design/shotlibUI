@@ -148,10 +148,12 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
               const jobId = jobData.jobId;
 
               const pollResult = await workflowApi.pollJobStatus(jobId, {
+
+                taskEntryId: taskId,
                 interval: 3000,
-                // 15 分钟：后端单模型超时已提升至 600s（32000 token 长文生成约需 5-10 分钟），
-                // 5 分钟必超时会掩盖后端真实执行结果
-                maxWaitTime: 15 * 60 * 1000,
+                // 60 分钟：与图片任务统一上限（后端单模型超时已提升至 600s，32000 token
+                // 长文生成约需 5-10 分钟；排队场景留足余量）
+                maxWaitTime: 60 * 60 * 1000,
                 onPoll: (attempt) => {
                   incrementPollCount(taskId);
                 },

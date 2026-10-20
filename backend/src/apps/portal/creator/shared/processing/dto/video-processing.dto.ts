@@ -161,4 +161,16 @@ export class VideoProcessingRequest {
   @IsNumber()
   @IsOptional()
   memberId?: number;
+
+  /**
+   * 服务端重启恢复专用（非 API 入参，处理器内部传）：
+   * 上一轮已提交模型拿到的远端 taskId——设置后跳过提交，直接续轮询该任务，
+   * 防止 Bull 重启重新投递导致同一任务重复提交模型（重复计费）
+   */
+  @IsOptional()
+  resumeTaskId?: string;
+
+  /** 提交成功拿到远端 taskId 后的回调（处理器持久化到 Bull job.progress 用） */
+  @IsOptional()
+  onTaskId?: (taskId: string) => void | Promise<void>;
 }

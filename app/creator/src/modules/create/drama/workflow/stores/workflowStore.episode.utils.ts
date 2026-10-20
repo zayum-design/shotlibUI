@@ -466,6 +466,15 @@ function replaceOutsideTags(html: string, search: string, replacement: string): 
  *
  * 仅用于 prompt / referencePrompt / firstFramePrompt / lastFramePrompt / videoPrompt；
  * firstLastFrameVideoPrompt 禁止角色名与标记，不得注入。
+ *
+ * 两种角色标记形态都要处理（2026-10-19 校验修改双形象照/漏标事故）：
+ * - 形态1 纯文本：`【角色:名】` 或 `【角色:@<role ...>名</role>】`，后可跟括号注释
+ * - 形态2 裸 HTML：`@<role character-id="...">名</role>`——校验修改后的分镜提示词
+ *   即此形态（无【角色:】包装），只匹配形态1会导致漏标角色永远补不上形象照
+ *
+ * 重复注入守卫：LLM 已按修改模板补了 `@<portrait character-id="...">` 时跳过——
+ * 旧实现只查【角色:】括号内的"形象照"字样，识别不到 HTML 标签形态，会再加一份文本
+ * 标注，convertPromptToHtml 转换后同一角色出现两个 @<portrait> 标签（双形象照）
  */
 export function injectPortraitMarkers(
   text: string,
@@ -474,6 +483,7 @@ export function injectPortraitMarkers(
 ): string {
   if (!text) return text;
   let result = text;
+  const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   for (const char of characters) {
     if (!char.name) continue;
     let portraits = (char.fullBodyImages || []).filter(
@@ -497,22 +507,63 @@ export function injectPortraitMarkers(
     }
     if (portraits.length === 0) continue;
     const portraitName = portraits[0].name!;
-    const escapedName = char.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    // 角色标记：纯文本【角色:名】或后端注入后的【角色:@<role ...>名</role>】，后可跟年龄括号
-    // 括号内容允许嵌套【形象照:…】但不允许跨闭合括号（[^】）]），防止贪婪匹配吞掉后续角色的括号
-    const re = new RegExp(
+    // 守卫1：全文已有该角色的 @<portrait> HTML 标注（按 character-id 判定）→ 跳过。
+    // 不能用形象照名做全局判定：多个角色的自动命名形象照常重名（都叫"形象照 1"），
+    // 甲已标注会误拦乙的补标
+    if (new RegExp(`@<portrait\\s[^>]*character-id="${escapeRe(char.id)}"`).test(result)) {
+      continue;
+    }
+    // 形象照在 fullBodyImages 中的下标（视频提交端按 portrait-index 取图）；
+    // 「多视图」托底照不在 fullBodyImages 中 → 下标 0 + multi-view 标记
+    const allPortraits = char.fullBodyImages || [];
+    let portraitIndex = allPortraits.findIndex((img) => img?.name === portraitName);
+    const isMultiView = portraitIndex === -1;
+    if (portraitIndex === -1) portraitIndex = 0;
+    const portraitTag =
+      `@<portrait character-id="${char.id}" portrait-index="${portraitIndex}"` +
+      `${isMultiView ? ' multi-view="1"' : ''}>${portraitName}</portrait>`;
+
+    const escapedName = escapeRe(char.name);
+    // 形态1：【角色:名】（可带括号注释）；括号内容允许嵌套【形象照:…】但不允许跨闭合
+    // 括号（[^】）]），防止贪婪匹配吞掉后续角色的括号
+    const reText = new RegExp(
       `(【角色:(?:@<role[^>]*>)?${escapedName}(?:</role>)?】)(（((?:[^】）]|【[^】]*】)*)）)?`,
     );
-    result = result.replace(
-      re,
-      (m, marker: string, _paren?: string, inner?: string) => {
-        if (inner !== undefined) {
-          if (inner.includes('形象照')) return m; // 已有形象照标注，尊重原选择
-          return `${marker}（${inner}，【形象照:${portraitName}】）`;
-        }
-        return `${marker}（【形象照:${portraitName}】）`;
-      },
-    );
+    // 形态2：裸 HTML 角色标签（校验修改后的分镜提示词即此形态）
+    const reHtml = new RegExp(`@<role\\s[^>]*>${escapedName}(?:<img[^>]*>)?<\\/role>`);
+
+    // 守卫2：角色标记之后、下一角色标记之前已有该形象照名的文本标注 → 不重复注入
+    // （LLM 把【形象照:名】写在括号外时，括号内检查识别不到）
+    const annotatedAfter = (fromIndex: number): boolean => {
+      const region = result
+        .slice(fromIndex)
+        .split('【角色:')[0]
+        .split('@<role')[0];
+      return region.includes(`【形象照:${portraitName}】`);
+    };
+
+    const textMatch = reText.exec(result);
+    if (textMatch) {
+      if (!annotatedAfter(textMatch.index + textMatch[0].length)) {
+        result = result.replace(
+          reText,
+          (m, marker: string, _paren?: string, inner?: string) => {
+            if (inner !== undefined) {
+              if (inner.includes('形象照')) return m; // 已有形象照标注，尊重原选择
+              return `${marker}（${inner}，【形象照:${portraitName}】）`;
+            }
+            return `${marker}（【形象照:${portraitName}】）`;
+          },
+        );
+      }
+    } else {
+      const htmlMatch = reHtml.exec(result);
+      if (htmlMatch && !annotatedAfter(htmlMatch.index + htmlMatch[0].length)) {
+        // 裸 HTML 形态直接在标签后追加 @<portrait> 标签（convertPromptToHtml 第1步
+        // 会保护已有 portrait 标签，不会产生双份）
+        result = result.replace(reHtml, (m: string) => `${m}${portraitTag}`);
+      }
+    }
   }
   return result;
 }
@@ -910,7 +961,8 @@ export function buildUniversalReferenceRequest(
         (_match, pCharId, _pIdx, pName) => {
           const pNum = charIdToPortraitImageNum.get(pCharId);
           if (pNum) {
-            return `穿衣穿搭造型、装束样式严格遵守 [图${pNum}]`;
+            // 形象照参考：装束之外明确要求发型完全参照形象图（发型是角色辨识度高频漂移点）
+            return `穿衣穿搭造型、装束样式严格遵守 [图${pNum}]，角色发型完全参考 [图${pNum}]，全程保持一致不得改动`;
           }
           return pName;
         }
@@ -962,7 +1014,8 @@ export function buildUniversalReferenceRequest(
       .replace(/@<portrait\s+[^>]*character-id="([^"]+)"[^>]*portrait-index="(\d+)"[^>]*>([^<]*)(?:<img[^>]*>)?<\/portrait>/g, (_match, pCharId, _pIdx, pName) => {
         const pNum = charIdToPortraitImageNum.get(pCharId);
         if (pNum) {
-          return `穿衣穿搭造型、装束样式严格遵守 [图${pNum}]`;
+          // 形象照参考：装束之外明确要求发型完全参照形象图（发型是角色辨识度高频漂移点）
+          return `穿衣穿搭造型、装束样式严格遵守 [图${pNum}]，角色发型完全参考 [图${pNum}]，全程保持一致不得改动`;
         }
         return pName;
       })
@@ -1012,7 +1065,11 @@ export function buildUniversalReferenceRequest(
     line += '：';
     const parts: string[] = [];
     if (faceNum) parts.push(`专属面部五官长相全程锁定完美复刻 [图${faceNum}]，绝对不能改动`);
-    if (portraitNum) parts.push(`穿衣穿搭造型、装束样式严格遵守 [图${portraitNum}]`);
+    if (portraitNum) {
+      parts.push(`穿衣穿搭造型、装束样式严格遵守 [图${portraitNum}]`);
+      // 形象照参考：发型完全参照形象图（发型是角色辨识度高频漂移点）
+      parts.push(`角色发型完全参考 [图${portraitNum}]，全程保持一致不得改动`);
+    }
     else if (costumeNum) parts.push(`穿衣穿搭造型、装束样式严格遵守 [图${costumeNum}]`);
     if (audioNum) parts.push(`发音音色必须严格参考 [音频${audioNum}]`);
     if (char.voicePrompt) parts.push(char.voicePrompt.replace(/。+\s*$/, ''));

@@ -14,6 +14,7 @@ import type {
   ScriptParsingOptions,
   EpisodeGenerationOptions,
   LyricsGenerationOptions,
+  CreativeIdeaOptions,
   CharacterInfo,
   SceneInfo,
   Shot,
@@ -194,6 +195,84 @@ export class AIModelService {
       genreHooks: genreHooks || '',
       modeGuide: this.promptLoader.loadScriptModeOverlay(creationMode),
     });
+  }
+
+  /**
+   * 构建短视频创意生成提示词（创意模块专属，独立于 drama 剧本生成）。
+   * 主框架 creative/workflow/IDEA_GENERATION.md + 类型叠加层(types/{TYPE}.md 注入 typeGuide)
+   * + 时长契约/平台口吻/子类型指引三个业务变量（由 controller 从预设 JSON 解析后传入）。
+   */
+  buildCreativeIdeaPrompt(
+    modelId: string,
+    options: CreativeIdeaOptions,
+  ): string {
+    const template = this.promptLoader.loadPromptTemplate(
+      modelId,
+      'creative/idea-generation',
+    );
+
+    return this.promptLoader.renderTemplate(template, {
+      topic: options.topic,
+      typeGuide: this.promptLoader.loadCreativeTypeOverlay(options.videoType),
+      durationGuide: options.durationGuide || '',
+      subTypeHint: options.subTypeHint || '',
+      platformGuide: options.platformGuide || '',
+    });
+  }
+
+  /**
+   * 短视频创意生成（输出契约与 drama 剧本同构：# 故事梗概 + # 脚本正文 + 【片段节拍N】，
+   * 因此复用 extractScriptAndSummary 拆分，下游可直接走 parse/分镜/成片链路）。
+   */
+  async generateCreativeIdea(
+    modelId: string,
+    options: CreativeIdeaOptions,
+  ): Promise<{ script: string; summary: string }> {
+    const startTime = Date.now();
+    console.log(
+      `[AIModelService] 使用模型 ${modelId} 生成短视频创意，类型: ${options.videoType || 'koubo'}, 话题: ${options.topic}`,
+    );
+
+    try {
+      const systemPrompt = this.buildCreativeIdeaPrompt(modelId, options);
+
+      // 短视频脚本远短于剧集剧本，16000 token 足够；超时可参考剧本生成放宽到 600s
+      const response = await this.modelSDK.process({
+        modelId,
+        taskType: 'text',
+        operation: 'generate',
+        input: { text: options.topic },
+        systemPrompt,
+        parameters: {
+          temperature: 0.8,
+          maxTokens: 16000,
+        },
+        options: { timeout: 600000 },
+      });
+
+      console.log(
+        `[AIModelService] 创意生成完成 model=${modelId}, 总耗时=${Date.now() - startTime}ms, success=${response.success}, content长度=${response.data?.content?.length || 0}`,
+      );
+
+      if (!response.success) {
+        throw new Error(response.error?.message || '生成创意失败');
+      }
+
+      const content = response.data?.content || '';
+      if (!content.trim()) {
+        throw new Error('模型返回内容为空，请重试或切换其他模型');
+      }
+
+      return this.extractScriptAndSummary(content);
+    } catch (error) {
+      console.error(
+        `[AIModelService] 生成创意失败 model=${modelId}, elapsed=${Date.now() - startTime}ms:`,
+        error,
+      );
+      throw new Error(
+        `生成创意失败: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 
   /**

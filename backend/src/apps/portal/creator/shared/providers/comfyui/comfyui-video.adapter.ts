@@ -162,19 +162,27 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     } else if (referenceVideoUrls.length > 0) {
       prompt = prompt.replace(/\[视频(\d+)\]/g, '<Video $1>');
     }
-    // 变体配置声明了 resolutions 列表时(自建 ComfyUI 算力有限,只支持 480p),
-    // 按配置锁定分辨率,忽略业务侧传入的其他档位(如前端遗留的 720p)
+    // 变体配置声明了 resolutions 列表时,按配置约束分辨率:
+    // 请求档位在允许列表内则原样采用(如 480p/720p 都支持时选 720p 生效);
+    // 不在列表内(如前端遗留的 1080p)才回退到列表中最接近的档位
     const supports = variant.supports as Record<string, any> | undefined;
     const allowedResolutions = supports?.resolutions;
     let sizeRequest = request;
     if (Array.isArray(allowedResolutions) && allowedResolutions.length > 0) {
-      const locked = String(allowedResolutions[0]);
+      const allowed = allowedResolutions.map(String);
       const p = (request.parameters || {}) as Record<string, unknown>;
-      if (p.resolution !== locked) {
+      const requested = typeof p.resolution === 'string' ? p.resolution : '';
+      if (requested && !allowed.includes(requested)) {
+        // 回退到不高于请求档位的最大值;都比请求高则取最低档
+        const levelOf = (r: string) => parseInt(r, 10) || 0;
+        const fallback =
+          [...allowed].sort((a, b) => levelOf(a) - levelOf(b)).filter(
+            (r) => levelOf(r) <= levelOf(requested),
+          ).pop() || allowed[0];
         logger.log(
-          `变体 ${variant.id} 锁定分辨率 ${locked},忽略请求中的 ${p.resolution || '默认档'}`,
+          `变体 ${variant.id} 不支持分辨率 ${requested},回退到 ${fallback}`,
         );
-        sizeRequest = { ...request, parameters: { ...p, resolution: locked } };
+        sizeRequest = { ...request, parameters: { ...p, resolution: fallback } };
       }
     }
     const { width, height } = resolveSize(sizeRequest);

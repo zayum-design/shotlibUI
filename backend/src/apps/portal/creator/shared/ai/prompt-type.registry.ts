@@ -60,6 +60,29 @@ export const MODE_CRAFT_GUIDES: Record<ScriptCreationMode, string[]> = {
   mood: [],
 };
 
+/** 创意模块短视频类型 id */
+export type CreativeVideoType =
+  | 'koubo'
+  | 'zhongcao'
+  | 'juqing'
+  | 'vlog'
+  | 'ceping'
+  | 'jiaocheng';
+
+/**
+ * 短视频类型 → 类型叠加层模板（assets/prompts 相对路径，不含 .md）。
+ * 叠加层定义该类型的结构模板/口吻人设/形式约束，注入 IDEA_GENERATION 的 {{typeGuide}}。
+ * 未知类型回退 koubo（口播）。
+ */
+export const CREATIVE_TYPE_OVERLAYS: Record<CreativeVideoType, string> = {
+  koubo: 'creative/workflow/types/KOUBO',
+  zhongcao: 'creative/workflow/types/ZHONGCAO',
+  juqing: 'creative/workflow/types/JUQING',
+  vlog: 'creative/workflow/types/VLOG',
+  ceping: 'creative/workflow/types/CEPING',
+  jiaocheng: 'creative/workflow/types/JIAOCHENG',
+};
+
 export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
   // ============ drama / workflow ============
   'drama/script-generation': {
@@ -193,6 +216,18 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
   },
   'advertisement2/modify-storyboard': {
     description: '广告分镜按修改要求修改（输出 segments JSON）',
+  },
+
+  // ============ creative / 短视频创意 ============
+  'creative/idea-generation': {
+    description: '短视频创意生成（主框架 + 类型叠加层 + 时长/平台/子类型参数）',
+    requiredVars: [
+      'topic',
+      'typeGuide',
+      'durationGuide',
+      'subTypeHint',
+      'platformGuide',
+    ],
   },
 };
 

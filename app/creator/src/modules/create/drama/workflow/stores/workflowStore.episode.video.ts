@@ -10,7 +10,7 @@ import { getCurrentProjectAspectRatio, saveWorkflowStateToLocal, filterCharacter
 import { buildUrl } from '@/shared/config/api';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { useLoadingStore } from '@/shared/stores/useLoadingStore';
-import { shouldPreview, triggerPreview } from './workflowStore';
+import { shouldPreview, triggerPreview, useWorkflowStore } from './workflowStore';
 import type { WorkflowState } from './workflowStore';
 import { message } from '../../../../../shared/utils/message';
 import { buildActingPrefix, buildUniversalReferenceRequest, convertPromptToHtml, withVideoPromptSuffix, withDerivativeGuidance } from './workflowStore.episode.utils';
@@ -49,7 +49,8 @@ const VIDEO_SUBMIT_MAX_RETRY = 2;
 const VIDEO_SUBMIT_RETRY_DELAY_MS = 30000;
 
 // 修复版本标记:验证浏览器加载的是最新代码(排查时请确认 Console 有本行)
-console.info('[workflowStore.episode.video] fixes-20261019-5 已加载: 双任务根因修复/过期轮询守卫/完成写回幂等(重复回调跳过归档)/查询超时60s/占位错串全链路快照日志');
+// 修复版本标记:验证浏览器加载的是最新代码(排查时请确认 Console 有本行)
+console.info('[workflowStore.episode.video] fixes-20261020-13 已加载: 含VIDEO-WRITE-TRAP写回陷阱/孤儿taskId清除/缓存载入消杀(sanitizeCachedEpisodes,断load振荡)/过期轮询守卫/恢复路径无主观测守卫/导入清除残留条目与队列/任务条目20s对账');
 
 /**
  * 瞬态传输错误判定：HTTP 5xx（含后端重启窗口 vite 代理返回的空 502，浏览器只见
@@ -199,6 +200,93 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
     }, 300);
   });
 
+  /**
+   * 视频写回全量陷阱（排障专用，勿删）：
+   * 订阅 workflow store，任何路径让片段发生以下突变都会打印完整调用栈——
+   * 1) 视频字段 空→有（generatedVideoUrl / generatedVideos）
+   * 2) isGenerating false→true
+   * 3) videoTaskId 从无到有
+   * 「导入不载入视频后视频复活」类问题的写入者定位，不靠推理，靠栈。
+   * 注意：setTimeout 延迟订阅——本 slice 在 create() 期间执行，
+   * 此时 useWorkflowStore 尚处 TDZ（循环导入），不能立即 subscribe。
+   */
+  setTimeout(() => {
+    useWorkflowStore.subscribe((state, prev) => {
+    try {
+      if (state.episodes === prev.episodes || !Array.isArray(state.episodes)) return;
+      const prevById = new Map((prev.episodes || []).map((e) => [e.id, e]));
+      for (const ep of state.episodes) {
+        const before = prevById.get(ep.id);
+        if (!before) continue;
+        const hadVideo = !!before.generatedVideoUrl || (before.generatedVideos || []).length > 0;
+        const hasVideo = !!ep.generatedVideoUrl || (ep.generatedVideos || []).length > 0;
+        if (!hadVideo && hasVideo) {
+          // eslint-disable-next-line no-console
+          console.error(
+            `[VIDEO-WRITE-TRAP] 片段获得视频 id=${ep.id} title=${ep.title}\n` +
+            `  url=${(ep.generatedVideoUrl || '(历史)').slice(-60)} taskId=${ep.videoTaskId || '(无)'} isGenerating=${ep.isGenerating}\n` +
+            `  写入调用栈:`,
+            new Error('trace').stack,
+          );
+        }
+        if (!before.isGenerating && ep.isGenerating) {
+          // eslint-disable-next-line no-console
+          console.warn(
+            `[VIDEO-WRITE-TRAP] isGenerating false→true id=${ep.id} title=${ep.title} taskId=${ep.videoTaskId || '(无)'}\n  调用栈:`,
+            new Error('trace').stack,
+          );
+        }
+        if (!before.videoTaskId && ep.videoTaskId) {
+          // eslint-disable-next-line no-console
+          console.warn(
+            `[VIDEO-WRITE-TRAP] videoTaskId 从无到有 id=${ep.id} title=${ep.title} taskId=${ep.videoTaskId}\n  调用栈:`,
+            new Error('trace').stack,
+          );
+        }
+      }
+    } catch { /* 陷阱自身异常不阻断 */ }
+    });
+  }, 0);
+
+  /**
+   * 任务条目与片段实际状态对账（兜底清扫）：
+   * 视频已写回片段、但任务抽屉条目永远卡在「生成中…/等待中」的场景——
+   * 轮询完成时只结算自己的 entryId，残留/重复/刷新恢复的条目无人认领，
+   * 之后不再有任何事件触达它们（订阅只监听状态变化，卡死的条目状态不变）。
+   * 每 20s 扫一遍：片段已有视频→条目补完成；片段已失败/取消且不在生成→条目同步终态。
+   */
+  const reconcileVideoTaskEntries = () => {
+    try {
+      const tq = useTaskQueueStore.getState();
+      const eps = get().episodes;
+      if (!eps?.length || !tq.tasks.length) return;
+      for (const t of tq.tasks) {
+        if (t.type !== 'episode-video') continue;
+        if (t.status !== 'pending' && t.status !== 'running' && t.status !== 'polling') continue;
+        const epId = (t.metadata?.episodeId || t.metadata?.subId) as string | undefined;
+        if (!epId) continue;
+        const ep = eps.find((e) => e.id === epId);
+        if (!ep) continue;
+        if (ep.generatedVideoUrl) {
+          tq.completeTask(t.id, { videoUrl: ep.generatedVideoUrl });
+          console.log(`[reconcileVideoTaskEntries] 条目补完成: ${t.name}（片段已有视频，条目卡在 ${t.status}）`);
+        } else if (!ep.isGenerating && ep.videoTaskError) {
+          if (ep.videoTaskError === '已手动取消') {
+            tq.updateTask(t.id, { status: 'cancelled', error: '已手动取消' });
+          } else {
+            tq.failTask(t.id, ep.videoTaskError);
+          }
+          console.log(`[reconcileVideoTaskEntries] 条目补终态: ${t.name}（片段已失败/取消，条目卡在 ${t.status}）`);
+        }
+      }
+    } catch {
+      // 对账失败不阻断主流程
+    }
+  };
+  // 首次 5s 后运行（等数据水合完成），之后每 20s 一次
+  setTimeout(reconcileVideoTaskEntries, 5000);
+  setInterval(reconcileVideoTaskEntries, 20000);
+
   return {
     /** 取消片段的视频生成（二次确认后调用）：未提交移出批量队列，已提交停止轮询并清除任务状态 */
     cancelEpisodeVideo: (episodeId: string): void => {
@@ -217,6 +305,20 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         ).catch((e: any) => {
           console.warn(`[cancelEpisodeVideo] 后端取消任务失败（忽略，已停止前端轮询）: ${e?.message}`);
         });
+      }
+      // Phase 1（Bull 排队中、尚未拿到 videoTaskId）：同步通知后端取消排队任务——
+      // 否则停止批量后，已排队未提交模型的 job 拿到并发许可后照常提交 ComfyUI，
+      // 占住许可跑满轮询超时（30 分钟），后续任务全部堵死（「停止→重启批量→永远排队」根因之一）
+      if (!videoTaskId) {
+        const videoJobId = useTaskQueueStore.getState().tasks.find(
+          (t) => t.type === 'episode-video' && (t.metadata?.episodeId === episodeId || t.metadata?.subId === episodeId),
+        )?.metadata?.videoJobId as string | undefined;
+        if (videoJobId) {
+          workflowApi.cancelQueueJobApi(videoJobId).catch((e: any) => {
+            // 已运行（400 任务已开始生成）等失败均可忽略——远端任务无法召回时本就靠停止轮询兜底
+            console.warn(`[cancelEpisodeVideo] 后端取消排队任务失败（忽略，已停止前端轮询）: ${e?.message}`);
+          });
+        }
       }
       // 拦截可能挂起的瞬态重试，并释放重入锁
       CANCELLED_GENERATIONS.add(episodeId);
@@ -958,6 +1060,19 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
               ACTIVE_VIDEO_POLLS.delete(pollKey);
               return;
             }
+            // 过期写回守卫：片段已不在生成状态（无 isGenerating 且无在途 taskId）时，
+            // 任何晚到的完成结果都不得写回——否则导入「不载入视频」或手动取消后，
+            // 旧标签页残留的轮询从 ComfyUI history 拿到该任务的历史完成态，
+            // 会把旧视频写进同 id 的刚导入片段（实测：导入后片段2「莫名其妙」出现视频，
+            // 服务端保存的数据无视频，唯一写入者即这条残留轮询）
+            if (currentEpisode && !currentEpisode.isGenerating && !currentEpisode.videoTaskId) {
+              console.warn(`[pollVideoTaskStatus] 过期完成结果丢弃: episode=${episodeId} 已不在生成状态 taskId=${taskId}`);
+              if (taskQueueTaskId) {
+                try { useTaskQueueStore.getState().removeTask(taskQueueTaskId); } catch {}
+              }
+              ACTIVE_VIDEO_POLLS.delete(pollKey);
+              return;
+            }
             if (currentEpisode) {
               // 主视频 + 附加视频全部建行到项目资产库，通过 assetId 关联
               const extraUrlsPoll: string[] = response.data.videoUrls?.slice(1) || [];
@@ -1175,6 +1290,20 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             const episodeId = task.metadata?.episodeId as string;
             if (!videoTaskId || !episodeId) continue;
 
+            // 导入重置/无主观测：同 id 片段没有任何在途生成迹象时，条目必是失效的旧会话
+            // 残留（多标签页可把已清除的条目重新写回 localStorage，刷新后被恢复出来）——
+            // 直接恢复会置 isGenerating=true 绕过过期写回守卫，从 ComfyUI history 把
+            // 旧视频写回刚导入的片段（实测：导入「不载入视频」刷新后片段视频复活）
+            const ep = get().episodes.find((e) => e.id === episodeId);
+            if (ep && !ep.isGenerating && !ep.videoTaskId && ep.videoTaskStatus !== 'processing') {
+              console.warn(`[checkPendingVideoTasks] 丢弃无主的 polling 条目: episode=${episodeId} 片段无在途生成迹象 taskId=${videoTaskId}`);
+              taskQueueState.updateTask(task.id, {
+                status: 'failed',
+                error: '任务已过期（后端无对应任务记录），请重新生成',
+              });
+              continue;
+            }
+
             set((state) => ({
               episodes: state.episodes.map((e) =>
                 e.id === episodeId
@@ -1202,6 +1331,18 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             const matchedEpisode = taskEpisodeId
               ? currentEpisodes.find(e => e.id === taskEpisodeId)
               : currentEpisodes.find(e => task.name.includes(e.title));
+
+            // 同守卫：片段无任何在途生成迹象时，条目的 videoTaskId 属于失效旧会话
+            // （导入重置 + 多标签页写回残留条目场景），恢复会把旧视频从 ComfyUI
+            // history 写回刚导入的片段——标记过期而非恢复
+            if (matchedEpisode && !matchedEpisode.isGenerating && !matchedEpisode.videoTaskId && matchedEpisode.videoTaskStatus !== 'processing') {
+              console.warn(`[checkPendingVideoTasks] Phase2 丢弃无主条目: episode=${matchedEpisode.id} 片段无在途生成迹象 taskId=${videoTaskId}`);
+              taskQueueState.updateTask(task.id, {
+                status: 'failed',
+                error: '任务已过期（后端无对应任务记录），请重新生成',
+              });
+              continue;
+            }
 
             if (matchedEpisode && videoTaskId) {
               taskQueueState.updateTask(task.id, {
@@ -1398,6 +1539,28 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
 
       for (const episode of pendingEpisodes) {
         if (episode.videoTaskId) {
+          // 孤儿 taskId 判定：非 processing 状态且任务抽屉无活跃条目认领——
+          // 这是上一会话幽灵写回后 autosave 进 localStorage 缓存的旧标记，
+          // 一旦恢复就会从 ComfyUI history 把旧视频写回刚导入/重置的片段（实测根因）。
+          // 正规路径要么带 processing（提交即落库），要么任务抽屉有对应活跃条目。
+          const tqHasRef = useTaskQueueStore.getState().tasks.some(
+            (t) =>
+              t.type === 'episode-video' &&
+              (t.metadata?.episodeId === episode.id || t.metadata?.subId === episode.id) &&
+              (t.status === 'pending' || t.status === 'running' || t.status === 'polling'),
+          );
+          if (episode.videoTaskStatus !== 'processing' && !tqHasRef) {
+            console.warn(`[checkPendingVideoTasks] 清除孤儿 videoTaskId: episode=${episode.id} title=${episode.title} taskId=${episode.videoTaskId}（非 processing 且无任务条目认领，判定为缓存残留）`);
+            set((state) => ({
+              episodes: state.episodes.map((e) =>
+                e.id === episode.id
+                  ? { ...e, videoTaskId: undefined, isGenerating: false, videoTaskStatus: undefined, videoTaskError: undefined, videoGenerationProgress: 0 }
+                  : e
+              ),
+            }));
+            continue;
+          }
+
           const recoveredTaskId = episodeIdToTaskId.get(episode.id);
 
           if (recoveredTaskId) {
@@ -1507,6 +1670,15 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
 
         if (jobData.state === 'completed') {
           const result = jobData?.result?.data;
+          // 过期任务守卫：片段已不在生成状态（手动取消/导入重置/已被接管）时，
+          // Bull 完成结果不再写回片段状态（同类根因：残留轮询把旧视频写进刚导入的同 id 片段）
+          const completedEp = get().episodes.find((e) => e.id === episodeId);
+          if (!completedEp?.isGenerating) {
+            console.warn(`[resumeBullVideoPolling] 过期任务结果丢弃: episode=${episodeId} 已不在生成状态 jobId=${jobId}`);
+            useTaskQueueStore.getState().completeTask(taskQueueTaskId, result);
+            ACTIVE_BULL_POLLS.delete(jobId);
+            return;
+          }
           if (result?.taskId) {
             useTaskQueueStore.getState().updateTask(taskQueueTaskId, {
               metadata: { ...task.metadata, videoTaskId: result.taskId },
@@ -1602,4 +1774,80 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
       setTimeout(poll, 3000);
     },
   };
+}
+
+/**
+ * 导入专用：清除指定项目/片段集合的 episode-video 残留任务条目并停止其轮询。
+ *
+ * 为什么需要：任务抽屉条目持久化在 localStorage，导入复用导出文件的项目/片段 id 后，
+ * checkPendingVideoTasks 的恢复机制（recoverInterruptedTasks/phase2Tasks）会把这些
+ * 旧条目接回同 id 的刚导入片段——恢复路径会置 isGenerating=true + videoTaskId，
+ * 「不在生成状态丢弃」守卫被合法绕过，轮询从 ComfyUI history 拿到旧任务完成态
+ * 把视频写回（实测：导入「不载入视频」后片段 1/2 视频以「生成完成」姿态出现，
+ * 服务端无视频，唯一写入者即恢复后的旧轮询）。导入即彻底清除。
+ *
+ * @param episodeIds 导入文件中的片段 id 集合（id 原样保留，可作精确匹配；
+ *   为空时退化为按 metadata.projectId 匹配）
+ * @returns 清除的条目数
+ */
+export function purgeVideoTaskEntriesForImport(projectId: string, episodeIds: Set<string>): number {
+  const tq = useTaskQueueStore.getState();
+  let removed = 0;
+  for (const t of [...tq.tasks]) {
+    if (t.type !== 'episode-video') continue;
+    const epId = (t.metadata?.episodeId || t.metadata?.subId) as string | undefined;
+    const matchesProject = t.metadata?.projectId === projectId;
+    if (epId) {
+      if (episodeIds.size > 0 ? !episodeIds.has(epId) : !matchesProject) continue;
+    } else if (!matchesProject) {
+      continue;
+    }
+    // 停止可能仍在跑的轮询循环（完成写回守卫是第二道防线，这里尽量先停）
+    const tid = t.metadata?.videoTaskId as string | undefined;
+    if (epId && tid) {
+      CANCELLED_VIDEO_POLLS.add(`${epId}:${tid}`);
+    }
+    tq.removeTask(t.id);
+    removed++;
+  }
+  if (removed > 0) {
+    console.warn(`[purgeVideoTaskEntriesForImport] 已清除 ${removed} 条残留视频任务条目（项目 ${projectId}），防止恢复机制把旧轮询接回导入片段`);
+  }
+  return removed;
+}
+
+/**
+ * 缓存载入消杀：剥离缓存 episodes 里无主的在途生成标记。
+ *
+ * 与 checkPendingVideoTasks 孤儿判定同一标准——videoTaskId 非 processing 状态
+ * 且任务抽屉无活跃条目认领的，是历史幽灵写回后 autosave 进缓存的旧标记。
+ * 不消杀的话，每次 load 效应重跑都会从缓存重新注入 taskId/isGenerating，
+ * 与清除逻辑形成永动振荡（实测：load→注入→清除→load 循环刷陷阱日志）。
+ * 正规在途生成不受影响：提交即落库 processing，或任务抽屉有对应活跃条目。
+ */
+export function sanitizeCachedEpisodes<T extends { id?: string; videoTaskId?: string; isGenerating?: boolean; videoTaskStatus?: string; title?: string }>(eps: T[]): T[] {
+  if (!Array.isArray(eps) || eps.length === 0) return eps;
+  let tqTasks: Array<{ type: string; status: string; metadata?: Record<string, unknown> }> = [];
+  try {
+    tqTasks = useTaskQueueStore.getState().tasks;
+  } catch { /* taskQueue 未就绪时按无认领处理 */ }
+  return eps.map((e) => {
+    if (!e || (!e.videoTaskId && !e.isGenerating)) return e;
+    const claimed = tqTasks.some(
+      (t) =>
+        t.type === 'episode-video' &&
+        (t.metadata?.episodeId === e.id || t.metadata?.subId === e.id) &&
+        (t.status === 'pending' || t.status === 'running' || t.status === 'polling'),
+    );
+    if (e.videoTaskStatus === 'processing' || claimed) return e;
+    console.warn(`[sanitizeCachedEpisodes] 剥离缓存片段的在途标记: ${e.title || e.id} taskId=${e.videoTaskId}`);
+    return {
+      ...e,
+      videoTaskId: undefined,
+      isGenerating: false,
+      videoTaskStatus: undefined,
+      videoTaskError: undefined,
+      videoGenerationProgress: 0,
+    };
+  });
 }

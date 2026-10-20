@@ -169,6 +169,14 @@ export class ModelSDKService {
           );
         }
 
+        // 拿到 taskId 立即回调调用方（如 Bull 处理器持久化到 job.progress）——
+        // 服务端重启导致 job 被重新投递时凭此 taskId 续轮询，而不是重复提交模型
+        try {
+          await request.options?.onTaskId?.(taskId);
+        } catch {
+          // 回调失败不阻断提交与轮询
+        }
+
         this.logger.log(
           `[ModelSDK] server-side polling started: taskId=${taskId}`,
         );
@@ -246,6 +254,15 @@ export class ModelSDKService {
       }
 
       // CLIENT_SIDE: 直接返回 taskId
+      // 同样回调 onTaskId：Bull 处理器需要持久化 taskId 供服务端重启后续跑
+      try {
+        const clientTaskId = submitResponse.data?.taskId;
+        if (clientTaskId) {
+          await request.options?.onTaskId?.(clientTaskId);
+        }
+      } catch {
+        // 回调失败不阻断返回
+      }
       const processingTime = Date.now() - startTime;
       writeLLMLog(
         provider,

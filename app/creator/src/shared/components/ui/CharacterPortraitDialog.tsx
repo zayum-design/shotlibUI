@@ -65,8 +65,9 @@ export const CharacterPortraitDialog: React.FC<CharacterPortraitDialogProps> = (
   firstAvatarIndex,
   isConfirming = false,
 }) => {
-  // 形象照必须带头像参考生成:文生图模型(image_to_image!==true)不下发可选
-  const refImageModels = imageModels.filter((m) => m.supports?.image_to_image === true);
+  // 下拉框恢复全量图片模型(文生图+图生图):纯文生图模型不支持消费头像参考
+  // (adapter 按 supports.image_to_image 静默丢弃),选项上标注提示,由用户自行权衡
+  const refImageModels = imageModels;
 
   // 图片预览状态
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -180,7 +181,22 @@ export const CharacterPortraitDialog: React.FC<CharacterPortraitDialogProps> = (
               onChange={setSelectedPortraitModel}
               options={refImageModels.map((m) => ({
                 value: m.id,
-                label: m.name,
+                label: (
+                  <Tooltip
+                    title={
+                      m.supports?.image_to_image === true
+                        ? m.description
+                        : `${m.description || m.name}（文生图：不使用头像参考，仅按描述生成）`
+                    }
+                  >
+                    <span>
+                      {m.name}
+                      {m.supports?.image_to_image !== true && (
+                        <span className="text-text-muted text-xs ml-1">·文生图</span>
+                      )}
+                    </span>
+                  </Tooltip>
+                ),
                 disabled: m.disabled,
               }))}
               className="flex-1 min-w-0"

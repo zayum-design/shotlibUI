@@ -137,6 +137,11 @@ function cleanEpisodesAndGetRecovery(episodes: any[]): {
     if (hasPendingVideo) {
       needRecovery.push({ id: ep.id, videoTaskId: ep.videoTaskId });
     }
+    // 排障追踪：载入的片段自带视频时打印（导入「不载入视频」复活问题的加载侧定位）
+    if (ep?.generatedVideoUrl || (ep?.generatedVideos || []).length > 0) {
+      // eslint-disable-next-line no-console
+      console.error(`[LOAD-TRACE] 载入片段自带视频: id=${ep.id} title=${ep.title} url=...${String(ep.generatedVideoUrl || '').slice(-50)} taskId=${ep.videoTaskId || '(无)'}`, new Error('trace').stack);
+    }
     const result = {
       ...ep,
       isGenerating: hasPendingVideo ? true : false,
@@ -209,7 +214,19 @@ export async function loadWorkflowFromServer(
 
   try {
     isLoadingFromServer = true;
-    const isDramaMode = ['drama', 'advertisement', 'novel'].includes(category);
+    // creative（短视频创意）与 drama 共用同一套按行资产/分集存储；
+    // 各调用点统一传 'drama' 作默认 category，这里仅对 creative 项目纠正为真实 category
+    // （getProjectData 按 category 取行，不纠正会漏读 creative 项目数据），
+    // 其余项目路径逐字节不变（零干扰原则）
+    let effectiveCategory = category;
+    try {
+      const { useProjectStore } = await import('@/shared/stores/projectStore');
+      const project = useProjectStore.getState().getCurrentProject();
+      if (project?.category === 'creative') effectiveCategory = 'creative';
+    } catch { /* ignore */ }
+    // creative 与 drama 一样按行存储角色/场景/道具，纳入 drama 模式加载分支；
+    // 仅追加 'creative' 成员，drama/advertisement/novel 项目判定结果不变
+    const isDramaMode = ['drama', 'advertisement', 'novel', 'creative'].includes(effectiveCategory);
 
     // ========== 1. 加载角色/场景/道具（drama 模式：按行存储） ==========
     let characters: any[] = [];
@@ -287,7 +304,7 @@ export async function loadWorkflowFromServer(
     const projectData: Record<string, any> = {};
 
     try {
-      const response = await projectSyncApi.getProjectData(projectId, category);
+      const response = await projectSyncApi.getProjectData(projectId, effectiveCategory);
       if (response.success && response.data) {
         const responseData = response.data as any;
         const saved = responseData?.projectData?.data || responseData?.data || {};
@@ -401,7 +418,7 @@ export async function loadWorkflowFromServer(
     // ========== 6. 非 drama 模式：从 project_assets 表读取 ==========
     if (!isDramaMode) {
       try {
-        const projectAssetResponse = await projectSyncApi.getProjectAssets(projectId, category, 0);
+        const projectAssetResponse = await projectSyncApi.getProjectAssets(projectId, effectiveCategory, 0);
         if (projectAssetResponse.success && projectAssetResponse.data?.data) {
           const unpacked = projectAssetResponse.data.data.data || projectAssetResponse.data.data;
           for (const key of PROJECT_DATA_FIELDS) {

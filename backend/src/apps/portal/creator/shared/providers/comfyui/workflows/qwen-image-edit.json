@@ -36,6 +36,10 @@
     "class_type": "VAEEncode",
     "inputs": { "pixels": ["load_image", 0], "vae": ["vae", 0] }
   },
+  "empty_latent": {
+    "class_type": "EmptyLatentImage",
+    "inputs": { "width": "__WIDTH__", "height": "__HEIGHT__", "batch_size": 1 }
+  },
   "sample": {
     "class_type": "KSampler",
     "inputs": {

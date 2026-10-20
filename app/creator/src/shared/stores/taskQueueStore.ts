@@ -132,6 +132,20 @@ function loadPersistedTasks(): TaskEntry[] {
       });
   } catch {
     return [];
+  } finally {
+    // 排障追踪：每次从 localStorage 恢复任务条目后，打印携带 videoTaskId 的条目
+    // （导入「不载入视频」复活问题：残留条目从哪个标签页写回，看这里的 episodeIds）
+    try {
+      const raw = userStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const list = JSON.parse(raw) as TaskEntry[];
+        const withTaskId = (list || []).filter((t) => t.type === 'episode-video' && t.metadata?.videoTaskId);
+        if (withTaskId.length > 0) {
+          // eslint-disable-next-line no-console
+          console.warn(`[LOAD-TRACE] 任务条目持久化层含 videoTaskId 的条目 ${withTaskId.length} 条:`, withTaskId.map((t) => `${t.name} ep=${String(t.metadata?.episodeId || t.metadata?.subId || '?').slice(0, 8)} taskId=${String(t.metadata?.videoTaskId).slice(0, 8)} status=${t.status} err=${t.error || '-'}`));
+        }
+      }
+    } catch { /* 追踪失败忽略 */ }
   }
 }
 
@@ -608,6 +622,15 @@ async function loadBackendTasks() {
       // 过滤瞬时任务类型（project-save 等不应持久化的 UI 任务）
       .filter((bt) => bt.task_type !== 'project-save')
       .map(backendTaskToEntry);
+
+    // 排障追踪：后端历史合并进来的 episode-video 条目（含 videoTaskId 的打印）
+    {
+      const withTaskId = newEntries.filter((t) => t.type === 'episode-video' && (t.metadata?.videoTaskId || t.metadata?.videoJobId || t.metadata?.jobId));
+      if (withTaskId.length > 0) {
+        // eslint-disable-next-line no-console
+        console.warn(`[LOAD-TRACE] 后端历史合并 episode-video 条目 ${newEntries.filter((t) => t.type === 'episode-video').length} 条（其中带任务ID ${withTaskId.length} 条）:`, withTaskId.map((t) => `${t.name} status=${t.status} taskId=${String(t.metadata?.videoTaskId || '').slice(0, 8) || '-'}`));
+      }
+    }
 
     if (newEntries.length > 0) {
       useTaskQueueStore.setState((s) => ({

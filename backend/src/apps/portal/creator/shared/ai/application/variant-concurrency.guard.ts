@@ -5,7 +5,14 @@ interface QueueEntry {
   jobId?: string;
   memberId?: number;
   enqueuedAt: number;
-  resolve: () => void;
+  /**
+   * 名额领取方式：
+   * - 普通唤醒（release 传递名额）：计数 +1，processor 拿到的 release 会 -1 并唤醒下一个
+   * - cancelled=true（cancelWaiting 专用）：计数不变，resolve 一个 no-op release——
+   *   被取消的 job 从未真正运行，名额由 cancelWaiting 直接转交给队列下一个等待者，
+   *   避免「取消的 job 占一个计数 + release 又唤醒下一个」造成并发超额（实测 count=3/1）
+   */
+  resolve: (cancelled?: boolean) => void;
 }
 
 export interface JobQueueInfo {
@@ -83,7 +90,13 @@ export class VariantConcurrencyGuard {
         jobId,
         memberId: context?.memberId,
         enqueuedAt: Date.now(),
-        resolve: () => {
+        resolve: (cancelled = false) => {
+          if (cancelled) {
+            // 被取消的唤醒：不占运行计数，processor 端拿到 no-op release
+            // （finally 里调用 release() 不会重复减计数/重复唤醒）
+            resolve(() => {});
+            return;
+          }
           const c = this.runningCounts.get(variantId) ?? 0;
           this.runningCounts.set(variantId, c + 1);
           if (entry.jobId) this.activeJobs.add(entry.jobId);
@@ -151,8 +164,16 @@ export class VariantConcurrencyGuard {
       this.logger.log(
         `[cancelWaiting] variant=${variantId} job=${jobId} 已从等待队列移除并标记取消`,
       );
-      // 唤醒 acquire，让处理器走到取消检查点后自行 release + 中止
-      entry.resolve();
+      // 名额直接转交队列下一个等待者（若存在）。旧实现先唤醒被取消的 entry
+      // （计数+1）再由其 release 唤醒下一个（再+1），一次取消放行两个等待者，
+      // 稳定态并发持续超过 max（实测 minimax-h3-r2v max=1 时并发冲到 3）
+      const next = queue.shift();
+      if (next) {
+        if (queue.length === 0) this.waitQueues.delete(variantId);
+        next.resolve();
+      }
+      // 唤醒被取消的 acquire：no-op release，processor 走到取消检查点后自行中止
+      entry.resolve(true);
       return true;
     }
     return false;

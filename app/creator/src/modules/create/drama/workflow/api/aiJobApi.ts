@@ -46,6 +46,27 @@ export async function getJobStatusApi(
 }
 
 /**
+ * 取消仍在排队（未提交模型）的 Bull 任务
+ * - waiting/delayed：直接移除 job
+ * - active 但在并发守卫等待队列：标记取消，处理器唤醒后中止（不提交模型、不计费）
+ * - 已运行：后端返回 400，调用方按失败忽略即可
+ */
+export async function cancelQueueJobApi(
+  jobId: string | number,
+): Promise<ApiResponse<{ message: string }>> {
+  const resp = await fetch(buildUrl(`/api/creator/queue/job/${jobId}/cancel`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+  });
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(json?.message || `取消排队任务失败 HTTP ${resp.status}`);
+  }
+  return json;
+}
+
+/**
  * 通用轮询函数
  * @param jobId 任务ID
  * @param options 轮询选项
@@ -55,15 +76,32 @@ export interface PollOptions {
   interval?: number;      // 轮询间隔（毫秒），默认 3000
   maxWaitTime?: number;   // 最大等待时间（毫秒），默认 10分钟
   onPoll?: (attempt: number, state: string, queue?: JobQueueInfo) => void;  // 每次轮询回调
+  /** 任务抽屉条目 ID：传入后把 Bull jobId 写入条目 metadata，
+   *  供「请求超时」后的重试按钮反查任务状态/解析 ComfyUI promptId */
+  taskEntryId?: string;
 }
 
 export async function pollJobStatus<T = any>(
   jobId: string | number,
   options: PollOptions = {},
 ): Promise<{ success: boolean; data?: T; error?: string }> {
-  const { interval = 3000, maxWaitTime = 10 * 60 * 1000, onPoll } = options;
+  const { interval = 3000, maxWaitTime = 10 * 60 * 1000, onPoll, taskEntryId } = options;
   const startTime = Date.now();
   let attempt = 0;
+
+  // 轮询开始前先把 jobId 落到任务条目：轮询超时/页面刷新后，重试按钮靠它找回任务
+  if (taskEntryId) {
+    try {
+      const { useTaskQueueStore } = await import('@/shared/stores/taskQueueStore');
+      const tq = useTaskQueueStore.getState();
+      const existing = tq.tasks.find((t) => t.id === taskEntryId);
+      tq.updateTask(taskEntryId, {
+        metadata: { ...(existing?.metadata || {}), jobId: String(jobId) },
+      });
+    } catch {
+      // 写回失败不阻塞轮询
+    }
+  }
 
   while (Date.now() - startTime < maxWaitTime) {
     await new Promise((resolve) => setTimeout(resolve, interval));

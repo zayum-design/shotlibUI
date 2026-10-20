@@ -104,8 +104,10 @@ export function createEpisodeFrameSlice(set: SetFn, get: GetFn): EpisodeFrameSli
             const jobId = jobData.jobId;
 
             const pollResult = await workflowApi.pollJobStatus<workflowApi.GenerateSceneImageResponse>(jobId, {
+
+              taskEntryId: taskId,
               interval: 3000,
-              maxWaitTime: 15 * 60 * 1000, // 15 分钟:ComfyUI 图片任务含队列等待,5 分钟实测不够(图已出但前端先超时)
+              maxWaitTime: 60 * 60 * 1000, // 15 分钟:ComfyUI 图片任务含队列等待,5 分钟实测不够(图已出但前端先超时)
               onPoll: (attempt) => {
                 incrementPollCount(taskId);
               },

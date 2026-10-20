@@ -101,6 +101,13 @@ export interface UnifiedModelRequest {
       timeout?: number; // 总超时(ms)
     };
 
+    /**
+     * 提交成功拿到远端 taskId 后立即回调（同步轮询开始前）。
+     * 用途：Bull 处理器把 taskId 持久化到 job.progress——服务端重启导致
+     * job 被重新投递时，凭此 taskId 续轮询而不是重复提交模型（防重复计费）
+     */
+    onTaskId?: (taskId: string) => void | Promise<void>;
+
     /** 是否返回原始响应 */
     includeRawResponse?: boolean;
 

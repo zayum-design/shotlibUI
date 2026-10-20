@@ -6,6 +6,7 @@
  "config": {
   "proxyDefault": false
  },
+ "referenceNoteStyle": "indexed",
  "variants": [
   {
    "id": "qwen-image-t2i",

@@ -4,6 +4,7 @@ import {
   Post,
   HttpCode,
   Param,
+  Body,
   HttpException,
   HttpStatus,
   ForbiddenException,
@@ -12,6 +13,19 @@ import type { Queue } from 'bull';
 import { InjectQueue } from '@nestjs/bull';
 import { CurrentUser } from '@core/common/decorators/current-user.decorator';
 import { VariantConcurrencyGuard } from './application/variant-concurrency.guard';
+import { AiAssetProxyService } from '@/shared/upload/ai-asset-proxy.service';
+import {
+  collectOutputUrls,
+  getPromptHistory,
+} from '@/shared/providers/comfyui/comfyui-api';
+import { getComfyBaseUrl } from '@/shared/providers/comfyui/comfyui-shared';
+
+/** ComfyUI history 查询用的 fetcher(30s 超时,与适配器轮询同款) */
+const comfyFetcher = (url: string, options: { method?: string; timeout?: number } = {}) =>
+  fetch(url, {
+    method: options.method || 'GET',
+    signal: AbortSignal.timeout(options.timeout || 30000),
+  }) as Promise<Response>;
 
 /**
  * Creator 队列任务状态查询（含并发排队位置/预估耗时）
@@ -24,6 +38,7 @@ import { VariantConcurrencyGuard } from './application/variant-concurrency.guard
 export class QueueStatusController {
   constructor(
     private readonly concurrencyGuard: VariantConcurrencyGuard,
+    private readonly aiAssetProxyService: AiAssetProxyService,
     @InjectQueue('creator-ai-generation') private readonly queue: Queue,
   ) {}
 
@@ -152,6 +167,69 @@ export class QueueStatusController {
         timestamp: job.timestamp,
       },
     };
+  }
+
+  /**
+   * 按 ComfyUI promptId 找回产物（图片超时任务「重试」入口）。
+   * 场景：适配器轮询超时抛出 COMFYUI_TIMEOUT，但服务器稍后跑完了——
+   * 产物仍留在 ComfyUI history，前端从失败任务的 error 里解析出 promptId
+   * （超时消息格式：`ComfyUI 图片任务超时(N 分钟): {promptId}`），
+   * 调本接口重新查询；已完成则转存资产代理并返回可访问 URL。
+   */
+  @Post('comfyui-recover')
+  @HttpCode(HttpStatus.OK)
+  async recoverComfyuiOutput(
+    @Body() body: { promptId?: string },
+    @CurrentUser('id') memberId: number,
+  ) {
+    const promptId = (body?.promptId || '').trim();
+    if (!promptId || !/^[A-Za-z0-9_-]+$/.test(promptId)) {
+      throw new HttpException('无效的 promptId', HttpStatus.BAD_REQUEST);
+    }
+    const baseUrl = getComfyBaseUrl();
+    const entry = await getPromptHistory(comfyFetcher, baseUrl, promptId);
+    if (!entry) {
+      // history 无记录：队列中=仍在跑；都没有=已被服务器清理
+      const resp = await fetch(
+        `${baseUrl.replace(/\/$/, '')}/queue`,
+        { signal: AbortSignal.timeout(10000) },
+      ).catch(() => null);
+      let inQueue = false;
+      if (resp?.ok) {
+        const q = (await resp.json().catch(() => null)) as {
+          queue_running?: Record<string, unknown>;
+          queue_pending?: Record<string, unknown>;
+        } | null;
+        inQueue = !!(
+          q &&
+          (q.queue_running?.[promptId] !== undefined ||
+            q.queue_pending?.[promptId] !== undefined)
+        );
+      }
+      if (inQueue) {
+        return { success: false, code: 'RUNNING', message: 'ComfyUI 仍在生成中，请稍后再试' };
+      }
+      throw new HttpException(
+        'ComfyUI 服务器已无该任务记录(可能已被清理)，请重新生成',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+    if (!entry.status?.completed) {
+      const errText = entry.status?.status_str === 'error'
+        ? `ComfyUI 执行失败: ${JSON.stringify(entry.status.messages ?? entry.status).slice(0, 300)}`
+        : 'ComfyUI 尚未完成，请稍后再试';
+      return { success: false, code: 'RUNNING', message: errText };
+    }
+    const urls = collectOutputUrls(baseUrl, entry);
+    if (urls.length === 0) {
+      throw new HttpException(
+        '任务已完成但未产出图片(检查工作流 Save 节点)',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+    // 转存资产代理：/view 地址仅在 ComfyUI 内网可达，前端展示需公网可访问 URL
+    const proxied = await this.aiAssetProxyService.proxyUrls(urls, 'image', memberId);
+    return { success: true, data: { urls: proxied, rawUrls: urls } };
   }
 
   /**

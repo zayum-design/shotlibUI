@@ -73,6 +73,12 @@ interface WorkflowMainContentProps {
 
   // 分集切换中（sidebar 需要禁用，避免异步加载完成前点击被覆盖）
   isSwitchingEpisode?: boolean;
+
+  /**
+   * 可选：替换 step1 面板组件（如创意模块的 CreativeIdeaInput）。
+   * 不传时渲染现有 ScriptInput，drama 渲染路径逐字节不变（零干扰原则）。
+   */
+  stepZeroComponent?: React.ComponentType<{ onStepChange: (step: number) => void }>;
 }
 
 /**
@@ -105,6 +111,7 @@ export const WorkflowMainContent: React.FC<WorkflowMainContentProps> = ({
   onOpenGlobalAssets,
   setSearchParams,
   isSwitchingEpisode,
+  stepZeroComponent: StepZeroComponent,
 }) => {
   const { generateScript, resetAfterStep1, topic, artStyle, setCurrentStep, textModel, textModels, setTextModel } = useWorkflowStore();
 
@@ -195,7 +202,12 @@ export const WorkflowMainContent: React.FC<WorkflowMainContentProps> = ({
                 stepIcon={<FileText size={20} />}
                 customIcon={isGeneratingScript ? <Loader2 size={20} className="animate-spin" /> : undefined}
               >
-                <ScriptInput onStepChange={setLocalCurrentStep} />
+                {/* step1 面板：默认 ScriptInput；creative 薄封装传入 CreativeIdeaInput */}
+                {StepZeroComponent ? (
+                  <StepZeroComponent onStepChange={setLocalCurrentStep} />
+                ) : (
+                  <ScriptInput onStepChange={setLocalCurrentStep} />
+                )}
               </WorkflowStep>
             )}
 

@@ -137,8 +137,10 @@ export function createPropSlice(set: SetFn, get: GetFn) {
             const jobId = jobData.jobId;
 
             const pollResult = await workflowApi.pollJobStatus<workflowApi.GenerateSceneImageResponse>(jobId, {
+
+              taskEntryId: taskId,
               interval: 3000,
-              maxWaitTime: 15 * 60 * 1000,
+              maxWaitTime: 60 * 60 * 1000,
               onPoll: (attempt) => {
                 incrementPollCount(taskId);
               },
@@ -295,8 +297,10 @@ export function createPropSlice(set: SetFn, get: GetFn) {
 
           if (jobData?.jobId) {
             const pollResult = await workflowApi.pollJobStatus<workflowApi.GenerateSceneImageResponse>(jobData.jobId, {
+
+              taskEntryId: taskId,
               interval: 3000,
-              maxWaitTime: 15 * 60 * 1000,
+              maxWaitTime: 60 * 60 * 1000,
               onPoll: () => incrementPollCount(taskId),
             });
 
