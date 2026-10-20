@@ -1,5 +1,7 @@
 /**
- * 手机端片段卡片：状态徽标 + 生成视频 + 完成后播放
+ * 手机端片段卡片：状态徽标 + 视频模型/分辨率选择 + 生成视频 + 完成后播放
+ *
+ * 模型/分辨率控件复刻 PC EpisodeCard 语义（同规则过滤、一处选定处处同步并持久化）
  *
  * 生成守卫复刻 EpisodeCard.handleGenerate 语义：
  * 1. 衍生片段：前一可见片段必须有 generatedVideoUrl，生成前自动截其末帧注入分镜1首帧参照
@@ -8,11 +10,13 @@
  * 3. 通过后 generateEpisodeVideo，状态由 store 轮询驱动本卡片重渲染
  */
 import React, { useMemo } from 'react';
-import { Button, message } from 'antd';
+import { Button, message, Select, Radio } from 'antd';
 import { Play, Loader2, AlertCircle, Ban } from 'lucide-react';
 import type { Episode } from '@/shared/types/index';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { checkEpisodeVideoCompliance } from '@/modules/create/drama/workflow/utils/videoComplianceCheck';
+import { getVideoResolutionOptions } from '@/shared/utils/videoResolution';
+import { ModelPriceTag } from '@/shared/utils/modelPrice';
 
 interface MobileEpisodeCardProps {
   episode: Episode;
@@ -36,11 +40,64 @@ export const MobileEpisodeCard: React.FC<MobileEpisodeCardProps> = ({ episode, e
   const currentEpisodeNumber = useWorkflowStore((s) => s.currentEpisodeNumber);
   const generateEpisodeVideo = useWorkflowStore((s) => s.generateEpisodeVideo);
   const prepareDerivativeFirstFrame = useWorkflowStore((s) => s.prepareDerivativeFirstFrame);
+  // 分辨率/模型一处选定处处同步（并持久化）：同步 action 作用于本集所有未删除片段
+  const syncVideoSettingsToAllEpisodes = useWorkflowStore((s) => s.syncVideoSettingsToAllEpisodes);
+  const episodeMaxDuration = useWorkflowStore((s) => s.episodeMaxDuration) || 15;
 
   const totalDuration = useMemo(
     () => (episode.shots || []).reduce((sum, s) => sum + (s.duration || 0), 0),
     [episode.shots],
   );
+
+  // 视频模型过滤与 PC EpisodeCard 同规则：禁用/超时长上限/按生成模式 supports 字段过滤
+  const currentGenerationMode = episode.videoGenerationMode ?? 'reference_image';
+  const filteredVideoModels = useMemo(
+    () =>
+      videoModels.filter((m) => {
+        if (m.disabled) return false;
+        if (episodeMaxDuration > 15 && ((m as any).duration?.max ?? 15) < episodeMaxDuration) return false;
+        if (currentGenerationMode === 'reference_image') {
+          return m.supports?.reference_image === true;
+        }
+        return m.supports?.first_frame === true && m.supports?.last_frame === true;
+      }),
+    [videoModels, episodeMaxDuration, currentGenerationMode],
+  );
+
+  // 若当前模型不在过滤后的列表中，回退到第一个可用模型（与 PC effectiveModelId 语义一致）
+  const effectiveModelId = filteredVideoModels.some((m) => m.id === episode.model)
+    ? episode.model!
+    : (filteredVideoModels.find((m) => !m.disabled)?.id || videoModels.find((m) => !m.disabled)?.id || '');
+
+  // 分辨率选项：按当前视频模型 model.json supports.resolutions 生成
+  const resolutionOptions = useMemo(
+    () => getVideoResolutionOptions(videoModels.find((m) => m.id === effectiveModelId)),
+    [videoModels, effectiveModelId],
+  );
+
+  // 模型变化：同步到本集所有片段，并按新模型时长范围逐片段校正（复刻 PC handleVideoModelChange）
+  const handleVideoModelChange = (model: string) => {
+    const newModel = videoModels.find((m) => m.id === model);
+    syncVideoSettingsToAllEpisodes((ep) => {
+      const newDurationConfig = newModel?.duration;
+      let newVideoDuration = ep.videoDuration ?? newDurationConfig?.default ?? 5;
+      if (newDurationConfig) {
+        if (newVideoDuration === -1 && !newDurationConfig.allowAuto) {
+          newVideoDuration = newDurationConfig.default;
+        } else if (newVideoDuration !== -1 && (newVideoDuration < newDurationConfig.min || newVideoDuration > newDurationConfig.max)) {
+          newVideoDuration = newDurationConfig.default;
+        }
+      }
+      // 新模型不支持全能参考时，重置生成方式为首尾帧
+      const supportsReferenceImage = !!newModel?.supports?.reference_image;
+      const updates: Partial<Episode> = { model, videoDuration: newVideoDuration };
+      if (!supportsReferenceImage) {
+        updates.videoGenerationMode = 'first_last_frame';
+      }
+      return updates;
+    });
+  };
+
 
   // 前一可见片段（衍生守卫）
   const prevEpisode = useMemo(() => {
@@ -119,6 +176,43 @@ export const MobileEpisodeCard: React.FC<MobileEpisodeCardProps> = ({ episode, e
       <p className="text-xs text-text-muted">
         {(episode.shots || []).length} 个分镜{totalDuration > 0 ? ` · 约${totalDuration}s` : ''}
       </p>
+
+      {/* 视频模型 + 分辨率选择（与 PC 端同规则：一处选定处处同步并持久化） */}
+      <div className="space-y-2">
+        <div className="flex items-center gap-2">
+          <Select
+            className="flex-1 min-w-0"
+            value={effectiveModelId}
+            onChange={handleVideoModelChange}
+            options={filteredVideoModels.map((m) => ({ value: m.id, label: m.name }))}
+            size="middle"
+            disabled={isGenerating}
+            popupMatchSelectWidth={false}
+          />
+          <ModelPriceTag
+            model={videoModels.find((m) => m.id === effectiveModelId)}
+            duration={currentGenerationMode === 'reference_image' ? totalDuration : episode.videoDuration}
+            resolution={episode.videoResolution}
+          />
+        </div>
+        <div className="flex items-center gap-2 overflow-x-auto">
+          <span className="text-xs text-text-secondary whitespace-nowrap">分辨率:</span>
+          <Radio.Group
+            value={
+              resolutionOptions.some((o) => o.value === (episode.videoResolution || '480p'))
+                ? episode.videoResolution || '480p'
+                : resolutionOptions[0].value
+            }
+            onChange={(e) => syncVideoSettingsToAllEpisodes(() => ({ videoResolution: e.target.value }))}
+            size="small"
+            disabled={isGenerating}
+          >
+            {resolutionOptions.map((o) => (
+              <Radio.Button key={o.value} value={o.value}>{o.label}</Radio.Button>
+            ))}
+          </Radio.Group>
+        </div>
+      </div>
 
       {episode.generatedVideoUrl ? (
         <video

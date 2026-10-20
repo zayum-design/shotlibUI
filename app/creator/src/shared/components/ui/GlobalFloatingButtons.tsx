@@ -15,7 +15,7 @@ const STORAGE_KEY = 'shotlib_api_preview_enabled';
 const IS_DEV = import.meta.env.DEV;
 
 /**
- * 可拖动任务悬浮球（仅桌面端，手机隐藏）。
+ * 可拖动任务悬浮球（桌面端与手机端均显示）。
  * 松手后自动吸附到较近的屏幕左右边缘并嵌入一半（自动隐藏），hover 恢复；
  * 点击（未拖动）打开任务面板——拖动与点击由 framer-motion 手势自动区分。
  */
@@ -60,7 +60,7 @@ function TaskFab({
   return (
     <div
       ref={containerRef}
-      className="fixed inset-0 z-[10001] pointer-events-none max-md:hidden"
+      className="fixed inset-0 z-[10001] pointer-events-none"
     >
       <motion.div
         ref={ballRef}
@@ -138,7 +138,7 @@ export function GlobalFloatingButtons() {
   const isLeft = position === 'left';
   const boxPositionClass = isLeft ? 'left-6' : 'right-6';
 
-  // 任务按钮（桌面端可拖动悬浮球，松手吸边自动隐藏；手机端不显示）
+  // 任务按钮（可拖动悬浮球，松手吸边自动隐藏；点击打开任务面板）
   const taskButton = (
     <TaskFab
       activeCount={activeCount}
@@ -147,9 +147,9 @@ export function GlobalFloatingButtons() {
     />
   );
 
-  // 开发工具 box（仅开发者/管理员可见，作为额外的叠加层）
+  // 开发工具 box（仅开发者/管理员可见；手机端隐藏，避免遮挡手机预览左下角）
   const devToolsBox = showDevTools ? (
-    <div className={`fixed bottom-20 ${boxPositionClass} z-[9998] pointer-events-none`}>
+    <div className={`fixed bottom-20 ${boxPositionClass} z-[9998] pointer-events-none max-md:hidden`}>
       <div className="pointer-events-auto">
         <div className="flex items-center gap-1 pl-1 pr-3 py-1.5 rounded-full bg-bg-secondary/95 border border-border shadow-lg backdrop-blur-sm">
           <button

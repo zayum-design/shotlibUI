@@ -735,10 +735,11 @@ export const UserTaskPanel: React.FC = () => {
         </div>
       }
       placement="left"
-      size={960}
+      width="min(960px, 100vw)"
       open={isUserTaskPanelOpen}
       onClose={() => setUserTaskPanelOpen(false)}
-      zIndex={10000}
+      // 需高于任务悬浮球（z-10001），抽屉打开时盖住悬浮球
+      zIndex={10002}
       className="[&_.ant-drawer-content]:bg-bg-primary [&_.ant-drawer-wrapper-body]:bg-bg-primary [&_.ant-drawer-body]:bg-bg-primary [&_.ant-drawer-header]:bg-bg-secondary [&_.ant-drawer-title]:text-text-primary [&_.ant-drawer-close]:text-text-muted [&_.ant-drawer-mask]:bg-black/60"
     >
       <div className="h-full flex flex-col">
