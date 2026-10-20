@@ -37,6 +37,8 @@ export const useLoadingStore = create<LoadingState & LoadingActions>((set) => ({
       description: options?.description ?? '',
       progress: 0,
       showProgress: options?.showProgress ?? false,
+      // 新弹窗必须清空上一轮的深度思考行，防跨任务串显
+      thinkingLines: [],
     }),
 
   hide: () =>

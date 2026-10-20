@@ -86,6 +86,8 @@ export async function generateScriptStreamApi(
       signal: handlers.signal,
       source: 'script-generate-stream',
       skipResponseBody: true,
+      // SSE 长流：深度思考生成超 3 分钟是常态，放宽到 900s 防默认 180s 超时掐流
+      timeout: 900000,
     });
     await consumeSseStream(res, (ev) => handlers.onEvent(ev as ScriptStreamEvent), handlers.onDone);
   } catch (err) {
@@ -142,6 +144,8 @@ export async function reviewScriptStreamApi(
       body: JSON.stringify(body),
       source: 'script-review-stream',
       skipResponseBody: true,
+      // SSE 长流：校验/修改长文思考常超 3 分钟，放宽到 900s 防默认 180s 超时掐流
+      timeout: 900000,
     });
     await consumeSseStream(res, (ev) => handlers.onEvent(ev as ReviewStreamEvent), handlers.onDone);
   } catch (err) {
@@ -413,6 +417,8 @@ export async function reviewEpisodesStreamApi(
       body: JSON.stringify(body),
       source: 'script-review-episodes-stream',
       skipResponseBody: true,
+      // SSE 长流：片段校验/修改的思考常超 3 分钟，放宽到 900s 防默认 180s 超时掐流
+      timeout: 900000,
     });
     await consumeSseStream(res, (ev) => handlers.onEvent(ev as ReviewEpisodesStreamEvent), handlers.onDone);
   } catch (err) {

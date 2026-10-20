@@ -106,9 +106,15 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
 
         try {
           // ===== 深度思考分流：开关开启且模型为 reasoning 变体时走流式（loading 逐行展示思考） =====
-          const useDeepThinking =
-            get().episodeDeepThinking === true &&
-            (get().textModels || []).find(m => m.id === textModel)?.reasoning === true;
+          const episodeDeepThinkingFlag = get().episodeDeepThinking === true;
+          const modelReasoningFlag = (get().textModels || []).find(m => m.id === textModel)?.reasoning === true;
+          const useDeepThinking = episodeDeepThinkingFlag && modelReasoningFlag;
+          // 决策链日志：定位"开关开了却没走流式/没显示思考"时分清是哪个条件不满足
+          console.log(
+            `[generateEpisodes] 深度思考分流判定: episodeDeepThinking=${episodeDeepThinkingFlag}` +
+            ` textModel=${textModel} model.reasoning=${modelReasoningFlag}` +
+            ` → useDeepThinking=${useDeepThinking}（${useDeepThinking ? 'SSE 流式+思考行' : '普通队列模式'}）`,
+          );
 
           let data: any;
 
@@ -149,6 +155,10 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
             }
             data = { episodes: streamResult.episodes };
           } else {
+            // 期望落空可见提示：开关开着却因模型不支持走了普通模式——静默降级会让用户以为"思考过程没显示"
+            if (episodeDeepThinkingFlag && !modelReasoningFlag) {
+              message.warning(`当前文本模型(${textModel})不支持深度思考，已按普通模式生成；切换推理模型后重新生成可显示思考过程`);
+            }
             const response = await workflowApi.generateEpisodesApi(script, characters, scenes, textModel, undefined, true, episodeNumberAtStart, get().episodeMaxDuration || 15, props);
 
             if (!response.success) {

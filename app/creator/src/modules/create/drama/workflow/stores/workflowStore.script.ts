@@ -1222,6 +1222,12 @@ reviewEpisodePrompts: async (mode: 'review' | 'modify', requirement?: string) =>
     // ===== 深度思考分流：用户开关开启且模型为 reasoning 变体时走流式校验/修改，
     // loading 中逐行展示思考过程 =====
     const isReasoningModel = (get().textModels || []).find(m => m.id === textModel)?.reasoning === true;
+    // 决策链日志：定位"开关开了却没走流式/没显示思考"时分清是哪个条件不满足
+    console.log(
+      `[reviewEpisodes] 深度思考分流判定: episodeDeepThinking=${get().episodeDeepThinking === true}` +
+      ` textModel=${textModel} model.reasoning=${isReasoningModel}` +
+      ` → 走${get().episodeDeepThinking === true && isReasoningModel ? 'SSE 流式+思考行' : '普通轮询模式'}`,
+    );
     if (get().episodeDeepThinking === true && isReasoningModel) {
       loading.show({ title: `深度思考${taskLabel}...`, description: '思考过程将逐行显示...' });
       const thinking = createThinkingSink(loading.appendThinkingLine);
