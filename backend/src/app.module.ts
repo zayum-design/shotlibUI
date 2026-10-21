@@ -95,6 +95,16 @@ import { ResponseInterceptor } from './core/common/interceptors/response.interce
                   delay: 5000,
                 },
               },
+              // 锁/停滞容错（fixes-20261021-01）：bull 处理中每 15s 自动续锁，但续锁
+              // 失败时 catch 后不再重排（bull/lib/queue.js lockExtender），事件循环抖动
+              // 或多进程消费同一队列就会把活任务误判 stalled；实测残留进程双消费时
+              // 4 分钟内 stalledCounter 打满 1 次上限直接判死（远端任务仍在跑、无人收集）。
+              // lockDuration 30s→60s 给续锁留双倍窗口；maxStalledCount 1→3 允许恢复
+              // 重跑（处理器走 resumeTaskId 幂等续轮询，重跑安全）。
+              settings: {
+                lockDuration: 60000,
+                maxStalledCount: 3,
+              },
             }),
             inject: [ConfigService],
           }),

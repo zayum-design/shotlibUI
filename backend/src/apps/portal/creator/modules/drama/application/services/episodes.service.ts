@@ -732,6 +732,8 @@ export class EpisodesService {
           lastFrameUrl: result.lastFrameUrl,
           status: result.status,
           error: result.error,
+          // 厂商原始返回全量 JSON，前端「查看详情」弹窗展示（fixes-20261021-06）
+          errorDetail: result.errorDetail,
           createdAt: result.createdAt,
           updatedAt: result.updatedAt,
           seed: result.seed,

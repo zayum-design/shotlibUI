@@ -270,5 +270,11 @@ export function extractHistoryError(entry: ComfyHistoryEntry): string {
       if (msg) parts.push(msg);
     }
   }
-  return parts.join('; ') || JSON.stringify(messages).slice(0, 500);
+  // 兜底（fixes-20261021-06）：无 exception_message 的事件（如 execution_interrupted）
+  // 只取事件名做短状态摘要——原始事件流 JSON 体积大且不可读，走 extra.errorDetail
+  // 透传给前端「查看详情」弹窗展示，不再塞进用户直接可见的错误文案
+  const eventNames = messages
+    .filter((item): item is unknown[] => Array.isArray(item) && typeof item[0] === 'string')
+    .map((item) => String((item as unknown[])[0]));
+  return parts.join('; ') || (eventNames.length ? `执行失败(${eventNames.join(', ')})` : '执行失败');
 }

@@ -67,6 +67,8 @@ export interface EpisodeSliceActions {
   generateEpisodeVideo: (episodeId: string, assetIdMap?: Map<string, string>) => Promise<void>;
   getEpisodeVideoPreviewData: (episodeId: string) => { endpoint: string; body: any } | null;
   pollVideoTaskStatus: (episodeId: string, taskId: string, taskQueueTaskId?: string) => Promise<void>;
+  /** 按既有 videoTaskId 恢复轮询（重试优先路径，不重新提交）；false=恢复被拒不可回退提交 */
+  resumeVideoTaskByTaskId: (episodeId: string, videoTaskId: string, taskQueueTaskId: string) => Promise<boolean>;
   checkPendingVideoTasks: () => void;
   resumeBullVideoPolling: (taskQueueTaskId: string, jobId: string, episodeId: string) => void;
   generateShotReferenceImage: (episodeId: string, shotIndex: number, model?: string) => Promise<void>;

@@ -3,6 +3,8 @@ import { Drawer, Button, Card, Tag, Badge, Space, Input, Select, Tooltip, Empty,
 import { ChevronUp, ChevronDown, Trash2, Copy, Calendar, Clock, Search, AlertCircle, CheckCircle, Info, AlertTriangle, ListTodo, Loader2, X, RefreshCw, Terminal } from 'lucide-react';
 import { useLogStore, type LogEntry, type LogLevel } from '../../stores/logStore';
 import { useTaskQueueStore, type TaskEntry, type TaskStatus } from '../../stores/taskQueueStore';
+import { RemoteIdChip } from './RemoteIdChip';
+import { ErrorDetailLink } from './ErrorDetailLink';
 import { motion } from 'framer-motion';
 
 const levelColors: Record<LogLevel, string> = {
@@ -208,6 +210,19 @@ const TaskItem: React.FC<TaskItemProps> = ({ task }) => {
   const { removeTask } = useTaskQueueStore();
   const isActive = task.status === 'pending' || task.status === 'running' || task.status === 'polling';
   const duration = task.updatedAt - task.createdAt;
+  // 远程任务标识：与生成任务历史(UserTaskPanel)同款读取，保证两个面板信息一致
+  const remoteTaskId = task.metadata?.videoTaskId as string | undefined;
+  const bullJobId = (task.metadata?.videoJobId || task.metadata?.jobId) as string | undefined;
+  // 状态标签按真实进度区分 排队中/提交中/生成中（与 UserTaskPanel 同款判定，fixes-20261021-04）
+  const qState = (task.metadata?.queue as { state?: string } | undefined)?.state;
+  const jobState = task.metadata?.jobState as string | undefined;
+  const statusLabel =
+    (task.status === 'polling' || task.status === 'running') &&
+    (qState === 'queued' || jobState === 'waiting' || jobState === 'delayed')
+      ? '排队中'
+      : task.status === 'polling' && jobState === 'active' && !remoteTaskId
+        ? '提交中…'
+        : taskStatusLabels[task.status];
 
   return (
     <motion.div initial={{ opacity: 0, y: 5 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.2 }}>
@@ -222,8 +237,13 @@ const TaskItem: React.FC<TaskItemProps> = ({ task }) => {
             <div className="flex-1 min-w-0">
               <div className="flex items-center gap-2 mb-1 flex-wrap">
                 <span className="text-sm font-medium text-text-primary truncate">{task.name}</span>
-                <Tag color={taskStatusColors[task.status]} className="text-xs px-1.5 py-0.5">{taskStatusLabels[task.status]}</Tag>
+                <Tag color={taskStatusColors[task.status]} className="text-xs px-1.5 py-0.5">{statusLabel}</Tag>
                 <Tag color="purple" className="text-xs px-1.5 py-0.5">{taskTypeLabels[task.type] || task.type}</Tag>
+                {task.modelVariant && (
+                  <Tag color="blue" className="text-xs px-1.5 py-0.5" title={`使用模型: ${task.modelVariant}`}>
+                    {task.modelVariant}
+                  </Tag>
+                )}
               </div>
               <div className="flex items-center gap-3 text-xs text-text-muted flex-wrap">
                 <span className="flex items-center gap-1"><Calendar size={12} />{formatDate(task.createdAt)} {formatTime(task.createdAt)}</span>
@@ -232,6 +252,9 @@ const TaskItem: React.FC<TaskItemProps> = ({ task }) => {
                   <RefreshCw size={10} />
                   轮询 {task.pollCount} 次
                 </span>
+                {/* 已提交执行的任务：展示远程任务 ID（点击复制，与生成任务历史一致） */}
+                {remoteTaskId && <RemoteIdChip label="任务" id={remoteTaskId} />}
+                {bullJobId && <RemoteIdChip label="队列" id={bullJobId} />}
               </div>
               {typeof task.progress === 'number' && isActive && (
                 <div className="mt-2">
@@ -239,7 +262,11 @@ const TaskItem: React.FC<TaskItemProps> = ({ task }) => {
                 </div>
               )}
               {task.error && (
-                <div className="mt-2 text-xs text-accent-error bg-accent-error/10 p-2 rounded">{task.error}</div>
+                <div className="mt-2 text-xs text-accent-error bg-accent-error/10 p-2 rounded">
+                  {task.error}
+                  {/* 厂商原始返回 JSON 全量展示走弹窗，错误区只留短状态（fixes-20261021-06） */}
+                  <ErrorDetailLink detail={task.metadata?.errorDetail} />
+                </div>
               )}
             </div>
           </div>

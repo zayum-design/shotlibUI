@@ -19,11 +19,16 @@ export type VideoGenerationMode =
   | 'frames_to_video'
   | 'references_to_video';
 
-/** 视频任务服务端轮询配置（submit SERVER_SIDE 与重启续跑 resumeTaskId 共用） */
+/**
+ * 视频任务服务端轮询配置（submit SERVER_SIDE 与重启续跑 resumeTaskId 共用）
+ * 超时上限必须覆盖「ComfyUI 单并发槽下的排队等待 + 生成本身」——实测批量场景
+ * 排队 30 分钟 + 生成 30 分钟（fixes-20261021-01：曾因 30 分钟上限误杀，远端完成后无人收集）。
+ * 取消/丢失任务不受此时长影响：厂商标记不可重试时 polling-manager 会立即终止。
+ */
 const VIDEO_POLLING_CONFIG = {
   interval: 10000, // 10秒轮询间隔
-  maxAttempts: 180, // 最多180次
-  timeout: 1800000, // 30分钟超时
+  maxAttempts: 720, // 最多720次（×10s = 2小时，与 timeout 对齐取先到者）
+  timeout: 7200000, // 2小时总超时
 };
 
 /** 重启恢复/任务ID 回调（Bull 处理器传参，非 API 入参） */
@@ -604,7 +609,26 @@ export class VideoProcessingService {
       status: response.data.status,
       tokens: response.metadata?.tokens,
       ...response.data.extra,
-      error: rawError ? { message: '系统繁忙，请稍后再试' } : undefined,
+      // errorDetail 规范化透传（fixes-20261021-06）：厂商原始返回的全量 JSON（如
+      // ComfyUI 执行事件流），前端「查看详情」弹窗展示；error.message 保持短状态摘要
+      errorDetail:
+        response.data.extra?.errorDetail != null
+          ? typeof response.data.extra.errorDetail === 'string'
+            ? response.data.extra.errorDetail
+            : JSON.stringify(response.data.extra.errorDetail, null, 2)
+          : undefined,
+      // 透传厂商真实失败原因（fixes-20261021-05）：任务终态失败时笼统的「系统繁忙」
+      // 会让前端/用户无法区分瞬态与终态——前端按文案关键词猜可恢复性，把真实失败
+      // 当瞬态无限重试（轮询假跑 2 小时），用户看不到可操作的真实错误。任务属用户
+      // 本人，厂商错误文本可直接展示；原始日志仍在上方的 queryLogger.warn 保留。
+      error: rawError
+        ? {
+            message:
+              typeof rawError === 'string'
+                ? rawError
+                : rawError?.message || '任务失败',
+          }
+        : undefined,
     };
   }
 

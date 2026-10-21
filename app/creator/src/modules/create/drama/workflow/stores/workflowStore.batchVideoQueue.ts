@@ -443,6 +443,9 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
         }
         // 已被接管（恢复机制已恢复轮询或服务端持久化了 videoTaskId）：不重复提交，等待完成即可
         let needSubmit = !ep.isGenerating && !ep.videoTaskId;
+        // fixes-20261020-12 续跑过渡条目：接管等待期先在任务面板建可见条目，
+        // 此前 75s 静默空等是「点击继续就没有后续」的直接观感
+        let entryId: string | undefined;
         if (needSubmit) {
           cleanupInterruptedEntries(item.episodeId);
           // 恢复续跑场景：先等恢复机制反查接管（≤75s）。刷新落在「提交返回后、taskId 落库前」
@@ -450,28 +453,63 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
           // checkPendingVideoTasks 的反查探测会找回并恢复轮询，等它接管后继续走 waitEpisodeVideoDone。
           // 新鲜启动的队列无此窗口（提交即同步返回 taskId 并落库），等待纯属空耗。
           if (resumed) {
-            const takeover = await waitForTakeover(item.episodeId, token);
-            if (token !== runToken) return;
+            entryId = useTaskQueueStore.getState().addTask({
+              type: 'episode-video',
+              name: `生成视频: ${item.title}`,
+              status: 'pending',
+              modelVariant: ep?.model,
+              metadata: {
+                episodeId: item.episodeId,
+                subId: item.episodeId,
+                projectId: queue.projectId,
+                stage: '正在接管未完成的生成任务…',
+              },
+            });
+            console.log(`[batchVideoQueue] 续跑接管等待 episode=${item.episodeId} title=${item.title}（最长75s）`);
+            // adopt 已快速确认远端任务死亡时（videoTaskStatus=failed、条目已终态失败），
+            // 跳过 75s 空等直接重提——避免「正在接管…」挂 75s 后还是重提的纯浪费
+            const adoptDead =
+              get().episodes.find((e) => e.id === item.episodeId)?.videoTaskStatus ===
+              'failed';
+            const takeover = adoptDead
+              ? 'timeout'
+              : await waitForTakeover(item.episodeId, token);
+            if (token !== runToken) {
+              // 停止/重启：清掉过渡条目，避免任务面板残留 pending 孤儿
+              // （cancelEpisodeVideo 只终结 running/polling 条目，pending 不在其列）
+              if (entryId) useTaskQueueStore.getState().removeTask(entryId);
+              return;
+            }
             const cur = get().episodes.find((e) => e.id === item.episodeId);
             if (cur?.generatedVideoUrl) {
+              if (entryId) useTaskQueueStore.getState().removeTask(entryId);
               succeeded++;
               advance();
               continue;
             }
             needSubmit = !cur || (!cur.isGenerating && !cur.videoTaskId);
+            if (!needSubmit) {
+              // 已被恢复机制接管：恢复的 polling 条目继续可见，移除过渡条目
+              if (entryId) useTaskQueueStore.getState().removeTask(entryId);
+              entryId = undefined;
+            }
+            // needSubmit 时保留过渡条目，下方提交分支复用它（metadata 一致，
+            // generateEpisodeVideo 复用同片段最新条目，不会双建行）
           }
           if (needSubmit) {
             // 任务条目提前创建：片段一开始处理就出现在任务历史，避免「上一个完成到下一个开始」
             // 之间（衍生片段截尾帧上传 + 提交 API 耗时十几秒）页面无任何提示、误以为服务停止
             const tq = useTaskQueueStore.getState();
-            const entryId = tq.addTask({
-              type: 'episode-video',
-              name: `生成视频: ${item.title}`,
-              status: 'pending',
-              modelVariant: get().episodes.find((e) => e.id === item.episodeId)?.model,
-              // subId 必传:落库 creator_llm_tasks.sub_id,后端防重(429)按它生效
-              metadata: { episodeId: item.episodeId, subId: item.episodeId, projectId: queue.projectId },
-            });
+            if (!entryId) {
+              entryId = tq.addTask({
+                type: 'episode-video',
+                name: `生成视频: ${item.title}`,
+                status: 'pending',
+                modelVariant: get().episodes.find((e) => e.id === item.episodeId)?.model,
+                // subId 必传:落库 creator_llm_tasks.sub_id,后端防重(429)按它生效
+                metadata: { episodeId: item.episodeId, subId: item.episodeId, projectId: queue.projectId },
+              });
+            }
             // 衍生片段：上一片段视频必须已生成成功；前序无视频(实际未生成,如前序被
             // 取消/失败)时静默跳过——移除条目而非记失败,避免连锁失败刷屏任务历史
             if (item.isDerivative) {
@@ -742,6 +780,11 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
         },
         onCancel: () => {
           persist({ ...q, status: 'stopped' });
+          // fixes-20261020-12：守卫豁免让恢复机制可能在确认前已接管在途任务——
+          // 用户明确选择停止时须一并取消（与 stopBatchVideoQueue 语义对齐），
+          // 否则远端任务继续跑且完成会写回视频。cancelEpisodeVideo 幂等。
+          const current = q.items[q.currentIndex];
+          if (current) get().cancelEpisodeVideo(current.episodeId);
           message.info('已停止未完成的批量生成队列');
         },
       });

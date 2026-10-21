@@ -426,6 +426,8 @@ export interface EpisodeVideoSliceActions {
   cancelEpisodeVideo: (episodeId: string) => void;
   getEpisodeVideoPreviewData: (episodeId: string) => { endpoint: string; body: any } | null;
   pollVideoTaskStatus: (episodeId: string, taskId: string, taskQueueTaskId?: string) => Promise<void>;
+  /** 按既有 videoTaskId 恢复轮询（重试优先路径，不重新提交）；false=恢复被拒不可回退提交 */
+  resumeVideoTaskByTaskId: (episodeId: string, videoTaskId: string, taskQueueTaskId: string) => Promise<boolean>;
   checkPendingVideoTasks: () => void;
   resumeBullVideoPolling: (taskQueueTaskId: string, jobId: string, episodeId: string) => void;
 }
@@ -1162,7 +1164,10 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             // 后端把厂商真实失败（含 ComfyUI 执行失败）以 success:false + status:'failed' 透传，
             // 必须归为不可恢复立即终止轮询；仅无 status 的笼统服务端错误（'系统繁忙'/'查询任务状态失败'）才是可重试瞬态
             if (response.data?.status === 'failed' || response.data?.error) {
-              throw new Error(response.data.error?.message || response.message || '视频生成任务失败');
+              const err: any = new Error(response.data.error?.message || response.message || '视频生成任务失败');
+              err.unrecoverable = true; // 后端已确认终态,不受 catch 文案关键词误判（fixes-20261021-05）
+              err.detail = (response.data as any)?.errorDetail; // 厂商原始 JSON,点击查看详情（fixes-20261021-06）
+              throw err;
             }
             throw new Error(response.message || '查询任务状态失败');
           }
@@ -1177,7 +1182,10 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
               success: response.success,
               message: response.message,
             }));
-            throw new Error(response.data.error?.message || '视频生成任务失败');
+            const err: any = new Error(response.data.error?.message || '视频生成任务失败');
+            err.unrecoverable = true; // status=failed 是后端/厂商确认的终态,笼统文案(系统繁忙)会漏过 catch 关键词白名单（fixes-20261021-05）
+            err.detail = (response.data as any)?.errorDetail; // 厂商原始 JSON,点击查看详情（fixes-20261021-06）
+            throw err;
           }
 
           const completedStatuses = ['completed', 'success', 'succeeded', 'done'];
@@ -1288,7 +1296,12 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         } catch (error: any) {
           console.error(`[pollVideoTaskStatus] 轮询失败:`, error);
           const errMsg = error?.message || String(error);
+          // unrecoverable 标记优先：后端 status:'failed' 分支抛出时打标，不再靠文案关键词猜
+          // ——厂商失败原因被笼统化（如「系统繁忙」）时关键词白名单会漏判，把终态失败
+          // 当瞬态无限重试（轮询假跑 2 小时的根因，fixes-20261021-05）。关键词白名单仅作
+          // 无标记错误（如 60s 查询超时、网络中断）的兜底
           const isUnrecoverableError =
+            error?.unrecoverable === true ||
             errMsg.includes('输入图片可能包含真实人物') ||
             errMsg.includes('敏感内容') ||
             errMsg.includes('任务失败') ||
@@ -1307,6 +1320,16 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
           if (isUnrecoverableError) {
             if (taskQueueTaskId) {
               try { useTaskQueueStore.getState().failTask(taskQueueTaskId, errMsg, Date.now() - pollStartTime); } catch {}
+              // 厂商原始返回全量 JSON 写回任务条目 metadata，错误区只显示短状态，
+              // 「查看详情」弹窗读 metadata.errorDetail（fixes-20261021-06）
+              if (error?.detail) {
+                const cur = useTaskQueueStore.getState().tasks.find((t) => t.id === taskQueueTaskId);
+                try {
+                  useTaskQueueStore.getState().updateTask(taskQueueTaskId, {
+                    metadata: { ...cur?.metadata, errorDetail: String(error.detail) },
+                  });
+                } catch {}
+              }
             }
             set((state) => ({
               episodes: state.episodes.map((e) =>
@@ -1340,6 +1363,45 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         ),
       }));
       ACTIVE_VIDEO_POLLS.delete(pollKey);
+    },
+
+    /**
+     * 按既有 videoTaskId 恢复轮询（fixes-20261020-13，任务历史「重试」优先路径）：
+     * 轮询超时/前端失败的条目，远端任务往往仍在跑或已完成——续轮询直接取结果，
+     * 不重新提交（重新提交 = 新一次计费）。远端真死时 queryTaskStatus 会秒级返回
+     * 「不存在/已过期」类终态错误，条目再次失败并展示真实原因，不会挂起。
+     * 返回 false = 恢复被拒（片段缺失/已有视频/正在生成中），调用方不得回退重新提交。
+     */
+    resumeVideoTaskByTaskId: async (episodeId, videoTaskId, taskQueueTaskId) => {
+      const ep = get().episodes.find((e) => e.id === episodeId);
+      if (!ep || ep.deleted) {
+        message.warning('片段不存在（可能已删除），无法恢复');
+        return false;
+      }
+      if (ep.generatedVideoUrl) {
+        message.info('该片段已有视频，无需恢复');
+        return false;
+      }
+      if (ep.isGenerating) {
+        message.info('该片段正在生成中，请稍候');
+        return false;
+      }
+      // 条目翻回 polling 并清错误（metadata 保留 videoTaskId，与 checkPendingVideoTasks
+      // 恢复分支的 updateTask 形态一致）；随后片段置生成中并启动 Phase2 轮询
+      useTaskQueueStore.getState().updateTask(taskQueueTaskId, {
+        status: 'polling',
+        error: undefined,
+      });
+      set((state) => ({
+        episodes: state.episodes.map((e) =>
+          e.id === episodeId
+            ? { ...e, isGenerating: true, videoTaskId, videoTaskStatus: undefined, videoTaskError: undefined }
+            : e
+        ),
+      }));
+      console.log(`[resumeVideoTaskByTaskId] 按既有 taskId 恢复轮询 episode=${episodeId} taskId=${videoTaskId} 条目=${taskQueueTaskId.slice(0, 12)}`);
+      get().pollVideoTaskStatus(episodeId, videoTaskId, taskQueueTaskId);
+      return true;
     },
 
     checkPendingVideoTasks: () => {
@@ -1445,8 +1507,34 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             // 残留（多标签页可把已清除的条目重新写回 localStorage，刷新后被恢复出来）——
             // 直接恢复会置 isGenerating=true 绕过过期写回守卫，从 ComfyUI history 把
             // 旧视频写回刚导入的片段（实测：导入「不载入视频」刷新后片段视频复活）
+            // fixes-20261020-12 豁免：片段属于「运行中」的批量队列时条目是合法在途任务——
+            // 队列场景的运行时字段（isGenerating/videoTaskId/videoTaskStatus）本就不持久化，
+            // 刷新后 episode 必然无在途迹象，不豁免会把待接管的续跑条目误杀（点击继续无反应根因）。
+            // 导入复活保护不受影响：useWorkflowImport 导入即 stopBatchVideoQueue 并删除
+            // shotlib:batch-video-queue: 前缀的全部持久化队列，此场景豁免两路判定均不成立。
             const ep = get().episodes.find((e) => e.id === episodeId);
-            if (ep && !ep.isGenerating && !ep.videoTaskId && ep.videoTaskStatus !== 'processing') {
+            const memQ = get().batchVideoQueue;
+            let inRunningQueue =
+              memQ?.status === 'running' &&
+              memQ.items.some((i) => i.episodeId === episodeId);
+            if (!inRunningQueue) {
+              // 刷新后到弹窗确认前，内存队列尚未恢复（persist(q) 在 onOk 才执行）——
+              // 直读持久化队列（key/校验与 readPersisted 一致）
+              try {
+                const raw = localStorage.getItem(
+                  `shotlib:batch-video-queue:${get().currentProjectId}:${get().currentEpisodeNumber ?? 1}`,
+                );
+                const pq = raw ? JSON.parse(raw) : null;
+                inRunningQueue =
+                  pq?.v === 1 &&
+                  pq.status === 'running' &&
+                  Array.isArray(pq.items) &&
+                  pq.items.some((i: { episodeId?: string }) => i.episodeId === episodeId);
+              } catch {
+                /* localStorage 不可用时保持 false（守卫全量生效） */
+              }
+            }
+            if (ep && !inRunningQueue && !ep.isGenerating && !ep.videoTaskId && ep.videoTaskStatus !== 'processing') {
               console.warn(`[checkPendingVideoTasks] 丢弃无主的 polling 条目: episode=${episodeId} 片段无在途生成迹象 taskId=${videoTaskId}`);
               taskQueueState.updateTask(task.id, {
                 status: 'failed',
@@ -1772,6 +1860,11 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         const task = useTaskQueueStore.getState().tasks.find(t => t.id === taskQueueTaskId);
         if (!task || task.status !== 'polling') { ACTIVE_BULL_POLLS.delete(jobId); return; }
 
+        // 已查询次数实时可见：Bull 阶段（server-side 轮询期间全程在此）此前从不计数，
+        // 任务抽屉「已查询 N 次」只在 phase2 才出现——现在与 phase2 一致每轮递增
+        // （fixes-20261021-02）
+        try { useTaskQueueStore.getState().incrementPollCount(taskQueueTaskId); } catch {}
+
         const timedOut = Date.now() - startTime > maxWaitMs;
 
         // 先查询真实状态再判定超时：Bull job 可能在轮询窗口结束后恰好完成，
@@ -1911,11 +2004,30 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
           return;
         }
 
-        // 仍在排队/执行：把并发队列信息写入任务 metadata，供 UI 显示排队位置/预估耗时
-        if (jobData.queue) {
+        // 仍在排队/执行：把并发队列信息 + Bull job 状态写入任务 metadata，供 UI 区分
+        // 「排队中 / 提交中 / 生成中」（fixes-20261021-04：此前在途条目一律显示生成中）。
+        // 仅在排队中或有状态跃迁时写（jobState 全程 active 时不每 5s 空转同步后端）；
+        // queue 缺席时保留旧值（后端仅排队阶段返回，直接覆盖会抹掉位置信息）
+        const curTaskMeta = useTaskQueueStore.getState().tasks.find((t) => t.id === taskQueueTaskId);
+        if (jobData.state !== curTaskMeta?.metadata?.jobState || jobData.queue) {
+          useTaskQueueStore.getState().updateTask(taskQueueTaskId, {
+            metadata: {
+              ...curTaskMeta?.metadata,
+              ...(jobData.queue ? { queue: jobData.queue } : {}),
+              jobState: jobData.state,
+            },
+          });
+        }
+
+        // 远端 taskId 即时可见：提交成功后 handler 立即把 taskId 写进 job.progress,
+        // 此前要等 job 完成（result.taskId）才落到条目——用户全程看不到任务标识;
+        // 现在每轮检测,出现即写入条目 metadata（updateTask 咽喉点会同步后端 llm_tasks,
+        // 刷新后「任务」chip 仍在）。仅变化时写一次,避免每 5s 空转同步（fixes-20261021-02）
+        const liveTaskId = jobData.progress?.taskId as string | undefined;
+        if (liveTaskId && task.metadata?.videoTaskId !== liveTaskId) {
           const curTask = useTaskQueueStore.getState().tasks.find((t) => t.id === taskQueueTaskId);
           useTaskQueueStore.getState().updateTask(taskQueueTaskId, {
-            metadata: { ...curTask?.metadata, queue: jobData.queue },
+            metadata: { ...curTask?.metadata, videoTaskId: liveTaskId },
           });
         }
 

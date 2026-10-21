@@ -22,6 +22,8 @@ import {
 import { useTaskQueueStore, type TaskEntry, type TaskType, type TaskStatus } from '../../stores/taskQueueStore';
 import { message } from '../../utils/message';
 import { parseVisualPromptToText } from './visualPromptEditorUtils';
+import { RemoteIdChip } from './RemoteIdChip';
+import { ErrorDetailLink } from './ErrorDetailLink';
 import { loggedFetch } from '../../config/api';
 
 const taskStatusColors: Record<TaskStatus, string> = {
@@ -205,29 +207,6 @@ function extractResultContent(result: unknown): {
 // ==================== 任务卡片 ====================
 
 /** 远程任务 ID 展示：截断显示 + 悬停看完整 ID + 点击复制 */
-const RemoteIdChip: React.FC<{ label: string; id: string }> = ({ label, id }) => {
-  const [copied, setCopied] = useState(false);
-  return (
-    <span
-      className="flex items-center gap-1 cursor-pointer hover:text-accent-primary"
-      title={`${label}: ${id}（点击复制完整 ID）`}
-      onClick={async () => {
-        try {
-          await navigator.clipboard.writeText(id);
-          setCopied(true);
-          setTimeout(() => setCopied(false), 1500);
-        } catch {
-          // 剪贴板不可用时仅展示
-        }
-      }}
-    >
-      <FileText size={11} />
-      {label} {id.length > 12 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id}
-      {copied && <span className="text-accent-success">已复制</span>}
-    </span>
-  );
-};
-
 interface TaskCardProps {
   task: TaskEntry;
 }
@@ -249,12 +228,26 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
   } | undefined;
   const isQueued = q?.state === 'queued';
   const isGenerating = q?.state === 'running';
+  // Bull job 状态（轮询写入 metadata.jobState）：waiting/delayed=等处理器(排队)，
+  // active=handler 执行中。结合是否已拿到远端 taskId 区分三段状态 —— fixes-20261021-04
+  const jobState = task.metadata?.jobState as string | undefined;
+  const hasRemoteTaskId = Boolean(task.metadata?.videoTaskId);
+  const isBullWaiting = jobState === 'waiting' || jobState === 'delayed';
+  const isPreSubmit = jobState === 'active' && !hasRemoteTaskId;
   const queueLabel: string | null = isQueued && q?.position
     ? `排队中（第${q.position}位·共${q.waitingCount ?? 0}个）`
-    : isGenerating
-      ? '生成中…'
+    : isQueued || isBullWaiting
+      ? '排队中'
+      : isPreSubmit
+        ? '提交中…'
+        : isGenerating || hasRemoteTaskId
+          ? '生成中…'
+          : null;
+  const queueColor: string | null = isQueued || isBullWaiting
+    ? 'warning'
+    : queueLabel
+      ? 'processing'
       : null;
-  const queueColor: string | null = isQueued ? 'warning' : isGenerating ? 'processing' : null;
 
   // 仅「未提交模型」的任务可取消：pending（未开始）或并发守卫排队中（queued）
   const canCancel = task.status === 'pending' || isQueued;
@@ -604,7 +597,7 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
               icon={<RefreshCw size={14} />}
               className="text-text-secondary hover:text-accent-primary flex-shrink-0"
               onClick={handleRetry}
-              title="重新生成或继续轮询查询结果"
+              title="优先按原任务恢复轮询取结果（不产生新计费）；仅从未拿到任务标识时才重新提交"
             >
               重试
             </Button>
@@ -666,6 +659,8 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
         {task.status === 'failed' && task.error && (
           <div className="mt-2 text-xs text-accent-error bg-accent-error/10 p-2 rounded-lg">
             {task.error}
+            {/* 厂商原始返回 JSON 全量展示走弹窗，错误区只留短状态（fixes-20261021-06） */}
+            <ErrorDetailLink detail={task.metadata?.errorDetail} />
           </div>
         )}
 

@@ -463,7 +463,16 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
       const oom = /out of memory/i.test(message);
       return {
         success: false,
-        data: { taskId, status: TaskStatus.FAILED, extra: { error: message } },
+        // errorDetail: ComfyUI history 的完整执行事件流 JSON，供前端「查看详情」弹窗
+        // 全量展示——error 只放短状态摘要（fixes-20261021-06）
+        data: {
+          taskId,
+          status: TaskStatus.FAILED,
+          extra: {
+            error: message,
+            errorDetail: JSON.stringify(entry.status?.messages ?? entry.status, null, 2),
+          },
+        },
         metadata: {
           modelId: modelId || this.config.modelId,
           processingTime: Date.now() - startedAt,

@@ -935,7 +935,13 @@ export class AiJobProcessor {
       // IR 失败放大成 3(Bull)×3(service) 次云端调用——discard 终止,「重新优化」
       // 交给前端任务条目的重试按钮(2026-10-20 批量排障:IR失败队列卡死治理)
       if (/Context-IR/i.test(error?.message || '')) {
-        await job.discard().catch(() => {});
+        // fixes-20261020-12: Bull discard() 是同步方法返回 undefined,不能 .catch——
+        // 否则会抛 TypeError 遮蔽原始错误(实测把「系统繁忙」吞成 unread 'catch')
+        try {
+          await job.discard();
+        } catch {
+          /* discard 失败不遮蔽原始错误 */
+        }
         this.logger.warn(
           `[Job ${job.id}] IR 优化已重试满次仍失败, discard 终止 Bull 重试(重试交给前端重试按钮)`,
         );
@@ -943,7 +949,11 @@ export class AiJobProcessor {
       // 恢复路径失败(resumeTaskId 指向的远端任务已不存在,如 ComfyUI history 被清/
       // mock 重启):Bull 重试只会反复恢复同一死 taskId,白占并发槽——discard 终止
       if (videoResumeHooks?.resumeTaskId) {
-        await job.discard().catch(() => {});
+        try {
+          await job.discard();
+        } catch {
+          /* discard 失败不遮蔽原始错误 */
+        }
         this.logger.warn(
           `[Job ${job.id}] 恢复失败(resumeTaskId=${videoResumeHooks.resumeTaskId.slice(0, 8)}…远端任务不存在),已 discard 终止重试`,
         );
@@ -1155,14 +1165,23 @@ export class AiJobProcessor {
       // IR 优化失败(service 层已自动重试满次):同 generate-video,Bull 不再重试,
       // 避免 3×3 放大;重试交给前端任务条目的重试按钮
       if (/Context-IR/i.test(error?.message || '')) {
-        await job.discard().catch(() => {});
+        // fixes-20261020-12: 同 generate-video,Bull discard() 同步返回 undefined,不能 .catch
+        try {
+          await job.discard();
+        } catch {
+          /* discard 失败不遮蔽原始错误 */
+        }
         this.logger.warn(
           `[Job ${job.id}] IR 优化已重试满次仍失败, discard 终止 Bull 重试(重试交给前端重试按钮)`,
         );
       }
       // 恢复路径失败(resumeTaskId 指向的远端任务已不存在):discard 终止 Bull 重试
       if (videoResumeHooks?.resumeTaskId) {
-        await job.discard().catch(() => {});
+        try {
+          await job.discard();
+        } catch {
+          /* discard 失败不遮蔽原始错误 */
+        }
         this.logger.warn(
           `[Job ${job.id}] 恢复失败(resumeTaskId=${videoResumeHooks.resumeTaskId.slice(0, 8)}…远端任务不存在),已 discard 终止重试`,
         );
@@ -1304,7 +1323,12 @@ export class AiJobProcessor {
       // IR 优化失败(service 层已自动重试满次):同 generate-video,Bull 不再重试,
       // 避免 3×3 放大;重试交给前端任务条目的重试按钮
       if (/Context-IR/i.test(error?.message || '')) {
-        await job.discard().catch(() => {});
+        // fixes-20261020-12: 同 generate-video,Bull discard() 同步返回 undefined,不能 .catch
+        try {
+          await job.discard();
+        } catch {
+          /* discard 失败不遮蔽原始错误 */
+        }
         this.logger.warn(
           `[Job ${job.id}] IR 优化已重试满次仍失败, discard 终止 Bull 重试(重试交给前端重试按钮)`,
         );
@@ -1312,7 +1336,11 @@ export class AiJobProcessor {
       // 恢复路径失败(resumeTaskId 指向的远端任务已不存在,如 ComfyUI history 被清/
       // mock 重启):Bull 重试只会反复恢复同一死 taskId,白占并发槽——discard 终止
       if (videoResumeHooks?.resumeTaskId) {
-        await job.discard().catch(() => {});
+        try {
+          await job.discard();
+        } catch {
+          /* discard 失败不遮蔽原始错误 */
+        }
         this.logger.warn(
           `[Job ${job.id}] 恢复失败(resumeTaskId=${videoResumeHooks.resumeTaskId.slice(0, 8)}…远端任务不存在),已 discard 终止重试`,
         );

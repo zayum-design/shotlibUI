@@ -304,6 +304,12 @@ export interface WorkflowState {
   cancelEpisodeVideo: (episodeId: string) => void;
   getEpisodeVideoPreviewData: (episodeId: string) => { endpoint: string; body: any } | null;
   pollVideoTaskStatus: (episodeId: string, taskId: string, taskQueueTaskId?: string) => Promise<void>;
+  /**
+   * 按既有 videoTaskId 恢复轮询（任务历史「重试」优先路径）——
+   * 轮询超时/失败的条目远端任务往往仍在跑或已完成，续轮询取结果而不重新提交（不新计费）。
+   * 返回 false 表示恢复被拒（片段缺失/已有视频/正在生成），调用方不得回退重新提交。
+   */
+  resumeVideoTaskByTaskId: (episodeId: string, videoTaskId: string, taskQueueTaskId: string) => Promise<boolean>;
   // 批量生成视频任务队列（见 workflowStore.batchVideoQueue.ts）
   startBatchVideoQueue: (episodes: Episode[]) => Promise<void>;
   stopBatchVideoQueue: () => void;

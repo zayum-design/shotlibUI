@@ -457,6 +457,8 @@ export interface QueryVideoTaskResponse {
   lastFrameUrl?: string;
   status?: string;
   error?: { code?: string; message?: string };
+  /** 厂商/后端原始返回全量 JSON（ComfyUI 执行事件流等），供「查看详情」弹窗展示 */
+  errorDetail?: string;
   createdAt?: number;
   updatedAt?: number;
   seed?: number;
