@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { Button, Input, Select, Slider, Radio, Tooltip, Spin, Switch, Modal } from 'antd';
+import { Button, Input, Select, Slider, Radio, Tooltip, Spin, Modal } from 'antd';
 import { Video, ChevronLeft, ChevronRight, CheckCircle2, AlertTriangle, Play, XCircle, Clock, GitBranch, Ban } from 'lucide-react';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
@@ -53,35 +53,6 @@ export const EpisodeCardVideoPanel: React.FC<EpisodeCardVideoPanelProps> = ({
   const deriveEpisodeFromVideo = useWorkflowStore((s) => s.deriveEpisodeFromVideo);
   // 分辨率/模型一处选定处处同步（并持久化）：同步 action 作用于本集所有未删除片段
   const syncVideoSettingsToAllEpisodes = useWorkflowStore((s) => s.syncVideoSettingsToAllEpisodes);
-  // 衍生片段开关：需要片段列表判断"是否第一个片段"（第一个片段无上一片段可承接，不显示开关）
-  const episodes = useWorkflowStore((s) => s.episodes);
-  const scenes = useWorkflowStore((s) => s.scenes);
-  const canDerive = useMemo(() => {
-    const visible = (episodes || []).filter((e) => !e.deleted);
-    return visible.findIndex((e) => e.id === episode.id) > 0;
-  }, [episodes, episode.id]);
-
-  // 衍生片段开关切换：关闭时清除衍生注入的首帧图资产，重新开启时将截取最新尾帧
-  const handleDerivativeToggle = (checked: boolean) => {
-    if (checked) {
-      updateEpisode(episode.id, { isDerivative: true });
-      return;
-    }
-    const injectedAssetId =
-      episode.firstFrameImageAssetId &&
-      (scenes || []).some((s) => s.isDerived && s.imageAssetIds?.includes(episode.firstFrameImageAssetId!))
-        ? episode.firstFrameImageAssetId
-        : undefined;
-    if (!injectedAssetId) {
-      updateEpisode(episode.id, { isDerivative: false });
-      return;
-    }
-    updateEpisode(episode.id, {
-      isDerivative: false,
-      firstFrameImageUrl: undefined,
-      firstFrameImageAssetId: undefined,
-    });
-  };
   // 分辨率选项：按当前视频模型 model.json supports.resolutions 生成（如 Seedance 2.5 的 480p/720p）
   const resolutionOptions = useMemo(
     () => getVideoResolutionOptions(videoModels.find((m) => m.id === effectiveModelId)),
@@ -351,23 +322,6 @@ export const EpisodeCardVideoPanel: React.FC<EpisodeCardVideoPanelProps> = ({
 
         {/* 生成按钮 */}
         <div className="flex items-center gap-3 max-md:flex-wrap">
-          {/* 衍生片段开关：第 1 个片段无上一片段可承接，不显示；
-              开启后生成前自动截上一视频末帧注入分镜1首帧参照，且上一片段未生成时禁止生成 */}
-          {canDerive && (
-            <Tooltip title="开启后：生成视频时自动以上一片段视频的最后一帧作为本片段分镜1的首帧参照图，实现画面无缝衔接。上一片段必须先生成视频。">
-              <span className="flex items-center gap-1.5 flex-shrink-0">
-                <Switch
-                  size="small"
-                  checked={!!episode.isDerivative}
-                  onChange={handleDerivativeToggle}
-                  disabled={episode.isGenerating}
-                />
-                <span className={`text-xs ${episode.isDerivative ? 'text-accent-primary' : 'text-text-secondary'}`}>
-                  衍生片段
-                </span>
-              </span>
-            </Tooltip>
-          )}
           <Button
             type="primary"
             size="large"

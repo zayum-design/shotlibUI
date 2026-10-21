@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
-import { Card, Button, Input, Spin, Tooltip, Modal, Slider, Checkbox, Popconfirm, Divider, Select, Tabs, Radio } from 'antd';
+import { Card, Button, Input, Spin, Tooltip, Modal, Slider, Checkbox, Popconfirm, Divider, Select, Tabs, Radio, Switch } from 'antd';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
-import { Edit3, Play, Video, Plus, Trash2, Film, Image as ImageIcon, ZoomIn, CheckCircle2, ChevronLeft, ChevronRight, AlertTriangle } from 'lucide-react';
+import { Edit3, Play, Video, Plus, Trash2, Film, Image as ImageIcon, ZoomIn, CheckCircle2, ChevronLeft, ChevronRight, AlertTriangle, GitBranch } from 'lucide-react';
 import type { Episode, CameraMovement, ShotType, CameraAngle, LightingType, MoodType } from '../../types';
 import { CAMERA_MOVEMENTS, SHOT_TYPES, CAMERA_ANGLES, LIGHTING_TYPES, MOOD_TYPES } from '../../types';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
@@ -19,10 +19,12 @@ import { PromptEditModal } from './PromptEditModal';
 import { ShotEditModal } from './ShotEditModal';
 import { EpisodeShotListSection } from './EpisodeShotListSection';
 import { EpisodeFirstLastFrameSection } from './EpisodeFirstLastFrameSection';
+import { VideoFramePickerModal } from './VideoFramePickerModal';
 import { generateShotPrompt, renderVisualPrompt, filterCharacterPortraitsByEpisode } from '@/modules/create/drama/workflow/utils/workflowUtils';
 import { checkEpisodeVideoCompliance } from '@/modules/create/drama/workflow/utils/videoComplianceCheck';
 import { stripPromptToText } from '@/modules/create/drama/workflow/stores/workflowStore.episode.utils';
-import { hasDerivativeFirstFrameRef, getPrevVisibleEpisode } from '@/modules/create/drama/workflow/stores/workflowStore.episode.video';
+import { hasDerivativeFirstFrameRef, getPrevVisibleEpisode, isDerivativeVideoRefMode } from '@/modules/create/drama/workflow/stores/workflowStore.episode.video';
+import { captureDerivativeFrameAsset } from '@/modules/create/drama/workflow/stores/workflowStore.episode.derive';
 import { getComplianceHelpers, readAnyCompliance } from '@/modules/create/drama/workflow/providers/compliance-factory';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { useProjectStore } from '../../stores/projectStore';
@@ -441,6 +443,16 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
           passThroughMap.set(f.imageUrl, compliance.assetId);
         }
       }
+    } else if (episode.isDerivative && (episode.derivativeRefMode ?? 'first_frame') === 'first_frame') {
+      // 衍生「首帧参考」方式：尾帧图作图1提交，从缓存读其合规 assetId 并入 passThroughMap，
+      // 供 buildUniversalReferenceRequest 把尾帧 URL 替换为 asset://（与首尾帧通道同款）
+      if (episode.firstFrameImageAssetId && episode.firstFrameImageUrl) {
+        const imgData = projectSyncApi.getCachedImageData(episode.firstFrameImageAssetId);
+        const compliance = imgData ? readAnyCompliance(imgData) : undefined;
+        if (compliance?.assetId && !passThroughMap.has(episode.firstFrameImageUrl)) {
+          passThroughMap.set(episode.firstFrameImageUrl, compliance.assetId);
+        }
+      }
     } else {
       for (const char of updatedCharacters) {
         // 合规 dialog 只审头像（形象照/多视图已去除人脸、不送审），passThrough 仅并入头像，
@@ -731,10 +743,86 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
     ? episode.model
     : (filteredVideoModels.find((m) => !m.disabled)?.id || videoModels.find((m) => !m.disabled)?.id || '');
 
-  // 衍生片段：上一片段视频作为视频延长素材（视频1），传入合规对话框与图片一起审查展示
-  // （火山官方延长示例直接以公网 URL 提交 reference_video，无需入库）
+  // 衍生片段开关：需要片段列表判断"是否第一个片段"（第一个片段无上一片段可承接，不显示开关）
+  const canDerive = useMemo(() => {
+    const visible = (episodes || []).filter((e) => !e.deleted);
+    return visible.findIndex((e) => e.id === episode.id) > 0;
+  }, [episodes, episode.id]);
+
+  // 衍生片段开关切换：关闭时清除衍生注入的首帧图资产，重新开启时将截取最新尾帧
+  const handleDerivativeToggle = (checked: boolean) => {
+    if (checked) {
+      updateEpisode(episode.id, { isDerivative: true });
+      // 首帧参考方式：开关打开即预截上一视频尾帧（幂等），下方预览区立即显示尾帧图
+      if ((episode.derivativeRefMode ?? 'first_frame') === 'first_frame') {
+        void prepareDerivativeFirstFrame(episode.id);
+      }
+      return;
+    }
+    const injectedAssetId =
+      episode.firstFrameImageAssetId &&
+      (scenes || []).some((s) => s.isDerived && s.imageAssetIds?.includes(episode.firstFrameImageAssetId!))
+        ? episode.firstFrameImageAssetId
+        : undefined;
+    if (!injectedAssetId) {
+      updateEpisode(episode.id, { isDerivative: false });
+      return;
+    }
+    updateEpisode(episode.id, {
+      isDerivative: false,
+      firstFrameImageUrl: undefined,
+      firstFrameImageAssetId: undefined,
+      firstFrameSourceVideoUrl: undefined,
+    });
+  };
+
+  // 衍生参考方式切换：参考视频=上一视频作视频延长接续；首帧参考=上一视频尾帧作图1首帧参照。
+  // 切到首帧参考且开关已打开时立即预截尾帧（幂等），预览区实时显示
+  const handleDerivativeRefModeChange = (mode: 'video' | 'first_frame') => {
+    updateEpisode(episode.id, { derivativeRefMode: mode });
+    if (episode.isDerivative && mode === 'first_frame') {
+      void prepareDerivativeFirstFrame(episode.id);
+    }
+  };
+
+  // 上一可见片段（衍生承接对象）：其视频为参考视频/尾帧截取来源
+  const prevVisibleEpisode = useMemo(() => getPrevVisibleEpisode(episodes || [], episode.id), [episodes, episode.id]);
+  const prevVideoUrl = prevVisibleEpisode?.generatedVideoUrl || '';
+  // 参考方式：缺省 'first_frame'（尾帧参考，片段衍生默认选中；兼容旧数据），显式 'video' 为参考视频
+  const derivativeRefMode = episode.derivativeRefMode ?? 'first_frame';
+
+  // 首帧参考「从视频选一帧」弹窗：点击图片打开，保存选帧结果为首帧参照（覆盖默认尾帧）
+  const [framePickerOpen, setFramePickerOpen] = useState(false);
+  const handleSavePickedFrame = async (timestampSeconds: number): Promise<boolean> => {
+    const projectId = useWorkflowStore.getState().currentProjectId;
+    if (!projectId || projectId === 'default') {
+      message.error('项目上下文无效，无法截取帧');
+      return false;
+    }
+    if (!prevVideoUrl) {
+      message.warning('上一个视频还未生成，无法选帧');
+      return false;
+    }
+    const captured = await captureDerivativeFrameAsset(prevVideoUrl, projectId, timestampSeconds);
+    if (!captured) return false; // 失败信息已由 helper 提示，弹窗保持打开
+    // 覆盖 episode 首帧参照（后续生成/幂等检查均使用该资产；来源记录为当前上一视频 URL，
+    // 上一视频重出后幂等检查会判定失效并自动重截——用户手动选帧仅在源视频不变时生效）
+    updateEpisode(episode.id, {
+      firstFrameImageUrl: captured.url,
+      firstFrameImageAssetId: captured.assetId,
+      firstFrameSourceVideoUrl: prevVideoUrl,
+    });
+    message.success('已保存所选帧为首帧参照');
+    setFramePickerOpen(false);
+    return true;
+  };
+
+  // 衍生片段「参考视频」方式：上一片段视频作为视频延长素材（视频1），传入合规对话框与图片一起审查展示
+  // （火山官方延长示例直接以公网 URL 提交 reference_video，无需入库）。
+  // 「首帧参考」方式不提交上一视频，无需展示延长素材（尾帧图在下方 frameImages 中审核）
   const derivativeVideoInfo = useMemo(() => {
     if (!hasDerivativeFirstFrameRef(episode, scenes)) return undefined;
+    if (!isDerivativeVideoRefMode(episode)) return undefined;
     const list = episodes || [];
     const prevEp = getPrevVisibleEpisode(list, episode.id);
     if (!prevEp?.generatedVideoUrl) return undefined;
@@ -839,6 +927,96 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
 
             <p className="text-sm text-text-secondary">{episode.description}</p>
           </div>
+
+          {/* 片段衔接：衍生片段开关（原位于右侧生成按钮前，迁移至左侧内容区）。
+              新建「片段衔接」标题，开关置于标题下方；第 1 个片段无上一片段可承接，不显示。
+              开启后生成前自动截上一视频末帧注入分镜1首帧参照，且上一片段未生成时禁止生成 */}
+          {canDerive && (
+            <div className="mb-4">
+              <div className="flex items-center gap-2 mb-2">
+                <GitBranch size={14} className="text-text-muted" />
+                <span className="text-xs text-text-muted">片段衔接</span>
+              </div>
+              <div className="flex items-center gap-3 bg-bg-tertiary/50 rounded-lg p-3 border border-border/50 max-md:flex-wrap">
+                {/* 衍生参考方式：首帧参考=上一视频尾帧作图1首帧参照（默认）；参考视频=上一视频作视频延长接续 */}
+                <Radio.Group
+                  size="small"
+                  value={derivativeRefMode}
+                  onChange={(e) => handleDerivativeRefModeChange(e.target.value as 'video' | 'first_frame')}
+                  disabled={episode.isGenerating}
+                >
+                  <Radio.Button value="first_frame">首帧参考</Radio.Button>
+                  <Radio.Button value="video">参考视频</Radio.Button>
+                </Radio.Group>
+                <Tooltip title="开启后：生成视频时自动以上一片段视频的最后一帧作为本片段分镜1的首帧参照图，实现画面无缝衔接。上一片段必须先生成视频。">
+                  <span className="flex items-center gap-1.5 flex-shrink-0">
+                    <Switch
+                      size="small"
+                      checked={!!episode.isDerivative}
+                      onChange={handleDerivativeToggle}
+                      disabled={episode.isGenerating}
+                    />
+                    <span className={`text-xs ${episode.isDerivative ? 'text-accent-primary' : 'text-text-secondary'}`}>
+                      衍生片段
+                    </span>
+                  </span>
+                </Tooltip>
+                <span className="text-xs text-text-muted">
+                  {derivativeRefMode === 'video'
+                    ? '开启后生成视频时自动承接上一片段视频，画面无缝衔接'
+                    : '开启后以 上一片段视频的尾帧 作为本片段首帧参照'}
+                </span>
+              </div>
+              {/* 参考预览：参考视频显示上一片段视频；首帧参考显示上一视频尾帧图；上一视频未生成给出提示 */}
+              {episode.isDerivative && (
+                <div className="mt-2 bg-bg-tertiary/50 rounded-lg p-3 border border-border/50">
+                  {!prevVideoUrl ? (
+                    <p className="text-xs text-text-muted">上一个视频还未生成</p>
+                  ) : derivativeRefMode === 'video' ? (
+                    <div className="flex items-start gap-3 max-md:flex-col">
+                      <video
+                        key={prevVideoUrl}
+                        src={prevVideoUrl}
+                        controls
+                        className="w-full max-w-[280px] rounded-lg bg-black flex-shrink-0"
+                      />
+                      <p className="text-xs text-text-muted">
+                        {currentGenerationMode === 'reference_image'
+                          ? '上一片段视频将作为「视频1」提交，模型从上一视频结尾无缝接续生成'
+                          : '当前为首尾帧生成模式：衍生承接表现为上一视频尾帧作为本片段首帧图（不提交视频1）'}
+                      </p>
+                    </div>
+                  ) : episode.firstFrameImageUrl ? (
+                    <div className="flex items-start gap-3 max-md:flex-col">
+                      {/* 点击可从上一视频中另选一帧替换默认尾帧 */}
+                      <Tooltip title="点击从上一视频中选择一帧">
+                        <button
+                          type="button"
+                          onClick={() => setFramePickerOpen(true)}
+                          className="flex-shrink-0 p-0 border-0 bg-transparent cursor-pointer rounded-lg overflow-hidden group"
+                        >
+                          <img
+                            src={episode.firstFrameImageUrl}
+                            alt="上一片段视频尾帧"
+                            className="w-full max-w-[280px] rounded-lg object-contain block group-hover:opacity-80 transition-opacity"
+                          />
+                        </button>
+                      </Tooltip>
+                      <p className="text-xs text-text-muted">
+                        {currentGenerationMode === 'reference_image'
+                          ? '上一片段视频的尾帧将作为图1首帧参照提交，锚定本片段起始画面（点击图片可另选一帧）'
+                          : '上一片段视频的尾帧将作为本片段首帧图提交（点击图片可另选一帧）'}
+                      </p>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-text-muted">
+                      上一视频尾帧尚未截取，点击「生成视频」时将自动截取
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* 生成方式 Tabs */}
           <Tabs
@@ -1019,6 +1197,14 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
       title={previewTitle}
     />
 
+    {/* 首帧参考选帧弹窗：内嵌上一片段视频，拖动定位后保存所选帧 */}
+    <VideoFramePickerModal
+      open={framePickerOpen}
+      videoUrl={prevVideoUrl}
+      onCancel={() => setFramePickerOpen(false)}
+      onSave={handleSavePickedFrame}
+    />
+
     {/* 视频合规检查对话框 */}
     <VideoComplianceDialog
       open={complianceDialogOpen}
@@ -1049,7 +1235,17 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
               (f): f is { imageUrl: string; assetKey: string; imageName: string } =>
                 !!f.imageUrl && !!f.assetKey,
             )
-          : undefined
+          : episode.isDerivative && (episode.derivativeRefMode ?? 'first_frame') === 'first_frame' && episode.firstFrameImageUrl
+            ? // 衍生「首帧参考」方式：尾帧图作图1提交，送审并持久化合规结果（assetKey=尾帧资产ID）
+              [{
+                imageUrl: episode.firstFrameImageUrl,
+                assetKey: episode.firstFrameImageAssetId,
+                imageName: '衍生首帧（上一视频尾帧）',
+              }].filter(
+                (f): f is { imageUrl: string; assetKey: string; imageName: string } =>
+                  !!f.imageUrl && !!f.assetKey,
+              )
+            : undefined
       }
       episodeId={episode.id}
       derivativeVideo={derivativeVideoInfo}

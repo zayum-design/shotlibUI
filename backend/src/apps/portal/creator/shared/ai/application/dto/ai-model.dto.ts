@@ -75,6 +75,9 @@ export interface EpisodeGenerationOptions {
   eventBuckets?: string;
   /** 片段时长上限（秒）:15 或 30,30s 仅长片段模型（如 seedance2.5）支持。默认 15 */
   maxEpisodeDuration?: number;
+  /** 创作模式（项目级）:drama(付费短剧，默认) / story(故事短片) / mood(氛围情绪短片)，
+   * 决定片段分解提示词注入哪个模式叠加层（EPISODE_MODE_OVERLAYS） */
+  creationMode?: string;
 }
 
 export interface LyricsGenerationOptions {

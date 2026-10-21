@@ -389,6 +389,16 @@ export class GenerateEpisodeRequest {
   @IsNumber()
   @IsIn([15, 30])
   maxEpisodeDuration?: number;
+
+  @ApiProperty({
+    example: 'story',
+    description:
+      '创作模式（项目级，决定片段分解的结构规则叠加层）:drama(付费短剧，默认) / story(故事短片) / mood(氛围情绪短片)',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  creationMode?: string;
 }
 
 export class GenerateEpisodeResponse {

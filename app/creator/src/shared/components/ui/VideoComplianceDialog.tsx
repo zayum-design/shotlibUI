@@ -200,7 +200,9 @@ export const VideoComplianceDialog: React.FC<VideoComplianceDialogProps> = ({
       return items;
     }
 
-    // 首尾帧模式：只审核传入的首尾帧图，跳过 shotPrompts 解析与 characters/scenes 收集
+    // 首尾帧/衍生首帧图：并入下方统一收集流程（与角色/场景/附件一起送审），不可提前 return——
+    // 首帧参考模式下角色头像仍需一并审核；早期 return 会跳过 characters/scenes，
+    // 导致未审核角色图以原始 URL 直提厂商（批量弹窗因此只审尾帧、漏审全部角色）
     if (frameImages && frameImages.length > 0) {
       for (const f of frameImages) {
         if (!f.assetKey || !f.imageUrl) continue;
@@ -219,7 +221,6 @@ export const VideoComplianceDialog: React.FC<VideoComplianceDialogProps> = ({
           assetKey: f.assetKey,
         });
       }
-      return items;
     }
 
     // 如果提供了 shotPrompts，解析其中用到的角色 ID 和名称、场景 ID 和名称
@@ -537,7 +538,7 @@ export const VideoComplianceDialog: React.FC<VideoComplianceDialogProps> = ({
     if (failedImages.length > 0) {
       console.log('[VideoComplianceDialog] has failed/pending images, abort');
       const failedNames = failedImages
-        .map(img => img.sceneName ? `${img.sceneName} - ${img.imageName}` : `${img.characterName} - ${img.imageName}`)
+        .map(img => img.sceneName ? `${img.sceneName} - ${img.imageName}` : img.characterName ? `${img.characterName} - ${img.imageName}` : img.imageName)
         .slice(0, 3)
         .join('、');
       const more = failedImages.length > 3 ? ` 等 ${failedImages.length} 张` : '';
@@ -609,7 +610,12 @@ export const VideoComplianceDialog: React.FC<VideoComplianceDialogProps> = ({
         <div className="mb-4">
           <div className="flex items-center justify-between mb-2">
             <span className="text-sm font-medium text-text-primary">
-              {frameImages && frameImages.length > 0 ? '首尾帧图片' : '角色相关图片'}（{images.length} 张）
+              {frameImages && frameImages.length > 0
+                ? characters.length > 0 || scenes.length > 0 || shotRefImages.length > 0
+                  ? '首帧/角色/场景相关图片'
+                  : '首尾帧图片'
+                : '角色相关图片'}
+              （{images.length} 张）
             </span>
             {images.length > 0 && (
               <span className="text-xs text-text-muted">

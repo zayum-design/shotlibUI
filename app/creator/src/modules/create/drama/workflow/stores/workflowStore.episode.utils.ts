@@ -14,8 +14,9 @@ import { buildUrl } from '@/shared/config/api';
 // - 双胞胎完整约束（2.0 指南常见问题-双胞胎问题：禁止外形着装配饰完全一致的人物、单个对应人物）
 // - 人物正常人眼不发光（2.5 指南常见问题-情绪过度响应：瞳孔发光）
 // - 方言/普通话（短剧业务约束）
+// - 禁止背景音乐、必须保留环境音（短剧业务约束：BGM 由后期统一配音轨，模型生成的配乐与整集混音冲突）
 export const VIDEO_PROMPT_SUFFIX =
-  '无字幕、无文字、无 Logo、无水印，禁止分身与双胞胎效果，同一画面每个角色仅一人，人眼正常不发光，除提示词明确要求方言外一律普通话';
+  '无字幕、无文字、无 Logo、无水印，禁止分身与双胞胎效果，同一画面每个角色仅一人，人眼正常不发光，除提示词明确要求方言外一律普通话，禁止生成背景音乐，但环境音必须要有';
 
 // 存量数据中历史后缀的构成短语（任意组合、任意顺序出现在句尾）
 // 新旧短语并列：strip 时新旧后缀都能幂等剥离，避免换版本后旧数据/手贴文本剥不干净
@@ -39,6 +40,9 @@ const LEGACY_SUFFIX_PHRASES = [
   '同一画面每个角色仅一人',
   '人眼正常不发光',
   '除提示词明确要求方言外一律普通话',
+  // 音频约束（2026-10-21 新增：禁 BGM、必须有环境音）
+  '禁止生成背景音乐',
+  '但环境音必须要有',
 ];
 
 /**
@@ -803,6 +807,25 @@ export function buildUniversalReferenceRequest(
   //    即本片段首帧，尾帧截图再作图1 属重复引导。衍生关系由 episode.isDerivative 标记。
   // 2. 普通分镜的 shot.referenceImageUrl（useReferenceAsFirstFrame）：收集并记录 shotFirstFrameMap（formatter 加「文字首帧为图片N」）。
   const shotFirstFrameMap = new Map<number, number>();
+  // 衍生片段「首帧参考」方式（isDerivative 且 derivativeRefMode='first_frame'）：不提交上一视频
+  // （视频延长），改将已截取的上一视频尾帧（episode.firstFrameImageUrl，prepareDerivativeFirstFrame
+  // 生成前置准备）作图1 静态软锚点，并复用 shotFirstFrameMap 机制在【分镜1|前注入「首帧严格参考 [图1]」。
+  // 需在普通分镜首帧收集之前执行，保证尾帧图始终为图1。
+  // 注意：必须 shots.length > 0 才收集——无分镜走 fallback 提示词路径，不消费 shotFirstFrameMap，
+  // 收集了会产生「请求带图1但提示词无[图1]引用」的孤儿参考图（Seedance 可能拒收）
+  const isDerivativeFirstFrameMode =
+    episode.isDerivative && (episode.derivativeRefMode ?? 'first_frame') === 'first_frame';
+  if (isDerivativeFirstFrameMode && shots.length > 0 && episode.firstFrameImageUrl) {
+    let tailFrameUrl = episode.firstFrameImageUrl;
+    if (needsCompliance && complianceHelpers && episode.firstFrameImageAssetId) {
+      const imgData = projectSyncApi.getCachedImageData(episode.firstFrameImageAssetId);
+      const compliance = imgData ? readAnyCompliance(imgData) : undefined;
+      tailFrameUrl = complianceHelpers.resolveReferenceUrl(tailFrameUrl, compliance?.assetId, passThroughAssetIdMap);
+    }
+    const imgNum = addImageUrl(tailFrameUrl);
+    shotFirstFrameMap.set(0, imgNum);
+    console.log(`[buildUniversalReferenceRequest] 衍生首帧参考: 上一视频尾帧作图${imgNum}（图1 首帧软锚点）`);
+  }
   // 视频延长任务（衍生片段）：derivativePrevVideoUrl 为上一片段视频（公网 URL，官方延长示例同款；
   // asset:// 仅真人人像素材强制，AIGC 视频资产用作 reference_video 会被火山判 500），
   // 作为 reference_video（视频1）提交，与参考图/音频组合（Seedance 官方支持组合参考）。
@@ -824,6 +847,12 @@ export function buildUniversalReferenceRequest(
       // 普通分镜（shot.referenceImageUrl 勾选"作为分镜首帧图"）：收集并记录 shotFirstFrameMap。
       // 衍生场景尾帧图已不在此收集（视频1 末帧即首帧，见上方注释 1）
       if (shot.useReferenceAsFirstFrame && shot.referenceImageUrl) {
+        // 衍生「首帧参考」方式：分镜1首帧以衍生尾帧为准（已作图1），跳过其自有首帧参照，
+        // 否则 shotFirstFrameMap.set(0, ...) 会覆盖尾帧条目，尾帧沦为提示词未引用的孤儿图1
+        if (idx === 0 && isDerivativeFirstFrameMode) {
+          console.log(`[buildUniversalReferenceRequest] 衍生首帧参考模式: 跳过 shot[0] 自有首帧参照（尾帧已作图1）: ${shot.referenceImageUrl}`);
+          return;
+        }
         let refUrl = shot.referenceImageUrl;
         if (needsCompliance && complianceHelpers) {
           const aid = shot.referenceImageAssetId;
@@ -1021,7 +1050,9 @@ export function buildUniversalReferenceRequest(
         return pName;
       })
       .replace(/<img[^>]*>/gi, '').replace(/<\/?[a-z][^>]*>/gi, '').trim().replace(/#([一-龥])/g, '$1').replace(/@([一-龥])/g, '$1');
-    for (const [shotIndex, imgNum] of shotFirstFrameMap) { processedPrompt = processedPrompt.replace(new RegExp(`【分镜${shotIndex + 1}\\|`, 'i'), `首帧严格参考 [图${imgNum}]，【分镜${shotIndex + 1}|`); }
+    // 分镜标题实际格式为「【分镜1 | 9s】」（序号与竖线之间有空格），正则必须容忍 \\s*，
+    // 否则注入静默失败：请求带图1但提示词无 [图1] 引用，首帧软锚点失效（E2E 实测抓包证实）
+    for (const [shotIndex, imgNum] of shotFirstFrameMap) { processedPrompt = processedPrompt.replace(new RegExp(`【分镜${shotIndex + 1}\\s*\\|`, 'i'), `首帧严格参考 [图${imgNum}]，【分镜${shotIndex + 1} |`); }
   }
 
   const actingPrefix = buildActingPrefix(characters, episode);

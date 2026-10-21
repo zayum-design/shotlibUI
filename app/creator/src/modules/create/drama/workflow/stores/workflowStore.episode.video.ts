@@ -66,7 +66,7 @@ const isTransientVideoSubmitError = (errMsg: string): boolean =>
   errMsg.includes('fetch failed');
 
 /** 视频生成提交 API 超时：后端可能同步等待 Bull 任务，需给足时间(模块级:共享 builder 也引用) */
-const VIDEO_GENERATION_API_TIMEOUT = 2 * 60 * 60 * 1000; // 2小时
+const VIDEO_GENERATION_API_TIMEOUT = 3 * 60 * 60 * 1000; // 3小时
 
 /**
  * 失败提示节流:批量连续失败(如 429 循环)会在数秒内触发十几次 message.error/Modal,
@@ -106,6 +106,15 @@ export function hasDerivativeFirstFrameRef(
   // 衍生片段由 isDerivative 开关标记；firstFrameImageAssetId 存在说明已准备过尾帧资产。
   // 不再依赖 prompt 中的 #<scene> 标签，因此也不会把「首帧使用片段N视频尾帧参照图片1」提交给模型。
   return !!episode.isDerivative;
+}
+
+/**
+ * 衍生片段是否走「参考视频」（视频延长）方式：isDerivative 开启且参考方式显式为 'video'。
+ * 缺省视为 'first_frame'（首帧参考，尾帧参考）——片段衍生默认选中尾帧参考；
+ * 'first_frame' 方式不提交上一视频，改将尾帧作图1首帧参照（见 buildUniversalReferenceRequest）。
+ */
+export function isDerivativeVideoRefMode(episode: { isDerivative?: boolean; derivativeRefMode?: string }): boolean {
+  return !!episode.isDerivative && (episode.derivativeRefMode ?? 'first_frame') === 'video';
 }
 
 /** 衍生片段的上一片段（未删除列表序），与 prepareDerivativeFirstFrame 的定位逻辑保持一致 */
@@ -237,11 +246,11 @@ export function prepareVideoSubmitDeps(
     const episodeCharacters = filterCharacterPortraitsByEpisode(characters, currentEpisodeNumber);
     // 优先使用传入的 assetIdMap，其次使用自动构建的 effectiveAssetIdMap
     const finalAssetIdMap = passThroughAssetIdMap || effectiveAssetIdMap;
-    // 衍生片段：上一片段视频作为视频延长任务的 reference_video（视频1）提交。
+    // 衍生片段（参考视频=视频延长方式）：上一片段视频作为 reference_video（视频1）提交。
     // 传公网 URL 即可——官方延长示例即用公网 URL；asset:// 仅真人人像(LivenessFace)素材强制，
-    // AIGC 组视频资产用作 reference_video 会被火山判为 internal error（实测 500），不再使用
-    const isDerivative = hasDerivativeFirstFrameRef(episode, scenes);
-    const derivativePrevVideoUrl = isDerivative
+    // AIGC 组视频资产用作 reference_video 会被火山判为 internal error（实测 500），不再使用。
+    // 首帧参考（first_frame）方式不提交上一视频，derivativePrevVideoUrl 传空串，尾帧由请求构建侧作图1收集
+    const derivativePrevVideoUrl = isDerivativeVideoRefMode(episode)
       ? (getPrevVisibleEpisode(get().episodes, episodeId)?.generatedVideoUrl || '')
       : '';
     return buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, finalAssetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl, get().currentEpisodeNumber ?? 1);
@@ -351,11 +360,11 @@ export function buildEpisodeVideoSubmitRequest(
       };
     } else {
       const referenceImageUrls = refData.referenceImages.map(replaceUrlWithAssetId);
-      // 衍生片段：首帧引导语（延续视频1=上一片段视频，视频延长任务）插入【分镜时间线】之前，
+      // 衍生片段（参考视频=视频延长方式）：首帧引导语（延续视频1=上一片段视频，视频延长任务）插入【分镜时间线】之前，
       // 紧贴镜头内容；全能参考不支持 first_frame 角色与参考图混用。
-      // 「向后延续」为官方文档要求的时间延长任务关键词（文档：提示词需表达向前/向后延长、延续、续写意图）
-      const isDerivative = hasDerivativeFirstFrameRef(episode, scenes);
-      const derivativeGuidance = isDerivative ? '向后延续<Video 1>，画面无缝延续，' : '';
+      // 「向后延续」为官方文档要求的时间延长任务关键词（文档：提示词需表达向前/向后延长、延续、续写意图）。
+      // 首帧参考方式无视频1，不注入该引导语（首帧引导由 buildUniversalReferenceRequest 的图1机制承担）
+      const derivativeGuidance = isDerivativeVideoRefMode(episode) ? '向后延续<Video 1>，画面无缝延续，' : '';
       const finalPrompt = withDerivativeGuidance(refData.processedPrompt, derivativeGuidance);
       console.log('[buildEpisodeVideoSubmitRequest] referenceImageUrls after replace:', referenceImageUrls);
       console.log('[buildEpisodeVideoSubmitRequest] derivativeGuidance:', derivativeGuidance || '(none)');
@@ -728,21 +737,20 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
       } else {
         const currentEpisodeNumber = get().currentEpisodeNumber ?? 1;
         const episodeCharacters = filterCharacterPortraitsByEpisode(characters, currentEpisodeNumber);
-        // 衍生片段：上一片段视频作为视频延长任务的 reference_video（视频1）提交。
+        // 衍生片段（参考视频=视频延长方式）：上一片段视频作为 reference_video（视频1）提交。
         // 传公网 URL 即可——官方延长示例即用公网 URL；asset:// 仅真人人像(LivenessFace)素材强制，
-        // AIGC 组视频资产用作 reference_video 会被火山判为 internal error（实测 500），不再使用
-        const isDerivative = hasDerivativeFirstFrameRef(episode, scenes);
-        const derivativePrevVideoUrl = isDerivative
+        // AIGC 组视频资产用作 reference_video 会被火山判为 internal error（实测 500），不再使用。
+        // 首帧参考（first_frame）方式不提交上一视频，尾帧由 buildUniversalReferenceRequest 作图1收集
+        const derivativePrevVideoUrl = isDerivativeVideoRefMode(episode)
           ? (getPrevVisibleEpisode(episodes, episodeId)?.generatedVideoUrl || '')
           : '';
         const refData = buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, assetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl, get().currentEpisodeNumber ?? 1);
         if (refData.referenceImages.length === 0 && refData.referenceAudios.length === 0 && refData.referenceVideos.length === 0) {
           previewRequestData = { endpoint: `/api/creator/episode/${episodeId}/video`, body: { videoPrompt: refData.processedPrompt, model: episode.model, ratio: getCurrentProjectAspectRatio(), duration: refData.totalDuration, resolution: episode.videoResolution } };
         } else {
-          // 衍生片段：首帧引导语（延续视频1=上一片段视频，视频延长任务）插入【分镜时间线】之前，
-          // 紧贴镜头内容；全能参考不支持 first_frame 角色与参考图混用。
-          // 「向后延续」为官方文档要求的时间延长任务关键词（文档：提示词需表达向前/向后延长、延续、续写意图）
-          const derivativeGuidance = isDerivative ? '向后延续<Video 1>，画面无缝延续，' : '';
+          // 衍生片段（参考视频=视频延长方式）：首帧引导语（延续视频1=上一片段视频）仅该方式注入；
+          // 首帧参考方式无视频1，由 buildUniversalReferenceRequest 的图1首帧机制引导
+          const derivativeGuidance = isDerivativeVideoRefMode(episode) ? '向后延续<Video 1>，画面无缝延续，' : '';
           previewRequestData = { endpoint: `/api/creator/episode/${episodeId}/video-with-references`, body: { videoPrompt: withDerivativeGuidance(refData.processedPrompt, derivativeGuidance), referenceImageUrls: refData.referenceImages.map((u) => replaceUrlWithAssetId(u) || u), referenceVideos: refData.referenceVideos.length > 0 ? refData.referenceVideos : undefined, referenceAudios: refData.referenceAudios.length > 0 ? refData.referenceAudios : undefined, referenceAudioMap: Object.keys(refData.referenceAudioMap).length > 0 ? refData.referenceAudioMap : undefined, model: refData.referenceModel, ratio: getCurrentProjectAspectRatio(), duration: refData.totalDuration, resolution: episode.videoResolution } };
         }
       }
@@ -1114,7 +1122,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
      * - 未提交（批量队列排队中）：从队列取消该条目，不提交 API
      */
     pollVideoTaskStatus: async (episodeId: string, taskId: string, taskQueueTaskId?: string) => {
-      const maxAttempts = 720; // 最多轮询720次 (2小时)
+      const maxAttempts = 1080; // 最多轮询1080次 (3小时)
       const interval = 10000; // 每10秒轮询一次
       const pollStartTime = Date.now();
 
@@ -1837,7 +1845,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
       ACTIVE_BULL_POLLS.add(jobId);
 
       const startTime = Date.now();
-      const maxWaitMs = 2 * 60 * 60 * 1000; // 2小时
+      const maxWaitMs = 3 * 60 * 60 * 1000; // 3小时
 
       // Bull 队列阶段（后端排队/执行）也可能持续数分钟，启动模拟进度；幂等，跨阶段进度连续
       startVideoProgressTimer(episodeId);

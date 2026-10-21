@@ -68,6 +68,7 @@ function buildGenerateEpisodesBody(
   episodeNumber: number | undefined,
   maxEpisodeDuration: number | undefined,
   props: Prop[] | undefined,
+  creationMode?: string,
 ) {
   // 按分集过滤形象照，避免片段生成时引用其他分集的形象照
   const episodeCharacters = episodeNumber !== undefined
@@ -130,6 +131,8 @@ function buildGenerateEpisodesBody(
     episodeOutline: buildEpisodeOutlineText(episodeNumber),
     // 片段时长上限(秒):15 或 30,30s 仅长片段模型(如 seedance2.5)支持
     maxEpisodeDuration,
+    // 创作模式（项目级，step1 选择）：后端据此注入片段分解的模式叠加层（drama/story/mood）
+    creationMode,
   };
 }
 
@@ -147,6 +150,7 @@ export async function generateEpisodesApi(
   episodeNumber?: number,
   maxEpisodeDuration?: number,
   props?: Prop[],
+  creationMode?: string,
 ): Promise<ApiResponse<GenerateEpisodesResponse>> {
   const url = buildUrl(API_ENDPOINTS.EPISODE_GENERATE);
 
@@ -154,7 +158,7 @@ export async function generateEpisodesApi(
     method: 'POST',
     // 整集片段生成耗时常超过默认 180s（不使用深度思考时无 SSE 保活），放宽到 10 分钟
     timeout: 10 * 60 * 1000,
-    body: buildGenerateEpisodesBody(script, characters, scenes, model, preview, async, episodeNumber, maxEpisodeDuration, props),
+    body: buildGenerateEpisodesBody(script, characters, scenes, model, preview, async, episodeNumber, maxEpisodeDuration, props, creationMode),
   });
 }
 
@@ -180,9 +184,10 @@ export async function generateEpisodesStreamApi(
   maxEpisodeDuration: number | undefined,
   props: Prop[] | undefined,
   handlers: { onEvent: (ev: EpisodeStreamEvent) => void; onDone?: () => void; onError?: (err: Error) => void },
+  creationMode?: string,
 ): Promise<void> {
   try {
-    const body = buildGenerateEpisodesBody(script, characters, scenes, model, undefined, undefined, episodeNumber, maxEpisodeDuration, props);
+    const body = buildGenerateEpisodesBody(script, characters, scenes, model, undefined, undefined, episodeNumber, maxEpisodeDuration, props, creationMode);
     const res = await loggedFetch('/api/creator/episode/generate-stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

@@ -31,6 +31,9 @@ export interface BatchVideoQueueItem {
   episodeId: string;
   title: string;
   isDerivative: boolean;
+  /** 强制重出（「包含已生成」）：片段已有视频也重新生成。
+   * 缺省 false：已有视频直接算成功（幂等/续跑语义） */
+  force?: boolean;
 }
 
 /** 持久化队列（store 与 localStorage 同构） */
@@ -101,8 +104,8 @@ export interface BatchVideoQueueSliceState {
 }
 
 export interface BatchVideoQueueSliceActions {
-  /** 用一批片段启动/重启队列（只收未生成视频的片段，按传入顺序执行） */
-  startBatchVideoQueue: (episodes: WorkflowState['episodes']) => Promise<void>;
+  /** 用一批片段启动/重启队列（默认只执行未生成视频的片段；forceIncludeGenerated=true 时按传入集合强制重出，按传入顺序执行） */
+  startBatchVideoQueue: (episodes: WorkflowState['episodes'], options?: { forceIncludeGenerated?: boolean }) => Promise<void>;
   /** 停止队列：在跑片段继续完成，不再开始新片段 */
   stopBatchVideoQueue: () => void;
   /** 把片段标记为批量队列已取消：未提交的条目 runQueue 将跳过 */
@@ -424,8 +427,9 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
           advance();
           continue;
         }
-        // 刷新恢复/重复点击幂等：已有视频直接算成功
-        if (ep.generatedVideoUrl) {
+        // 刷新恢复/重复点击幂等：已有视频直接算成功。
+        // force 条目（「包含已生成」强制重出）豁免：旧视频必须真正重新生成
+        if (ep.generatedVideoUrl && !item.force) {
           succeeded++;
           advance();
           continue;
@@ -481,7 +485,7 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
               return;
             }
             const cur = get().episodes.find((e) => e.id === item.episodeId);
-            if (cur?.generatedVideoUrl) {
+            if (cur?.generatedVideoUrl && !item.force) {
               if (entryId) useTaskQueueStore.getState().removeTask(entryId);
               succeeded++;
               advance();
@@ -593,7 +597,8 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
   return {
     batchVideoQueue: null,
 
-    startBatchVideoQueue: async (episodes) => {
+    startBatchVideoQueue: async (episodes, options?: { forceIncludeGenerated?: boolean }) => {
+      const forceIncludeGenerated = !!options?.forceIncludeGenerated;
       // 同步锁必须在任何 await 之前获取:双击/连点在旧实现的 await 窗口内都通过 running 守卫
       if (startingQueue) {
         console.warn('[batchVideoQueue] 队列正在启动中，忽略重复点击');
@@ -611,10 +616,18 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
           return;
         }
       const seen = new Set<string>();
+      // forceIncludeGenerated=true（「包含已生成」）：调用方已决定目标集合，不得再按
+      // generatedVideoUrl 剔除——否则已生成片段被静默跳过，「包含已生成」形同虚设
+      // （2026-10-21 实测：勾选后片段1被此处剔除，衍生片段2直接报「请先生成上一个视频」）
       let items: BatchVideoQueueItem[] = episodes
-        .filter((e) => !e.deleted && !e.generatedVideoUrl)
+        .filter((e) => !e.deleted && (forceIncludeGenerated || !e.generatedVideoUrl))
         .filter((e) => (seen.has(e.id) ? false : (seen.add(e.id), true)))
-        .map((e) => ({ episodeId: e.id, title: e.title || '未命名片段', isDerivative: !!e.isDerivative }));
+        .map((e) => ({
+          episodeId: e.id,
+          title: e.title || '未命名片段',
+          isDerivative: !!e.isDerivative,
+          ...(forceIncludeGenerated ? { force: true } : {}),
+        }));
       if (items.length === 0) return;
       // 衍生链预检:串行模拟批量执行,前序无视频的衍生条目注定失败——不入队、不建任务条目,
       // 否则「一点批量,任务历史全是『上一片段视频未生成成功』的瞬时失败」刷屏

@@ -4,6 +4,7 @@ import * as path from 'path';
 import {
   getPromptTypeEntry,
   SCRIPT_MODE_OVERLAYS,
+  EPISODE_MODE_OVERLAYS,
   CREATIVE_TYPE_OVERLAYS,
 } from '../../prompt-type.registry';
 
@@ -154,6 +155,17 @@ export class PromptLoaderService {
   loadScriptModeOverlay(mode?: string): string {
     const key = (mode || 'drama') as keyof typeof SCRIPT_MODE_OVERLAYS;
     const rel = SCRIPT_MODE_OVERLAYS[key] ?? SCRIPT_MODE_OVERLAYS.drama;
+    return this.loadSharedTemplate(rel);
+  }
+
+  /**
+   * 加载片段分解（剧本→episodes/shots）的创作模式叠加层
+   * （drama/workflow/modes/episode/EPISODE_{DRAMA|STORY|MOOD}）。
+   * 未知类型/缺省回退到 drama（付费短剧），供 episode-generation 注入 {{episodeModeGuide}}。
+   */
+  loadEpisodeModeOverlay(mode?: string): string {
+    const key = (mode || 'drama') as keyof typeof EPISODE_MODE_OVERLAYS;
+    const rel = EPISODE_MODE_OVERLAYS[key] ?? EPISODE_MODE_OVERLAYS.drama;
     return this.loadSharedTemplate(rel);
   }
 

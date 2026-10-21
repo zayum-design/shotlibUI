@@ -348,6 +348,34 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
     removePortraitImage(character.id, index);
   };
 
+  // 形象照槽位直接重新生成：跳过弹窗，沿用槽位已有提示词/名称原位重绘，
+  // 生成中在槽位上展示 spinner，成功后原位替换图片（保留 assetId 兜底）
+  const handleRegeneratePortrait = async (actualIndex: number) => {
+    const img = character.fullBodyImages?.[actualIndex];
+    if (!img || img.isGenerating) return;
+    const prompt = (img.prompt || character.imagePrompt || '').trim();
+    if (!prompt) {
+      message.warning('该形象照暂无提示词，请点击「修改」按钮编辑后再生成');
+      return;
+    }
+    updateCharacterFullBody(character.id, actualIndex, { isGenerating: true });
+    try {
+      const result = await generatePortrait(character.id, prompt, character.model, img.name || undefined);
+      if (result) {
+        updateCharacterFullBody(character.id, actualIndex, {
+          imageUrl: result.imageUrl,
+          assetId: result.assetId || img.assetId,
+          isGenerating: false,
+          prompt,
+        });
+      } else {
+        updateCharacterFullBody(character.id, actualIndex, { isGenerating: false });
+      }
+    } catch {
+      updateCharacterFullBody(character.id, actualIndex, { isGenerating: false });
+    }
+  };
+
   // 本地上传头像 - 打开上传弹窗
   const handleOpenAvatarUpload = () => {
     setAvatarUploadDialogOpen(true);
@@ -739,6 +767,7 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
         <CharacterPortraitGrid
           character={character}
           onOpenPortraitDialog={handleOpenPortraitDialog}
+          onRegeneratePortrait={handleRegeneratePortrait}
           onRemovePortrait={handleRemovePortrait}
           onPreviewPortrait={handlePreviewPortrait}
         />

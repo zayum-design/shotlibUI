@@ -1452,6 +1452,15 @@ export class AIModelService {
       'drama/episode-generation',
     );
 
+    // 创作模式叠加层（drama 付费短剧 / story 故事短片 / mood 氛围情绪短片）：
+    // 片段分解的结构规则随 step1 选择的创作模式分化，缺省/未知回退 drama（存量行为不变）
+    const episodeModeGuide = this.promptLoader.loadEpisodeModeOverlay(
+      options.creationMode,
+    );
+    console.log(
+      `[buildEpisodeGenerationPrompt] creationMode=${options.creationMode || '(缺省→drama)'} 叠加层=${episodeModeGuide.length}字`,
+    );
+
     // 渲染模板
     const rendered = this.promptLoader.renderTemplate(template, {
       script: script, // 完整剧本
@@ -1461,6 +1470,7 @@ export class AIModelService {
       // 上集结尾状态与事件分桶：首集/未提供时传空串，模板的 {{#if}} 条件块自动移除
       previousEndingState: options.previousEndingState || '',
       eventBuckets: options.eventBuckets || '',
+      episodeModeGuide,
     });
 
     // 片段时长规则叠加层：以请求注入的上限为准（15s 或 30s,30s 仅长片段模型如 seedance2.5 支持），

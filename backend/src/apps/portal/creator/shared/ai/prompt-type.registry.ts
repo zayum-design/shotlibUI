@@ -52,6 +52,18 @@ export const SCRIPT_MODE_OVERLAYS: Record<ScriptCreationMode, string> = {
 };
 
 /**
+ * 创作模式 → 片段分解叠加层模板（assets/prompts 相对路径，不含 .md）。
+ * 叠加层定义片段拆分/结尾档案/对白密度/空镜政策的模式分化规则，
+ * 注入 EPISODE_GENERATION 的 {{episodeModeGuide}}；与基座冲突处以叠加层为准。
+ * 新增模式只需添加 md 文件并在此登记一行。
+ */
+export const EPISODE_MODE_OVERLAYS: Record<ScriptCreationMode, string> = {
+  drama: 'drama/workflow/modes/episode/EPISODE_DRAMA',
+  story: 'drama/workflow/modes/episode/EPISODE_STORY',
+  mood: 'drama/workflow/modes/episode/EPISODE_MOOD',
+};
+
+/**
  * 各创作模式默认注入的创作工艺指南（钩子/付费点类工艺仅付费短剧模式需要）。
  */
 export const MODE_CRAFT_GUIDES: Record<ScriptCreationMode, string[]> = {
@@ -129,7 +141,7 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
     requiredVars: ['characters', 'scenes', 'requirement'],
   },
   'drama/episode-generation': {
-    description: '短剧分镜/片段生成（镜头合同 + 上集状态 + 事件分桶）',
+    description: '短剧分镜/片段生成（镜头合同 + 上集状态 + 事件分桶 + 创作模式叠加层）',
     sharedVars: {
       directingCore: 'drama/shared/DIRECTING_CORE',
       shotLanguage: 'drama/shared/SHOT_LANGUAGE',
@@ -140,6 +152,7 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
       'scenes',
       'previousEndingState',
       'eventBuckets',
+      'episodeModeGuide',
     ],
   },
   'drama/episode-prompt-review': {

@@ -22,6 +22,12 @@ import { loadWorkflowTemplate } from './comfyui-shared';
  *   succeeded → task.content.prompt;failed/cancelled/超时 → 自动重试(默认 3 次,
  *   退避 5s/15s,429/5xx/任务 failed 可重试,其余 4xx 直接失败),仍失败为硬失败不回退原文。
  *
+ * 启用策略(2026-10-21 写死):ComfyUI 的 minimax H3 **必须 IR**,不再设 env 总开关——
+ * 判定只看 isH3IrModel 的三要素(MINIMAX_API_KEY 已配置 + comfyui provider 变体 +
+ * supports.context_ir === true),三要素齐即优化,缺一即跳过(如 key 缺失只能直出)。
+ * 曾经的 MINIMAXH3_IR_ENABLED env 开关已移除:dev/prod 配置漂移曾把 dev 环境 IR 静默关闭
+ * (表现为「提示词直接提交」),写死后该故障类彻底消除。
+ *
  * IR 入参提示词必须与 adapter 最终提交完全一致:
  * videoPrompt → appendVideoPromptDirectives(反AI后缀,指纹防重幂等) → r2v 标签转换(幂等)。
  * adapter 与预热端点都经同一 assembleMinimaxH3IrInputs,快照必然一致。
@@ -254,10 +260,10 @@ export class MinimaxH3IrService {
     private readonly videoProcessing: VideoProcessingService,
   ) {
     this.logger.log(
-      `[MinimaxH3IrService] fixes-20261020-9 已加载: IR默认关闭/失败自动重试3次(429/5xx/任务failed可重试,4xx直败,退避5s起)/重试进度attempts字段/全链路强日志+控制台镜像+一键清空&单片段中止(运行中任务尽力取消联动)/参考图>9截断/片段IR状态查询`,
+      `[MinimaxH3IrService] fixes-20261021-1 已加载: IR写死强制启用(ComfyUI H3 必经 IR,MINIMAXH3_IR_ENABLED env 开关已移除)/失败自动重试3次(429/5xx/任务failed可重试,4xx直败,退避5s起)/重试进度attempts字段/全链路强日志+控制台镜像+一键清空&单片段中止(运行中任务尽力取消联动)/参考图>9截断/片段IR状态查询`,
     );
     this.logger.log(
-      `[MinimaxH3IrService] 当前状态: ${MinimaxH3IrService.isEnabled() ? '✅已开启' : '⛔默认关闭(原始提示词直出;官方 minimaxi 渠道不受影响,始终自带 IR)'}`,
+      `[MinimaxH3IrService] 当前状态: ✅强制启用(判定三要素: MINIMAX_API_KEY + comfyui provider + supports.context_ir;官方 minimaxi 渠道不受影响,始终自带 IR)`,
     );
   }
 
@@ -273,22 +279,12 @@ export class MinimaxH3IrService {
   }
 
   /**
-   * 总开关:MINIMAXH3_IR_ENABLED 真值(1/true/on)时开启 comfyui H3 的 Context-IR
-   * 提示词优化。默认关闭——官方 minimaxi 渠道生成自带 IR,自建 H3 默认原始提示词
-   * 直出,需要云端优化时显式打开。
-   */
-  static isEnabled(): boolean {
-    const v = (process.env.MINIMAXH3_IR_ENABLED || '').trim().toLowerCase();
-    return v === '1' || v === 'true' || v === 'on';
-  }
-
-  /**
-   * 是否适用于本地 IR 处理:
-   * 总开关开启 + comfyui provider 的变体 + supports.context_ir === true + 已配置 MINIMAX_API_KEY。
-   * 任一不满足都不处理(适配器侧直接用原始提示词)。
+   * 是否适用于本地 IR 处理(2026-10-21 写死强制):
+   * comfyui provider 的变体 + supports.context_ir === true + 已配置 MINIMAX_API_KEY。
+   * 任一不满足都不处理(适配器侧直接用原始提示词)。不设 env 总开关——
+   * ComfyUI 的 minimax H3 必须 IR,开关只会制造 dev/prod 漂移型静默故障。
    */
   isH3IrModel(modelId: string): boolean {
-    if (!MinimaxH3IrService.isEnabled()) return false;
     const keyConfigured = !!(process.env.MINIMAX_API_KEY || '').trim();
     if (!keyConfigured) return false;
     if (this.modelConfig.findProviderByVariantId(modelId) !== 'comfyui') {

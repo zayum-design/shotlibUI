@@ -235,6 +235,8 @@ export class EpisodesService {
         previousEndingState,
         eventBuckets: body.episodeOutline || '',
         maxEpisodeDuration: body.maxEpisodeDuration,
+        // 创作模式（项目级）：决定片段分解的模式叠加层（drama 默认）
+        creationMode: body.creationMode,
       },
     );
 

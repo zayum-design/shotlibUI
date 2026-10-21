@@ -162,6 +162,9 @@ interface GenerateEpisodeJobData {
   episodeOutline?: string;
   /** 片段时长上限（秒）:15 或 30,默认 15 */
   maxEpisodeDuration?: number;
+  /** 创作模式（项目级）:drama(默认)/story/mood，决定片段分解的模式叠加层。
+   *  队列链路必须透传：丢字段会导致异步生成静默回退 drama 叠加层（同步链路无此问题） */
+  creationMode?: string;
 }
 
 interface GenerateVideoJobData {
@@ -822,6 +825,7 @@ export class AiJobProcessor {
       episodeNumber,
       episodeOutline,
       maxEpisodeDuration,
+      creationMode,
     } = job.data;
     this.logger.log(`[Job ${job.id}] Starting generate-episode`);
     const startTime = Date.now();
@@ -837,6 +841,7 @@ export class AiJobProcessor {
           episodeNumber,
           episodeOutline,
           maxEpisodeDuration,
+          creationMode,
         },
         memberId,
       );

@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
-import { Button, Empty, Progress, Tabs, Radio, Select, Tooltip } from 'antd';
+import { Button, Empty, Progress, Tabs, Radio, Select, Tooltip, Checkbox } from 'antd';
 import { Clapperboard, Download, Play, Copy, Film, Square, Plus, ArrowRight } from 'lucide-react';
 import { buildUrl, getMemberTokenFromCookie } from '@/shared/config/api';
 import { motion } from 'framer-motion';
@@ -238,6 +238,9 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
   const [batchComplianceOpen, setBatchComplianceOpen] = useState(false);
   // 批量生成统一使用的视频模型（默认第一个可用模型，videoModels 异步加载后兜底赋值）
   const [batchVideoModel, setBatchVideoModel] = useState<string>('');
+  // 批量目标是否包含已生成片段：勾选后全量强制重新生成（导入旧项目/换模型重出场景），
+  // 衍生片段按队列顺序衔接，前序重出完成后自动用新视频截尾帧
+  const [batchIncludeGenerated, setBatchIncludeGenerated] = useState(false);
   useEffect(() => {
     // 当前选择仍可用（含 30s 过滤后的列表）则保持，否则回退到第一个可用模型
     if (batchVideoModel && videoModels.some((m) => m.id === batchVideoModel && !m.disabled)) return;
@@ -255,25 +258,26 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
   // 任务队列按片段顺序逐个执行：上一片段视频生成成功后才提交下一片段，
   // 衍生片段自动等待上一片段视频就绪并截取尾帧；队列持久化，刷新后自动恢复续跑。
   const executeBatchGenerate = useCallback(async () => {
-    const ungeneratedEpisodes = episodes.filter(ep => !ep.generatedVideoUrl);
-    if (ungeneratedEpisodes.length === 0) return;
-    // 批量统一未生成片段的视频模型为下拉框选择的模型
+    // 目标片段：默认只含未生成；勾选「包含已生成」后全量强制重出
+    const targetEpisodes = episodes.filter((ep) => batchIncludeGenerated || !ep.generatedVideoUrl);
+    if (targetEpisodes.length === 0) return;
+    // 批量统一目标片段的视频模型为下拉框选择的模型
     // （首尾帧/参考图/纯文本三种模式均基于 episode.model 解析，故覆盖 model 即可统一）
     if (batchVideoModel) {
-      ungeneratedEpisodes.forEach((ep) => {
+      targetEpisodes.forEach((ep) => {
         if (ep.model !== batchVideoModel) {
           useWorkflowStore.getState().updateEpisode(ep.id, { model: batchVideoModel });
         }
       });
     }
-    await startBatchVideoQueue(ungeneratedEpisodes);
-  }, [episodes, batchVideoModel, startBatchVideoQueue]);
+    await startBatchVideoQueue(targetEpisodes, { forceIncludeGenerated: batchIncludeGenerated });
+  }, [episodes, batchIncludeGenerated, batchVideoModel, startBatchVideoQueue]);
 
   // 批量生成所有片段视频（含衍生片段：任务队列按顺序执行，衍生片段自动衔接上一片段视频）
   const handleBatchGenerate = async () => {
-    const ungeneratedEpisodes = episodes.filter(ep => !ep.generatedVideoUrl);
-    if (ungeneratedEpisodes.length === 0) {
-      message.warning('所有片段视频已生成');
+    const targetEpisodes = episodes.filter((ep) => batchIncludeGenerated || !ep.generatedVideoUrl);
+    if (targetEpisodes.length === 0) {
+      message.warning(batchIncludeGenerated ? '没有可生成的片段' : '所有片段视频已生成');
       return;
     }
 
@@ -281,9 +285,43 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
     const pageLoading = useLoadingStore.getState();
     pageLoading.show({ title: '正在批量生成视频', description: '正在准备批量生成…' });
 
+    // 首帧参考衍生片段：尾帧作图1提交给合规厂商前必须先送审。
+    // 此处统一预截帧（幂等，队列运行时的 prepareDerivativeFirstFrame 将直接命中缓存），
+    // 保证下方批量合规 dialog 有图可审；预截失败则中止批量，提示单独处理该片段。
+    // 注意：不能仅凭 firstFrameImageAssetId 存在就跳过——导入/剥离视频后的残留状态是
+    // 「assetId 还在、imageUrl 已被清空」，此时必须走 prepare 的完整幂等检查
+    // （assetId + URL 双齐全才跳过），否则预截被跳过、队列运行时才失败，
+    // 表现为「批量已启动、首个衍生片段才报错」的误导时序（2026-10-21 导入项目踩坑）
+    const firstFrameDerivativeEps = targetEpisodes.filter(
+      (ep) => ep.isDerivative && (ep.derivativeRefMode ?? 'first_frame') === 'first_frame',
+    );
+    // 前序也在本批的衍生片段：跳过前置预截——此刻前序视频要么还是旧的、要么根本
+    // 还没生成，提前截必然拿错/拿不到；队列运行轮到本片段时前序已完成，届时
+    // prepareDerivativeFirstFrame 的来源指纹判定会用最新前序视频截帧。
+    // 只有「前序不在本批」时才要求前序此刻就有视频（否则衍生链真的断了）。
+    const targetIds = new Set(targetEpisodes.map((e) => e.id));
+    const visible = episodes.filter((e) => !e.deleted);
+    for (const ep of firstFrameDerivativeEps) {
+      const prev = visible[visible.findIndex((e) => e.id === ep.id) - 1];
+      if (prev && targetIds.has(prev.id)) {
+        console.log(`[handleBatchGenerate] 跳过前置预截（前序「${prev.title}」在本批，运行时截取）: ${ep.title}`);
+        continue;
+      }
+      const prepared = await useWorkflowStore.getState().prepareDerivativeFirstFrame(ep.id);
+      if (!prepared) {
+        pageLoading.hide();
+        message.warning(
+          `「${ep.title || '未命名片段'}」衍生首帧准备失败，已中止批量生成。` +
+          `常见原因：上一片段的视频已被删除或链接失效（如导入项目后清除了视频）——` +
+          `请先在上一片段卡片单独点击「生成视频」重新生成，再重试批量`,
+        );
+        return;
+      }
+    }
+
     // 合规前置检查：与单条生成（EpisodeCard）同一套门禁，
     // 防止批量路径绕过合规 dialog 直接提交未审核图片
-    const offenders = ungeneratedEpisodes.filter(
+    const offenders = targetEpisodes.filter(
       (ep) =>
         checkEpisodeVideoCompliance({
           episode: ep,
@@ -312,9 +350,24 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
       return;
     }
 
-    // 收集所有片段的预览请求数据
+    // 首帧参考衍生片段的尾帧图作图1提交：合规厂商（如 Seedance）下即使 offenders 为空
+    // （其余图全部已合规），尾帧图也必须送审——否则批量会把未审核尾帧图直接提交给厂商导致任务失败。
+    // 单条生成路径由 EpisodeCard 的 hasDerivativeFirstFrameRef 门禁强制弹窗，此处补齐批量路径
+    const batchModelConfig = videoModels.find((m) => m.id === batchVideoModel);
+    const batchComplianceHelpers = getComplianceHelpers(batchModelConfig?.provider);
+    if (
+      firstFrameDerivativeEps.length > 0 &&
+      batchComplianceHelpers?.isComplianceRequired(batchModelConfig) &&
+      firstFrameDerivativeEps.some((ep) => ep.firstFrameImageUrl && ep.firstFrameImageAssetId)
+    ) {
+      pageLoading.hide();
+      setBatchComplianceOpen(true);
+      return;
+    }
+
+    // 收集目标片段的预览请求数据
     const previewItems: Array<{ endpoint: string; body: any }> = [];
-    for (const episode of ungeneratedEpisodes) {
+    for (const episode of targetEpisodes) {
       const data = getEpisodeVideoPreviewData(episode.id);
       if (data) {
         previewItems.push(data);
@@ -336,6 +389,28 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
       }
     }
   };
+
+  // 批量合规审核 dialog 的尾帧图清单：首帧参考衍生片段的尾帧作图1提交，须随 dialog 送审
+  // （预截帧在 handleBatchGenerate 起始处完成，此处读到的均为已入库资产；
+  //   勾选「包含已生成」时，已生成衍生片段的尾帧也要重新送审）
+  const batchFrameImages = useMemo(
+    () =>
+      episodes
+        .filter((ep) => batchIncludeGenerated || !ep.generatedVideoUrl)
+        .filter(
+          (ep) =>
+            !!ep.isDerivative &&
+            (ep.derivativeRefMode ?? 'first_frame') === 'first_frame' &&
+            !!ep.firstFrameImageUrl &&
+            !!ep.firstFrameImageAssetId,
+        )
+        .map((ep) => ({
+          imageUrl: ep.firstFrameImageUrl!,
+          assetKey: ep.firstFrameImageAssetId!,
+          imageName: `「${ep.title || '未命名片段'}」衍生首帧`,
+        })),
+    [episodes, batchIncludeGenerated],
+  );
 
   // 批量合规审核完成：把厂商合规结果持久化到 image_asset.data（与单条生成同一通道）
   const handleBatchCheckComplete = async (
@@ -567,6 +642,15 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
                     disabled: m.disabled,
                   }))}
                 />
+                <Tooltip title="勾选后批量将包含已生成视频的片段，全部强制重新生成（用于导入旧项目重出、更换模型重出等场景）；衍生片段按顺序衔接，前序重出后自动用新视频截尾帧">
+                  <Checkbox
+                    checked={batchIncludeGenerated}
+                    onChange={(e) => setBatchIncludeGenerated(e.target.checked)}
+                    disabled={isBatchGenerating}
+                  >
+                    <span className="text-xs text-text-secondary">包含已生成</span>
+                  </Checkbox>
+                </Tooltip>
                 {isBatchGenerating ? (
                   <Button
                     type="primary"
@@ -581,7 +665,7 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
                   <Button
                     type="primary"
                     onClick={handleBatchGenerate}
-                    disabled={!batchVideoModel || generatedCount === totalCount}
+                    disabled={!batchVideoModel || (generatedCount === totalCount && !batchIncludeGenerated)}
                     icon={<Play size={16} />}
                     className="bg-accent-success border-0"
                   >
@@ -722,6 +806,7 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
           return [...byUrl.values()];
         })()}
         episodeId="batch"
+        frameImages={batchFrameImages}
       />
     </div>
   );

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Tooltip, Spin, Modal, Input } from 'antd';
-import { RefreshCw, Image as ImageIcon, Plus, Trash2, Check } from 'lucide-react';
+import { RefreshCw, Image as ImageIcon, Plus, Trash2, Check, Pencil } from 'lucide-react';
 import type { Character } from '@/shared/types';
 import { useResolvedImageUrls } from '@/modules/create/drama/workflow/hooks/useWorkflowImageResolver';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
@@ -19,7 +19,10 @@ const getIsCompliant = (assetId?: string): boolean => {
 
 interface CharacterPortraitGridProps {
   character: Character;
+  /** 打开形象照编辑弹窗（修改名称/提示词/参考图后生成） */
   onOpenPortraitDialog: (actualIndex?: number) => void;
+  /** 槽位原位直接重新生成（跳过弹窗，沿用槽位提示词/名称） */
+  onRegeneratePortrait: (actualIndex: number) => void;
   onRemovePortrait: (actualIndex: number) => void;
   onPreviewPortrait: (actualIndex: number) => void;
 }
@@ -31,6 +34,7 @@ interface CharacterPortraitGridProps {
 export const CharacterPortraitGrid: React.FC<CharacterPortraitGridProps> = ({
   character,
   onOpenPortraitDialog,
+  onRegeneratePortrait,
   onRemovePortrait,
   onPreviewPortrait,
 }) => {
@@ -213,36 +217,50 @@ export const CharacterPortraitGrid: React.FC<CharacterPortraitGridProps> = ({
                     </span>
                   </div>
                 )}
-                {/* hover 操作按钮 */}
-                <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-1">
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onOpenPortraitDialog(actualIndex);
-                    }}
-                    className="w-6 h-6 rounded-full bg-white/20 flex items-center justify-center hover:bg-white/40"
-                    title={resolvedUrl ? '重新生成' : '生成图片'}
-                  >
-                    <RefreshCw size={10} className="text-white" />
-                  </button>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      Modal.confirm({
-                        title: '删除形象照',
-                        content: `确定要删除形象照「${img.name || `形象照${displayIndex + 1}`}」吗？`,
-                        okText: '删除',
-                        okType: 'danger',
-                        cancelText: '取消',
-                        onOk: () => onRemovePortrait(actualIndex),
-                      });
-                    }}
-                    className="w-6 h-6 rounded-full bg-white/20 flex items-center justify-center hover:bg-white/40"
-                    title="删除"
-                  >
-                    <Trash2 size={10} className="text-white" />
-                  </button>
-                </div>
+                {/* hover 操作按钮：生成中不展示，避免遮挡槽位 spinner */}
+                {!img.isGenerating && (
+                  <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-1">
+                    {/* 修改：打开形象照编辑弹窗（原刷新按钮的行为） */}
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenPortraitDialog(actualIndex);
+                      }}
+                      className="w-6 h-6 rounded-full bg-white/20 flex items-center justify-center hover:bg-white/40"
+                      title="修改"
+                    >
+                      <Pencil size={10} className="text-white" />
+                    </button>
+                    {/* 重新生成：跳过弹窗，沿用槽位提示词直接生成图片 */}
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRegeneratePortrait(actualIndex);
+                      }}
+                      className="w-6 h-6 rounded-full bg-white/20 flex items-center justify-center hover:bg-white/40"
+                      title={resolvedUrl ? '重新生成' : '生成图片'}
+                    >
+                      <RefreshCw size={10} className="text-white" />
+                    </button>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        Modal.confirm({
+                          title: '删除形象照',
+                          content: `确定要删除形象照「${img.name || `形象照${displayIndex + 1}`}」吗？`,
+                          okText: '删除',
+                          okType: 'danger',
+                          cancelText: '取消',
+                          onOk: () => onRemovePortrait(actualIndex),
+                        });
+                      }}
+                      className="w-6 h-6 rounded-full bg-white/20 flex items-center justify-center hover:bg-white/40"
+                      title="删除"
+                    >
+                      <Trash2 size={10} className="text-white" />
+                    </button>
+                  </div>
+                )}
               </div>
               {/* 形象照名称：双击进入编辑，对号/回车保存，Esc 取消 */}
               {editingNameIndex === actualIndex ? (

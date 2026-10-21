@@ -30,4 +30,27 @@ export class VideoFrameController {
       return { success: false, message: e?.message || '截取视频尾帧失败' };
     }
   }
+
+  @Post('video/capture-frame')
+  @ApiOperation({ summary: '截取视频指定时间点（秒）的一帧并上传素材库，返回 assetId + url' })
+  async captureFrame(
+    @CurrentUser('id') memberId: number,
+    @Body() body: { videoUrl?: string; projectId?: string; timestamp?: number },
+  ) {
+    if (!body?.videoUrl || !body?.projectId || body?.timestamp == null) {
+      throw new BadRequestException('videoUrl、projectId 和 timestamp 不能为空');
+    }
+    try {
+      const result = await this.videoFrameService.captureFrameAt(
+        memberId,
+        body.projectId,
+        body.videoUrl,
+        Number(body.timestamp),
+      );
+      return { success: true, data: result };
+    } catch (e: any) {
+      // 返回具体错误信息，便于前端提示与排查（不抛 500 笼统错误）
+      return { success: false, message: e?.message || '截取视频帧失败' };
+    }
+  }
 }

@@ -143,6 +143,8 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
                   streamError = e.message || '网络异常';
                 },
               },
+              // 项目级创作模式：后端据此注入片段分解的模式叠加层
+              get().creationMode,
             );
             thinking.flush();
 
@@ -161,7 +163,7 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
             if (episodeDeepThinkingFlag && !modelReasoningFlag) {
               message.warning(`当前文本模型(${textModel})不支持深度思考，已按普通模式生成；切换推理模型后重新生成可显示思考过程`);
             }
-            const response = await workflowApi.generateEpisodesApi(script, characters, scenes, textModel, undefined, true, episodeNumberAtStart, get().episodeMaxDuration || 15, props);
+            const response = await workflowApi.generateEpisodesApi(script, characters, scenes, textModel, undefined, true, episodeNumberAtStart, get().episodeMaxDuration || 15, props, get().creationMode);
 
             if (!response.success) {
               failTask(taskId, '提交失败');
@@ -397,7 +399,10 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
         triggerPreview(
           {
             endpoint: '/api/creator/episode/generate',
-            body: { script, characters: filteredCharacters, scenes: filteredScenes, model: textModel },
+            // creationMode 必须带：它决定后端注入哪个片段分解模式叠加层，缺了预览与真实生成的
+            // systemPrompt 结构不一致（episodeOutline/maxEpisodeDuration 同理，但 preview 定位是
+            // 最小字段集，这里只补会影响提示词结构的 creationMode）
+            body: { script, characters: filteredCharacters, scenes: filteredScenes, model: textModel, creationMode: get().creationMode },
           },
           doGenerate
         ).catch(() => {

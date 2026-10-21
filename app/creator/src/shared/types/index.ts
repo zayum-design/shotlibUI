@@ -190,6 +190,13 @@ export interface Episode {
   // （生成时自动截上一视频末帧注入分镜1；片段分解时同场景相邻片段由后端标记自动开启；
   // 第1个片段无此开关；任一片段开启时禁止批量生成，必须串行）
   isDerivative?: boolean;
+  // 衍生参考方式（isDerivative 开启时生效，缺省 'first_frame'）：
+  // - 'video' 参考视频：上一片段视频作为 reference_video（视频1）提交，视频延长接续
+  // - 'first_frame' 首帧参考（默认）：不提交上一视频，改将已截取的上一视频尾帧作图1首帧参照（静态软锚点）
+  derivativeRefMode?: 'video' | 'first_frame';
+  // 衍生首帧的截帧来源视频 URL：上一视频重出后与新 URL 不一致 → 幂等检查判定失效并重截，
+  // 防止拿旧视频尾帧锚定新视频画面（批量「包含已生成」前序重出场景）
+  firstFrameSourceVideoUrl?: string;
 }
 
 // 分镜参考附件（图片/视频/音频，与 generate 模块 ReferenceAsset 结构一致）

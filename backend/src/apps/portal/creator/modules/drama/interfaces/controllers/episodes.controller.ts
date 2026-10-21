@@ -45,6 +45,7 @@ import { CostPolicy } from '@/shared/billing/cost-policy';
 import { AiGenerationUtilsService } from '@/shared/application/services/ai-generation-utils.service';
 import { CreatorLlmTaskService } from '@/shared/task-history/creator-llm-task.service';
 import { MinimaxH3IrService } from '@/shared/providers/comfyui/minimaxh3-ir.service';
+import { PromptLoaderService } from '@/shared/ai/application/services/prompt-loader.service';
 
 @Controller('api/creator/episode')
 @ApiTags('episodes')
@@ -63,6 +64,7 @@ export class EpisodesController {
     private readonly llmTaskService: CreatorLlmTaskService,
     private readonly minimaxH3Ir: MinimaxH3IrService,
     private readonly videoComposeService: VideoComposeService,
+    private readonly promptLoader: PromptLoaderService,
     @Optional()
     @InjectQueue('creator-ai-generation')
     private readonly aiQueue?: Queue,
@@ -205,6 +207,8 @@ export class EpisodesController {
           : '暂无道具信息';
 
       // 加载并渲染片段生成提示词模板，使预览与真实请求一致
+      // episodeModeGuide 必须渲染：该占位符不在 {{#if}} 块内，缺失时会字面残留在预览文本里，
+      // 且 preview body 已带 creationMode，注入真实叠加层让预览与真实 systemPrompt 结构一致
       let systemPrompt = this.textProcessingService.loadPromptTemplate(
         'drama/episode-generation',
         {
@@ -212,6 +216,8 @@ export class EpisodesController {
           characters: charactersText,
           scenes: scenesText,
           props: propsText,
+          episodeModeGuide:
+            this.promptLoader.loadEpisodeModeOverlay(body.creationMode),
         },
         modelId,
       );
@@ -283,6 +289,8 @@ export class EpisodesController {
           props: body.props,
           model: body.model,
           maxEpisodeDuration: body.maxEpisodeDuration,
+          // 创作模式必须随任务入队透传（processor 重建请求体），否则异步生成静默回退 drama 叠加层
+          creationMode: body.creationMode,
         },
         { jobId: randomUUID() },
       );
@@ -389,6 +397,8 @@ export class EpisodesController {
           previousEndingState,
           eventBuckets: body.episodeOutline || '',
           maxEpisodeDuration: body.maxEpisodeDuration,
+          // 创作模式（项目级）：决定片段分解的模式叠加层（drama 默认）
+          creationMode: body.creationMode,
         },
       );
       // 深度思考引导仅对推理模型的流式调用附加
