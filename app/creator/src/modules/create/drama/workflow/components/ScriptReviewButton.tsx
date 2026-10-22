@@ -28,7 +28,8 @@ interface ScriptReviewButtonProps {
  * 「校验修改剧本」按钮（含完整弹窗流程）：
  * 校验审阅 → 报告展示 → 可按建议直接修改；修改剧本 → 差异对比 → 确认后应用；
  * 观众审阅 → 选择目标受众 → 构建观众 agent 以观众视角审阅 → 报告展示。
- * 从 ScriptReview 步骤提取为共享组件，供步骤2正文与步骤头部（第2集+ 重新生成故事旁）复用。
+ * 从 ScriptReview 步骤提取为共享组件，供第1集步骤2正文与第2集+「生成的剧本」工具行复用
+ * （两者布局与功能保持一致，已分解后锁定禁用）。
  */
 export const ScriptReviewButton: React.FC<ScriptReviewButtonProps> = ({ disabled }) => {
   const {

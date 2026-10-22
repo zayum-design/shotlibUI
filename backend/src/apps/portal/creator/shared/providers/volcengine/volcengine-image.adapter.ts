@@ -50,19 +50,27 @@ export class VolcEngineImageAdapter extends BaseAdapter {
     const configPath = path.resolve(__dirname, 'model.json');
     if (fs.existsSync(configPath)) {
       const modelConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-      const variants =
-        modelConfig.variants?.filter(
-          (v: any) => v.enabled !== false && v.type === 'image',
-        ) || [];
+      const allImageVariants = (modelConfig.variants || []).filter(
+        (v: any) => v.type === 'image',
+      );
+      const variants = allImageVariants.filter(
+        (v: any) => v.enabled !== false,
+      );
       this.config.variants = variants;
+      // 尺寸/能力预设表按「全部图片变体」填充,不按 enabled 过滤:
+      // 兜底路径以别名 volcengine-image 进入时 actualModel 解析为具体变体 id,
+      // 若该变体因 enabled:false 被过滤,预设表为空会导致尺寸解析回退 1024x1024,
+      // 业务比例(如 9:16)被静默丢弃、产出 1:1(2026-10-22 排障)
+      for (const variant of allImageVariants) {
+        if (variant.supports) {
+          this.variantSupportsMap.set(variant.id, variant.supports);
+        }
+      }
       for (const variant of variants) {
         this.variantBaseUrlMap.set(
           variant.id,
           variant.baseUrl || `${this.config.baseUrl}/images/generations`,
         );
-        if (variant.supports) {
-          this.variantSupportsMap.set(variant.id, variant.supports);
-        }
       }
       this.config.apiKeyEnv =
         modelConfig.config?.apiKeyEnv || this.config.apiKeyEnv;

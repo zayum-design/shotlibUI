@@ -212,7 +212,7 @@ interface TaskCardProps {
 }
 
 const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
-  const { removeTask, retryVideoTaskHandler, retryIrTaskHandler, skipVideoTaskHandler, cancelTask, completeTask } = useTaskQueueStore();
+  const { removeTask, retryVideoTaskHandler, retryIrTaskHandler, retryImageTaskHandler, skipVideoTaskHandler, cancelTask, completeTask } = useTaskQueueStore();
   const [isRetrying, setIsRetrying] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
   const isActive = task.status === 'pending' || task.status === 'running' || task.status === 'polling';
@@ -320,6 +320,29 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
   const comfyPromptId = extractComfyPromptId(task.error);
   const jobId = task.metadata?.jobId as string | undefined;
   const canRetryComfyImage = task.status === 'failed' && !!(comfyPromptId || jobId);
+
+  /**
+   * 图片任务「重试」(三级降级,见 workflowStore.imageResume):
+   * 凭 Bull jobId 取回/续等并写回 store(不重复计费),记录缺失才重新提交。
+   * handler 由短剧工作流注册(未注册=不在短剧上下文,回退 canRetryComfyImage 的取回通道)。
+   */
+  const isImageTaskType =
+    task.type === 'prop-image' ||
+    task.type === 'scene-image' ||
+    task.type.startsWith('character-');
+  const canRetryImage =
+    task.status === 'failed' && isImageTaskType && !!retryImageTaskHandler;
+
+  /** 图片任务重试:优先走带 store 写回的 handler */
+  const handleRetryImage = async () => {
+    if (!retryImageTaskHandler || isRetrying) return;
+    setIsRetrying(true);
+    try {
+      await retryImageTaskHandler(task);
+    } finally {
+      setIsRetrying(false);
+    }
+  };
 
   /** 远程任务 ID：已提交模型执行的任务展示（ComfyUI prompt_id / 厂商 taskId） */
   const remoteTaskId = task.metadata?.videoTaskId as string | undefined;
@@ -575,7 +598,19 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
             </Button>
           )}
 
-          {canRetryComfyImage && (
+          {canRetryImage ? (
+            <Button
+              type="text"
+              size="small"
+              loading={isRetrying}
+              icon={<RefreshCw size={14} />}
+              className="text-text-secondary hover:text-accent-primary flex-shrink-0"
+              onClick={handleRetryImage}
+              title="优先取回服务器端已生成的产物(不重复计费);记录缺失才重新提交"
+            >
+              重试
+            </Button>
+          ) : canRetryComfyImage ? (
             <Button
               type="text"
               size="small"
@@ -587,7 +622,7 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
             >
               重试
             </Button>
-          )}
+          ) : null}
 
           {canRetryVideo && (
             <Button

@@ -194,9 +194,9 @@ export async function generateEpisodesStreamApi(
       body: JSON.stringify(body),
       source: 'episode-generate-stream',
       skipResponseBody: true,
-      // SSE 长流：深度思考生成 32000 token 常需 5-10 分钟，必须超过后端 600s 上限，
-      // 否则默认 180s 的 AbortController 会掐断流（表现为思考行中途消失/误报未生成分段）
-      timeout: 900000,
+      // SSE 长流：kimi-k3 大继承提示词深度思考生成实测可超 20 分钟，须大于后端 2400s 总上限，
+      // 否则 AbortController 会掐断流（表现为思考行中途消失/误报未生成分段）
+      timeout: 2700000,
     });
     await consumeSseStream(res, (ev) => handlers.onEvent(ev as EpisodeStreamEvent), handlers.onDone);
   } catch (err) {

@@ -17,6 +17,7 @@ import {
   prepareVideoSubmitDeps,
   buildEpisodeVideoSubmitRequest,
   clearCancelledGenerationFlags,
+  isDerivativeVideoRefMode,
 } from './workflowStore.episode.video';
 import { preprocessMinimaxH3IrApi, fetchMinimaxH3IrStatusApi } from '../api/episodeApi';
 import { clearVideoQueueApi } from '../api/aiJobApi';
@@ -669,18 +670,33 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       persist(queue);
 
       // H3 Context-IR 并行预热(仅新启动,续跑不预热):IR 与 ComfyUI 不同,MiniMax 云端
-      // 支持多任务并发——批量开始即把全部片段(含衍生)的 IR 同时发出,20~95s/个的耗时
-      // 被并行化;视频仍由 runQueue 从片段1开始串行,轮到某段时 IR 大概率已完成入表,
-      // adapter 直接复用优化后提示词提交。衍生片段可预热:其 IR 输入(提示词文本+参考图)
-      // 此刻已完全确定——「向后延续<Video 1>」是固定引导语,上一片段视频 URL 只传给
-      // ComfyUI 参考视频槽,不进 IR 输入,快照必然一致。
+      // 支持多任务并发——批量开始即把 IR 同时发出,20~95s/个的耗时被并行化;视频仍由
+      // runQueue 从片段1开始串行,轮到某段时 IR 大概率已完成入表,adapter 直接复用。
+      // 衍生片段按参考模式区分(fixes-20261022-1):
+      // - 视频延长模式(derivativeRefMode='video'):上一片段视频 URL 只传 ComfyUI 参考
+      //   视频槽,不进 IR 输入,IR 输入(提示词+参考图)启动即定,可预热。
+      // - 首帧参考模式(默认 first_frame):IR 输入包含「截取的上一视频尾帧(图1)+『首帧
+      //   严格参考 [图1]』引导语」,而尾帧要等 runQueue 轮到该片段时才截取(prepareDerivative
+      //   FirstFrame),启动时预热的是无首帧版本,提交时必 miss 再 IR 一遍——预热结果必然
+      //   被 reset 作废(纯浪费一次 MiniMax 调用),故一律不预热,提交时现场 IR/续查复用。
+      const h3PrewarmExcluded: string[] = [];
       const h3PrewarmItems = items.filter((it) => {
         const ep = get().episodes.find((e) => e.id === it.episodeId);
         const model = get().videoModels.find((m) => m.id === ep?.model);
-        return model?.supports?.context_ir === true;
+        if (model?.supports?.context_ir !== true) return false;
+        if (ep?.isDerivative && !isDerivativeVideoRefMode(ep)) {
+          h3PrewarmExcluded.push(it.title);
+          return false;
+        }
+        return true;
       });
+      if (h3PrewarmExcluded.length > 0) {
+        console.log(
+          `[batchVideoQueue] H3 预热排除 ${h3PrewarmExcluded.length} 个首帧参考模式衍生片段(IR 输入依赖运行时截帧,启动预热必被作废,提交时现场处理): ${h3PrewarmExcluded.join(' | ')}`,
+        );
+      }
       if (h3PrewarmItems.length > 0) {
-        console.log(`[batchVideoQueue] H3 Context-IR 并行预热 ${h3PrewarmItems.length}/${items.length} 个片段(含衍生,MiniMax 云端并发): ${h3PrewarmItems.map((i) => i.title).join(' | ')}`);
+        console.log(`[batchVideoQueue] H3 Context-IR 并行预热 ${h3PrewarmItems.length}/${items.length} 个片段(MiniMax 云端并发): ${h3PrewarmItems.map((i) => i.title).join(' | ')}`);
         const prewarmStartedAt = Date.now();
         void Promise.allSettled(
           h3PrewarmItems.map(async (it) => {

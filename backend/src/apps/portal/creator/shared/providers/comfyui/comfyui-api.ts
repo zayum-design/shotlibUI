@@ -90,6 +90,90 @@ export async function submitPrompt(
   return data;
 }
 
+/** object_info 缓存(baseUrl → {时间戳, 数据}),避免每次生成前重复拉取(该接口响应可达数 MB) */
+const objectInfoCache = new Map<
+  string,
+  { at: number; data: Record<string, unknown> }
+>();
+const OBJECT_INFO_CACHE_MS = 5 * 60 * 1000;
+
+/** 拉取服务器 object_info(带 5 分钟缓存) */
+export async function getObjectInfo(
+  fetcher: Fetcher,
+  baseUrl: string,
+): Promise<Record<string, unknown>> {
+  const cached = objectInfoCache.get(baseUrl);
+  if (cached && Date.now() - cached.at < OBJECT_INFO_CACHE_MS) {
+    return cached.data;
+  }
+  const resp = await fetcher(joinComfyUrl(baseUrl, '/object_info'), {
+    method: 'GET',
+    timeout: 30000,
+  });
+  if (!resp.ok) {
+    throw new Error(`ComfyUI object_info 查询失败 HTTP ${resp.status}`);
+  }
+  const data = (await resp.json()) as Record<string, unknown>;
+  objectInfoCache.set(baseUrl, { at: Date.now(), data });
+  return data;
+}
+
+/** 模型文件扩展名(工作流 Loader 节点引用的权重文件) */
+const MODEL_FILE_EXT = /\.(safetensors|ckpt|pt|pth|gguf|bin)$/i;
+
+/** 提取工作流中引用的模型文件名(跳过 __占位符__) */
+export function collectWorkflowModelFiles(
+  workflow: ComfyWorkflowTemplate,
+): string[] {
+  const files = new Set<string>();
+  for (const node of Object.values(workflow)) {
+    for (const value of Object.values((node as any).inputs || {})) {
+      if (
+        typeof value === 'string' &&
+        !value.startsWith('__') &&
+        MODEL_FILE_EXT.test(value)
+      ) {
+        files.add(value);
+      }
+    }
+  }
+  return [...files];
+}
+
+/**
+ * 提交前预检:工作流引用的模型文件是否存在于服务器。
+ * ComfyUI /prompt 对缺失文件直接 400 拒绝,任务根本不进队列
+ * (ComfyUI web 页面看不到任何任务,只显原始 node_errors),
+ * 这里提前给出缺失清单(空数组 = 通过)。不区分 Loader 种类:
+ * object_info 所有节点可选项的并集作为「服务器已有文件」白名单。
+ */
+export async function validateWorkflowModelFiles(
+  fetcher: Fetcher,
+  baseUrl: string,
+  workflow: ComfyWorkflowTemplate,
+): Promise<string[]> {
+  const referenced = collectWorkflowModelFiles(workflow);
+  if (referenced.length === 0) return [];
+  const objectInfo = await getObjectInfo(fetcher, baseUrl);
+  const available = new Set<string>();
+  const collectOptions = (item: unknown) => {
+    // object_info required 字段形态: [选项数组, 配置] 或嵌套数组(如 VAE pixel_space 档)
+    if (!Array.isArray(item)) return;
+    for (const entry of item) {
+      if (typeof entry === 'string') available.add(entry);
+      else if (Array.isArray(entry)) collectOptions(entry);
+    }
+  };
+  for (const nodeInfo of Object.values(objectInfo)) {
+    const required = (nodeInfo as any)?.input?.required;
+    if (!required || typeof required !== 'object') continue;
+    for (const field of Object.values(required)) {
+      collectOptions(field);
+    }
+  }
+  return referenced.filter((f) => !available.has(f));
+}
+
 /** 查询任务记录;不存在(仍在队列/已被取消删除)返回 undefined */
 export async function getPromptHistory(
   fetcher: Fetcher,

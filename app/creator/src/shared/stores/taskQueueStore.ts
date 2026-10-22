@@ -252,6 +252,8 @@ interface TaskQueueState {
   retryVideoTaskHandler?: (task: TaskEntry) => void | Promise<void>;
   /** H3 Context-IR 优化任务重试回调（由短剧工作流注册）：失败 IR 条目的「重试」按钮 */
   retryIrTaskHandler?: (task: TaskEntry) => void | Promise<void>;
+  /** 图片任务重试回调（由短剧工作流注册）：失败图片条目的「重试」按钮(优先续轮询取回,不重复计费) */
+  retryImageTaskHandler?: (task: TaskEntry) => void | Promise<void>;
   /** 批量生成队列「跳过」回调（由短剧工作流注册）：运行中视频条目跳过并继续下一任务 */
   skipVideoTaskHandler?: (task: TaskEntry) => void | Promise<void>;
 
@@ -271,6 +273,7 @@ interface TaskQueueState {
   setUserTaskPanelOpen: (open: boolean) => void;
   setRetryVideoTaskHandler: (handler?: (task: TaskEntry) => void | Promise<void>) => void;
   setRetryIrTaskHandler: (handler?: (task: TaskEntry) => void | Promise<void>) => void;
+  setRetryImageTaskHandler: (handler?: (task: TaskEntry) => void | Promise<void>) => void;
   setSkipVideoTaskHandler: (handler?: (task: TaskEntry) => void | Promise<void>) => void;
 }
 
@@ -575,6 +578,10 @@ export const useTaskQueueStore = create<TaskQueueState>((set, get) => ({
 
   setRetryIrTaskHandler: (handler) => {
     set({ retryIrTaskHandler: handler });
+  },
+
+  setRetryImageTaskHandler: (handler) => {
+    set({ retryImageTaskHandler: handler });
   },
 
   setSkipVideoTaskHandler: (handler) => {

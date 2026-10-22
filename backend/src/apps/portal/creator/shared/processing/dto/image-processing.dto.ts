@@ -247,4 +247,14 @@ export class ImageProcessingRequest {
   @IsBoolean()
   @IsOptional()
   createAssets?: boolean;
+
+  @ApiPropertyOptional({
+    description:
+      '异步模式：true 且队列可用时立即返回 Bull jobId（生成在队列执行），' +
+      '前端凭 jobId 轮询；false/队列不可用时保持同步返回',
+    example: true,
+  })
+  @IsBoolean()
+  @IsOptional()
+  async?: boolean;
 }

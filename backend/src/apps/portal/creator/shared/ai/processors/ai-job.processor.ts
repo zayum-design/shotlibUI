@@ -6,6 +6,7 @@ import { CharactersService } from '@/modules/drama/application/services/characte
 import { EpisodesService } from '@/modules/drama/application/services/episodes.service';
 import type { VideoResumeHooks } from '@/modules/drama/application/services/episodes.service';
 import { ImageProcessingService } from '@/shared/processing/image/image-processing.service';
+import type { ImageProcessingRequest } from '@/shared/processing/dto/image-processing.dto';
 import { VideoProcessingService } from '@/shared/processing/video/video-processing.service';
 import { TextProcessingService } from '@/shared/processing/text/text-processing.service';
 import { MusicProcessingService } from '@/shared/processing/music/music-processing.service';
@@ -137,13 +138,9 @@ interface ExpandViewJobData {
 }
 
 interface GenerateImageJobData {
-  modelId: string;
-  type: any;
-  data: any;
-  preview?: boolean;
-  memberId?: number;
-  projectType?: string;
-  projectId?: string;
+  /** 完整图片处理请求(含 memberId/assetType/episodeNumber/createAssets),processor 全量透传 */
+  request: ImageProcessingRequest;
+  credits?: { provider: string; variantId: string; taskType: string };
 }
 
 interface GenerateEpisodeJobData {
@@ -785,20 +782,16 @@ export class AiJobProcessor {
 
   @Process('generate-image')
   async handleGenerateImage(job: Job<GenerateImageJobData>) {
-    const { modelId, type, data, preview, memberId, projectType, projectId } =
-      job.data;
-    this.logger.log(`[Job ${job.id}] Starting generate-image`);
+    // request 全量透传(含 assetType/episodeNumber/createAssets/projectId/memberId):
+    // 场景/道具资产行落库依赖这些字段(image-processing.service 判据),
+    // 旧结构逐字段解构会丢 assetType 导致异步模式不建资产
+    const request = job.data.request;
+    this.logger.log(
+      `[Job ${job.id}] Starting generate-image model=${request.modelId} assetType=${request.assetType ?? '无'}`,
+    );
     const startTime = Date.now();
     try {
-      const result = await this.imageProcessingService.generate({
-        modelId,
-        type,
-        data,
-        preview,
-        memberId,
-        projectType,
-        projectId,
-      } as any);
+      const result = await this.imageProcessingService.generate(request);
       const duration = Date.now() - startTime;
       this.logger.log(
         `[Job ${job.id}] generate-image completed in ${duration}ms`,
@@ -939,7 +932,9 @@ export class AiJobProcessor {
       // IR 优化失败(service 层已自动重试满次):Bull 全局 attempts=3 若再重试会把
       // IR 失败放大成 3(Bull)×3(service) 次云端调用——discard 终止,「重新优化」
       // 交给前端任务条目的重试按钮(2026-10-20 批量排障:IR失败队列卡死治理)
-      if (/Context-IR/i.test(error?.message || '')) {
+      // fixes-20261022-1: 「IR 已中止」同列——中止是永久性错误(队列已清空/片段已取消),
+      // Bull 重试只会空转一轮(守卫取消标记兜底之前),直接 discard。
+      if (/Context-IR|IR 已中止/i.test(error?.message || '')) {
         // fixes-20261020-12: Bull discard() 是同步方法返回 undefined,不能 .catch——
         // 否则会抛 TypeError 遮蔽原始错误(实测把「系统繁忙」吞成 unread 'catch')
         try {
@@ -1169,7 +1164,8 @@ export class AiJobProcessor {
       await this.refundOnJobFailure(job);
       // IR 优化失败(service 层已自动重试满次):同 generate-video,Bull 不再重试,
       // 避免 3×3 放大;重试交给前端任务条目的重试按钮
-      if (/Context-IR/i.test(error?.message || '')) {
+      // fixes-20261022-1: 「IR 已中止」同列——永久性错误,Bull 重试只会空转,直接 discard。
+      if (/Context-IR|IR 已中止/i.test(error?.message || '')) {
         // fixes-20261020-12: 同 generate-video,Bull discard() 同步返回 undefined,不能 .catch
         try {
           await job.discard();
@@ -1327,7 +1323,8 @@ export class AiJobProcessor {
       await this.refundOnJobFailure(job);
       // IR 优化失败(service 层已自动重试满次):同 generate-video,Bull 不再重试,
       // 避免 3×3 放大;重试交给前端任务条目的重试按钮
-      if (/Context-IR/i.test(error?.message || '')) {
+      // fixes-20261022-1: 「IR 已中止」同列——永久性错误,Bull 重试只会空转,直接 discard。
+      if (/Context-IR|IR 已中止/i.test(error?.message || '')) {
         // fixes-20261020-12: 同 generate-video,Bull discard() 同步返回 undefined,不能 .catch
         try {
           await job.discard();

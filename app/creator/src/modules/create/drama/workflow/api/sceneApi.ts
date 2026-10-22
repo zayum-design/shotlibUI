@@ -84,11 +84,14 @@ export function buildGenerateSceneImageRequestBody(
   referenceImages?: string[],
   sceneMultiView?: boolean,
   preview?: boolean,
+  async?: boolean,
 ): any {
   const finalPrompt = globalPrompt ? `${globalPrompt}，${prompt}` : prompt;
   return {
     modelId: model,
     type: 'generation',
+    // 异步模式:入队即返 jobId,前端轮询取图(根治同步 180s 超时把长任务判死)
+    async,
     data: {
       modelId: model,
       prompt: finalPrompt,
@@ -118,6 +121,7 @@ export function buildGenerateSceneViewRequestBody(
   globalPrompt?: string,
   aspectRatio?: string,
   preview?: boolean,
+  async?: boolean,
 ): any {
   const view = SCENE_VIEWS[viewIndex];
   const basePrompt = globalPrompt ? `${globalPrompt}，${prompt}` : prompt;
@@ -125,6 +129,8 @@ export function buildGenerateSceneViewRequestBody(
   return {
     modelId: model,
     type: 'generation',
+    // 异步模式:入队即返 jobId,前端轮询取图
+    async,
     data: {
       modelId: model,
       prompt: viewPrompt,
@@ -198,12 +204,11 @@ export async function generateSceneImageApi(
     referenceImages,
     sceneMultiView,
     preview,
+    async,
   );
 
   console.log('[generateSceneImageApi] 发送请求体:', JSON.stringify(requestBody, null, 2));
   console.log(`[generateSceneImageApi] 多视角生成模式: ${isMultiViewMode ? '启用' : '禁用'}`);
-
-  void async; // async 仅用于 TypeScript 重载类型区分
 
   const response = await apiRequest<any>(url, {
     method: 'POST',
@@ -274,11 +279,10 @@ export async function generateSceneViewApi(
     globalPrompt,
     aspectRatio,
     preview,
+    async,
   );
 
   console.log(`[generateSceneViewApi] 生成${view.name}视角，使用参考图: ${referenceImageUrl ? '是' : '否'}`);
-
-  void async; // async 仅用于 TypeScript 重载类型区分
 
   const response = await apiRequest<any>(url, {
     method: 'POST',

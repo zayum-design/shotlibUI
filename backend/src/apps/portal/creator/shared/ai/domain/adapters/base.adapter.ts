@@ -27,6 +27,147 @@ import {
 } from '@/shared/core/utils/log-writer.util';
 
 /**
+ * 上游 SSE 空闲掐流阈值（毫秒）：超过该时长流上无任何数据，
+ * 判定上游停滞（网络中断/服务商挂起），快速失败让用户重试，避免长时间假死。
+ * 深度思考模型思考过程是连续增量，正常间隔远小于该值，120s 足够保守。
+ */
+export const UPSTREAM_SSE_IDLE_TIMEOUT_MS = 120_000;
+
+/**
+ * `<think>` 标签分流器（流式）：MiniMax M3 等模型不返回 reasoning_content 字段，
+ * 而是把思考内嵌在 content 里用 <think>…</think> 包裹（直连 M3 实测）。
+ * 统一在流式层把 <think> 段分流为 reasoning 事件，让前端深度思考行展示
+ * 与正文累计都与 reasoning_content 类模型（kimi/deepseek）行为一致。
+ * 标签可能跨 chunk 拆开，用尾部缓冲匹配半个标签；
+ * 开头若出现 </think>（省略开标签的 Qwen 风格）则前文全部视为思考。
+ */
+export function createThinkTagSplitter(): {
+  push: (delta: string) => Array<{ type: 'reasoning' | 'content'; delta: string }>;
+  flush: () => Array<{ type: 'reasoning' | 'content'; delta: string }>;
+} {
+  const OPEN = '<think>';
+  const CLOSE = '</think>';
+  const HOLD = CLOSE.length - 1; // 尾部最多保留半个标签长度等待补齐
+  let mode: 'detect' | 'think' | 'content' = 'detect';
+  let held = '';
+
+  const process = (
+    delta: string,
+  ): Array<{ type: 'reasoning' | 'content'; delta: string }> => {
+    const out: Array<{ type: 'reasoning' | 'content'; delta: string }> = [];
+    let text = held + delta;
+    held = '';
+    while (text) {
+      if (mode === 'content') {
+        out.push({ type: 'content', delta: text });
+        return out;
+      }
+      if (mode === 'think') {
+        const idx = text.indexOf(CLOSE);
+        if (idx >= 0) {
+          if (idx > 0) {
+            out.push({ type: 'reasoning', delta: text.slice(0, idx) });
+          }
+          text = text.slice(idx + CLOSE.length);
+          mode = 'content';
+          continue;
+        }
+        // 未闭合：尾部可能是半个 </think>，保留等待下一片
+        if (text.length > HOLD) {
+          out.push({
+            type: 'reasoning',
+            delta: text.slice(0, text.length - HOLD),
+          });
+          held = text.slice(-HOLD);
+        } else {
+          held = text;
+        }
+        return out;
+      }
+      // detect：开头检测 <think>（容忍前导空白）
+      const rest = text.replace(/^\s+/, '');
+      if (!rest) return out; // 纯空白吞掉等待下一片
+      if (rest.length < OPEN.length && OPEN.startsWith(rest)) {
+        held = rest; // 可能是半个开标签，继续等
+        return out;
+      }
+      if (rest.startsWith(OPEN)) {
+        mode = 'think';
+        text = rest.slice(OPEN.length);
+        continue;
+      }
+      // 非开标签开头：看首片里是否有闭合标签（省略开标签风格，前文全算思考）
+      const closeIdx = text.indexOf(CLOSE);
+      if (closeIdx >= 0) {
+        if (closeIdx > 0) {
+          out.push({ type: 'reasoning', delta: text.slice(0, closeIdx) });
+        }
+        text = text.slice(closeIdx + CLOSE.length);
+        mode = 'content';
+        continue;
+      }
+      // 无任何思考标记：正文模式
+      mode = 'content';
+      out.push({ type: 'content', delta: text });
+      return out;
+    }
+    return out;
+  };
+
+  return {
+    push: process,
+    flush: () => {
+      const out: Array<{ type: 'reasoning' | 'content'; delta: string }> = [];
+      if (held) {
+        // detect 态残留只可能是半个开标签（非标签文本），按正文；think 态按思考
+        out.push({ type: mode === 'think' ? 'reasoning' : 'content', delta: held });
+        held = '';
+      }
+      return out;
+    },
+  };
+}
+
+/**
+ * 断点续传：重试次数上限（额外尝试数；总尝试 = 1 + 该值，默认 1+2=3）。
+ * 单次流最长 40min，2 次续传把最坏总等待压到约 2 小时；绝大多数断流一次续传即接上。
+ */
+export const STREAM_RESUME_MAX_RETRIES = 2;
+/** 断点续传：回注给模型的已产出内容末尾长度（字符）。散文/JSON 语法局部性下 2000 足够衔接。 */
+export const STREAM_RESUME_TAIL_CHARS = 2000;
+/**
+ * 断点续传：续传后新 content 的重叠检测窗口（字符）。
+ * 上界自洽：模型只能重复回注给它的 TAIL_CHARS 内容（更早的内容它看不见），
+ * 窗口 = 回注尾部长度恰好封顶；窗口内的极端自发多写残留由下游 JSON 修复管线兜底。
+ */
+export const STREAM_RESUME_OVERLAP_WINDOW = 2000;
+/** 断点续传：两次尝试之间的间隔（毫秒），给上游瞬断/限流留恢复时间。 */
+export const STREAM_RESUME_RETRY_DELAY_MS = 1000;
+
+/**
+ * 重叠去重：续传输出开头若与已产出正文末尾逐字重复（模型无视续传指令重新接龙），
+ * 裁掉最长重叠前缀。正常续写（无重复）返回原文，零误伤。
+ * 复杂度 O(window²) ≈ 400 万次字符比较 ≈ 几 ms，一次性开销可忽略。
+ */
+export function stripResumeOverlap(
+  oldContent: string,
+  newContent: string,
+): string {
+  if (!oldContent || !newContent) return newContent;
+  const max = Math.min(
+    oldContent.length,
+    newContent.length,
+    STREAM_RESUME_OVERLAP_WINDOW,
+  );
+  for (let len = max; len > 0; len--) {
+    if (oldContent.endsWith(newContent.slice(0, len))) {
+      return newContent.slice(len);
+    }
+  }
+  return newContent;
+}
+
+/**
  * 适配器基类
  *
  * 提供通用的:
@@ -331,6 +472,10 @@ export abstract class BaseAdapter implements IModelAdapter {
     const timeoutId = setTimeout(() => controller.abort(), timeout);
     // 支持外部取消（如客户端断开）联动
     abortSignal?.addEventListener('abort', () => controller.abort(), { once: true });
+    // abort 事件只派发一次：注册监听前信号已中止则不会再次触发监听，需显式联动一次。
+    // 断点续传场景「上一 attempt 失败 ~ 下一 attempt 注册监听」之间的间隙客户端断开时，
+    // 若没有本行，新 fetch 会一直跑到总超时为止（对单调用路径同样是无害加固）。
+    if (abortSignal?.aborted) controller.abort();
 
     try {
       const response = await fetch(url, {
@@ -384,7 +529,12 @@ export abstract class BaseAdapter implements IModelAdapter {
 
   /**
    * 解析 OpenAI 兼容的 SSE 响应流：按 \n\n 分帧，逐 data: 行 JSON 解析。
-   * 产出的 chunk 形如 { choices: [{ delta: { content?, reasoning_content? } }], usage? }
+   * 产出的 chunk 形如 { choices: [{ delta: { content?, reasoning_content? }, finish_reason? }], usage? }
+   *
+   * 两道防线（生产事故：kimi-k3 流中途停滞，用户假死 10 分钟）：
+   * 1. 空闲掐流：单 chunk 等待超过 UPSTREAM_SSE_IDLE_TIMEOUT_MS 无任何数据，
+   *    判定上游停滞（网络中断/服务端挂起），抛错让调用方快速失败、用户重试；
+   * 2. 结束标记校验：连接关闭但未收到 [DONE] 视为上游中途断流（截断输出不得当作成功），抛错。
    */
   protected async *parseSseChunks(
     response: Response,
@@ -393,8 +543,34 @@ export abstract class BaseAdapter implements IModelAdapter {
     if (!reader) return;
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
+    let sawDone = false;
+    // 空闲掐流：read 与超时 promise 竞速；超时 promise 复用（reject 一次后恒拒绝），
+    // 预先挂 catch 防止竞速失败侧产生未处理拒绝
+    const idleRejectRef: { fn: (() => void) | null } = { fn: null };
+    const idlePromise = new Promise<never>((_, reject) => {
+      idleRejectRef.fn = () =>
+        reject(
+          new ModelException(
+            `上游模型流停滞超过${UPSTREAM_SSE_IDLE_TIMEOUT_MS / 1000}秒（网络中断或服务端挂起），请重试`,
+            'UPSTREAM_STREAM_STALL',
+            504,
+            true,
+          ),
+        );
+    });
+    idlePromise.catch(() => {});
     while (true) {
-      const { done, value } = await reader.read();
+      const idleTimer = setTimeout(
+        () => idleRejectRef.fn?.(),
+        UPSTREAM_SSE_IDLE_TIMEOUT_MS,
+      );
+      let readResult: ReadableStreamReadResult<Uint8Array>;
+      try {
+        readResult = await Promise.race([reader.read(), idlePromise]);
+      } finally {
+        clearTimeout(idleTimer);
+      }
+      const { done, value } = readResult!;
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       const frames = buffer.split('\n\n');
@@ -404,7 +580,11 @@ export abstract class BaseAdapter implements IModelAdapter {
           const trimmed = line.trim();
           if (!trimmed.startsWith('data:')) continue;
           const payload = trimmed.slice(5).trim();
-          if (!payload || payload === '[DONE]') continue;
+          if (!payload) continue;
+          if (payload === '[DONE]') {
+            sawDone = true;
+            return;
+          }
           try {
             yield JSON.parse(payload);
           } catch {
@@ -412,6 +592,14 @@ export abstract class BaseAdapter implements IModelAdapter {
           }
         }
       }
+    }
+    if (!sawDone) {
+      throw new ModelException(
+        '上游连接中断（未收到流结束标记，输出已被截断），请重试',
+        'UPSTREAM_STREAM_CUTOFF',
+        502,
+        true,
+      );
     }
   }
 
@@ -589,18 +777,216 @@ export abstract class BaseAdapter implements IModelAdapter {
       done();
       await this.handleHttpError(response);
     }
+    // 流式进度日志:每 60s 输出累计思考/正文字符数,区分「真停滞」(走空闲掐流)
+    // 与「合法慢生成」(kimi-k3 大提示词 5 万 token 实测 20min+),后续排障不再靠猜
+    const startedAt = Date.now();
+    let lastLogAt = Date.now();
+    let reasoningChars = 0;
+    let contentChars = 0;
+    // <think> 分流:M3 等模型思考内嵌 content,统一拆成 reasoning 事件
+    const splitter = createThinkTagSplitter();
+    const emitSplit = function* (
+      events: Array<{ type: 'reasoning' | 'content'; delta: string }>,
+    ): Generator<{ type: 'reasoning' | 'content'; delta: string }> {
+      for (const ev of events) {
+        if (ev.type === 'reasoning') reasoningChars += ev.delta.length;
+        else contentChars += ev.delta.length;
+        yield ev;
+      }
+    };
     try {
       for await (const chunk of this.parseSseChunks(response)) {
         const delta = chunk?.choices?.[0]?.delta;
         if (delta?.reasoning_content) {
+          reasoningChars += String(delta.reasoning_content).length;
           yield { type: 'reasoning', delta: String(delta.reasoning_content) };
         }
         if (delta?.content) {
-          yield { type: 'content', delta: String(delta.content) };
+          yield* emitSplit(splitter.push(String(delta.content)));
+        }
+        if (Date.now() - lastLogAt >= 60_000) {
+          lastLogAt = Date.now();
+          this.logger.log(
+            `[streamProcess] model=${request.modelId} 流式进行中 elapsed=${Math.round((Date.now() - startedAt) / 1000)}s reasoning=${reasoningChars}字符 content=${contentChars}字符`,
+          );
         }
       }
+      yield* emitSplit(splitter.flush());
+      this.logger.log(
+        `[streamProcess] model=${request.modelId} 流式结束 elapsed=${Math.round((Date.now() - startedAt) / 1000)}s reasoning=${reasoningChars}字符 content=${contentChars}字符`,
+      );
     } finally {
       done();
+    }
+  }
+
+  /**
+   * 带断点续传的流式文本生成：包装 streamProcess，上游断流（总超时 AbortError /
+   * 空闲停滞 / 连接中断等可重试错误）时自动携带「已产出内容尾部 + 续传指令」重试，
+   * 对下游透明地继续产出事件。客户端主动断开（abortSignal.aborted）不重试。
+   *
+   * 语义保证：
+   * - 首次尝试与 streamProcess 逐字节等价（dedupActive=false 零开销透传，零回归红线）；
+   *   唯一差异：客户端已断开时首轮循环开头提前抛 CLIENT_DISCONNECTED（原为先发请求再被 abort），
+   *   方向安全（客户端已走，重试只会向已关闭响应写数据并可能错误扣积分）。
+   * - 续传产生的新 content 先做重叠去重再下发，controller 侧累计不会重复；
+   * - 思考阶段断流（content 为空）回注思考尾部，要求模型重新完整输出正文；
+   * - 重试请求把续传指令追加到 input.text，systemPrompt / parameters / options 原样保留
+   *   （含 abortSignal）。重试 maxTokens 预算重置是必要代价（思考阶段续传需完整新预算），
+   *   总量被前端 SSE 总超时（45min）自然封顶。
+   */
+  async *streamProcessWithResume(
+    request: UnifiedModelRequest,
+    opts?: { maxRetries?: number },
+  ): AsyncGenerator<
+    { type: 'reasoning' | 'content'; delta: string },
+    void,
+    undefined
+  > {
+    const maxRetries = opts?.maxRetries ?? STREAM_RESUME_MAX_RETRIES;
+    const abortSignal = request.options?.abortSignal;
+
+    // 已向下游产出（去重后）的累计：重试回注与重叠去重的唯一事实来源。
+    // 只累计实际 yield 出去的值，保证与 controller 侧累计恒等。
+    let reasoningSoFar = '';
+    let contentSoFar = '';
+
+    for (let attempt = 0; ; attempt++) {
+      // 重试间隙客户端断开：abort 事件只派发一次，重试发起新 fetch 前必须显式检查，
+      // 关闭「上一 attempt 失败 ~ 下一 attempt 注册监听」之间的竞态窗口。
+      if (abortSignal?.aborted) {
+        throw new ModelException(
+          '客户端已断开，中止续传',
+          'CLIENT_DISCONNECTED',
+          499,
+          false,
+        );
+      }
+
+      let attemptRequest = request;
+      if (attempt > 0) {
+        const inContentPhase = contentSoFar.length > 0;
+        const tail = (inContentPhase ? contentSoFar : reasoningSoFar).slice(
+          -STREAM_RESUME_TAIL_CHARS,
+        );
+        const instruction = inContentPhase
+          ? [
+              '',
+              '【续传指令】上一次生成因网络中断，正文输出到一半被截断。以下是你已输出正文的末尾（截断点，仅供衔接参考）：',
+              '<<<已输出正文末尾>>>',
+              tail,
+              '<<<结束>>>',
+              '请从上述截断点继续逐字输出正文剩余部分：严禁重复「已输出正文末尾」中的任何文字，严禁重新开头或输出开场白/解释，直接输出正文的后续内容。',
+            ].join('\n')
+          : [
+              '',
+              '【续传指令】上一次生成因网络中断，思考过程进行到一半被截断。以下是你此前思考记录的末尾（仅供衔接参考）：',
+              '<<<已思考内容末尾>>>',
+              tail,
+              '<<<结束>>>',
+              '请基于以上思考记录继续完成剩余思考（不要重复已有内容），然后从头完整输出全部正文（正文此前尚未输出任何内容）。',
+            ].join('\n');
+
+        if (request.input.messages?.length) {
+          attemptRequest = {
+            ...request,
+            input: {
+              ...request.input,
+              messages: [
+                ...request.input.messages,
+                { role: 'user' as const, content: instruction },
+              ],
+            },
+          };
+        } else {
+          attemptRequest = {
+            ...request,
+            input: {
+              ...request.input,
+              text: `${request.input.text ?? ''}${instruction}`,
+            },
+          };
+        }
+      }
+
+      // 续传尝试的 content 开头做重叠去重：窗口内缓冲，冲刷时一次性裁掉与
+      // 已累计正文尾部的最长重复前缀（重复可能跨多个 delta，只看首个 delta 不够）。
+      // 首次尝试 dedupActive=false，零开销透传。
+      let dedupPending = '';
+      let dedupActive = attempt > 0;
+      const takeDedup = (): string => {
+        if (!dedupPending) return '';
+        const trimmed = stripResumeOverlap(contentSoFar, dedupPending);
+        dedupPending = '';
+        return trimmed;
+      };
+
+      try {
+        for await (const ev of this.streamProcess(attemptRequest)) {
+          if (ev.type === 'reasoning') {
+            reasoningSoFar += ev.delta;
+            yield ev;
+            continue;
+          }
+          if (!dedupActive) {
+            contentSoFar += ev.delta;
+            yield ev;
+            continue;
+          }
+          dedupPending += ev.delta;
+          if (dedupPending.length >= STREAM_RESUME_OVERLAP_WINDOW) {
+            dedupActive = false;
+            const flushed = takeDedup();
+            if (flushed) {
+              contentSoFar += flushed;
+              yield { type: 'content', delta: flushed };
+            }
+          }
+        }
+        // 流正常结束：冲刷残留的去重缓冲（总输出不足窗口时走这里），净增量不丢
+        const flushed = takeDedup();
+        if (flushed) {
+          contentSoFar += flushed;
+          yield { type: 'content', delta: flushed };
+        }
+        return;
+      } catch (err: any) {
+        // 先冲刷已接收未下发的净增量：保证 contentSoFar 与已下发事件一致，
+        // 否则重试后的去重基准缺失、缓冲内容丢失
+        const flushed = takeDedup();
+        if (flushed) {
+          contentSoFar += flushed;
+          yield { type: 'content', delta: flushed };
+        }
+
+        const isClientAbort = abortSignal?.aborted === true;
+        const exhausted = attempt >= maxRetries;
+        const isModelException = err instanceof ModelException;
+        // 原生 AbortError（总超时/网络断，非 ModelException）视为可重试；
+        // ModelException 按 retryable 判定；客户端断开/次数耗尽必不重试
+        const retryable =
+          !isClientAbort && !exhausted && (!isModelException || err.retryable);
+        if (!retryable) throw err;
+
+        const errBrief = isModelException
+          ? `${err.code}: ${err.message}`
+          : `${err?.name || 'Error'}: ${err?.message || String(err)}`;
+        this.logger.warn(
+          `[streamResume] model=${request.modelId} 第${attempt + 1}/${maxRetries + 1}次尝试中断(${errBrief})，` +
+            `已累计 reasoning=${reasoningSoFar.length}字符 content=${contentSoFar.length}字符，` +
+            `${STREAM_RESUME_RETRY_DELAY_MS}ms 后断点续传`,
+        );
+        // 续传提示下发到思考行：对用户解释停顿，兼作重试间隙（延迟+新请求 prefill
+        // 可达数十秒）的 SSE 心跳，防代理层空闲掐流。不计入 reasoningSoFar（不回注提示词）
+        yield {
+          type: 'reasoning',
+          delta: '\n\n[上游流中断，正在自动断点续传…]\n\n',
+        };
+        await new Promise((resolve) =>
+          setTimeout(resolve, STREAM_RESUME_RETRY_DELAY_MS),
+        );
+        // 等待期间客户端断开 → 下一轮循环开头的 aborted 检查抛出
+      }
     }
   }
 

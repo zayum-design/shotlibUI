@@ -5,8 +5,12 @@ import {
   HttpCode,
   HttpStatus,
   HttpException,
+  Optional,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiBody } from '@nestjs/swagger';
+import type { Queue } from 'bull';
+import { InjectQueue } from '@nestjs/bull';
+import { randomUUID } from 'crypto';
 import { CurrentUser } from '@core/common/decorators/current-user.decorator';
 import {
   ImageProcessingRequest,
@@ -25,6 +29,9 @@ export class ImageProcessingController {
     private readonly modelMetadataService: ModelMetadataService,
     private readonly modelConfigService: ModelConfigService,
     private readonly costPolicy: CostPolicy,
+    @Optional()
+    @InjectQueue('creator-ai-generation')
+    private readonly aiQueue?: Queue,
   ) {}
 
   @Post('process')
@@ -123,6 +130,44 @@ export class ImageProcessingController {
           HttpStatus.BAD_REQUEST,
         );
       }
+    }
+
+    // 2. 异步模式（队列可用时）：入队即返 jobId,生成在队列执行。
+    // 前端凭 jobId 轮询(对齐角色/视频链路),根治同步 HTTP 180s 超时把长任务判死
+    // (ComfyUI 单张 1-2 分钟,前端超时≠任务停止,服务器端仍在跑)。
+    // 队列不可用时回落下方同步路径。
+    if (request.async && this.aiQueue) {
+      const job = await this.aiQueue.add(
+        'generate-image',
+        {
+          request: { ...request, memberId },
+          credits: { provider, variantId: modelId, taskType: 'image-generate' },
+        },
+        { jobId: randomUUID() },
+      );
+      if (memberId && totalPrice > 0) {
+        try {
+          await this.costPolicy.deduct({
+            userId: memberId,
+            provider,
+            variantId: modelId,
+            taskId: String(job.id),
+            taskType: 'image-generate',
+            extra: numImages > 1 ? { quantity: numImages } : undefined,
+          });
+        } catch (error: any) {
+          // 扣分失败回滚 job,避免白跑任务
+          await job.remove().catch(() => {});
+          throw new HttpException(
+            `积分扣减失败: ${error?.message || '未知错误'}`,
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+      }
+      return {
+        success: true,
+        data: { jobId: job.id, status: 'queued' },
+      } as any;
     }
 
     const startTime = Date.now();

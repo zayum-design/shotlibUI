@@ -408,14 +408,18 @@ export class EpisodesController {
       res.on('close', () => abortController.abort());
 
       let content = '';
-      for await (const chunk of adapter.streamProcess({
+      // 断点续传：优先带自动续传的流式入口（首试与原 streamProcess 逐字节一致，
+      // 中断时自动携带已产出尾部重试），适配器未实现时回退原语；下方守卫不变。
+      const stream = (adapter.streamProcessWithResume ?? adapter.streamProcess).bind(adapter);
+      for await (const chunk of stream({
         modelId,
         taskType: 'text',
         operation: 'generate',
         input: { text: userText },
         systemPrompt,
         parameters: { temperature: 0.7, maxTokens: 32000 },
-        options: { timeout: 600000, abortSignal: abortController.signal },
+        // 总上限 40min：kimi-k3 大继承提示词深度思考实测可超 20min（正文+思考合计 4.8 万 token 输出预算）
+        options: { timeout: 2400000, abortSignal: abortController.signal },
       })) {
         if (chunk.type === 'reasoning') {
           emit({ type: 'reasoning', delta: chunk.delta });

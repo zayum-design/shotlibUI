@@ -1517,6 +1517,20 @@ export class AIModelService {
         '原始响应末尾200字符:',
         responseText.substring(Math.max(0, responseText.length - 200)),
       );
+      // 错误位置上下文(前120后60字符):定位值内未转义引号等具体坏点,
+      // 只看末尾会漏判中前部错误(生产事故:1193 处 Expected ',' or '}' 排障全靠猜)
+      const posMatch = /position (\d+)/.exec(
+        error instanceof Error ? error.message : String(error),
+      );
+      if (posMatch) {
+        const pos = Math.min(Number(posMatch[1]), responseText.length);
+        console.error(
+          `原始响应错误位置[${pos}]上下文:`,
+          JSON.stringify(
+            responseText.substring(Math.max(0, pos - 120), pos + 60),
+          ),
+        );
+      }
 
       // 尝试修复不完整的 JSON
       const repairedJson = tryRepairIncompleteJson(responseText);

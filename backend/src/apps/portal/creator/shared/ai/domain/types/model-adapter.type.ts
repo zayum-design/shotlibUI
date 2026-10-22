@@ -110,6 +110,20 @@ export interface IModelAdapter {
   >;
 
   /**
+   * 带断点续传的流式文本生成（BaseAdapter 通用实现）：上游断流时携带已产出
+   * 内容尾部自动重试（默认 2 次），客户端断开（abortSignal）不重试。
+   * 事件语义与 streamProcess 一致，续传后 content 已做重叠去重。
+   */
+  streamProcessWithResume?(
+    request: UnifiedModelRequest,
+    opts?: { maxRetries?: number },
+  ): AsyncGenerator<
+    { type: 'reasoning' | 'content'; delta: string },
+    void,
+    undefined
+  >;
+
+  /**
    * 查询异步任务状态
    */
   query?(taskId: string, modelId?: string): Promise<UnifiedModelResponse>;

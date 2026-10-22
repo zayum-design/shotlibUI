@@ -57,7 +57,7 @@ regenerateSceneImage: async (sceneId: string, index: number) => {
       }),
     }));
     const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
-    const taskId = addTask({ type: 'scene-image', name: `生成场景图片: ${scene.name}`, status: 'running', prompt: fullPrompt, modelVariant: scene.model });
+    const taskId = addTask({ type: 'scene-image', name: `生成场景图片: ${scene.name}`, status: 'running', prompt: fullPrompt, modelVariant: scene.model, metadata: { kind: 'scene-view', sceneId, index } });
 
     try {
       const response = await workflowApi.generateSceneViewApi(
@@ -263,7 +263,7 @@ generateSceneImages: async (sceneId: string, model?: string, selectedViews?: num
     }));
     const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
     const viewNames = views.map(v => ['正面', '左侧', '右侧', '背面'][v]).join('+');
-    const taskId = addTask({ type: 'scene-image', name: `生成场景图片: ${scene.name} (${viewNames})`, status: 'running', prompt: fullPrompt, modelVariant: model || scene.model });
+    const taskId = addTask({ type: 'scene-image', name: `生成场景图片: ${scene.name} (${viewNames})`, status: 'running', prompt: fullPrompt, modelVariant: model || scene.model, metadata: { kind: 'scene-image', sceneId } });
 
     try {
       console.log(`[generateSceneImages] 开始生成场景图片，场景: ${scene.name}，选中视角: ${viewNames}，共${numImages}张`);

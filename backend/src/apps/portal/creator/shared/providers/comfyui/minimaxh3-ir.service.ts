@@ -260,7 +260,8 @@ export class MinimaxH3IrService {
     private readonly videoProcessing: VideoProcessingService,
   ) {
     this.logger.log(
-      `[MinimaxH3IrService] fixes-20261021-1 已加载: IR写死强制启用(ComfyUI H3 必经 IR,MINIMAXH3_IR_ENABLED env 开关已移除)/失败自动重试3次(429/5xx/任务failed可重试,4xx直败,退避5s起)/重试进度attempts字段/全链路强日志+控制台镜像+一键清空&单片段中止(运行中任务尽力取消联动)/参考图>9截断/片段IR状态查询`,
+      `[MinimaxH3IrService] fixes-20261022-1 已加载: task_id续查(中止不丢结果,重启零重复IR,快照一致才续查,失效自动回落POST)/IR已中止穿透重试循环+processor discard守卫/衍生首帧片段排除启动预热(前端)` +
+        ` | fixes-20261021-1 基线: IR写死强制启用(MINIMAXH3_IR_ENABLED env 开关已移除)/失败自动重试3次(429/5xx/任务failed可重试,4xx直败,退避5s起)/重试进度attempts字段/全链路强日志+控制台镜像+一键清空&单片段中止(运行中任务尽力取消联动)/参考图>9截断/片段IR状态查询`,
     );
     this.logger.log(
       `[MinimaxH3IrService] 当前状态: ✅强制启用(判定三要素: MINIMAX_API_KEY + comfyui provider + supports.context_ir;官方 minimaxi 渠道不受影响,始终自带 IR)`,
@@ -321,7 +322,7 @@ export class MinimaxH3IrService {
         'warn',
         `[IR] episodeId 缺失(model=${modelId}),做本地优化但不读写专用表`,
       );
-      const optimized = await this.callContextIrApi(inputs, raw.episodeId);
+      const optimized = await this.callContextIrApi(inputs, modelId, raw.episodeId);
       this.dbg(`[resolveForSubmit] 无表模式完成 用时=${Date.now() - startedAt}ms`);
       return optimized;
     }
@@ -357,7 +358,35 @@ export class MinimaxH3IrService {
       this.dbg(`[resolveForSubmit] inflight 命中 episode=${key},并发共享同一 Promise`);
     }
     if (!pending) {
-      pending = this.callContextIrApi(inputs, raw.episodeId)
+      // fixes-20261022-1 task_id 续查:行存在但 ir_processed=false 且快照与本次输入一致、
+      // pending_task_id 非空 → 上次 IR 轮询被中止(一键清空/片段取消),MiniMax 云端
+      // 任务还在跑且结果已付费,续查旧任务而非重新提交;失效(过期/失败/查询失败)
+      // 自动回落正常 POST 路径。
+      let resumeTaskId: string | null = null;
+      if (row && !row.ir_processed && row.pending_task_id) {
+        const snapshotMatch =
+          row.prompt_snapshot === inputs.prompt &&
+          row.model_variant === modelId &&
+          row.duration === inputs.duration &&
+          (row.ratio || '') === (inputs.ratio || '') &&
+          row.images_sig === inputs.imagesSig;
+        if (snapshotMatch) {
+          resumeTaskId = row.pending_task_id;
+        } else {
+          // 输入已变,旧任务结果无意义,清 pending 后走重新提交
+          void this.repo.update(row.id, { pending_task_id: null }).then(() =>
+            this.dbg(`[IR续查] episode=${key} 快照不一致,旧 pending_task_id 已清除(重新提交)`),
+          );
+        }
+      }
+      pending = (
+        resumeTaskId
+          ? this.tryResumePending(resumeTaskId, raw.episodeId, modelId, inputs).then(
+              async (resumed) =>
+                resumed ?? (await this.callContextIrApi(inputs, modelId, raw.episodeId)),
+            )
+          : this.callContextIrApi(inputs, modelId, raw.episodeId)
+      )
         .then(async (optimized) => {
           await this.upsertRow(raw.episodeId!, modelId, inputs, optimized);
           this.lastErrorByEpisode.delete(key);
@@ -380,6 +409,95 @@ export class MinimaxH3IrService {
       this.dbg(`[resolveForSubmit] inflight 新建 episode=${key}`);
     }
     return pending;
+  }
+
+  /**
+   * task_id 续查(fixes-20261022-1):GET 一次旧任务状态——
+   * - succeeded 且 prompt 非空 → 返回优化结果(零重新提交);
+   * - 仍在 pending → 接续轮询(pollIrTask 共享中止检测);
+   * - failed/cancelled/查询失败/空 prompt → 清 pending_task_id 返回 null,调用方回落 POST。
+   * 返回 null 表示续查失效(任何情况),不抛错。
+   */
+  private async tryResumePending(
+    taskId: string,
+    episodeId: string,
+    modelId: string,
+    inputs: MinimaxH3IrInputs,
+  ): Promise<string | null> {
+    // 续查视为新一轮 IR:清除上一轮遗留的单片段取消标记(与 POST 路径同语义)
+    this.abortedEpisodes.delete(episodeId);
+    const key = (process.env.MINIMAX_API_KEY || '').trim();
+    const base = (process.env.MINIMAX_API_BASE || 'https://api.minimax.cn').replace(/\/+$/, '');
+    try {
+      const data = await this.httpJson(`${base}/v2/query/video_generation/${taskId}`, {
+        method: 'GET',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+      });
+      const task = data?.task || {};
+      if (task.status === 'succeeded') {
+        const optimized = (task.content?.prompt || '').toString().trim();
+        if (optimized) {
+          this.emit(
+            'log',
+            `[IR续查] 命中 episode=${episodeId} task_id=${taskId} 直接复用(零重新提交) 优化后长度=${optimized.length}`,
+          );
+          this.dbg(`[IR续查] 复用提示词: ${this.preview(optimized)}`);
+          return optimized;
+        }
+        this.emit('warn', `[IR续查] 失效 episode=${episodeId} 任务 succeeded 但 prompt 为空,回落重新提交`);
+      } else if (task.status === 'failed' || task.status === 'cancelled') {
+        this.emit('warn', `[IR续查] 失效 episode=${episodeId} 云端任务${task.status},回落重新提交`);
+      } else {
+        this.emit(
+          'log',
+          `[IR续查] episode=${episodeId} task_id=${taskId} 仍在处理中(status=${task.status || '(未知)'}),接续轮询`,
+        );
+        return await this.pollIrTask(taskId, episodeId, MinimaxH3IrService.clearEpoch);
+      }
+    } catch (e) {
+      this.emit(
+        'warn',
+        `[IR续查] 失效 episode=${episodeId} 查询失败(task 不存在/过期/网络): ${e?.message || e},回落重新提交`,
+      );
+    }
+    await this.clearPendingTaskId(episodeId);
+    return null;
+  }
+
+  /** 清除表行的 pending_task_id(续查失效后;行不存在静默跳过) */
+  private async clearPendingTaskId(episodeId: string): Promise<void> {
+    try {
+      const row = await this.repo.findOne({ where: { episode_id: episodeId } });
+      if (row && row.pending_task_id) {
+        row.pending_task_id = null;
+        await this.repo.save(row);
+      }
+    } catch {
+      /* 清理失败无害:下次续查仍会按快照比对+查询失败自愈 */
+    }
+  }
+
+  /** POST 后立即写 pending_task_id(带完整快照作为续查基准;行不存在时创建占位行) */
+  private async savePendingTaskId(
+    episodeId: string,
+    modelId: string,
+    inputs: MinimaxH3IrInputs,
+    taskId: string,
+  ): Promise<void> {
+    try {
+      const existing = await this.repo.findOne({ where: { episode_id: episodeId } });
+      const row = existing || this.repo.create({ episode_id: episodeId });
+      row.model_variant = modelId;
+      row.prompt_snapshot = inputs.prompt;
+      row.duration = inputs.duration;
+      row.ratio = inputs.ratio || '';
+      row.images_sig = inputs.imagesSig;
+      row.pending_task_id = taskId;
+      await this.repo.save(row);
+      this.dbg(`[IR提交] episode=${episodeId} pending_task_id 已落表(${taskId}),轮询中止可续查`);
+    } catch (e) {
+      this.emit('warn', `[IR提交] pending_task_id 落表失败 episode=${episodeId}: ${e?.message || e}(不影响轮询)`);
+    }
   }
 
   /**
@@ -510,6 +628,8 @@ export class MinimaxH3IrService {
     row.duration = inputs.duration;
     row.ratio = inputs.ratio || '';
     row.images_sig = inputs.imagesSig;
+    // 终态:清 pending_task_id(任务已完成入表,不再可续查)
+    row.pending_task_id = null;
     await this.repo.save(row);
     this.dbg(
       `[upsertRow] episode=${episodeId} 已写入 id=${row.id} ir_processed=true ` +
@@ -524,6 +644,7 @@ export class MinimaxH3IrService {
    */
   private async callContextIrApi(
     inputs: MinimaxH3IrInputs,
+    modelId?: string,
     episodeId?: string,
   ): Promise<string> {
     const maxAttempts = IR_MAX_RETRY_TIMES;
@@ -548,7 +669,7 @@ export class MinimaxH3IrService {
         await new Promise((r) => setTimeout(r, delayMs));
       }
       try {
-        return await this.callContextIrApiOnce(inputs, episodeId);
+        return await this.callContextIrApiOnce(inputs, modelId, episodeId);
       } catch (e) {
         lastError = e as Error;
         const retryable = this.isIrRetryable(lastError);
@@ -569,12 +690,15 @@ export class MinimaxH3IrService {
 
   /**
    * 错误是否值得自动重试:
+   * - IR 已中止(一键清空/片段取消)→ 永久性错误,重试只会空转(attempt 入口再抛),
+   *   直接终态(fixes-20261022-1:避免误导性 [IR重试] 日志与 attempts 计数污染);
    * - HTTP 429(限流)/5xx/网络错误/超时 → 可重试;
    * - 其余 4xx(参数类错误,如参考图超限/内容审核拒绝)重试无意义 → 直接失败。
    * 任务状态 failed/cancelled/轮询超时 → 可重试(重新提交新任务)。
    */
   private isIrRetryable(e: Error): boolean {
     const m = (e?.message || '').trim();
+    if (m.startsWith('IR 已中止')) return false;
     const http = m.match(/^HTTP\s+(\d{3})/);
     if (http) {
       const code = Number(http[1]);
@@ -585,9 +709,10 @@ export class MinimaxH3IrService {
     return true;
   }
 
-  /** 单次 IR 提交 + 轮询(照搬 Python 节点;不含重试) */
+  /** 单次 IR 提交 + 轮询(照搬 Python 节点;不含重试)。轮询循环抽成 pollIrTask 供续查复用 */
   private async callContextIrApiOnce(
     inputs: MinimaxH3IrInputs,
+    modelId?: string,
     episodeId?: string,
   ): Promise<string> {
     const key = (process.env.MINIMAX_API_KEY || '').trim();
@@ -640,8 +765,33 @@ export class MinimaxH3IrService {
       `[IR提交] task_id=${taskId} base=${base} key=****${key.slice(-4)} ratio=${inputs.ratio || '(adaptive)'} duration=${inputs.duration} 参考图=${inputs.imageUrls.length}张 提示词=${inputs.prompt.length}字`,
     );
 
+    // task_id 续查前提(fixes-20261022-1):轮询前先落表(带完整快照),中止后重启可续查
+    if (episodeId && modelId) {
+      await this.savePendingTaskId(episodeId, modelId, inputs, taskId);
+    }
+    return this.pollIrTask(taskId, episodeId, MinimaxH3IrService.clearEpoch);
+  }
+
+  /**
+   * 轮询一个 MiniMax 任务直到终态(POST 路径与 task_id 续查路径共用)。
+   * 中止检测:clearEpoch 变化(一键清空)/abortedEpisodes(单片段取消)即抛错。
+   * 中止时不清 pending_task_id(云端任务仍在跑,重启后续查复用)。
+   */
+  private async pollIrTask(
+    taskId: string,
+    episodeId: string | undefined,
+    epochAtStart: number,
+  ): Promise<string> {
+    const key = (process.env.MINIMAX_API_KEY || '').trim();
+    const base = (process.env.MINIMAX_API_BASE || 'https://api.minimax.cn').replace(
+      /\/+$/,
+      '',
+    );
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${key}`,
+    };
     const pollStartedAt = Date.now();
-    const epochAtStart = MinimaxH3IrService.clearEpoch;
     for (let i = 0; i < POLL_MAX_ATTEMPTS; i++) {
       // 一键清空中止:队列被清空后本 IR 结果已无消费者,继续轮询纯浪费(每段 20~95s)
       if (MinimaxH3IrService.clearEpoch !== epochAtStart) {

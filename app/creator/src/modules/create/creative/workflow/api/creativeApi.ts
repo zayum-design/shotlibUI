@@ -138,6 +138,8 @@ export async function generateCreativeIdeaStreamApi(
       signal: handlers.signal,
       source: 'creative-idea-stream',
       skipResponseBody: true,
+      // SSE 长流：kimi-k3 大提示词深度思考实测可超 20 分钟，缺省 180s 会掐流，须大于后端 2400s 总上限
+      timeout: 2700000,
     });
     await consumeSseStream(res, (ev) => handlers.onEvent(ev as CreativeIdeaStreamEvent), handlers.onDone);
   } catch (err) {

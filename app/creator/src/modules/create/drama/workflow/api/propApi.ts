@@ -36,6 +36,7 @@ export function buildGeneratePropImageRequestBody(
   globalPrompt?: string,
   aspectRatio?: string,
   preview?: boolean,
+  async?: boolean,
 ): any {
   const finalPrompt = globalPrompt ? `${globalPrompt}，${prompt}` : prompt;
   return {
@@ -49,6 +50,8 @@ export function buildGeneratePropImageRequestBody(
       numImages,
     },
     preview,
+    // 异步模式:入队即返 jobId,前端轮询取图(根治同步 180s 超时把长任务判死)
+    async,
     projectType: 'drama',
     projectId: getProjectId(),
     assetType: 'prop_image',
@@ -68,6 +71,7 @@ export async function generatePropImageApi(
   aspectRatio?: string,
   timeout?: number,
   preview?: boolean,
+  async?: boolean,
 ): Promise<ApiResponse<GeneratePropImageResponse>> {
   const url = buildUrl(API_ENDPOINTS.SCENE_IMAGE_GENERATE);
 
@@ -78,6 +82,7 @@ export async function generatePropImageApi(
     globalPrompt,
     aspectRatio,
     preview,
+    async,
   );
 
   console.log('[generatePropImageApi] 发送请求体:', JSON.stringify(requestBody, null, 2));

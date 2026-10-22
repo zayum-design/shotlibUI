@@ -10,7 +10,7 @@
    "baseUrl": "https://api.minimaxi.com/v1",
    "apiDocUrl": "https://platform.minimaxi.com/docs/llms.txt",
    "description": "MiniMax M2.7 通用文本模型，支持多语言编程、工具调用和复杂任务，上下文窗口 204800，输出速度约 60 TPS",
-   "enabled": true,
+   "enabled": false,
    "reasoning": true,
    "price": 0.15,
    "credit_price": 2,

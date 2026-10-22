@@ -15,6 +15,7 @@ import { useEffect } from 'react';
 import { message } from 'antd';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
+import { retryImageTask } from '@/modules/create/drama/workflow/stores/workflowStore.imageResume';
 import { isEpisodeInRunningBatchQueue } from '@/modules/create/drama/workflow/stores/workflowStore.batchVideoQueue';
 
 export function useRegisterDramaTaskHandlers() {
@@ -78,6 +79,12 @@ export function useRegisterDramaTaskHandlers() {
       await useWorkflowStore.getState().retryIrTask(episodeId);
     });
 
+    // 2.5) 失败图片任务「重试」：优先凭 Bull jobId 取回/续等并写回 workflowStore
+    // (不重复计费);记录缺失才按 kind 重新提交(见 workflowStore.imageResume)
+    tq.setRetryImageTaskHandler(async (task) => {
+      await retryImageTask(task);
+    });
+
     // 3) 批量运行中条目「跳过」：取消该片段远程生成并继续下一任务
     tq.setSkipVideoTaskHandler(async (task) => {
       const episodeId = task.metadata?.episodeId as string | undefined;
@@ -108,6 +115,7 @@ export function useRegisterDramaTaskHandlers() {
       const tq2 = useTaskQueueStore.getState();
       tq2.setRetryVideoTaskHandler(undefined);
       tq2.setRetryIrTaskHandler(undefined);
+      tq2.setRetryImageTaskHandler(undefined);
       tq2.setSkipVideoTaskHandler(undefined);
     };
   }, []);

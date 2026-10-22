@@ -75,7 +75,7 @@
   ],
   "config": {
     "apiKeyEnv": "MOONSHOT_API_KEY",
-    "reasoningTokenBuffer": 24000
+    "reasoningTokenBuffer": 16000
   },
   "balance": {
     "url": "https://api.moonshot.cn/v1/users/me/balance",

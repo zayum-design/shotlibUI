@@ -86,8 +86,8 @@ export async function generateScriptStreamApi(
       signal: handlers.signal,
       source: 'script-generate-stream',
       skipResponseBody: true,
-      // SSE 长流：深度思考生成超 3 分钟是常态，放宽到 900s 防默认 180s 超时掐流
-      timeout: 900000,
+      // SSE 长流：kimi-k3 大继承提示词深度思考实测可超 20 分钟，须大于后端 2400s 总上限
+      timeout: 2700000,
     });
     await consumeSseStream(res, (ev) => handlers.onEvent(ev as ScriptStreamEvent), handlers.onDone);
   } catch (err) {
@@ -144,8 +144,8 @@ export async function reviewScriptStreamApi(
       body: JSON.stringify(body),
       source: 'script-review-stream',
       skipResponseBody: true,
-      // SSE 长流：校验/修改长文思考常超 3 分钟，放宽到 900s 防默认 180s 超时掐流
-      timeout: 900000,
+      // SSE 长流：kimi-k3 校验/修改长文思考可超 20 分钟，须大于后端 2400s 总上限
+      timeout: 2700000,
     });
     await consumeSseStream(res, (ev) => handlers.onEvent(ev as ReviewStreamEvent), handlers.onDone);
   } catch (err) {
@@ -417,8 +417,8 @@ export async function reviewEpisodesStreamApi(
       body: JSON.stringify(body),
       source: 'script-review-episodes-stream',
       skipResponseBody: true,
-      // SSE 长流：片段校验/修改的思考常超 3 分钟，放宽到 900s 防默认 180s 超时掐流
-      timeout: 900000,
+      // SSE 长流：kimi-k3 片段校验/修改的思考可超 20 分钟，须大于后端 2400s 总上限
+      timeout: 2700000,
     });
     await consumeSseStream(res, (ev) => handlers.onEvent(ev as ReviewEpisodesStreamEvent), handlers.onDone);
   } catch (err) {
@@ -593,6 +593,8 @@ export async function parseScriptStreamApi(
       signal: handlers.signal,
       source: 'script-parse-stream',
       skipResponseBody: true,
+      // SSE 长流：kimi-k3 深度思考解析可超 20 分钟，缺省 180s 会掐流，须大于后端 2400s 总上限
+      timeout: 2700000,
     });
     await consumeSseStream(res, (ev) => handlers.onEvent(ev as ParseScriptStreamEvent), handlers.onDone);
   } catch (err) {

@@ -74,6 +74,8 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
     activeCharacterIds,
     activeSceneIds,
     currentEpisodeNumber,
+    videoModel: selectedVideoModel,
+    setVideoModel,
   } = useWorkflowStore();
 
   // 按片段总时长过滤视频模型：30s 仅保留 model.json 中 duration.max >= 30 的长片段模型
@@ -236,17 +238,20 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
   const isBatchGenerating = batchVideoQueue?.status === 'running';
   // 批量合规审核 dialog（批量生成前统一审核所有角色的头像/多视图/形象照）
   const [batchComplianceOpen, setBatchComplianceOpen] = useState(false);
-  // 批量生成统一使用的视频模型（默认第一个可用模型，videoModels 异步加载后兜底赋值）
-  const [batchVideoModel, setBatchVideoModel] = useState<string>('');
+  // 批量生成统一使用的视频模型(fixes-20261022-2):直接读写 store 级 videoModel——
+  // 单卡模型选择器经 syncVideoSettingsToAllEpisodes 也会写它,两端天然同步;
+  // 且 videoModel 在 PROJECT_DATA_FIELDS 持久化(creator_project_data),刷新后恢复,
+  // 不再「刷新就变回第一个」。onChange 调 setVideoModel(此前全仓无人调用的现成 setter)。
+  // 兜底改为派生值:store 值在 30s 时长过滤后的列表中不可用时,仅展示/本次执行回退
+  // 第一个可用模型,不写回 store——episodeMaxDuration 过滤是暂时性条件,不该污染持久化值。
+  const batchVideoModel =
+    selectedVideoModel && videoModels.some((m) => m.id === selectedVideoModel && !m.disabled)
+      ? selectedVideoModel
+      : (videoModels.find((m) => !m.disabled)?.id || '');
+
   // 批量目标是否包含已生成片段：勾选后全量强制重新生成（导入旧项目/换模型重出场景），
   // 衍生片段按队列顺序衔接，前序重出完成后自动用新视频截尾帧
   const [batchIncludeGenerated, setBatchIncludeGenerated] = useState(false);
-  useEffect(() => {
-    // 当前选择仍可用（含 30s 过滤后的列表）则保持，否则回退到第一个可用模型
-    if (batchVideoModel && videoModels.some((m) => m.id === batchVideoModel && !m.disabled)) return;
-    const first = videoModels.find((m) => !m.disabled);
-    if (first?.id && first.id !== batchVideoModel) setBatchVideoModel(first.id);
-  }, [videoModels, batchVideoModel]);
 
   // 分辨率选项：按所选视频模型 model.json supports.resolutions 生成（如 Seedance 2.5 的 480p/720p）
   const resolutionOptions = useMemo(
@@ -269,9 +274,12 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
           useWorkflowStore.getState().updateEpisode(ep.id, { model: batchVideoModel });
         }
       });
+      // 对称回写:兜底回退场景(实际生效模型 ≠ store 持久值)时把实际值写回 store,
+      // 与单卡选择器经 syncVideoSettingsToAllEpisodes 的写入通道对齐
+      if (selectedVideoModel !== batchVideoModel) setVideoModel(batchVideoModel);
     }
     await startBatchVideoQueue(targetEpisodes, { forceIncludeGenerated: batchIncludeGenerated });
-  }, [episodes, batchIncludeGenerated, batchVideoModel, startBatchVideoQueue]);
+  }, [episodes, batchIncludeGenerated, batchVideoModel, selectedVideoModel, setVideoModel, startBatchVideoQueue]);
 
   // 批量生成所有片段视频（含衍生片段：任务队列按顺序执行，衍生片段自动衔接上一片段视频）
   const handleBatchGenerate = async () => {
@@ -633,7 +641,7 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
                 <Select
                   size="small"
                   value={batchVideoModel}
-                  onChange={setBatchVideoModel}
+                  onChange={setVideoModel}
                   popupMatchSelectWidth={false}
                   className="w-40 max-md:w-full"
                   options={videoModels.map((m) => ({

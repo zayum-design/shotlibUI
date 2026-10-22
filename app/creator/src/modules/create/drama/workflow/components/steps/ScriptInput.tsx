@@ -4,6 +4,7 @@ import { Upload as UploadIcon, Sparkles, ArrowRight, FileText, Brain, Wrench, Fl
 import { motion, AnimatePresence } from 'framer-motion';
 import { useWorkflowStore } from '../../stores/workflowStore';
 import { useAgentTypes, type SubStyleItem, type ArtStyleItem, type HotScriptItem } from '@/modules/create/drama/workflow/hooks/useAgentTypes';
+import { getArtStylePreview } from '@/modules/create/drama/workflow/utils/artStylePreviews';
 import { useGenres, type GenreItem } from '@/modules/create/drama/workflow/hooks/useGenres';
 import { useSkills } from '@/modules/create/drama/workflow/hooks/useSkills';
 import { useDevelopmentDirections, type DevelopmentCategory, type DevelopmentDirection } from '@/modules/create/drama/workflow/hooks/useDevelopmentDirections';
@@ -570,25 +571,56 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
                     <span className="ml-2 text-xs text-text-muted">默认为第一个画风</span>
                   </label>
                   <div className="flex flex-wrap gap-2">
-                    {currentArtStyles.map((art: ArtStyleItem) => (
-                      <Tooltip key={art.id} title={art.promptHint} placement="top">
-                        <button
-                          type="button"
-                          disabled={isLocked}
-                          onClick={() => handleArtStyleChange(art.id)}
-                          className={`
-                            px-3 py-1.5 rounded-full border text-sm transition-all duration-200
-                            ${storeArtStyle === art.id
-                              ? 'bg-accent-primary/20 border-accent-primary text-accent-primary'
-                              : 'bg-bg-tertiary border-border text-text-secondary hover:border-border-active'
-                            }
-                            ${isLocked ? 'opacity-50 cursor-not-allowed' : ''}
-                          `}
+                    {currentArtStyles.map((art: ArtStyleItem) => {
+                      // 画风预览图：未配置的按钮保持纯文字，不影响现有功能
+                      const artPreview = getArtStylePreview(art.id);
+                      return (
+                        <Tooltip
+                          key={art.id}
+                          placement="top"
+                          title={
+                            artPreview ? (
+                              <div className="flex flex-col items-center gap-1.5">
+                                <img
+                                  src={artPreview}
+                                  alt={art.name}
+                                  className="w-72 max-w-none rounded-lg block"
+                                />
+                                <div className="text-xs opacity-80 max-w-72 whitespace-normal">
+                                  {art.promptHint}
+                                </div>
+                              </div>
+                            ) : (
+                              art.promptHint
+                            )
+                          }
                         >
-                          {art.name}
-                        </button>
-                      </Tooltip>
-                    ))}
+                          <button
+                            type="button"
+                            disabled={isLocked}
+                            onClick={() => handleArtStyleChange(art.id)}
+                            className={`
+                              inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-sm transition-all duration-200
+                              ${storeArtStyle === art.id
+                                ? 'bg-accent-primary/20 border-accent-primary text-accent-primary'
+                                : 'bg-bg-tertiary border-border text-text-secondary hover:border-border-active'
+                              }
+                              ${isLocked ? 'opacity-50 cursor-not-allowed' : ''}
+                            `}
+                          >
+                            {artPreview && (
+                              <img
+                                src={artPreview}
+                                alt=""
+                                aria-hidden
+                                className="w-5 h-5 rounded-full object-cover shrink-0"
+                              />
+                            )}
+                            {art.name}
+                          </button>
+                        </Tooltip>
+                      );
+                    })}
                   </div>
                 </motion.div>
               )}

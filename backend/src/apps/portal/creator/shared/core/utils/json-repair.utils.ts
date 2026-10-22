@@ -81,6 +81,14 @@ export function tryRepairIncompleteJson(jsonText: string): string | null {
     // 首先移除尾随逗号（AI 模型常见错误）
     jsonString = removeTrailingCommas(jsonString);
 
+    // 值内未转义引号先按行修复:坏引号会污染下方 inString/括号平衡统计,
+    // 导致截断位置与 fixUnescapedQuotes 启发式全部失真(见函数注释)
+    const lineQuoteFixed = fixUnescapedQuotesByLine(jsonString);
+    if (lineQuoteFixed !== jsonString) {
+      console.log('[JSONRepair] fixUnescapedQuotesByLine: 已转义值内未转义双引号');
+      jsonString = lineQuoteFixed;
+    }
+
     // 统计括号平衡（在修复引号之前，避免 fixUnescapedQuotes 破坏结构）
     let braceBalance = 0;
     let bracketBalance = 0;
@@ -220,6 +228,34 @@ export function tryRepairIncompleteJson(jsonText: string): string | null {
     console.error('[JSONRepair] 修复不完整 JSON 失败:', error);
     return null;
   }
+}
+
+/**
+ * 按行修复字符串值内部的未转义双引号(针对 pretty-printed JSON):
+ * LLM 中文叙事常用英文双引号包裹台词(如 他说"好",就走了),值内引号若恰好
+ * 后跟 ,/} 等结构符,通用启发式 fixUnescapedQuotes 会误判为字符串结束,
+ * JSON.parse 报 Expected ',' or '}' 且修复管线无法推进(生产事故:
+ * deepseek-v4-pro 片段 JSON 在 1193 处反复解析失败)。
+ * 按行匹配 `"key": "value"[,]` 形态,value 内未转义引号全部转义后重组;
+ * 数组/数字/对象字面量值行不匹配,原样保留。
+ */
+export function fixUnescapedQuotesByLine(jsonString: string): string {
+  return jsonString
+    .split('\n')
+    .map((line) => {
+      // 前缀:缩进 + "key"(键内允许转义字符) + 冒号与空白
+      const m = line.match(/^(\s*"(?:[^"\\]|\\.)*"\s*:\s*)(.*)$/);
+      if (!m) return line;
+      // 值部分必须是 "..." 或 "...",结尾(其余类型跳过)
+      const tail = m[2].match(/^"(.*)"(,?)\s*$/);
+      if (!tail) return line;
+      const value = tail[1];
+      // 未转义引号(前面不是反斜杠)全部转义;模型已正确转义的 \" 保持不变
+      const fixed = value.replace(/(?<!\\)"/g, '\\"');
+      if (fixed === value) return line;
+      return `${m[1]}"${fixed}"${tail[2] ? ',' : ''}`;
+    })
+    .join('\n');
 }
 
 export function fixUnescapedQuotes(jsonString: string): string {

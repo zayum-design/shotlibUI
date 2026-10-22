@@ -46,6 +46,10 @@ export class MinimaxH3PromptCacheEntity {
   @Column({ type: 'varchar', length: 64, name: 'images_sig', default: '' })
   images_sig: string;
 
+  /** 在途 MiniMax IR 任务 ID(轮询被一键清空/片段取消中止时保留,重启后续查复用,终态清空) */
+  @Column({ type: 'varchar', length: 64, name: 'pending_task_id', nullable: true })
+  pending_task_id: string | null;
+
   @CreateDateColumn({ type: 'timestamp', name: 'created_at', comment: '创建时间' })
   created_at: Date;
 

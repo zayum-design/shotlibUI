@@ -85,7 +85,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           ),
         }));
         const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
-        const taskId = addTask({ type: 'character-avatar', name: `生成角色头像: ${character.name}`, status: 'running', prompt: avatarPromptWithStyle, modelVariant: model || character.model });
+        const taskId = addTask({ type: 'character-avatar', name: `生成角色头像: ${character.name}`, status: 'running', prompt: avatarPromptWithStyle, modelVariant: model || character.model, metadata: { kind: 'character-avatar', characterId } });
 
         try {
           const response = await workflowApi.generateAvatarApi(
@@ -284,7 +284,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
       const variantPrompt = `${targetAge}岁${genderWord}，${ageDiffHint}，五官轮廓与参考图保持一致，${character.avatarPrompt}`;
 
       const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
-      const taskId = addTask({ type: 'character-avatar', name: `生成${targetAge}岁头像: ${character.name}`, status: 'running', prompt: variantPrompt, modelVariant: model || character.model });
+      const taskId = addTask({ type: 'character-avatar', name: `生成${targetAge}岁头像: ${character.name}`, status: 'running', prompt: variantPrompt, modelVariant: model || character.model, metadata: { kind: 'character-avatar-variant', characterId } });
 
       try {
         const response = await workflowApi.generateAvatarApi(
@@ -387,7 +387,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           ),
         }));
         const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
-        const taskId = addTask({ type: 'character-views', name: `生成角色全身照: ${character.name}`, status: 'running', prompt: imagePrompt, modelVariant: model || imageModel });
+        const taskId = addTask({ type: 'character-views', name: `生成角色全身照: ${character.name}`, status: 'running', prompt: imagePrompt, modelVariant: model || imageModel, metadata: { kind: 'character-views', characterId } });
 
         try {
           console.log(`[generateCharacterViews] 使用参考头像: ${referenceAvatarUrl}`);
@@ -546,7 +546,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
         const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
         const fullBodyPrompt = character.imagePrompt || character.description || `生成角色全身照: ${character.name}`;
         const taskName = isMultiView ? `生成角色全身照: ${character.name}` : `生成角色形象照: ${character.name}`;
-        const taskId = addTask({ type: isMultiView ? 'character-views' : 'character-fullbody', name: taskName, status: 'running', prompt: fullBodyPrompt, modelVariant: effectiveImageModel });
+        const taskId = addTask({ type: isMultiView ? 'character-views' : 'character-fullbody', name: taskName, status: 'running', prompt: fullBodyPrompt, modelVariant: effectiveImageModel, metadata: { kind: isMultiView ? 'character-views' : 'character-fullbody', characterId, index } });
 
         try {
           const response = await workflowApi.regenerateViewApi(
@@ -717,7 +717,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
 
       const doGenerate = async (): Promise<{ imageUrl: string; assetId?: string } | null> => {
         const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
-        const taskId = addTask({ type: 'character-portrait', name: `生成角色形象照: ${character.name}`, status: 'running', prompt: portraitPrompt, modelVariant: model || character.model });
+        const taskId = addTask({ type: 'character-portrait', name: `生成角色形象照: ${character.name}`, status: 'running', prompt: portraitPrompt, modelVariant: model || character.model, metadata: { kind: 'character-portrait', characterId } });
 
         try {
           const response = await workflowApi.generateCharacterPortraitApi(characterId, {

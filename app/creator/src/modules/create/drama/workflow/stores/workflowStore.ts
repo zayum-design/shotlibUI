@@ -311,7 +311,8 @@ export interface WorkflowState {
    */
   resumeVideoTaskByTaskId: (episodeId: string, videoTaskId: string, taskQueueTaskId: string) => Promise<boolean>;
   // 批量生成视频任务队列（见 workflowStore.batchVideoQueue.ts）
-  startBatchVideoQueue: (episodes: Episode[]) => Promise<void>;
+  // options.forceIncludeGenerated：批量包含已生成视频的片段（重新生成，见「包含已生成」开关）
+  startBatchVideoQueue: (episodes: Episode[], options?: { forceIncludeGenerated?: boolean }) => Promise<void>;
   stopBatchVideoQueue: () => void;
   /** 把片段标记为批量队列已取消：未提交的条目 runQueue 将跳过 */
   cancelBatchVideoItem: (episodeId: string) => void;

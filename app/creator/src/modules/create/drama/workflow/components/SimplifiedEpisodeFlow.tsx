@@ -106,7 +106,7 @@ const SimplifiedEpisodeFlowInner: React.FC<SimplifiedEpisodeFlowProps> = ({
     }
     Modal.confirm({
       title: '确认重新生成剧本？',
-      content: '将基于当前故事梗概重新生成剧本，已解析的角色/场景/片段数据会被清空，此操作不可恢复。',
+      content: '将基于当前故事梗概重新生成剧本，已解析的角色、场景、故事背景以及已生成的片段数据会被清空，此操作不可恢复。',
       okText: '确认重新生成',
       cancelText: '取消',
       okButtonProps: { danger: true },
@@ -161,20 +161,44 @@ const SimplifiedEpisodeFlowInner: React.FC<SimplifiedEpisodeFlowProps> = ({
           customIcon={isGeneratingScript ? <Loader2 size={20} className="animate-spin" /> : undefined}
           extra={
             <div className="flex items-center gap-2 max-md:flex-wrap">
-              {/* 剧本模型选择已移至下方生成剧本按钮前 */}
-              {/* 校验修改剧本：与第1集 step2 步骤头部同一功能（无剧本或已分解后禁用） */}
-              <ScriptReviewButton disabled={!script || isParsed} />
-              {script && (
-                <Button
-                  size="small"
-                  disabled={isParsed}
-                  onClick={handleRegenerateStory}
-                  loading={isGeneratingScript}
-                  icon={<Sparkles size={12} />}
-                  className="text-text-muted hover:text-accent-primary max-md:text-sm"
-                >
-                  重新生成故事
-                </Button>
+              {script ? (
+                <>
+                  {/* 剧本模型选择：与第1集步骤2头部一致（重新生成故事按钮前，含价格与深度思考开关） */}
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs text-text-muted whitespace-nowrap max-md:text-sm">文本模型:</span>
+                    <Select
+                      value={textModel}
+                      onChange={setTextModel}
+                      disabled={isParsed || isGeneratingScript}
+                      options={(textModels || []).map((m) => ({
+                        value: m.id,
+                        label: (
+                          <Tooltip title={m.description}>
+                            <span>{m.name}</span>
+                          </Tooltip>
+                        ),
+                        disabled: m.disabled,
+                      }))}
+                      size="small" popupMatchSelectWidth={false}
+                    />
+                    <ModelPriceTag model={(textModels || []).find(m => m.id === textModel)} />
+                    <ScriptDeepThinkingSwitch />
+                  </div>
+                  {/* 重新生成故事：与第1集步骤2头部同一样式（图标尺寸/border）与确认弹窗功能 */}
+                  <Button
+                    size="small"
+                    disabled={isParsed}
+                    onClick={handleRegenerateStory}
+                    loading={isGeneratingScript}
+                    icon={<Sparkles size={14} />}
+                    className="text-text-muted hover:text-accent-primary border-border max-md:text-sm"
+                  >
+                    重新生成故事
+                  </Button>
+                </>
+              ) : (
+                /* 未生成剧本时保留禁用态入口；生成后校验入口移至"生成的剧本"工具行（与第1集步骤2一致） */
+                <ScriptReviewButton disabled />
               )}
             </div>
           }
@@ -279,12 +303,12 @@ const SimplifiedEpisodeFlowInner: React.FC<SimplifiedEpisodeFlowProps> = ({
                     生成的剧本
                   </label>
                   <div className="flex items-center gap-2 max-md:flex-wrap">
-                    <span className="text-xs text-text-muted max-md:text-sm">{script.length} 字符</span>
-                    <span className="text-xs text-text-muted max-md:text-sm">剧本模型:</span>
+                    {/* "生成的剧本"工具行：与第1集步骤2完全同一布局
+                        （模型选择+深度思考开关+校验修改剧本+对白预览+重新生成剧本+字符数） */}
                     <Select
                       value={textModel}
                       onChange={setTextModel}
-                      disabled={isParsed}
+                      disabled={isParsed || isGeneratingScript}
                       options={textModels.map((m) => ({
                         value: m.id,
                         label: (
@@ -297,6 +321,9 @@ const SimplifiedEpisodeFlowInner: React.FC<SimplifiedEpisodeFlowProps> = ({
                       size="small" popupMatchSelectWidth={false}
                     />
                     <ModelPriceTag model={textModels.find(m => m.id === textModel)} />
+                    <ScriptDeepThinkingSwitch />
+                    {/* 校验修改剧本：与第1集步骤2"生成的剧本"工具行同一位置（已分解后锁定禁用） */}
+                    <ScriptReviewButton disabled={isParsed} />
                     {/* 剧本对白预览：不受解析状态限制，任何进度都可试听（与第1集步骤2同一位置） */}
                     <ScriptDialoguePreviewButton />
                     <Button
@@ -304,11 +331,12 @@ const SimplifiedEpisodeFlowInner: React.FC<SimplifiedEpisodeFlowProps> = ({
                       disabled={isParsed}
                       onClick={handleRegenerateScriptOnly}
                       loading={isGeneratingScript}
-                      icon={<RotateCcw size={12} />}
-                      className="text-text-muted hover:text-accent-primary max-md:text-sm"
+                      icon={<RotateCcw size={14} />}
+                      className="text-text-muted hover:text-accent-primary border-border max-md:text-sm"
                     >
                       重新生成剧本
                     </Button>
+                    <span className="text-xs text-text-muted max-md:text-sm">{script.length} 字符</span>
                   </div>
                 </div>
 
@@ -410,11 +438,30 @@ const SimplifiedEpisodeFlowInner: React.FC<SimplifiedEpisodeFlowProps> = ({
           stepIcon={<Clapperboard size={20} />}
           customIcon={isGeneratingEpisodes ? <Loader2 size={20} className="animate-spin" /> : undefined}
           extra={
-            <div className="flex items-center gap-2">
-              {/* 校验修改片段/分镜提示词：与第1集 step4 步骤头部同一功能（无片段时禁用） */}
-              <EpisodePromptReviewButton disabled={episodes.length === 0} />
-              {/* 深度思考开关：开启且模型为推理模型时，生成/重新生成片段走流式并逐行展示思考（与第1集 step4 同一功能） */}
-              <EpisodeDeepThinkingSwitch />
+            <div className="flex items-center gap-3 max-md:flex-wrap max-md:gap-2">
+              {/* 片段生成模型选择：与第1集 step4 步骤头部一致（生成按钮前，含价格与深度思考开关） */}
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-text-muted whitespace-nowrap max-md:text-sm">文本模型:</span>
+                <Select
+                  value={textModel}
+                  onChange={setTextModel}
+                  disabled={isGeneratingEpisodes}
+                  options={(textModels || []).map((m) => ({
+                    value: m.id,
+                    label: (
+                      <Tooltip title={m.description}>
+                        <span>{m.name}</span>
+                      </Tooltip>
+                    ),
+                    disabled: m.disabled,
+                  }))}
+                  size="small" popupMatchSelectWidth={false}
+                />
+                <ModelPriceTag model={(textModels || []).find(m => m.id === textModel)} />
+                {/* 深度思考开关：开启且模型为推理模型时，生成/重新生成片段走流式并逐行展示思考（节拍覆盖/提示词一致性自检） */}
+                <EpisodeDeepThinkingSwitch />
+              </div>
+              {/* 生成/重新生成片段：与第1集 step4 同一样式与确认弹窗功能（重新生成会清空已有片段含视频） */}
               <Button
                 type="primary"
                 size="small"
@@ -440,6 +487,9 @@ const SimplifiedEpisodeFlowInner: React.FC<SimplifiedEpisodeFlowProps> = ({
               >
                 {episodes.length === 0 ? '生成片段' : '重新生成'}
               </Button>
+
+              {/* 校验修改片段/分镜提示词：与第1集 step4 同一功能与位置（无片段时禁用，置于最右侧） */}
+              <EpisodePromptReviewButton disabled={episodes.length === 0} />
             </div>
           }
         >

@@ -30,9 +30,17 @@ export function useInstantSceneImageGeneration({
       const { fullPrompt, model, aspectRatio } = requestData;
       try {
         setScenes((prev) => prev.map((s) => (s.id === scene.id ? { ...s, isGenerating: true } : s)));
-        const res = await workflowApi.generateSceneImageApi(fullPrompt, model, 1, undefined, aspectRatio);
+        // 异步优先:入队即返 jobId 本地轮询(根治同步 180s 超时判死);队列不可用时回退同步返回
+        const res: any = await workflowApi.generateSceneImageApi(fullPrompt, model, 1, undefined, aspectRatio, undefined, undefined, true);
         console.log('[handleGenerateScene] API response:', res);
-        const rawImages = res.images || (res as any).data?.images || [];
+        let finalRes: any = res;
+        const jobId = res?.data?.jobId ?? res?.jobId;
+        if (jobId) {
+          const pollResult = await workflowApi.pollJobStatus<any>(jobId, { interval: 3000, maxWaitTime: 60 * 60 * 1000 });
+          if (!pollResult.success) throw new Error(pollResult.error || '场景图片生成失败');
+          finalRes = pollResult.data;
+        }
+        const rawImages = finalRes.images || (finalRes as any)?.data?.images || [];
         const imageUrls = (Array.isArray(rawImages) ? rawImages : []).filter(
           (url: string) => typeof url === 'string' && url.trim().length > 0
         );

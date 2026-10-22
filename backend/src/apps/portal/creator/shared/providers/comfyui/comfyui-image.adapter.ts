@@ -4,7 +4,7 @@
  * 移植自 shotlib 开源实现(src/ai/providers/comfyui/comfyui-image.adapter.ts)。
  * 与云厂商"同步返回 URL"不同,ComfyUI 一切皆为工作流任务:
  * process() 内部完成 提交 → 轮询 history → 收集 /view 地址 的全流程,
- * 对上层仍表现为同步图片生成(单张 1~2 分钟,轮询上限 15 分钟)。
+ * 对上层仍表现为同步图片生成(单张 1~2 分钟,轮询上限默认 60 分钟)。
  * 返回的 /view 地址由上层 image-processing 资产代理转存 OSS。
  */
 import { Injectable } from '@nestjs/common';
@@ -34,6 +34,7 @@ import {
   joinComfyUrl,
   submitPrompt,
   uploadImage,
+  validateWorkflowModelFiles,
 } from './comfyui-api';
 import {
   getComfyBaseUrl,
@@ -42,10 +43,15 @@ import {
   resolveVariantWorkflow,
 } from './comfyui-shared';
 
-/** 轮询:间隔 3s。上限默认 60 分钟——自建 GPU 有排队/大图场景,15 分钟实测不够
- * (任务实际完成了但轮询先放弃,产物留在服务器 history);可用环境变量
- * COMFYUI_IMAGE_POLL_TIMEOUT_MIN 按机器算力调整 */
-const POLL_INTERVAL_MS = 3000;
+/** 轮询:间隔默认 10s(可用环境变量 COMFYUI_IMAGE_POLL_INTERVAL_MS 调整)。
+ * 单张图生成 1~2 分钟,3s 一询对托管网关过于频繁(无效请求多、易被限流);
+ * 10s 节奏完成检测仅多等几秒,可忽略。上限默认 60 分钟——自建 GPU 有排队/大图场景,
+ * 15 分钟实测不够(任务实际完成了但轮询先放弃,产物留在服务器 history);
+ * 可用环境变量 COMFYUI_IMAGE_POLL_TIMEOUT_MIN 按机器算力调整 */
+const POLL_INTERVAL_MS = (() => {
+  const ms = parseInt(process.env.COMFYUI_IMAGE_POLL_INTERVAL_MS || '', 10);
+  return Number.isFinite(ms) && ms >= 1000 ? ms : 10000;
+})();
 const POLL_MAX_ATTEMPTS = (() => {
   const min = parseInt(process.env.COMFYUI_IMAGE_POLL_TIMEOUT_MIN || '', 10);
   return Number.isFinite(min) && min > 0
@@ -207,6 +213,25 @@ export class ComfyUIImageAdapter extends BaseAdapter {
           0,
         ];
       }
+    }
+
+    // 提交前预检:服务器缺少工作流引用的模型文件时,ComfyUI /prompt 直接 400 拒绝,
+    // 任务不进队列(ComfyUI web 页面看不到任何任务)。提前给出清晰中文错误,
+    // 避免静默走兜底模型产出错误画幅的图片(2026-10-22 排障:64918 实例缺 qwen-image 2.1 文件)
+    const missingFiles = await validateWorkflowModelFiles(
+      fetcher,
+      baseUrl,
+      workflow,
+    );
+    if (missingFiles.length > 0) {
+      const host = baseUrl.split('?')[0];
+      throw new ModelException(
+        `ComfyUI 服务器(${host})缺少模型文件: ${missingFiles.join('、')}。` +
+          '任务未提交；请在服务器安装该文件，或将 COMFYUI_BASE_URL 指向已安装的实例',
+        'COMFYUI_MISSING_MODEL_FILE',
+        400,
+        false,
+      );
     }
 
     const { prompt_id } = await submitPrompt(fetcher, baseUrl, workflow);

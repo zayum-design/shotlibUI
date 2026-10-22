@@ -183,7 +183,7 @@ export class MiniMaxAdapter extends BaseAdapter {
     const modelId = request.modelId;
     const actualModel =
       modelId === 'minimax'
-        ? this.config.variants?.[0]?.id || 'MiniMax-M2.7'
+        ? this.config.variants?.[0]?.id || 'MiniMax-M3'
         : modelId;
 
     const messages: Array<{ role: string; content: string }> = [];
@@ -258,14 +258,19 @@ export class MiniMaxAdapter extends BaseAdapter {
   ): UnifiedModelResponse {
     const choice = rawResponse.choices?.[0];
     const message = choice?.message || {};
-    const content = message.content || '';
+    // MiniMax M3 等模型把思考内嵌在 content(<think>…</think> 包裹,直连实测),
+    // 非流式路径在此剥离:已闭合的完整块删除;未闭合(输出被截断)时从 <think> 起全删
+    let content: string = (message.content || '')
+      .replace(/<think>[\s\S]*?<\/think>/g, '')
+      .replace(/<think>[\s\S]*$/g, '')
+      .trimStart();
     const reasoningContent = message.reasoning_content || '';
     const usage = rawResponse.usage;
 
     // 推理链耗尽输出预算时正文为空：打警告日志便于生产排查
-    if (!content && reasoningContent) {
+    if (!content && (reasoningContent || message.content)) {
       this.logger.warn(
-        `[MiniMaxAdapter] 正文为空（推理链耗尽 max_tokens？）model=${metadata?.modelId}, finish_reason=${choice?.finish_reason}, reasoning长度=${reasoningContent.length}`,
+        `[MiniMaxAdapter] 正文为空（推理链耗尽 max_tokens 或 think 块剥离后无剩余？）model=${metadata?.modelId}, finish_reason=${choice?.finish_reason}, reasoning长度=${reasoningContent.length}`,
       );
     }
 

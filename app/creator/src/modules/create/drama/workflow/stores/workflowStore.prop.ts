@@ -103,7 +103,7 @@ export function createPropSlice(set: SetFn, get: GetFn) {
           ),
         }));
         const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
-        const taskId = addTask({ type: 'prop-image', name: `生成道具图片: ${prop.name}`, status: 'running', prompt: fullPrompt, modelVariant: model || prop.model });
+        const taskId = addTask({ type: 'prop-image', name: `生成道具图片: ${prop.name}`, status: 'running', prompt: fullPrompt, modelVariant: model || prop.model, metadata: { kind: 'prop-image', propId, index: undefined } });
 
         try {
           console.log(`[generatePropImages] 开始生成道具图片，道具: ${prop.name}，共${numImages}张`);
@@ -116,6 +116,7 @@ export function createPropSlice(set: SetFn, get: GetFn) {
             aspectRatio,
             undefined,
             undefined,
+            true, // 异步:入队即返 jobId,轮询取图,根治 180s 超时判死
           );
 
           if (!response.success) {
@@ -268,7 +269,7 @@ export function createPropSlice(set: SetFn, get: GetFn) {
           }),
         }));
         const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
-        const taskId = addTask({ type: 'prop-image', name: `重新生成道具图片: ${prop.name}`, status: 'running', prompt: fullPrompt, modelVariant: prop.model });
+        const taskId = addTask({ type: 'prop-image', name: `重新生成道具图片: ${prop.name}`, status: 'running', prompt: fullPrompt, modelVariant: prop.model, metadata: { kind: 'prop-image', propId, index } });
 
         try {
           const response = await generatePropImageApi(
@@ -279,6 +280,7 @@ export function createPropSlice(set: SetFn, get: GetFn) {
             aspectRatio,
             undefined,
             undefined,
+            true, // 异步:入队即返 jobId,轮询取图,根治 180s 超时判死
           );
 
           if (!response.success) {

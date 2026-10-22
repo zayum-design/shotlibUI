@@ -11,5 +11,6 @@ export * from './episodeApi';
 export * from './sceneApi';
 export * from './modelApi';
 export * from './syncApi';
+export { pollJobStatus } from './aiJobApi';
 export * from './shotApi';
 export * from './aiJobApi';
