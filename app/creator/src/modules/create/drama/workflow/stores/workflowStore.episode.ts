@@ -54,16 +54,70 @@ function processGeneratedEpisode(
   const preservedFirstFramePrompt = existing?.firstFramePrompt || ep.firstFramePrompt || '';
   const preservedLastFramePrompt = existing?.lastFramePrompt || ep.lastFramePrompt || '';
 
-  // 处理分镜提示词：限制时长 + 机械注入形象照标记（兜底 LLM 漏标）+ 转换标记为 HTML 标签 + 保留原始提示词
+  // 处理分镜提示词：限制时长 + 机械注入形象照标记（兜底 LLM 漏标）+ 片段内标记去重
+  // + 转换标记为 HTML 标签 + 保留原始提示词
   const maxShotDuration = opts.maxShotDuration;
+  // 片段内替换标记去重：同一角色(+形象照)/场景的替换标记只在该片段内首次出现处保留，
+  // 后续 shot 降级为纯名字（角色重复时连括号注释一并剥除，"其他的就是名字"）。
+  // 依据：视频生成 formatter 的角色装束/场景约束为全局前缀自动拼接、参考图按角色/场景
+  // 全局收集一次——后续 shot 的标记重复纯属冗余；首末帧/referencePrompt 是独立图片生成
+  // 任务（标记必须完整取参考图），不参与去重；rawPrompt 保留 LLM 原样作存档与首末帧回退。
+  // 片段内替换标记去重（HTML 层硬保证）：convertPromptToHtml 会把每个 shot 的显式标记与
+  // 裸名都包装成 data-role-tag/data-portrait-tag/data-scene-tag 带图 span——文本层去重挡不住
+  // 裸名被重新包装，必须在 convert 之后对 HTML 按"片段内首次出现保留"判重：
+  // 重复的 角色/场景 tag 降级为内部纯名字，重复的形象照 tag 整个剥除。
+  // 依据：视频生成 formatter 的角色装束/场景约束为全局前缀自动拼接、参考图按角色/场景全局
+  // 收集一次——后续 shot 的标记重复纯属冗余；首末帧/referencePrompt 是独立图片生成任务
+  // （标记必须完整取参考图），不走本去重；rawPrompt 保留原样作存档与首末帧回退。
+  const htmlSeen = new Set<string>();
+  const dedupeHtmlMarkers = (html: string): string => {
+    if (!html) return html;
+    let r = html;
+    // 形象照 tag：重复（按 character-id，无 id 按名）→ 整个剥除
+    r = r.replace(
+      /<span\b(?=[^>]*\bdata-portrait-tag="true")[^>]*>[\s\S]*?<span class="font-medium">([^<]*)<\/span><\/span>/g,
+      (m, name: string) => {
+        const id = /data-character-id="([^"]*)"/.exec(m)?.[1] || '';
+        const key = `hp:${id || name.trim()}`;
+        if (htmlSeen.has(key)) return '';
+        htmlSeen.add(key);
+        return m;
+      },
+    );
+    // 角色 tag：重复 → 降级为内部纯名字
+    r = r.replace(
+      /<span\b(?=[^>]*\bdata-role-tag="true")[^>]*>[\s\S]*?<span class="font-medium">([^<]*)<\/span><\/span>/g,
+      (m, name: string) => {
+        const id = /data-character-id="([^"]*)"/.exec(m)?.[1] || '';
+        const key = `hc:${id || name.trim()}`;
+        if (htmlSeen.has(key)) return name;
+        htmlSeen.add(key);
+        return m;
+      },
+    );
+    // 场景 tag：重复 → 降级为内部纯名字
+    r = r.replace(
+      /<span\b(?=[^>]*\bdata-scene-tag="true")[^>]*>[\s\S]*?<span class="font-medium">([^<]*)<\/span><\/span>/g,
+      (m, name: string) => {
+        const id = /data-scene-id="([^"]*)"/.exec(m)?.[1] || '';
+        const key = `hs:${id || name.trim()}`;
+        if (htmlSeen.has(key)) return name;
+        htmlSeen.add(key);
+        return m;
+      },
+    );
+    // 形象照 tag 剥除后的空括号/残尾逗号清理："（28岁，）"→""，"（28岁，"→"（28岁）"
+    r = r.replace(/（(\d+岁)?[,，、]）/g, '').replace(/([,，、])）/g, '）');
+    return r;
+  };
   const processedShots = (ep.shots || []).map((shot: any) => {
     const rawPromptWithPortrait = injectPortraitMarkers(shot.prompt || '', characters, episodeNumber);
     const rawRefWithPortrait = shot.referencePrompt ? injectPortraitMarkers(shot.referencePrompt, characters, episodeNumber) : '';
     return {
       ...shot,
       duration: Math.min(shot.duration || 1, maxShotDuration),
-      prompt: convertPromptToHtml(rawPromptWithPortrait, characters, scenes, props, episodeNumber),
-      rawPrompt: rawPromptWithPortrait, // 保留原始提示词，供首尾帧回退等下游使用
+      prompt: dedupeHtmlMarkers(convertPromptToHtml(rawPromptWithPortrait, characters, scenes, props, episodeNumber)),
+      rawPrompt: rawPromptWithPortrait, // 保留原始提示词（未去重），供首尾帧回退等下游使用
       referencePrompt: rawRefWithPortrait ? convertPromptToHtml(rawRefWithPortrait, characters, scenes, props, episodeNumber) : '',
       rawReferencePrompt: rawRefWithPortrait,
     };
@@ -98,7 +152,7 @@ function processGeneratedEpisode(
     firstFramePrompt: firstFramePrompt ? convertPromptToHtml(injectPortraitMarkers(firstFramePrompt, characters, episodeNumber), characters, scenes, props, episodeNumber) : '',
     lastFramePrompt: lastFramePrompt ? convertPromptToHtml(injectPortraitMarkers(lastFramePrompt, characters, episodeNumber), characters, scenes, props, episodeNumber) : '',
     firstLastFrameVideoPrompt,
-    htmlPrompt: ep.htmlPrompt || convertPromptToHtml(injectPortraitMarkers(ep.videoPrompt || '', characters, episodeNumber), characters, scenes, props, episodeNumber),
+    htmlPrompt: ep.htmlPrompt || dedupeHtmlMarkers(convertPromptToHtml(injectPortraitMarkers(ep.videoPrompt || '', characters, episodeNumber), characters, scenes, props, episodeNumber)),
     index,
     ...overrides,
   };
@@ -721,30 +775,30 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
             message.error(response.message || '提交失败');
             return false;
           }
-          // 轮询队列 job（后台不 await，完成后自动应用；结果失败不丢任务条目，可重试）
-          (async () => {
-            const pollResult = await workflowApi.pollJobStatus<{ episode: any; truncated?: boolean; repairStrategy?: string }>(
-              response.data!.jobId!,
-              {
-                taskEntryId: taskId,
-                interval: 3000,
-                maxWaitTime: 60 * 60 * 1000,
-                onPoll: () => incrementPollCount(taskId),
-              },
-            );
-            if (!pollResult.success || !pollResult.data?.episode) {
-              failTask(taskId, pollResult.error || '任务执行失败');
-              message.error(pollResult.error || '重新生成分镜失败');
-              return;
-            }
-            completeTask(taskId, { shots: pollResult.data.episode?.shots?.length ?? 0 });
-            if (pollResult.data.truncated) {
-              message.warning('模型输出被截断，分镜可能不完整，建议重新生成');
-            }
-            applyRegeneratedEpisode(pollResult.data.episode, pollResult.data.truncated, pollResult.data.repairStrategy);
-            message.success('分镜提示词已重新生成');
-          })();
           message.info('已加入任务队列，完成后自动应用');
+          // 轮询队列 job 直到完成：全程 await——按钮 loading 覆盖到生成完成（防重复提交），
+          // 但只占用按钮自身，不阻塞页面其它交互；applyRegeneratedEpisode 闭包内全走 get()，
+          // 期间组件卸载也能安全应用
+          const pollResult = await workflowApi.pollJobStatus<{ episode: any; truncated?: boolean; repairStrategy?: string }>(
+            response.data!.jobId!,
+            {
+              taskEntryId: taskId,
+              interval: 3000,
+              maxWaitTime: 60 * 60 * 1000,
+              onPoll: () => incrementPollCount(taskId),
+            },
+          );
+          if (!pollResult.success || !pollResult.data?.episode) {
+            failTask(taskId, pollResult.error || '任务执行失败');
+            message.error(pollResult.error || '重新生成分镜失败');
+            return false;
+          }
+          completeTask(taskId, { shots: pollResult.data.episode?.shots?.length ?? 0 });
+          if (pollResult.data.truncated) {
+            message.warning('模型输出被截断，分镜可能不完整，建议重新生成');
+          }
+          applyRegeneratedEpisode(pollResult.data.episode, pollResult.data.truncated, pollResult.data.repairStrategy);
+          message.success('分镜提示词已重新生成');
           return true;
         } catch (err: any) {
           removeTask(taskId);

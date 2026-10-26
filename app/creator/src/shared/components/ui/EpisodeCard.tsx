@@ -361,21 +361,18 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
     }
     Modal.confirm({
       title: '重新生成分镜提示词',
-      content:
-        '将按当前简介重新生成本片段的全部分镜提示词，现有分镜、分镜参考图、首尾帧及已生成图片将被覆盖；已生成视频保留但可能与新分镜不匹配，建议删除后重新生成。是否继续？',
+      content: episode.shots?.length
+        ? '将按当前简介重新生成本片段的全部分镜提示词，现有分镜、分镜参考图、首尾帧及已生成图片将被覆盖；已生成视频保留但可能与新分镜不匹配，建议删除后重新生成。是否继续？'
+        : '将根据本片段简介生成分镜提示词（需要片段简介，可点击上方简介文字编辑）。是否继续？',
       okText: '重新生成',
       cancelText: '取消',
-      onOk: async () => {
+      onOk: () => {
         setIsRegeneratingShots(true);
-        try {
-          // 模型用本地下拉选中值；深度思考开关为全局 flag（与生成片段按钮共用）
-          await regenerateEpisodeShotsByDescription(episode.id, {
-            model: shotsModel,
-            deepThinking: episodeDeepThinking === true,
-          });
-        } finally {
-          setIsRegeneratingShots(false);
-        }
+        // 不 await：确认弹窗立即关闭，生成在后台继续；按钮 loading 覆盖到生成完成
+        regenerateEpisodeShotsByDescription(episode.id, {
+          model: shotsModel,
+          deepThinking: episodeDeepThinking === true,
+        }).finally(() => setIsRegeneratingShots(false));
       },
     });
   };
@@ -1038,7 +1035,7 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
                 onClick={handleRegenerateShotsClick}
                 className="border-border text-text-secondary hover:text-accent-primary hover:border-accent-primary/60"
               >
-                重新生成分镜提示词
+                {episode.shots?.length ? '重新生成分镜提示词' : '生成分镜提示词'}
               </Button>
             </div>
           </div>
