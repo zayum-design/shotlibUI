@@ -146,6 +146,8 @@ export interface Episode {
   title: string;
   description: string;
   videoPrompt: string;
+  /** videoPrompt 的 HTML 版(带角色/场景标记,convertPromptToHtml 产物;重建分镜时后端原样带回) */
+  htmlPrompt?: string;
   model: string;
   isGenerating?: boolean;
   generatedVideoUrl?: string;

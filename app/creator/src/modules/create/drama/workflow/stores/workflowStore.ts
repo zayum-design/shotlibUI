@@ -300,6 +300,15 @@ export interface WorkflowState {
   updateEra: (updates: Partial<Era>) => void;
   generateEpisodes: () => Promise<void>;
   updateEpisode: (id: string, updates: Partial<Episode>) => void;
+  /**
+   * 按修改后的片段简介重新生成本片段全部分镜提示词(Step4 片段卡片按钮)。
+   * deepThinking 且模型为推理变体走 SSE 流式;否则进 AI 队列(任务面板可见进度,
+   * 完成后自动应用)。返回提交是否成功(队列模式不代表生成完成)。
+   */
+  regenerateEpisodeShotsByDescription: (
+    episodeId: string,
+    opts?: { model?: string; deepThinking?: boolean },
+  ) => Promise<boolean>;
   // 把一个片段选定的视频设置（分辨率/模型等）同步到本集所有未删除片段并一次性持久化
   syncVideoSettingsToAllEpisodes: (computeUpdates: (ep: Episode) => Partial<Episode>) => void;
   addEpisode: () => string;

@@ -199,6 +199,9 @@ export interface RegenerateEpisodeShotsResponse {
   episode: any;
   truncated?: boolean;
   repairStrategy?: string;
+  /** async=true 队列模式:后端返回 { jobId, status:'queued' },前端轮询 job 完成后取 episode */
+  jobId?: string;
+  status?: string;
 }
 
 /** 分镜重生成流事件：done 携带单片段 episode（与 EpisodeStreamEvent 同构） */
