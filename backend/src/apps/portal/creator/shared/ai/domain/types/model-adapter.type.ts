@@ -4,6 +4,19 @@ import { ModelHealthDetail } from './unified-response.type';
 import { HealthStatus, ModelCapability, PollingMode } from './task-status.enum';
 
 /**
+ * 流式生成的结束信息（生成器 return 值，不进入事件流——
+ * controller 的 else 分支会把未知事件 type 的 delta 拼进 content，禁止新事件 type）。
+ */
+export interface StreamProcessResult {
+  /**
+   * 上游流结束原因（OpenAI 兼容 SSE 的 finish_reason）：
+   * 'stop'=自然完成；'length'=输出达到 max_tokens 被截断（reasoning 模型思考耗尽预算时
+   * 正文为空或半截——续传层据此触发续写）；undefined=上游未下发或旧适配器覆写未返回。
+   */
+  finishReason?: string;
+}
+
+/**
  * 适配器配置
  */
 export interface AdapterConfig {
@@ -99,13 +112,14 @@ export interface IModelAdapter {
 
   /**
    * 流式文本生成（OpenAI 兼容 SSE）：逐 chunk 产出思考（reasoning_content）
-   * 与正文（content）增量。由文本类适配器提供（BaseAdapter 通用实现）
+   * 与正文（content）增量。由文本类适配器提供（BaseAdapter 通用实现）。
+   * 生成器 return 值携带结束原因（finish_reason），供续传层感知 max_tokens 截断。
    */
   streamProcess?(
     request: UnifiedModelRequest,
   ): AsyncGenerator<
     { type: 'reasoning' | 'content'; delta: string },
-    void,
+    StreamProcessResult,
     undefined
   >;
 
@@ -119,7 +133,7 @@ export interface IModelAdapter {
     opts?: { maxRetries?: number },
   ): AsyncGenerator<
     { type: 'reasoning' | 'content'; delta: string },
-    void,
+    StreamProcessResult,
     undefined
   >;
 

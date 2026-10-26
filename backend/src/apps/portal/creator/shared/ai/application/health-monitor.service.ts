@@ -143,16 +143,34 @@ export class HealthMonitorService implements OnModuleInit {
         `[HealthMonitor] 开始定时健康检查，共 ${this.adapters.size} 个模型`,
       );
 
-      const checks = Array.from(this.adapters.keys()).map(async (modelId) => {
-        try {
-          await this.checkHealth(modelId);
-        } catch (error) {
-          this.logger.error(
-            `[HealthMonitor] 检查 ${modelId} 健康状态失败:`,
-            error,
-          );
+      // 同一物理适配器会注册多个 modelId（主 id + 各启用变体 id，见 model-router.registerAdapter），
+      // 按适配器实例去重，只对每个物理适配器探测一次，结果回填全部别名缓存——
+      // 避免对远程健康端点重复请求（治理前 ComfyUI system_stats 每 30s 被打 9 次：image 3 + video 6）。
+      const uniqueAdapters = new Map<IModelAdapter, string>();
+      for (const [modelId, adapter] of this.adapters) {
+        if (!uniqueAdapters.has(adapter)) {
+          uniqueAdapters.set(adapter, modelId);
         }
-      });
+      }
+
+      const checks = Array.from(uniqueAdapters.entries()).map(
+        async ([adapter, primaryModelId]) => {
+          try {
+            const detail = await this.checkHealth(primaryModelId);
+            // 结果回填该适配器的全部别名，保持 getHealth(variantId) 语义不变
+            for (const [modelId, ad] of this.adapters) {
+              if (ad === adapter && modelId !== primaryModelId) {
+                this.healthCache.set(modelId, { ...detail, modelId });
+              }
+            }
+          } catch (error) {
+            this.logger.error(
+              `[HealthMonitor] 检查 ${primaryModelId} 健康状态失败:`,
+              error,
+            );
+          }
+        },
+      );
 
       await Promise.allSettled(checks);
     }, 30000);

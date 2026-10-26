@@ -4,6 +4,7 @@ import type { Job } from 'bull';
 import { AIModelService } from '../application/ai-model.service';
 import { CharactersService } from '@/modules/drama/application/services/characters.service';
 import { EpisodesService } from '@/modules/drama/application/services/episodes.service';
+import { StylePresetService } from '@/shared/application/services/style-preset.service';
 import type { VideoResumeHooks } from '@/modules/drama/application/services/episodes.service';
 import { ImageProcessingService } from '@/shared/processing/image/image-processing.service';
 import type { ImageProcessingRequest } from '@/shared/processing/dto/image-processing.dto';
@@ -28,6 +29,8 @@ interface GenerateScriptJobData {
   genreGuide?: string;
   genreHooks?: string;
   creationMode?: string;
+  /** 视觉风格契约（step1 电影风格/子风格/画风解析文本）：队列链路必须透传 */
+  styleGuide?: string;
 }
 
 /** 创意模块：短视频创意生成任务（创意模块独立 taskType，不占用 drama-script 计费） */
@@ -45,6 +48,11 @@ interface ParseScriptJobData {
   script: string;
   /** 前面分集角色清单（name+age），跨集年龄桶拆分判定依据 */
   previousCharacters?: Array<{ name: string; age?: string }>;
+  /** 电影风格/子风格/画风 id（step1 选择），队列链路必须透传：
+   *  丢字段会导致异步解析丢失视觉风格契约 styleGuide（processor 内解析） */
+  agentType?: string;
+  subStyle?: string;
+  artStyle?: string;
 }
 
 interface ReviewScriptJobData {
@@ -124,6 +132,29 @@ interface RegenerateViewJobData {
   projectId?: string;
 }
 
+/** 单片段按简介重新生成分镜的队列任务数据（字段与 RegenerateEpisodeShotsRequest 平铺对齐） */
+interface RegenerateEpisodeShotsJobData {
+  title?: string;
+  description: string;
+  episodeIndex: number;
+  characters?: any[];
+  scenes?: any[];
+  props?: any[];
+  model?: string;
+  episodeNumber?: number;
+  episodeOutline?: string;
+  maxEpisodeDuration?: number;
+  creationMode?: string;
+  agentType?: string;
+  subStyle?: string;
+  artStyle?: string;
+  anchorPrevious?: string;
+  anchorNext?: string;
+  memberId?: number;
+  projectType?: string;
+  projectId?: string;
+}
+
 interface ExpandViewJobData {
   characterId: string;
   model?: string;
@@ -162,6 +193,11 @@ interface GenerateEpisodeJobData {
   /** 创作模式（项目级）:drama(默认)/story/mood，决定片段分解的模式叠加层。
    *  队列链路必须透传：丢字段会导致异步生成静默回退 drama 叠加层（同步链路无此问题） */
   creationMode?: string;
+  /** 电影风格/子风格/画风 id（step1 选择），队列链路必须透传：
+   *  丢字段会导致异步生成丢失视觉风格契约 styleGuide（episodes.service 内解析） */
+  agentType?: string;
+  subStyle?: string;
+  artStyle?: string;
 }
 
 interface GenerateVideoJobData {
@@ -199,6 +235,8 @@ interface GenerateVideoWithReferencesJobData {
   referenceAudioMap?: Record<string, string>;
   firstFrameUrl?: string;
   lastFrameUrl?: string;
+  /** 衍生尾帧后置拼接(H3 Context-IR 新契约):缺省=旧格式 */
+  derivativeFirstFrames?: Array<{ shotIndex: number; imageUrl: string }>;
   model?: string;
   ratio?: string;
   duration?: number;
@@ -295,6 +333,7 @@ export class AiJobProcessor {
 
   constructor(
     private readonly aiModelService: AIModelService,
+    private readonly stylePreset: StylePresetService,
     private readonly charactersService: CharactersService,
     private readonly episodesService: EpisodesService,
     private readonly imageProcessingService: ImageProcessingService,
@@ -337,6 +376,7 @@ export class AiJobProcessor {
       genreGuide,
       genreHooks,
       creationMode,
+      styleGuide,
     } = job.data;
     this.logger.log(
       `[Job ${job.id}] Starting script generation, model: ${modelId}, isEnding: ${isEnding ? 'yes' : 'no'}, topic: ${topic.substring(0, 50)}...`,
@@ -355,6 +395,7 @@ export class AiJobProcessor {
           genreGuide,
           genreHooks,
           creationMode,
+          styleGuide,
         },
       );
       const duration = Date.now() - startTime;
@@ -402,13 +443,17 @@ export class AiJobProcessor {
 
   @Process('parse-script')
   async handleParseScript(job: Job<ParseScriptJobData>) {
-    const { modelId, script, previousCharacters } = job.data;
+    const { modelId, script, previousCharacters, agentType, subStyle, artStyle } = job.data;
     this.logger.log(`[Job ${job.id}] Starting parse-script`);
     const startTime = Date.now();
     try {
       const result = await this.aiModelService.parseScript(modelId, {
         script,
         previousCharacters,
+        // 视觉风格契约（队列透传三字段 → styleGuide），漏传=异步解析产出无风格角色提示词
+        styleGuide:
+          this.stylePreset.resolveStyleGuide(agentType, subStyle, artStyle) ||
+          undefined,
       });
       const duration = Date.now() - startTime;
       this.logger.log(
@@ -687,6 +732,65 @@ export class AiJobProcessor {
     }
   }
 
+  @Process('regenerate-episode-shots')
+  async handleRegenerateEpisodeShots(job: Job<RegenerateEpisodeShotsJobData>) {
+    const {
+      title,
+      description,
+      episodeIndex,
+      characters,
+      scenes,
+      props,
+      model,
+      episodeOutline,
+      maxEpisodeDuration,
+      creationMode,
+      agentType,
+      subStyle,
+      artStyle,
+      anchorPrevious,
+      anchorNext,
+      memberId,
+    } = job.data;
+    this.logger.log(
+      `[Job ${job.id}] Starting regenerate-episode-shots: 「${title || ''}」 index=${episodeIndex}`,
+    );
+    const startTime = Date.now();
+    try {
+      const result = await this.episodesService.regenerateEpisodeShots(
+        {
+          title,
+          description,
+          episodeIndex,
+          characters,
+          scenes,
+          props,
+          model,
+          episodeOutline,
+          maxEpisodeDuration,
+          creationMode,
+          agentType,
+          subStyle,
+          artStyle,
+          anchorPrevious,
+          anchorNext,
+        } as any,
+        memberId,
+      );
+      const duration = Date.now() - startTime;
+      this.logger.log(
+        `[Job ${job.id}] regenerate-episode-shots completed in ${duration}ms`,
+      );
+      // pollJobStatus 取 result.data：episode/truncated/repairStrategy 透传前端应用
+      return { success: true, data: result.data, duration };
+    } catch (error: any) {
+      this.logger.error(
+        `[Job ${job.id}] regenerate-episode-shots failed: ${error.message}`,
+      );
+      throw error;
+    }
+  }
+
   @Process('regenerate-view')
   async handleRegenerateView(job: Job<RegenerateViewJobData>) {
     const {
@@ -819,6 +923,9 @@ export class AiJobProcessor {
       episodeOutline,
       maxEpisodeDuration,
       creationMode,
+      agentType,
+      subStyle,
+      artStyle,
     } = job.data;
     this.logger.log(`[Job ${job.id}] Starting generate-episode`);
     const startTime = Date.now();
@@ -835,6 +942,10 @@ export class AiJobProcessor {
           episodeOutline,
           maxEpisodeDuration,
           creationMode,
+          // 风格三字段透传（episodes.service 内解析 styleGuide），漏传=异步生成丢失视觉风格契约
+          agentType,
+          subStyle,
+          artStyle,
         },
         memberId,
       );
@@ -1206,6 +1317,7 @@ export class AiJobProcessor {
       referenceAudioMap,
       firstFrameUrl,
       lastFrameUrl,
+      derivativeFirstFrames,
       model,
       ratio,
       duration,
@@ -1257,6 +1369,7 @@ export class AiJobProcessor {
           referenceAudioMap,
           firstFrameUrl,
           lastFrameUrl,
+          derivativeFirstFrames,
           model,
           ratio,
           duration,

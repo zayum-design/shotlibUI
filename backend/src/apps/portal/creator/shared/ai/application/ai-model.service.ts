@@ -8,11 +8,13 @@ import {
   extractJsonString,
   tryRepairIncompleteJson,
   fixMissingKeys,
+  JsonRepairStats,
 } from '../../core/utils/json-repair.utils';
 import type {
   ScriptGenerationOptions,
   ScriptParsingOptions,
   EpisodeGenerationOptions,
+  EpisodeShotsRegenerationOptions,
   LyricsGenerationOptions,
   CreativeIdeaOptions,
   CharacterInfo,
@@ -174,6 +176,7 @@ export class AIModelService {
       genreGuide,
       genreHooks,
       creationMode,
+      styleGuide,
     } = options;
 
     // 加载模板
@@ -194,6 +197,8 @@ export class AIModelService {
       genreGuide: genreGuide || '',
       genreHooks: genreHooks || '',
       modeGuide: this.promptLoader.loadScriptModeOverlay(creationMode),
+      // 视觉风格契约（电影风格/子风格/画风）：模板 {{#if styleGuide}} 注入，空串整块移除
+      styleGuide: styleGuide || '',
     });
   }
 
@@ -403,7 +408,11 @@ export class AIModelService {
             })
             .join('\n')
         : '';
-    return this.promptLoader.renderTemplate(template, { previousCharacters });
+    return this.promptLoader.renderTemplate(template, {
+      previousCharacters,
+      // 视觉风格契约（step1 电影风格/子风格/画风）：空串时 {{#if}} 条件块自动移除
+      styleGuide: options?.styleGuide || '',
+    });
   }
 
   /**
@@ -687,6 +696,8 @@ export class AIModelService {
     modelId: string,
     options: {
       script: string;
+      /** 视觉风格契约（step1 电影风格/子风格/画风解析文本）：补全角色的提示词与全片风格一致 */
+      styleGuide?: string;
       missing: Array<{
         name: string;
         age?: string;
@@ -721,6 +732,8 @@ export class AIModelService {
       .join('\n');
     const systemPrompt = this.promptLoader.renderTemplate(template, {
       missingList,
+      // 视觉风格契约（step1 电影风格/子风格/画风）：空串时 {{#if}} 条件块自动移除
+      styleGuide: options.styleGuide || '',
     });
 
     const response = await this.modelSDK.process({
@@ -1281,7 +1294,11 @@ export class AIModelService {
   async generateEpisodes(
     modelId: string,
     options: EpisodeGenerationOptions,
-  ): Promise<Episode[]> {
+  ): Promise<{
+    episodes: Episode[];
+    truncated?: boolean;
+    repairStrategy?: string;
+  }> {
     console.log(`[AIModelService] 使用模型 ${modelId} 生成片段`);
 
     try {
@@ -1323,11 +1340,14 @@ export class AIModelService {
         throw new Error(response.error?.message || '生成片段失败');
       }
 
-      // 解析 + 补全（同步调用与流式端点共用）
-      return this.finalizeGeneratedEpisodes(
-        response.data.content || '',
-        options,
-      );
+      // 解析 + 补全（Detailed 版：携带截断标记，同步/异步队列路径透传给前端告警，
+      // 与流式端点同源——修复管线丢弃性截断时 truncated=true，「静默不全」变可见）
+      const { episodes, truncated, repairStrategy } =
+        this.finalizeGeneratedEpisodesDetailed(
+          response.data.content || '',
+          options,
+        );
+      return { episodes, truncated, repairStrategy };
     } catch (error) {
       console.error(`[AIModelService] 生成片段失败:`, error);
       throw new Error(
@@ -1362,11 +1382,28 @@ export class AIModelService {
     content: string,
     options: EpisodeGenerationOptions,
   ): Episode[] {
+    return this.finalizeGeneratedEpisodesDetailed(content, options).episodes;
+  }
+
+  /**
+   * Detailed 版：额外携带截断标记——修复管线丢弃性截断（JSON 半截被截到
+   * 最后一个完整片段）时 truncated=true，流式端点透传给前端告警，
+   * 「静默不全」变可见。episodes 内容与 finalizeGeneratedEpisodes 恒等。
+   */
+  finalizeGeneratedEpisodesDetailed(
+    content: string,
+    options: EpisodeGenerationOptions,
+  ): {
+    episodes: Episode[];
+    truncated?: boolean;
+    repairStrategy?: string;
+  } {
     // 生成时间戳
     const timestamp = Date.now();
 
     // 解析返回的 JSON 数据
-    const parsedData = this.parseEpisodeGenerationResponse(content);
+    const parsedResult = this.parseEpisodeGenerationResponse(content);
+    const parsedData = parsedResult.data;
     console.log(
       `[AIModelService] 解析后 episodes 数量: ${parsedData.episodes?.length ?? 0}`,
     );
@@ -1410,7 +1447,11 @@ export class AIModelService {
       options.maxEpisodeDuration === 30 ? 30 : 15,
     );
     console.log(`[AIModelService] enrichEpisodes 后数量: ${episodes.length}`);
-    return episodes;
+    return {
+      episodes,
+      truncated: parsedResult.repair?.truncated,
+      repairStrategy: parsedResult.repair?.strategy,
+    };
   }
 
   buildEpisodeGenerationPrompt(
@@ -1471,30 +1512,255 @@ export class AIModelService {
       previousEndingState: options.previousEndingState || '',
       eventBuckets: options.eventBuckets || '',
       episodeModeGuide,
+      // 视觉风格契约（step1 电影风格/子风格/画风）：空串时 {{#if}} 条件块自动移除
+      styleGuide: options.styleGuide || '',
     });
 
     // 片段时长规则叠加层：以请求注入的上限为准（15s 或 30s,30s 仅长片段模型如 seedance2.5 支持），
     // 覆盖模板中的默认时长约束
-    const maxTotal = options.maxEpisodeDuration === 30 ? 30 : 15;
+    const durationRule = this.buildEpisodeDurationRule(
+      options.maxEpisodeDuration,
+    );
+
+    return rendered + durationRule;
+  }
+
+  /**
+   * 片段时长规则后缀（整集生成与单片段按简介重新生成共用）。
+   * 以请求注入的上限为准（15s 或 30s），覆盖模板中的默认时长约束。
+   */
+  private buildEpisodeDurationRule(maxEpisodeDuration?: number): string {
+    const maxTotal = maxEpisodeDuration === 30 ? 30 : 15;
     const rhythm =
       maxTotal >= 30
         ? '0-6s 建立 / 6-12s 引入 / 12-18s 发展 / 18-24s 高潮 / 24-30s 落点留钩'
         : '0-3s 建立 / 3-6s 引入 / 6-9s 发展 / 9-12s 高潮 / 12-15s 落点留钩';
-    const durationRule = `
+    return `
 
 【本次生成的片段时长规则（优先级高于模板中任何默认时长约束）】
 - 每个 episode 内所有 shots 的 duration 之和严禁超过 ${maxTotal} 秒；
 - 单个 shot duration ≥ 3 秒且 ≤ 10 秒；每个 episode 2-5 个 shot；
 - 每个 episode 的 shots 节奏结构按「${rhythm}」推进；
 - 对白字数与时长适配（正常语速约 2.5 字/秒），输出前逐集验算 duration 之和 ≤ ${maxTotal}。`;
-
-    return rendered + durationRule;
   }
 
   /**
-   * 从 AI 响应文本中提取 JSON 字符串
+   * 单片段按新简介重新生成分镜的 prompt 构建：
+   * 渲染 drama/episode-shots-regeneration 模板（命名契约/镜头合同/风格契约与整集生成同源），
+   * 时长规则后缀与整集生成共用同一函数。
    */
-  private parseEpisodeGenerationResponse(responseText: string): any {
+  buildEpisodeShotsRegenerationPrompt(
+    modelId: string,
+    options: EpisodeShotsRegenerationOptions,
+  ): string {
+    const { characters, scenes, props } = options;
+
+    const charactersText =
+      characters && characters.length > 0
+        ? characters
+            .map((c) => {
+              const ageInfo = c.age ? ` [年龄: ${c.age}]` : '';
+              return `- ${c.name}${ageInfo}: ${c.description || '暂无描述'}`;
+            })
+            .join('\n')
+        : '暂无角色信息';
+
+    const scenesText =
+      scenes && scenes.length > 0
+        ? scenes
+            .map((s) => `- ${s.name}: ${s.description || '暂无描述'}`)
+            .join('\n')
+        : '暂无场景信息';
+
+    const propsText =
+      props && props.length > 0
+        ? props
+            .map((p) => `- ${p.name}: ${p.description || '暂无描述'}`)
+            .join('\n')
+        : '暂无线索道具信息';
+
+    const template = this.promptLoader.loadPromptTemplate(
+      modelId,
+      'drama/episode-shots-regeneration',
+    );
+
+    const episodeModeGuide = this.promptLoader.loadEpisodeModeOverlay(
+      options.creationMode,
+    );
+
+    const rendered = this.promptLoader.renderTemplate(template, {
+      title: options.title || '',
+      description: options.description,
+      characters: charactersText,
+      scenes: scenesText,
+      props: propsText,
+      episodeModeGuide,
+      // 可选段：空串时 {{#if}} 条件块自动移除（与整集生成同机制）
+      styleGuide: options.styleGuide || '',
+      eventBuckets: options.eventBuckets || '',
+      anchorPrevious: options.anchorPrevious || '',
+      anchorNext: options.anchorNext || '',
+    });
+
+    console.log(
+      `[buildEpisodeShotsRegenerationPrompt] title=「${options.title || ''}」 清单: 角色${characters?.length ?? 0}/场景${scenes?.length ?? 0}/道具${props?.length ?? 0} 叠加层=${episodeModeGuide.length}字`,
+    );
+
+    return rendered + this.buildEpisodeDurationRule(options.maxEpisodeDuration);
+  }
+
+  /**
+   * 单片段按新简介重新生成分镜：
+   * 单次 LLM 调用（输出为单元素 episodes 数组，与整集生成同构）→ JSON 修复解析 →
+   * enrichSingleEpisode（index=真实下标，prevEp=undefined——衍生归属由前端保留原值，
+   * 此处判定的 isDerivative/continuity 仅为占位，不被采用）。
+   * 返回的新 episode id/model 均为占位，前端更新时必须保留原值。
+   */
+  async regenerateEpisodeShots(
+    modelId: string,
+    options: EpisodeShotsRegenerationOptions,
+  ): Promise<{ episode: Episode; truncated?: boolean; repairStrategy?: string }> {
+    const systemPrompt = this.buildEpisodeShotsRegenerationPrompt(
+      modelId,
+      options,
+    );
+    const timestamp = Date.now();
+
+    const parameters: Record<string, any> = {
+      temperature: 0.7,
+      maxTokens: 16000,
+    };
+    const isVolcEngineModel =
+      modelId.includes('volcengine') || modelId.includes('doubao');
+    if (!isVolcEngineModel) {
+      parameters.responseFormat = { type: 'json_object' };
+    }
+
+    const response = await this.modelSDK.process({
+      modelId,
+      taskType: 'text',
+      operation: 'generate',
+      input: { text: `片段简介：\n${options.description}` },
+      systemPrompt,
+      parameters,
+      options: { timeout: 600000 },
+    });
+
+    if (!response.success) {
+      throw new Error(response.error?.message || '重新生成分镜失败');
+    }
+
+    const parsedResult = this.parseEpisodeGenerationResponse(
+      response.data.content || '',
+    );
+    const rawEpisodes = parsedResult.data?.episodes || [];
+    if (rawEpisodes.length === 0) {
+      throw new Error('AI 未返回片段数据，请重试');
+    }
+    const rawEpisode = rawEpisodes[0];
+
+    const characterInfos: CharacterInfo[] = (options.characters || []).map(
+      (c) => ({
+        id: c.id || '',
+        name: c.name || '',
+        description: c.description,
+        avatarUrl: c.avatarUrl || (c.avatarUrls && c.avatarUrls[0]),
+        fullBodyUrl:
+          c.fullBodyUrl ||
+          (c.fullBodyUrls && c.fullBodyUrls[0]) ||
+          (c.fullBodyImages && c.fullBodyImages[0]?.imageUrl),
+      }),
+    );
+    const sceneInfos: SceneInfo[] = (options.scenes || []).map((s) => ({
+      id: s.id || '',
+      name: s.name || '',
+      description: s.description,
+      imageUrl: s.imageUrl || (s.imageUrls && s.imageUrls[0]),
+    }));
+
+    const episode = this.enrichSingleEpisode(
+      rawEpisode,
+      options.episodeIndex,
+      {
+        ...this.buildEnrichCtx(
+          timestamp,
+          characterInfos,
+          sceneInfos,
+          options.maxEpisodeDuration === 30 ? 30 : 15,
+        ),
+        // 单片段重生成无"上一片段原始输出"上下文；衍生归属由前端保留原值
+        prevEp: undefined,
+      },
+    );
+
+    console.log(
+      `[AIModelService] 按简介重新生成分镜完成: shots=${episode.shots?.length ?? 0} truncated=${parsedResult.repair?.truncated ?? false}`,
+    );
+    return {
+      episode,
+      truncated: parsedResult.repair?.truncated,
+      repairStrategy: parsedResult.repair?.strategy,
+    };
+  }
+
+  /**
+   * 单片段按简介重新生成分镜的解析+富化（SSE 流式端点用；同步/队列路径在
+   * regenerateEpisodeShots 内联同款逻辑）：parse → enrichSingleEpisode（真实下标，
+   * prevEp=undefined）。返回 episode 的 id/model/isDerivative 为占位，前端保留原值。
+   */
+  finalizeShotsRegeneration(
+    content: string,
+    options: EpisodeShotsRegenerationOptions,
+  ): { episode: any; truncated?: boolean; repairStrategy?: string } {
+    const parsedResult = this.parseEpisodeGenerationResponse(content);
+    const rawEpisodes = parsedResult.data?.episodes || [];
+    if (rawEpisodes.length === 0) {
+      throw new Error('AI 未返回片段数据，请重试');
+    }
+    const timestamp = Date.now();
+    const characterInfos: CharacterInfo[] = (options.characters || []).map(
+      (c) => ({
+        id: c.id || '',
+        name: c.name || '',
+        description: c.description,
+        avatarUrl: c.avatarUrl || (c.avatarUrls && c.avatarUrls[0]),
+        fullBodyUrl:
+          c.fullBodyUrl ||
+          (c.fullBodyUrls && c.fullBodyUrls[0]) ||
+          (c.fullBodyImages && c.fullBodyImages[0]?.imageUrl),
+      }),
+    );
+    const sceneInfos: SceneInfo[] = (options.scenes || []).map((s) => ({
+      id: s.id || '',
+      name: s.name || '',
+      description: s.description,
+      imageUrl: s.imageUrl || (s.imageUrls && s.imageUrls[0]),
+    }));
+    const episode = this.enrichSingleEpisode(rawEpisodes[0], options.episodeIndex, {
+      ...this.buildEnrichCtx(
+        timestamp,
+        characterInfos,
+        sceneInfos,
+        options.maxEpisodeDuration === 30 ? 30 : 15,
+      ),
+      prevEp: undefined,
+    });
+    return {
+      episode,
+      truncated: parsedResult.repair?.truncated,
+      repairStrategy: parsedResult.repair?.strategy,
+    };
+  }
+
+  /**
+   * 从 AI 响应文本中提取 JSON 字符串。
+   * 返回 { data, repair? }：repair 仅在「修复管线实际丢弃了尾部内容」（截断修复）
+   * 且解析成功时携带——上游据此对部分结构打 truncated 标记，静默残缺不再无声。
+   */
+  private parseEpisodeGenerationResponse(responseText: string): {
+    data: any;
+    repair?: { truncated: boolean; strategy: string };
+  } {
     try {
       // 使用 extractJsonString 更精确地提取 JSON（处理代码块、包裹等）
       const jsonString = extractJsonString(responseText);
@@ -1509,7 +1775,7 @@ export class AIModelService {
       console.log(
         `[AIModelService] JSON.parse 成功, episodes 类型: ${typeof parsed.episodes}, 是否为数组: ${Array.isArray(parsed.episodes)}`,
       );
-      return parsed;
+      return { data: parsed };
     } catch (error) {
       console.error('[AIModelService] 解析片段生成 JSON 失败:', error);
       console.error('原始响应长度:', responseText.length);
@@ -1532,10 +1798,11 @@ export class AIModelService {
         );
       }
 
-      // 尝试修复不完整的 JSON
-      const repairedJson = tryRepairIncompleteJson(responseText);
+      // 尝试修复不完整的 JSON（stats 出参捕获丢弃性截断）
+      const repairStats: JsonRepairStats = { truncated: false, strategy: '' };
+      const repairedJson = tryRepairIncompleteJson(responseText, repairStats);
       console.log(
-        `[AIModelService] tryRepairIncompleteJson 结果长度: ${repairedJson?.length ?? 0}`,
+        `[AIModelService] tryRepairIncompleteJson 结果长度: ${repairedJson?.length ?? 0} 截断修复: ${repairStats.truncated}(${repairStats.strategy})`,
       );
       if (repairedJson) {
         try {
@@ -1544,7 +1811,12 @@ export class AIModelService {
           console.log(
             `[AIModelService] 修复后 JSON.parse 成功, episodes 类型: ${typeof parsed.episodes}, 是否为数组: ${Array.isArray(parsed.episodes)}`,
           );
-          return parsed;
+          return {
+            data: parsed,
+            repair: repairStats.truncated
+              ? { truncated: true, strategy: repairStats.strategy }
+              : undefined,
+          };
         } catch (repairError) {
           console.error(
             '[AIModelService] 修复后的 JSON 仍然解析失败:',
@@ -1611,8 +1883,23 @@ export class AIModelService {
     scenes?: SceneInfo[],
     maxTotalDuration = 15,
   ): Episode[] {
-    const videoModels = ['SVD', 'DynamiCamera', 'MorphStudio'];
+    const ctx = this.buildEnrichCtx(timestamp, characters, scenes, maxTotalDuration);
+    return episodes.map((ep, index) =>
+      this.enrichSingleEpisode(ep, index, {
+        ...ctx,
+        // 衍生机械兜底需要上一片段的原始输出（description/shots 文本）
+        prevEp: episodes[index - 1],
+      }),
+    );
+  }
 
+  /** enrich 上下文（map 构建一次，整批/单片段复用） */
+  private buildEnrichCtx(
+    timestamp: number,
+    characters?: CharacterInfo[],
+    scenes?: SceneInfo[],
+    maxTotalDuration = 15,
+  ) {
     // 构建角色和场景名称映射（用于替换）
     const characterMap = new Map<string, CharacterInfo>();
     const sceneMap = new Map<string, SceneInfo>();
@@ -1632,8 +1919,49 @@ export class AIModelService {
       });
     }
 
-    return episodes.map((ep, index) => {
-      const episodeId = randomUUID();
+    return {
+      timestamp,
+      characterMap,
+      sceneMap,
+      maxTotalDuration,
+      videoModels: ['SVD', 'DynamiCamera', 'MorphStudio'],
+    };
+  }
+
+  /**
+   * 单 episode 富化：shots 标记替换/id 兜底/默认分镜/时长钳制/videoPrompt 拼接/
+   * 首尾帧提示词替换/衍生三级判定。整批 enrichEpisodes 与单片段按简介重新生成
+   * （regenerateEpisodeShots）共用，index 必须为片段在整集中的真实下标
+   * （衍生判定"第 1 个片段恒 false"与 model 轮转取值都依赖它）。
+   * prevEp=上一片段原始输出（机械兜底用），单片段重生成场景传 undefined。
+   */
+  private enrichSingleEpisode(
+    ep: any,
+    index: number,
+    ctx: {
+      timestamp: number;
+      characterMap: Map<string, CharacterInfo>;
+      sceneMap: Map<string, SceneInfo>;
+      maxTotalDuration: number;
+      videoModels: string[];
+      prevEp?: any;
+    },
+  ): Episode & {
+    /** 未替换标记的原始拼接（整集生成产物既有扩展字段） */
+    rawVideoPrompt?: string;
+    rawFirstFramePrompt?: string;
+    rawLastFramePrompt?: string;
+    rawFirstLastFrameVideoPrompt?: string;
+  } {
+    const {
+      timestamp,
+      characterMap,
+      sceneMap,
+      maxTotalDuration,
+      videoModels,
+    } = ctx;
+    const prevEp = ctx.prevEp;
+    const episodeId = randomUUID();
 
       // 处理分镜数据
       let shots: any[] = (ep.shots || []).map(
@@ -1768,22 +2096,56 @@ export class AIModelService {
           )
         : '';
 
-      // 衍生片段标记：LLM 判断与上一片段同场景且时间紧接延续时输出 continuesFromPrevious=true，
-      // 前端据此开启「衍生片段」开关（生成时以上一视频末帧作为本片段分镜1首帧参照）。
-      // 第 1 个片段恒为 false（无上一片段可承接）
-      // 宽松解析：兼容字符串 "true"（部分模型 JSON 输出布尔/字符串混用，严格 === 曾导致
-      // 全量 isDerivative=false 的回归）；字段完全缺失时按【场景:X】标记兜底判定，
-      // LLM 明确输出 false 时尊重模型判断、不兜底
+      // 衍生片段标记（三级判定，宁 false 勿 true——错接=画面穿帮，漏接=仅放弃锚定）：
+      // ① LLM 输出 continuity 四项自检（sameScene/sameCast/timeContinuous/anchorEnding）
+      //    → 全 true 才衍生。同场景只是必要条件：同场景换人物组会串脸、时间跳跃硬接旧光线、
+      //    上段结尾收束定格无动作可承接——旧"仅同场景"判定均会误选。
+      // ② continuity 缺失 → 回退 continuesFromPrevious 旧字段（宽松解析布尔/字符串，
+      //    严格 === 曾导致全量 false 回归；LLM 明确 false 时尊重、不兜底）。
+      // ③ 旧字段也缺失 → 机械兜底：同场景 + 末镜/首镜出镜角色有交集
+      //    （【角色:X】标记提取；双方都无角色标记时退回纯同场景）。
+      // 第 1 个片段恒为 false（无上一片段可承接）。
       const rawContinues = ep.continuesFromPrevious;
+      const rawContinuity = ep.continuity;
       let isDerivative = false;
+      let continuityOut: Episode['continuity'] | undefined;
+      const looseBool = (v: any): boolean =>
+        v === true ||
+        (typeof v === 'string' && v.trim().toLowerCase() === 'true');
       if (index > 0) {
-        const llmFlag =
-          rawContinues === true ||
-          (typeof rawContinues === 'string' &&
-            rawContinues.trim().toLowerCase() === 'true');
-        if (rawContinues === undefined || rawContinues === null) {
-          // 字段缺失 → 同场景兜底：相邻片段首个【场景:X】标记一致则视为延续
-          const prevEp = episodes[index - 1];
+        if (
+          rawContinuity &&
+          typeof rawContinuity === 'object' &&
+          Object.keys(rawContinuity).length > 0
+        ) {
+          // ① 四项自检：全 true 才衍生；任一项缺失/非 true 视为 false
+          const items = {
+            sameScene: looseBool(rawContinuity.sameScene),
+            sameCast: looseBool(rawContinuity.sameCast),
+            timeContinuous: looseBool(rawContinuity.timeContinuous),
+            anchorEnding: looseBool(rawContinuity.anchorEnding),
+          };
+          isDerivative = Object.values(items).every(Boolean);
+          continuityOut = items;
+          const llmFlag = looseBool(rawContinues);
+          if (isDerivative !== llmFlag) {
+            console.warn(
+              `[AIModelService] 片段${index + 1}「${ep.title || ''}」continuity 与 continuesFromPrevious 矛盾` +
+                `（continuity 四项=${JSON.stringify(items)}, continuesFromPrevious=${JSON.stringify(rawContinues)}）→ 以 continuity 为准`,
+            );
+          }
+          console.log(
+            `[AIModelService] 片段${index + 1}「${ep.title || ''}」continuity 自检: ` +
+              `sameScene=${items.sameScene} sameCast=${items.sameCast} timeContinuous=${items.timeContinuous} anchorEnding=${items.anchorEnding} → isDerivative=${isDerivative}`,
+          );
+        } else if (rawContinues === undefined || rawContinues === null) {
+          // ③ 机械兜底：同场景 + 末镜/首镜出镜角色有交集（双方都无角色标记时退回纯同场景）
+          const shotPrompts = (e: any, which: 'first' | 'last') => {
+            const list = (e?.shots || []).map((s: any) => s?.prompt || '');
+            return which === 'first' ? (list[0] || '') : (list[list.length - 1] || '');
+          };
+          const castOf = (text: string): string[] =>
+            Array.from(text.matchAll(/【\s*角色\s*[:：]\s*([^】（]+)/g)).map((m) => m[1].trim());
           const prevScene = extractSceneMarker(
             `${prevEp?.description || ''}\n` +
               (prevEp?.shots || [])
@@ -1794,18 +2156,35 @@ export class AIModelService {
             `${ep.description || ''}\n` +
               (ep.shots || []).map((s: any) => s?.prompt || '').join('\n'),
           );
-          isDerivative = !!prevScene && prevScene === curScene;
+          const sameScene = !!prevScene && prevScene === curScene;
+          let castOverlap: boolean | null = null;
+          if (sameScene) {
+            const prevCast = castOf(shotPrompts(prevEp, 'last'));
+            const curCast = castOf(shotPrompts(ep, 'first'));
+            if (prevCast.length > 0 && curCast.length > 0) {
+              castOverlap = prevCast.some((c) => curCast.includes(c));
+            }
+          }
+          isDerivative = sameScene && castOverlap !== false;
+          continuityOut = {
+            sameScene,
+            sameCast: castOverlap !== false,
+            timeContinuous: sameScene,
+            anchorEnding: sameScene,
+          };
           console.log(
-            `[AIModelService] 片段${index + 1}「${ep.title || ''}」缺失 continuesFromPrevious,` +
-              `同场景兜底: 上场景=${prevScene || '(无)'} 本场景=${curScene || '(无)'} → isDerivative=${isDerivative}`,
+            `[AIModelService] 片段${index + 1}「${ep.title || ''}」缺失 continuity/continuesFromPrevious,` +
+              `机械兜底: 同场景=${sameScene}(上=${prevScene || '(无)'} 本=${curScene || '(无)'}) ` +
+              `末镜/首镜角色交集=${castOverlap === null ? '(无标记,退回同场景)' : castOverlap} → isDerivative=${isDerivative}`,
           );
         } else {
-          isDerivative = llmFlag;
+          // ② 回退旧字段
+          isDerivative = looseBool(rawContinues);
+          console.log(
+            `[AIModelService] 片段${index + 1}「${ep.title || ''}」continuesFromPrevious=` +
+              `${JSON.stringify(rawContinues)}(类型${typeof rawContinues}) → isDerivative=${isDerivative}`,
+          );
         }
-        console.log(
-          `[AIModelService] 片段${index + 1}「${ep.title || ''}」continuesFromPrevious=` +
-            `${JSON.stringify(rawContinues)}(类型${typeof rawContinues}) → isDerivative=${isDerivative}`,
-        );
       }
 
       return {
@@ -1825,8 +2204,8 @@ export class AIModelService {
         firstFrameDialogue: ep.firstFrameDialogue || '',
         lastFrameDialogue: ep.lastFrameDialogue || '',
         isDerivative,
+        continuity: continuityOut,
       };
-    });
   }
 
   /**

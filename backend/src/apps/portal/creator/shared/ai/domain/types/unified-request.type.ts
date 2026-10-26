@@ -30,6 +30,12 @@ export interface UnifiedInput {
   referenceImageUrls?: string[];
   referenceVideoUrls?: string[];
   referenceAudioUrls?: string[];
+  /**
+   * 衍生尾帧后置拼接(H3 Context-IR 新契约):运行时截取的上一视频尾帧,
+   * 不进 IR 输入(保证 IR 缓存签名稳定),由厂商适配器在生成前追加为参考数组
+   * 最后一张并按分镜注入首帧引导语。仅 comfyui H3 链路发送,其他厂商忽略。
+   */
+  derivativeFirstFrames?: Array<{ shotIndex: number; imageUrl: string }>;
 
   // 原始输入（透传）
   raw?: any;

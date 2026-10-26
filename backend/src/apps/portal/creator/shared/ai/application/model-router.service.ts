@@ -11,6 +11,7 @@ import {
 import { CircuitBreakerService } from './circuit-breaker.service';
 import { HealthMonitorService } from './health-monitor.service';
 import { LoadBalancerService } from './load-balancer.service';
+import { ModelConfigService } from '@/shared/providers/model-config.service';
 import {
   ModelException,
   ModelNotFoundException,
@@ -43,6 +44,7 @@ export class ModelRouterService implements OnModuleInit {
     private readonly circuitBreaker: CircuitBreakerService,
     private readonly healthMonitor: HealthMonitorService,
     private readonly loadBalancer: LoadBalancerService,
+    private readonly modelConfigService: ModelConfigService,
   ) {}
 
   onModuleInit() {
@@ -345,6 +347,13 @@ export class ModelRouterService implements OnModuleInit {
   /**
    * 查找 fallback 模型
    * 同类型、同能力的其他健康模型
+   *
+   * 启用范围约束(2026-10-23 治理):候选必须同时存在于 model.json 的
+   * enabled 变体集合中——与前端模型列表同源(model-registry.controller
+   * 的 enabledVariantIds 逻辑),防止"前端没启用的模型"(如 volcengine
+   * 豆包变体 enabled:false)被静默兜底调用(实际案例:ComfyUI 宕机时
+   * qwen-image-t2i 请求被静默改派到 doubao-seedream,用户无感知)。
+   * model.json 每次实时读取,改动即时生效,无需重启。
    */
   private findFallbackModels(
     originalModelId: string,
@@ -356,11 +365,36 @@ export class ModelRouterService implements OnModuleInit {
     const fallbacks: string[] = [];
     const originalCaps = new Set(originalAdapter.config.capabilities);
 
+    // 前端启用集合:所有 provider model.json 中 enabled 变体 id 的并集
+    const enabledVariantIds = new Set<string>();
+    for (const config of this.modelConfigService.getAllModelConfigs()) {
+      for (const variant of config.variants || []) {
+        if (variant.enabled) {
+          enabledVariantIds.add(variant.id);
+        }
+      }
+    }
+    if (enabledVariantIds.size === 0) {
+      this.logger.warn(
+        `[ModelRouter] fallback 启用集合为空:model.json 中无任何 enabled 变体,` +
+          `原模型 ${originalModelId} 失败后将无兜底可用(返回可见失败)`,
+      );
+    }
+
     for (const [modelId, reg] of this.adapters.entries()) {
       if (modelId === originalModelId) continue;
       if (reg.adapter.config.modelType !== taskType) continue;
       if (!reg.adapter.config.enabled) continue;
       if (!this.healthMonitor.isHealthy(modelId)) continue;
+
+      // 启用范围约束:不在 model.json enabled 集合中的模型不参与兜底
+      // (含适配器主 ID——前端列表只展示变体,主 ID 不在集合内即被排除)
+      if (!enabledVariantIds.has(modelId)) {
+        this.logger.log(
+          `[ModelRouter] fallback 候选 ${modelId} 未在 model.json 启用集合中,跳过(防静默跨厂商兜底)`,
+        );
+        continue;
+      }
 
       // 检查能力重叠
       const hasOverlap = reg.adapter.config.capabilities.some((cap) =>
@@ -369,6 +403,16 @@ export class ModelRouterService implements OnModuleInit {
       if (hasOverlap) {
         fallbacks.push(modelId);
       }
+    }
+
+    if (fallbacks.length > 0) {
+      this.logger.log(
+        `[ModelRouter] ${originalModelId} 的兜底候选: ${fallbacks.join(', ')}`,
+      );
+    } else {
+      this.logger.warn(
+        `[ModelRouter] ${originalModelId} 无可用兜底模型(启用集合+健康+能力过滤后为空),失败将向上抛出`,
+      );
     }
 
     return fallbacks;

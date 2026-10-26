@@ -11,6 +11,7 @@ import {
 import {
   AdapterConfig,
   IModelAdapter,
+  StreamProcessResult,
 } from '@/shared/ai/domain/types/model-adapter.type';
 import {
   HealthStatus,
@@ -750,12 +751,14 @@ export abstract class BaseAdapter implements IModelAdapter {
    * 与正文（content）增量。通用实现依赖子类的 transformRequest 构造请求体，
    * stream: true 经 parameters 透传（各家 transformRequest 已支持）。
    * 目前仅文本类适配器使用（剧本生成深度思考等场景）。
+   * 生成器 return 值携带 finish_reason（length=输出被 max_tokens 截断），
+   * 供 streamProcessWithResume 感知截断并续写——不经过事件通道（会污染 controller 累计）。
    */
   async *streamProcess(
     request: UnifiedModelRequest,
   ): AsyncGenerator<
     { type: 'reasoning' | 'content'; delta: string },
-    void,
+    StreamProcessResult,
     undefined
   > {
     const body = this.transformRequest({
@@ -783,6 +786,9 @@ export abstract class BaseAdapter implements IModelAdapter {
     let lastLogAt = Date.now();
     let reasoningChars = 0;
     let contentChars = 0;
+    // 结束原因：多个 chunk 均可能携带 finish_reason（有的 provider 在独立空 delta chunk 上发），
+    // 记录最后一个非空值；reasoning 模型思考耗尽预算时为 'length'，正文 0 字或半截
+    let finishReason: string | undefined;
     // <think> 分流:M3 等模型思考内嵌 content,统一拆成 reasoning 事件
     const splitter = createThinkTagSplitter();
     const emitSplit = function* (
@@ -797,6 +803,10 @@ export abstract class BaseAdapter implements IModelAdapter {
     try {
       for await (const chunk of this.parseSseChunks(response)) {
         const delta = chunk?.choices?.[0]?.delta;
+        const chunkFinish = chunk?.choices?.[0]?.finish_reason;
+        if (typeof chunkFinish === 'string' && chunkFinish) {
+          finishReason = chunkFinish;
+        }
         if (delta?.reasoning_content) {
           reasoningChars += String(delta.reasoning_content).length;
           yield { type: 'reasoning', delta: String(delta.reasoning_content) };
@@ -813,17 +823,21 @@ export abstract class BaseAdapter implements IModelAdapter {
       }
       yield* emitSplit(splitter.flush());
       this.logger.log(
-        `[streamProcess] model=${request.modelId} 流式结束 elapsed=${Math.round((Date.now() - startedAt) / 1000)}s reasoning=${reasoningChars}字符 content=${contentChars}字符`,
+        `[streamProcess] model=${request.modelId} 流式结束 elapsed=${Math.round((Date.now() - startedAt) / 1000)}s reasoning=${reasoningChars}字符 content=${contentChars}字符 finish_reason=${finishReason ?? '无'}`,
       );
+      return { finishReason };
     } finally {
       done();
     }
   }
 
   /**
-   * 带断点续传的流式文本生成：包装 streamProcess，上游断流（总超时 AbortError /
-   * 空闲停滞 / 连接中断等可重试错误）时自动携带「已产出内容尾部 + 续传指令」重试，
-   * 对下游透明地继续产出事件。客户端主动断开（abortSignal.aborted）不重试。
+   * 带断点续传的流式文本生成：包装 streamProcess，两类中断自动携带
+   * 「已产出内容尾部 + 续传指令」重试，对下游透明地继续产出事件。
+   * 客户端主动断开（abortSignal.aborted）不重试。两类中断：
+   * ① 异常断流（总超时 AbortError / 空闲停滞 / 连接中断等可重试错误）；
+   * ② finish_reason=length 截断（reasoning 模型思考耗尽 max_tokens 预算，
+   *    上游照常发 [DONE] 正常收尾——kimi-k3 生产事故：思考 10.5 万字符正文 0 字）。
    *
    * 语义保证：
    * - 首次尝试与 streamProcess 逐字节等价（dedupActive=false 零开销透传，零回归红线）；
@@ -834,13 +848,15 @@ export abstract class BaseAdapter implements IModelAdapter {
    * - 重试请求把续传指令追加到 input.text，systemPrompt / parameters / options 原样保留
    *   （含 abortSignal）。重试 maxTokens 预算重置是必要代价（思考阶段续传需完整新预算），
    *   总量被前端 SSE 总超时（45min）自然封顶。
+   * - 生成器 return 值携带最后一次尝试的 finish_reason（仅自然收尾时返回；
+   *   length 预算耗尽抛 OUTPUT_TRUNCATED_BY_LENGTH）。
    */
   async *streamProcessWithResume(
     request: UnifiedModelRequest,
     opts?: { maxRetries?: number },
   ): AsyncGenerator<
     { type: 'reasoning' | 'content'; delta: string },
-    void,
+    StreamProcessResult,
     undefined
   > {
     const maxRetries = opts?.maxRetries ?? STREAM_RESUME_MAX_RETRIES;
@@ -850,6 +866,10 @@ export abstract class BaseAdapter implements IModelAdapter {
     // 只累计实际 yield 出去的值，保证与 controller 侧累计恒等。
     let reasoningSoFar = '';
     let contentSoFar = '';
+    // 上一轮尝试的中断原因：仅在两个重试入口赋值（catch 可重试路径='stream-cut'、
+    // 成功路径 length 分支='length'），任何一轮重试前必被刷新——不存在残留旧值路径，
+    // 下一轮指令构建按它分流，无需跨轮重置逻辑。
+    let lastAttemptInterrupt: 'stream-cut' | 'length' = 'stream-cut';
 
     for (let attempt = 0; ; attempt++) {
       // 重试间隙客户端断开：abort 事件只派发一次，重试发起新 fetch 前必须显式检查，
@@ -869,23 +889,49 @@ export abstract class BaseAdapter implements IModelAdapter {
         const tail = (inContentPhase ? contentSoFar : reasoningSoFar).slice(
           -STREAM_RESUME_TAIL_CHARS,
         );
-        const instruction = inContentPhase
-          ? [
-              '',
-              '【续传指令】上一次生成因网络中断，正文输出到一半被截断。以下是你已输出正文的末尾（截断点，仅供衔接参考）：',
-              '<<<已输出正文末尾>>>',
-              tail,
-              '<<<结束>>>',
-              '请从上述截断点继续逐字输出正文剩余部分：严禁重复「已输出正文末尾」中的任何文字，严禁重新开头或输出开场白/解释，直接输出正文的后续内容。',
-            ].join('\n')
-          : [
-              '',
-              '【续传指令】上一次生成因网络中断，思考过程进行到一半被截断。以下是你此前思考记录的末尾（仅供衔接参考）：',
-              '<<<已思考内容末尾>>>',
-              tail,
-              '<<<结束>>>',
-              '请基于以上思考记录继续完成剩余思考（不要重复已有内容），然后从头完整输出全部正文（正文此前尚未输出任何内容）。',
-            ].join('\n');
+        // 指令按「上一轮中断原因 × 正文阶段」三分支：
+        // - 异常断流：维持原指令原文（零回归红线）；
+        // - length+正文有：正文续传指令，仅把「因网络中断」换成「因输出长度达到上限被截断」；
+        // - length+正文空（reasoning 模型思考吃满输出预算的生产主场景）：要求立即止思
+        //   直接输出正文——若仍复用「继续思考」指令，temperature=1 下大概率再跑满长思考白耗预算。
+        let instruction: string;
+        if (lastAttemptInterrupt === 'length' && !inContentPhase) {
+          instruction = [
+            '',
+            '【续传指令】上一次生成时你的思考用尽了全部输出预算，正文一个字都还没来得及输出。以下是你此前思考记录的末尾（仅供衔接参考）：',
+            '<<<已思考内容末尾>>>',
+            tail,
+            '<<<结束>>>',
+            '你的思考预算已用尽。思考已充分，立即停止思考，不要再输出任何思考内容，直接从头完整输出全部正文（正文此前尚未输出任何内容）。',
+          ].join('\n');
+        } else if (lastAttemptInterrupt === 'length') {
+          instruction = [
+            '',
+            '【续传指令】上一次生成因输出长度达到上限被截断，正文输出到一半被截断。以下是你已输出正文的末尾（截断点，仅供衔接参考）：',
+            '<<<已输出正文末尾>>>',
+            tail,
+            '<<<结束>>>',
+            '请从上述截断点继续逐字输出正文剩余部分：严禁重复「已输出正文末尾」中的任何文字，严禁重新开头或输出开场白/解释，直接输出正文的后续内容。',
+          ].join('\n');
+        } else {
+          instruction = inContentPhase
+            ? [
+                '',
+                '【续传指令】上一次生成因网络中断，正文输出到一半被截断。以下是你已输出正文的末尾（截断点，仅供衔接参考）：',
+                '<<<已输出正文末尾>>>',
+                tail,
+                '<<<结束>>>',
+                '请从上述截断点继续逐字输出正文剩余部分：严禁重复「已输出正文末尾」中的任何文字，严禁重新开头或输出开场白/解释，直接输出正文的后续内容。',
+              ].join('\n')
+            : [
+                '',
+                '【续传指令】上一次生成因网络中断，思考过程进行到一半被截断。以下是你此前思考记录的末尾（仅供衔接参考）：',
+                '<<<已思考内容末尾>>>',
+                tail,
+                '<<<结束>>>',
+                '请基于以上思考记录继续完成剩余思考（不要重复已有内容），然后从头完整输出全部正文（正文此前尚未输出任何内容）。',
+              ].join('\n');
+        }
 
         if (request.input.messages?.length) {
           attemptRequest = {
@@ -922,7 +968,25 @@ export abstract class BaseAdapter implements IModelAdapter {
       };
 
       try {
-        for await (const ev of this.streamProcess(attemptRequest)) {
+        // 闭包包装器捕获内层生成器的 return 值（finish_reason）：for-await 拿不到
+        // 生成器返回值，yield* 又无法与循环体内的去重/累计逻辑共存——用包装器把
+        // return 写进外层变量，事件序列逐字节透传不变。提前终止（客户端断开）时
+        // attemptFinish 不赋值，走异常路径，无影响。
+        let attemptFinish: StreamProcessResult | undefined;
+        const wrap = async function* (
+          gen: AsyncGenerator<
+            { type: 'reasoning' | 'content'; delta: string },
+            StreamProcessResult,
+            undefined
+          >,
+        ): AsyncGenerator<
+          { type: 'reasoning' | 'content'; delta: string },
+          void,
+          undefined
+        > {
+          attemptFinish = yield* gen;
+        };
+        for await (const ev of wrap(this.streamProcess(attemptRequest))) {
           if (ev.type === 'reasoning') {
             reasoningSoFar += ev.delta;
             yield ev;
@@ -949,7 +1013,36 @@ export abstract class BaseAdapter implements IModelAdapter {
           contentSoFar += flushed;
           yield { type: 'content', delta: flushed };
         }
-        return;
+        // finish_reason=length：正文被 max_tokens 截断（reasoning 模型思考耗尽预算时
+        // 正文 0 字或半截），上游照常发 [DONE]——纳入断点续传，不再静默返回残缺内容
+        if (attemptFinish?.finishReason === 'length') {
+          if (attempt >= maxRetries) {
+            throw new ModelException(
+              `模型输出达到长度上限被截断（共${maxRetries + 1}次尝试，思考${reasoningSoFar.length}字/正文${contentSoFar.length}字），请缩小生成范围或切换模型`,
+              'OUTPUT_TRUNCATED_BY_LENGTH',
+              504,
+              false,
+            );
+          }
+          lastAttemptInterrupt = 'length';
+          this.logger.warn(
+            `[streamResume] model=${request.modelId} 第${attempt + 1}/${maxRetries + 1}次尝试 finish_reason=length 截断，` +
+              `已累计 reasoning=${reasoningSoFar.length}字符 content=${contentSoFar.length}字符，` +
+              `${STREAM_RESUME_RETRY_DELAY_MS}ms 后自动续写`,
+          );
+          // 续传提示下发到思考行：对用户解释停顿，兼作重试间隙的 SSE 心跳。
+          // 不计入 reasoningSoFar（不回注提示词）
+          yield {
+            type: 'reasoning',
+            delta: '\n\n[输出达到长度上限被截断，正在自动续写…]\n\n',
+          };
+          await new Promise((resolve) =>
+            setTimeout(resolve, STREAM_RESUME_RETRY_DELAY_MS),
+          );
+          // 等待期间客户端断开 → 下一轮循环开头的 aborted 检查抛出
+          continue;
+        }
+        return { finishReason: attemptFinish?.finishReason };
       } catch (err: any) {
         // 先冲刷已接收未下发的净增量：保证 contentSoFar 与已下发事件一致，
         // 否则重试后的去重基准缺失、缓冲内容丢失
@@ -967,6 +1060,10 @@ export abstract class BaseAdapter implements IModelAdapter {
         const retryable =
           !isClientAbort && !exhausted && (!isModelException || err.retryable);
         if (!retryable) throw err;
+
+        // 刷新中断原因：本轮是异常断流（覆盖上一轮可能残留的 'length'——
+        // length 续传后本轮又遇断流时，下一轮指令必须按断流语义构建）
+        lastAttemptInterrupt = 'stream-cut';
 
         const errBrief = isModelException
           ? `${err.code}: ${err.message}`

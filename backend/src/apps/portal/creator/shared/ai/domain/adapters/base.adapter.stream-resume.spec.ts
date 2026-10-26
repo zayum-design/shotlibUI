@@ -13,6 +13,7 @@ import {
 } from './base.adapter';
 import { ModelException } from '@/shared/ai/domain/exceptions/model.exception';
 import type { UnifiedModelRequest } from '@/shared/ai/domain/types/unified-request.type';
+import type { StreamProcessResult } from '@/shared/ai/domain/types/model-adapter.type';
 
 type Chunk = { type: 'reasoning' | 'content'; delta: string };
 type Step = Chunk | Error;
@@ -31,6 +32,8 @@ class StubAdapter extends BaseAdapter {
   attempts: UnifiedModelRequest[] = [];
   /** 每个元素是一次尝试的剧本 */
   scenario: Step[][] = [];
+  /** 每个元素是一次尝试的 finish_reason（不设置则 undefined=上游未下发，走原行为） */
+  finishReasons: (string | undefined)[] = [];
 
   protected async doInitialize() {}
   async healthCheck() {
@@ -49,13 +52,16 @@ class StubAdapter extends BaseAdapter {
     return {} as any;
   }
 
-  async *streamProcess(request: UnifiedModelRequest) {
+  async *streamProcess(
+    request: UnifiedModelRequest,
+  ): AsyncGenerator<Chunk, StreamProcessResult, undefined> {
     this.attempts.push(request);
     const script = this.scenario[this.attempts.length - 1] || [];
     for (const step of script) {
       if (step instanceof Error) throw step;
       yield step;
     }
+    return { finishReason: this.finishReasons[this.attempts.length - 1] };
   }
 }
 
@@ -82,6 +88,19 @@ async function collect(gen: AsyncGenerator<Chunk>): Promise<Chunk[]> {
 
 function joined(events: Chunk[], type: 'reasoning' | 'content'): string {
   return events.filter((e) => e.type === type).map((e) => e.delta).join('');
+}
+
+/** 收集事件并保留生成器 return 值（finish_reason）：手动 next 循环，for-await 拿不到 return */
+async function collectWithResult(
+  gen: AsyncGenerator<Chunk, StreamProcessResult, undefined>,
+): Promise<{ events: Chunk[]; result: StreamProcessResult }> {
+  const events: Chunk[] = [];
+  const it = gen[Symbol.asyncIterator]();
+  for (;;) {
+    const { value, done } = await it.next();
+    if (done) return { events, result: value as StreamProcessResult };
+    events.push(value as Chunk);
+  }
 }
 
 describe('stripResumeOverlap 重叠去重', () => {
@@ -241,5 +260,103 @@ describe('streamProcessWithResume 断点续传', () => {
       '客户端已断开',
     );
     expect(stub.attempts.length).toBe(1); // 未发起第二次
+  });
+
+  // ===== finish_reason=length 截断纳入续传（kimi-k3 思考吃满 max_tokens 预算治理）=====
+
+  it('length+思考空(思考吃满预算):回注思考尾部+止思指令重试,attempts=2', async () => {
+    const stub = new StubAdapter();
+    stub.scenario = [
+      [{ type: 'reasoning', delta: '长思考' }],
+      [{ type: 'content', delta: '正文' }],
+    ];
+    stub.finishReasons = ['length', undefined];
+    const events = await collect(
+      stub.streamProcessWithResume(baseRequest()) as AsyncGenerator<Chunk>,
+    );
+    expect(stub.attempts.length).toBe(2);
+    expect(joined(events, 'content')).toBe('正文');
+    // 续传心跳:截断文案(区别于断流的「自动断点续传」)
+    expect(joined(events, 'reasoning')).toContain('输出达到长度上限被截断');
+    const resumeText = stub.attempts[1].input.text || '';
+    expect(resumeText).toContain('<<<已思考内容末尾>>>');
+    expect(resumeText).toContain('长思考');
+    // 止思指令:防止重试再跑满长思考白耗预算
+    expect(resumeText).toContain('立即停止思考');
+  });
+
+  it('length+正文有:正文续传指令,重叠去重生效,最终 return 携带 finishReason', async () => {
+    const stub = new StubAdapter();
+    stub.scenario = [
+      [{ type: 'content', delta: 'ABCD' }],
+      [{ type: 'content', delta: 'CDEFG' }],
+    ];
+    stub.finishReasons = ['length', 'stop'];
+    const { events, result } = await collectWithResult(
+      stub.streamProcessWithResume(baseRequest()),
+    );
+    expect(stub.attempts.length).toBe(2);
+    expect(joined(events, 'content')).toBe('ABCDEFG');
+    const resumeText = stub.attempts[1].input.text || '';
+    expect(resumeText).toContain('<<<已输出正文末尾>>>');
+    expect(resumeText).toContain('输出长度达到上限被截断');
+    expect(result).toEqual({ finishReason: 'stop' });
+  });
+
+  it('length 三次耗尽:抛 OUTPUT_TRUNCATED_BY_LENGTH,attempts=3,消息含思考/正文字符数', async () => {
+    const stub = new StubAdapter();
+    stub.scenario = [
+      [{ type: 'reasoning', delta: '思' }],
+      [{ type: 'content', delta: '半' }],
+      [{ type: 'content', delta: '截' }],
+    ];
+    stub.finishReasons = ['length', 'length', 'length'];
+    await expect(
+      collect(stub.streamProcessWithResume(baseRequest()) as AsyncGenerator<Chunk>),
+    ).rejects.toThrow(/长度上限.*思考1字\/正文2字/);
+    expect(stub.attempts.length).toBe(3);
+  });
+
+  it('finish_reason=stop:原行为不触发续传,事件逐字节相等,return 携带 finishReason', async () => {
+    const stub = new StubAdapter();
+    stub.scenario = [[{ type: 'content', delta: '正文' }]];
+    stub.finishReasons = ['stop'];
+    const { events, result } = await collectWithResult(
+      stub.streamProcessWithResume(baseRequest()),
+    );
+    expect(events).toEqual([{ type: 'content', delta: '正文' }]);
+    expect(stub.attempts.length).toBe(1);
+    expect(result).toEqual({ finishReason: 'stop' });
+  });
+
+  it('未带 finish_reason(undefined):原行为不触发续传,return finishReason 为 undefined', async () => {
+    const stub = new StubAdapter();
+    stub.scenario = [[{ type: 'content', delta: '正文' }]];
+    const { events, result } = await collectWithResult(
+      stub.streamProcessWithResume(baseRequest()),
+    );
+    expect(events).toEqual([{ type: 'content', delta: '正文' }]);
+    expect(stub.attempts.length).toBe(1);
+    expect(result).toEqual({ finishReason: undefined });
+  });
+
+  it('length 续传后再遇断流:中断原因逐轮刷新,第三轮指令按断流语义(不残留 length)', async () => {
+    const stub = new StubAdapter();
+    stub.scenario = [
+      [{ type: 'reasoning', delta: '思' }],
+      [{ type: 'content', delta: '正文' }, stall()],
+      [{ type: 'content', delta: '续' }],
+    ];
+    stub.finishReasons = ['length', undefined, undefined];
+    const events = await collect(
+      stub.streamProcessWithResume(baseRequest()) as AsyncGenerator<Chunk>,
+    );
+    expect(stub.attempts.length).toBe(3);
+    expect(joined(events, 'content')).toBe('正文续');
+    // 第二轮指令:第一轮 length+思考空 → 止思指令
+    expect(stub.attempts[1].input.text).toContain('立即停止思考');
+    // 第三轮指令:第二轮是断流(catch 刷新为 stream-cut) → 断流正文续传文案
+    expect(stub.attempts[2].input.text).toContain('因网络中断');
+    expect(stub.attempts[2].input.text).not.toContain('输出长度达到上限');
   });
 });

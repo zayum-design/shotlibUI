@@ -22,6 +22,9 @@ export interface ScriptGenerationOptions {
   genreHooks?: string;
   /** 创作模式：drama(付费短剧，默认) / story(故事短片) / mood(氛围情绪短片) */
   creationMode?: string;
+  /** 视觉风格契约（step1 电影风格/子风格/画风解析文本，模板 {{#if styleGuide}} 注入；
+   *  缺省为空串时条件块整体移除，存量行为不变） */
+  styleGuide?: string;
 }
 
 /** 短视频创意生成选项（创意模块 idea-generation） */
@@ -43,6 +46,9 @@ export interface ScriptParsingOptions {
   /** 前面分集已确立的角色清单（name+age），供解析时判定同名角色是否跨年龄桶，
    * 跨桶则按「姓名-年龄段」拆分命名（续集时间跨度场景，如「13年后」） */
   previousCharacters?: Array<{ name: string; age?: string }>;
+  /** 视觉风格契约（step1 电影风格/子风格/画风解析文本）：注入剧本解析提示词，
+   *  使产出的角色 avatarPrompt/imagePrompt/形象照 prompt/sceneStylePrompt 与全片风格一致 */
+  styleGuide?: string;
 }
 
 /** 校验审阅产出的角色清单修订建议（缺失角色 + 跨桶改名） */
@@ -78,6 +84,37 @@ export interface EpisodeGenerationOptions {
   /** 创作模式（项目级）:drama(付费短剧，默认) / story(故事短片) / mood(氛围情绪短片)，
    * 决定片段分解提示词注入哪个模式叠加层（EPISODE_MODE_OVERLAYS） */
   creationMode?: string;
+  /** 视觉风格契约（step1 电影风格/子风格/画风解析文本，模板 {{#if styleGuide}} 注入；
+   *  缺省为空串时条件块整体移除，存量行为不变） */
+  styleGuide?: string;
+}
+
+/**
+ * 单片段按新简介重新生成分镜（与整集生成共用 enrich 单 episode 富化，产物同构）。
+ * LLM 清单由前端按当前分集 activeIds 过滤+精简（命名契约逐字要求与整集一致）。
+ */
+export interface EpisodeShotsRegenerationOptions {
+  /** 目标片段原标题（模板展示用，LLM 可微调但不得改剧情） */
+  title?: string;
+  /** 用户修改后的片段简介（唯一剧情来源） */
+  description: string;
+  /** 片段在整集中的真实下标（衍生判定/默认标题回退用，必须传真实值） */
+  episodeIndex: number;
+  characters?: any[];
+  scenes?: any[];
+  props?: any[];
+  /** 本集事件分桶文本（可选，事件密度防火墙） */
+  eventBuckets?: string;
+  /** 上一片段结尾定格（首镜承接锚点，可选） */
+  anchorPrevious?: string;
+  /** 下一片段首帧定格（末镜衔接锚点，可选） */
+  anchorNext?: string;
+  /** 片段时长上限（秒）:15 或 30。默认 15 */
+  maxEpisodeDuration?: number;
+  /** 创作模式叠加层（drama/story/mood，缺省 drama） */
+  creationMode?: string;
+  /** 视觉风格契约（可选） */
+  styleGuide?: string;
 }
 
 export interface LyricsGenerationOptions {
@@ -134,4 +171,12 @@ export interface Episode {
   lastFrameDialogue?: string;
   /** 衍生片段标记：与上一片段同场景且时间紧接延续（LLM 输出 continuesFromPrevious 转换而来） */
   isDerivative?: boolean;
+  /** 衍生适用性四项自检（LLM 输出 continuity 透传，供前端展示/二次校验）：
+   *  同场景只是必要条件——同场景但换人物组/时间跳跃/上段结尾已收束均不可衍生（串脸/硬接穿帮） */
+  continuity?: {
+    sameScene: boolean;
+    sameCast: boolean;
+    timeContinuous: boolean;
+    anchorEnding: boolean;
+  };
 }
