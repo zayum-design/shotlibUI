@@ -381,7 +381,15 @@ export abstract class BaseAdapter implements IModelAdapter {
         const cloned = response.clone();
         const text = await cloned.text();
         responseBody = this.tryParseJson(text);
-      } catch {
+      } catch (readError) {
+        // 超时中止发生在响应体流式传输期间时,clone 读取会以中止错误 reject;
+        // 若在此处吞掉,调用方拿到的仍是已中止的 Response,后续 .json() 只会得到
+        // 误导性的 "Body is unusable: Body has already been read"(2026-10-26 实测:
+        // deepseek-v4-pro 180s 超时掐断报此文案,真实超时原因被掩盖)。
+        // 这里把中止重新抛出让适配器按超时分类(各适配器 catch 的 AbortError 分支)。
+        if (controller.signal.aborted) {
+          throw new DOMException('请求超时,已被中止', 'AbortError');
+        }
         responseBody = '[无法读取响应体]';
       }
 
