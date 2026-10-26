@@ -37,6 +37,8 @@ export const API_ENDPOINTS = {
 
   // 片段相关
   EPISODE_GENERATE: "/api/creator/episode/generate",
+  EPISODE_REGENERATE_SHOTS: "/api/creator/episode/regenerate-shots",
+  EPISODE_REGENERATE_SHOTS_STREAM: "/api/creator/episode/regenerate-shots-stream",
   EPISODE_VIDEO: "/api/creator/episode/{id}/video",
   EPISODE_VIDEO_WITH_FRAMES: "/api/creator/episode/{id}/video-with-frames",
   EPISODE_VIDEO_WITH_REFERENCES:

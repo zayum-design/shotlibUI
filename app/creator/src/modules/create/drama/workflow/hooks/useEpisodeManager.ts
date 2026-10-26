@@ -606,6 +606,54 @@ export function useEpisodeManager(
       // 步骤 2：计算新分集号
       const newEpisodeNumber = Math.max(...episodeList, 0) + 1;
 
+      // 步骤 2.6：续写上下文以服务端为准，而非 currentState（store 可能处于部分加载态：
+      // 片段已加载但 script/summary 为空——如后端重启后资源未加载完整。直接采信 store
+      // 会把空的 previousEpisodeScript/Summary 写进新分集，续集生成丢失上下文变成新故事
+      // （生产事故：第7集创建时 store 剧本为空，生成时发给模型的只剩裸话题）。
+      // 仅当服务端上一集数据非空才覆盖；为空/拉取失败回退 store 现值（保持旧行为）
+      let prevContextScript = currentState.script || '';
+      let prevContextSummary = currentState.summary || '';
+      let prevContextFragments: Array<{ title: string; description: string }> = (
+        currentState.episodes || []
+      )
+        .filter((e: { deleted?: boolean }) => !e?.deleted)
+        .map((e: { title?: string; description?: string }) => ({
+          title: e?.title || '',
+          description: e?.description || '',
+        }));
+      try {
+        const prevResult = await loadWorkflowFromServer(pid, 'drama', newEpisodeNumber - 1);
+        const prevEp = prevResult?.episodeData as Record<string, any> | undefined;
+        const prevScriptText = prevResult?.script || '';
+        const prevSummaryText = (prevEp?.summary as string) || '';
+        const prevEpisodes = (prevEp?.episodes as any[]) || [];
+        if (
+          prevScriptText.trim().length > 0 ||
+          prevSummaryText.trim().length > 0 ||
+          prevEpisodes.length > 0
+        ) {
+          prevContextScript = prevScriptText;
+          prevContextSummary = prevSummaryText;
+          prevContextFragments = prevEpisodes
+            .filter((e: { deleted?: boolean }) => !e?.deleted)
+            .map((e: { title?: string; description?: string }) => ({
+              title: e?.title || '',
+              description: e?.description || '',
+            }));
+          console.log(
+            `[handleCreateNewEpisode] 续写上下文取自服务端第${newEpisodeNumber - 1}集: ` +
+              `script=${prevContextScript.length}, summary=${prevContextSummary.length}, fragments=${prevContextFragments.length}`,
+          );
+        } else {
+          console.warn(
+            `[handleCreateNewEpisode] 服务端第${newEpisodeNumber - 1}集无续写上下文，回退 store 现值 ` +
+              `(script=${prevContextScript.length}, summary=${prevContextSummary.length}, fragments=${prevContextFragments.length})`,
+          );
+        }
+      } catch (e) {
+        console.warn('[handleCreateNewEpisode] 拉取上一集数据失败，回退 store 现值:', e);
+      }
+
       // 步骤 2.5：清除该分集号的本地缓存。删除末尾分集后再新建会复用同一分集号，
       // 旧缓存（片段/活跃ID/剧本/梗概）若不清理，会经 smartMerge 保护与「后端缺失键不覆盖缓存」
       // 机制在新分集中复活（生产事故：删除第3集重建后剧本分解直接出现旧内容）
@@ -660,18 +708,10 @@ export function useEpisodeManager(
           topic: '',
           script: result.script || '',
           summary: '',
-          previousEpisodeSummary: currentState.summary,
-          // 续写上下文：保留上一集完整剧本 + 逐片段概述（标题+详细描述），
-          // 供下一集剧本生成时还原上一集完整剧情脉络
-          previousEpisodeScript: currentState.script || '',
-          previousEpisodeFragments: (currentState.episodes || [])
-            .filter(
-              (e: { deleted?: boolean }) => !e?.deleted,
-            )
-            .map((e: { title?: string; description?: string }) => ({
-              title: e?.title || '',
-              description: e?.description || '',
-            })),
+          // 续写上下文：优先服务端第 N-1 集真实数据（见步骤 2.6），store 部分加载态不采信
+          previousEpisodeSummary: prevContextSummary,
+          previousEpisodeScript: prevContextScript,
+          previousEpisodeFragments: prevContextFragments,
           episodes: [],  // 新建分集无片段数据，强制为空
           composedVideoUrl: '',
           isEnding: false,
@@ -692,16 +732,10 @@ export function useEpisodeManager(
           topic: '',
           script: '',
           summary: '',
-          previousEpisodeSummary: currentState.summary,
-          previousEpisodeScript: currentState.script || '',
-          previousEpisodeFragments: (currentState.episodes || [])
-            .filter(
-              (e: { deleted?: boolean }) => !e?.deleted,
-            )
-            .map((e: { title?: string; description?: string }) => ({
-              title: e?.title || '',
-              description: e?.description || '',
-            })),
+          // 续写上下文：优先服务端第 N-1 集真实数据（见步骤 2.6），store 部分加载态不采信
+          previousEpisodeSummary: prevContextSummary,
+          previousEpisodeScript: prevContextScript,
+          previousEpisodeFragments: prevContextFragments,
           episodes: [],
           composedVideoUrl: '',
           isEnding: false,
@@ -716,6 +750,11 @@ export function useEpisodeManager(
       }
 
       // 步骤 5：保存新分集的初始数据到后端
+      // 必须先清 SaveGuard 快照再保存：快照仍是上一集数据（片段数 N），新建分集片段数为 0，
+      // 片段数下降检测会把它误判为「疑似数据清空」BLOCKED 掉这次创建保存——
+      // 保存被静默拦截而前端照常提示「创建成功」，续写上下文只留在易失的 store/缓存里，
+      // 一次页面重载就全部丢失（生产事故：第7集续写上下文丢失致生成新故事）
+      saveGuard.clearSnapshot();
       const newState = useWorkflowStore.getState();
       await saveToServer(newState, newEpisodeNumber);
 

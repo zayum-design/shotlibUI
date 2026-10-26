@@ -21,7 +21,7 @@ import { projectSyncApi } from '@/shared/services/projectSync.service';
 import type { PreviewRequestData } from '@/shared/hooks/usePreviewRequest';
 import { isPreviewCancelled } from '@/shared/hooks/usePreviewRequest';
 import { saveGuard } from '../utils/workflowSaveGuard';
-import { getEpisodeVideoUrl } from '../utils/workflowUtils';
+import { getEpisodeVideoUrl, buildDuplicateName } from '../utils/workflowUtils';
 import { message } from '@/shared/utils/message';
 import { createScriptSlice } from './workflowStore.script';
 import type { AssetPromptChanges, AssetPromptChangeItem, EpisodePromptChanges, EpisodePromptChangeItem, CharacterRevisionSuggestions, MissingCharacterInput } from '../api/scriptApi';
@@ -98,6 +98,8 @@ export interface WorkflowState {
   agentType: string;  // 智能体类型（小说类型）
   artStyle: string;   // 画风选择
   artStylePromptHint: string; // 画风的提示词
+  subStyle: string;   // 子风格选择（step1，电影风格下的二级分类 id）
+  subStyleHint: string; // 子风格的提示词（promptHint，供视频/首末帧后缀与片段分解透传）
   skills: string[];       // 技能选择
   genre: string;          // 剧本类型（对应后端 genres 预设）
   creationMode: string;   // 创作模式：drama(付费短剧，默认) / story(故事短片) / mood(氛围情绪短片)，项目级
@@ -218,6 +220,7 @@ export interface WorkflowState {
   setTextModel: (model: string) => void;
   setAgentType: (type: string) => void;
   setArtStyle: (artStyle: string, promptHint?: string) => void;
+  setSubStyle: (subStyle: string, promptHint?: string) => void;
   setSkills: (skills: string[]) => void;
   setGenre: (genre: string) => void;
   setCreationMode: (mode: string) => void;
@@ -278,14 +281,20 @@ export interface WorkflowState {
   addPortraitImages: (characterId: string, images: { imageUrl: string; prompt?: string; name?: string }[]) => void;
   removePortraitImage: (characterId: string, index: number) => void;
   removeCharacter: (id: string) => void;
+  /** 复制角色：只复制文字字段（不带图片/音频），名称自动加序号（丽丽→丽丽-1→丽丽-2）；返回新 id，源不存在返回 null */
+  duplicateCharacter: (id: string) => string | null;
   updateScene: (id: string, updates: Partial<Scene>) => void;
   addScene: (scene: Scene) => void;
   removeScene: (id: string) => void;
+  /** 复制场景：只复制文字字段（不带图片），名称自动加序号；返回新 id，源不存在返回 null */
+  duplicateScene: (id: string) => string | null;
   regenerateSceneImage: (sceneId: string, index: number) => Promise<void>;
   generateSceneImages: (sceneId: string, model?: string, selectedViews?: number[]) => Promise<void>;
   updateProp: (id: string, updates: Partial<Prop>) => void;
   addProp: (prop: Prop) => void;
   removeProp: (id: string) => void;
+  /** 复制道具：只复制文字字段（不带图片），名称自动加序号；返回新 id，源不存在返回 null */
+  duplicateProp: (id: string) => string | null;
   regeneratePropImage: (propId: string, index: number) => Promise<void>;
   generatePropImages: (propId: string, model?: string) => Promise<void>;
   updateEra: (updates: Partial<Era>) => void;
@@ -368,6 +377,8 @@ export const useWorkflowStore = create<WorkflowState>()(
     agentType: 'realism', // 默认写实主义
     artStyle: '', // 画风，默认空，会在第1步自动设置
     artStylePromptHint: '', // 画风的提示词
+    subStyle: '', // 子风格，默认空，会在第1步自动设置
+    subStyleHint: '', // 子风格的提示词
     skills: ['character', 'scene', 'dialogue', 'plot'], // 默认技能
     genre: '', // 剧本类型，默认空，会在第1步加载类型列表后自动设置为第一个
     creationMode: 'drama', // 创作模式，默认付费短剧（兼容存量项目）
@@ -433,6 +444,7 @@ export const useWorkflowStore = create<WorkflowState>()(
     setAgentType: (agentType) => set({ agentType }),
 
     setArtStyle: (artStyle, promptHint) => set({ artStyle, artStylePromptHint: promptHint || '' }),
+    setSubStyle: (subStyle, promptHint) => set({ subStyle, subStyleHint: promptHint || '' }),
 
     setSkills: (skills) => set({ skills }),
 
@@ -603,6 +615,119 @@ export const useWorkflowStore = create<WorkflowState>()(
           console.error(`[workflowStore] 删除道具资产失败: ${id}`, e);
         });
       }
+    },
+
+    // ============ 复制资产（只复制文字字段，不带图片/音频/生成状态） ============
+    // 副本名必须与全部现有同类资产不重名：后端对项目级同名资产做合并并回写
+    // idRemap（applyAssetIdRemap 全局替换 id），重名副本会被吞掉 id。
+    // 单次 set() 原子更新资产数组+分集活跃 IDs：activeIds 为空（旧数据回退按
+    // 剧本名匹配显示）时，先按页面同款回退公式固化当前显示集再 append 新 id，
+    // 避免列表从「回退匹配集合」突变为「仅副本一个」。
+    duplicateCharacter: (id) => {
+      const state = get();
+      const source = state.characters.find((c) => c.id === id);
+      if (!source) return null;
+      // 冲突集=全部角色名（不分集、不过滤活跃）
+      const newName = buildDuplicateName(source.name, state.characters.map((c) => c.name));
+      const newId = crypto.randomUUID();
+      // 白名单构造，只带文字字段——严禁展开源对象（会带出头像/形象照/音色文件等）
+      const copy: Character = {
+        id: newId,
+        name: newName,
+        gender: source.gender,
+        age: source.age,
+        description: source.description,
+        imagePrompt: source.imagePrompt,
+        avatarPrompt: source.avatarPrompt,
+        voicePrompt: source.voicePrompt,
+        ttsSpeakerId: source.ttsSpeakerId,
+        model: source.model,
+      };
+      // 回退公式与 SimplifiedScriptSplit/ProjectAssetsPanel 的显示过滤一致（不含 activePropIds）
+      const hasParseData = (state.activeCharacterIds?.length || 0) > 0
+        || (state.activeSceneIds?.length || 0) > 0
+        || state.currentStep >= 2;
+      const script = state.script || '';
+      const fallbackIds = state.characters
+        .filter((c) => { const n = (c.name || '').trim(); return n.length >= 2 && script.includes(n); })
+        .map((c) => c.id);
+      const nextActive = (state.activeCharacterIds?.length || 0) > 0
+        ? [...state.activeCharacterIds, newId]
+        : [...(hasParseData ? fallbackIds : []), newId];
+      set({ characters: [...state.characters, copy], activeCharacterIds: nextActive });
+      // 自动防抖保存之外即时落本地（对齐 addAudioAsset 先例，消除 1s 防抖窗口内切集/关页风险）
+      const { currentProjectId: pid, currentEpisodeNumber: epNum } = get();
+      if (pid && pid !== 'default') {
+        persistWorkflowState(pid, epNum ?? 1);
+      }
+      message.success(`已复制角色为「${newName}」`);
+      return newId;
+    },
+
+    duplicateScene: (id) => {
+      const state = get();
+      const source = state.scenes.find((s) => s.id === id);
+      if (!source) return null;
+      const newName = buildDuplicateName(source.name, state.scenes.map((s) => s.name));
+      const newId = crypto.randomUUID();
+      const copy: Scene = {
+        id: newId,
+        name: newName,
+        description: source.description,
+        location: source.location,
+        timeOfDay: source.timeOfDay,
+        season: source.season,
+        weather: source.weather,
+        imagePrompt: source.imagePrompt,
+        model: source.model,
+      };
+      const hasParseData = (state.activeCharacterIds?.length || 0) > 0
+        || (state.activeSceneIds?.length || 0) > 0
+        || state.currentStep >= 2;
+      const script = state.script || '';
+      const fallbackIds = state.scenes
+        .filter((s) => { const n = (s.name || '').trim(); return n.length >= 2 && script.includes(n); })
+        .map((s) => s.id);
+      const nextActive = (state.activeSceneIds?.length || 0) > 0
+        ? [...state.activeSceneIds, newId]
+        : [...(hasParseData ? fallbackIds : []), newId];
+      set({ scenes: [...state.scenes, copy], activeSceneIds: nextActive });
+      const { currentProjectId: pid, currentEpisodeNumber: epNum } = get();
+      if (pid && pid !== 'default') {
+        persistWorkflowState(pid, epNum ?? 1);
+      }
+      message.success(`已复制场景为「${newName}」`);
+      return newId;
+    },
+
+    duplicateProp: (id) => {
+      const state = get();
+      const source = (state.props || []).find((p) => p.id === id);
+      if (!source) return null;
+      const newName = buildDuplicateName(source.name, (state.props || []).map((p) => p.name));
+      const newId = crypto.randomUUID();
+      const copy: Prop = {
+        id: newId,
+        name: newName,
+        description: source.description,
+        imagePrompt: source.imagePrompt,
+        model: source.model,
+      };
+      // 道具回退公式照抄 filterEpisodeProps 三分支：script 非空按名称匹配（≥2字），script 空返回全部
+      const script = state.script || '';
+      const fallbackIds = script.trim()
+        ? (state.props || []).filter((p) => { const n = (p.name || '').trim(); return n.length >= 2 && script.includes(n); }).map((p) => p.id)
+        : (state.props || []).map((p) => p.id);
+      const nextActive = (state.activePropIds?.length || 0) > 0
+        ? [...(state.activePropIds || []), newId]
+        : [...fallbackIds, newId];
+      set({ props: [...(state.props || []), copy], activePropIds: nextActive });
+      const { currentProjectId: pid, currentEpisodeNumber: epNum } = get();
+      if (pid && pid !== 'default') {
+        persistWorkflowState(pid, epNum ?? 1);
+      }
+      message.success(`已复制道具为「${newName}」`);
+      return newId;
     },
 
     updateEra: (updates) => {

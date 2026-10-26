@@ -11,7 +11,7 @@ import type { PreviewRequestData } from '@/shared/hooks/usePreviewRequest';
 import { buildGenerateAvatarRequestBody, buildGenerateCharacterViewsRequestBody, buildGenerateCharacterPortraitRequestBody } from '../api/characterApi';
 import { buildGenerateSceneImageRequestBody, buildSceneFullPrompt } from '../api/sceneApi';
 import { buildGeneratePropImageRequestBody, buildPropFullPrompt, PROP_NUM_IMAGES } from '../api/propApi';
-import { getCurrentProjectAspectRatio, filterEpisodeProps } from '../utils/workflowUtils';
+import { getCurrentProjectAspectRatio, filterEpisodeProps, withStyleGlobalPrompt } from '../utils/workflowUtils';
 import { syncWorkflowToCloudApi } from '../api/syncApi';
 import { shouldPreview, triggerPreview, setSkipPreview, useWorkflowStore } from './workflowStore';
 import { persistWorkflowState } from './workflowStore.sync';
@@ -100,9 +100,9 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
       let taskCount = 0;
 
       for (const char of targetCharacters) {
-        // 不再拼接 artStylePromptHint：避免 step1 画风提示词污染头像生成。
+        // 2026-10-22 起按用户要求注入 step1 风格 hint（globalPrompt 尾部并入，与单张生成同源）
         const avatarPromptWithStyle = char.avatarPrompt;
-        const filteredGlobalPrompt = era?.globalPrompt && !String(era.globalPrompt).startsWith('undefined') ? era.globalPrompt : undefined;
+        const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
 
         previews.push({
           endpoint: `/api/creator/character/${char.id}/avatar`,
@@ -179,8 +179,8 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
         // 多视图（全身照）
         const hasMultiView = char.multiViewImages?.[0]?.imageUrl;
         if (!hasMultiView && !char.isGeneratingViews) {
-          // 过滤无效的 globalPrompt（防止 "undefined" 字符串或空值）
-          const filteredGlobalPrompt = era?.globalPrompt && !String(era.globalPrompt).startsWith('undefined') ? era.globalPrompt : undefined;
+          // globalPrompt 并入 step1 风格 hint（与单张生成同源）
+          const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
           previews.push({
             endpoint: `/api/creator/character/${char.id}/views`,
             body: buildGenerateCharacterViewsRequestBody(model || char.model, char.avatarImages?.[char.currentAvatarIndex || 0]?.imageUrl, filteredGlobalPrompt, char.imagePrompt || char.description || `生成角色全身照: ${char.name}`, '16:9', true, true, 0),
@@ -197,7 +197,7 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
           }
         }
         if (emptyPortraitIndices.length > 0) {
-          const filteredGlobalPrompt = era?.globalPrompt && !String(era.globalPrompt).startsWith('undefined') ? era.globalPrompt : undefined;
+          const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
           for (const i of emptyPortraitIndices) {
             const portrait = char.fullBodyImages![i];
             previews.push({
@@ -477,7 +477,8 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
             fullPrompt,
             model || prop.model || state.imageModel,
             PROP_NUM_IMAGES,
-            undefined,
+            // 道具与场景同为无人物物体：globalPrompt 对齐场景用 sceneStylePrompt（纯色调/光影/质感）
+            state.era?.sceneStylePrompt || undefined,
             aspectRatio,
             true,
           ),

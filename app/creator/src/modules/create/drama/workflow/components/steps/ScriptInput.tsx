@@ -100,6 +100,7 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
     isGeneratingScript,
     agentType,
     artStyle: storeArtStyle,
+    subStyle: storeSubStyle,
     skills,
     genre,
     creationMode,
@@ -115,6 +116,7 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
     setCurrentStep,
     setAgentType,
     setArtStyle,
+    setSubStyle,
     setSkills,
     setGenre,
     setCreationMode,
@@ -130,7 +132,7 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
   // 是否已经过了剧本分解步骤（currentStep >= 2 表示已解析/锁定）
   const isParsed = currentStep >= 2;
 
-  const [subStyle, setSubStyle] = useState<string>(''); // 子风格选择
+  const [subStyle, setSubStyleLocal] = useState<string>(''); // 子风格选择（本地展示态，持久值同步 workflowStore.setSubStyle）
   const [randomSeed, setRandomSeed] = useState<number>(0); // 用于随机热门剧本
   const [searchKeyword, setSearchKeyword] = useState(''); // 搜索关键字
   const [searchDropdownOpen, setSearchDropdownOpen] = useState(false); // 搜索下拉开关
@@ -225,12 +227,26 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
   useEffect(() => {
     if (agentTypes.length > 0) {
       const currentType = agentTypes.find((t) => t.id === agentType);
-      
-      // 设置默认子风格（第一个）
-      if (currentType?.subStyles && currentType.subStyles.length > 0 && !subStyle) {
-        setSubStyle(currentType.subStyles[0].id);
+
+      // 子风格同步（store 为唯一真相源）：持久值有效时本地向 store 对齐——
+      // 依赖 storeSubStyle 使项目数据晚于 agentTypes 到达时仍能纠正（防默认值先写 store 后被
+      // 服务器值覆盖、本地展示与持久值漂移）；持久值为空时才取默认第一个并双写
+      if (currentType?.subStyles && currentType.subStyles.length > 0) {
+        const persisted = storeSubStyle
+          ? currentType.subStyles.find((s) => s.id === storeSubStyle)
+          : undefined;
+        if (persisted) {
+          if (subStyle !== persisted.id) {
+            setSubStyle(persisted.id, persisted.promptHint);
+            setSubStyleLocal(persisted.id);
+          }
+        } else if (!subStyle) {
+          const firstSubStyle = currentType.subStyles[0];
+          setSubStyle(firstSubStyle.id, firstSubStyle.promptHint);
+          setSubStyleLocal(firstSubStyle.id);
+        }
       }
-      
+
       // 设置默认画风
       if (currentType?.artStyles && currentType.artStyles.length > 0 && !storeArtStyle) {
         const firstArtStyle = currentType.artStyles[0];
@@ -238,18 +254,21 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentTypes, agentType, storeArtStyle]);
+  }, [agentTypes, agentType, storeArtStyle, storeSubStyle]);
 
   const handleAgentTypeChange = (type: string) => {
     setAgentType(type);
     // 找到新选中风格
     const newAgentType = agentTypes.find((t) => t.id === type);
     
-    // 设置默认子风格（第一个）
+    // 设置默认子风格（第一个）+ 同步 store
     if (newAgentType?.subStyles && newAgentType.subStyles.length > 0) {
-      setSubStyle(newAgentType.subStyles[0].id);
+      const firstSubStyle = newAgentType.subStyles[0];
+      setSubStyle(firstSubStyle.id, firstSubStyle.promptHint);
+      setSubStyleLocal(firstSubStyle.id);
     } else {
-      setSubStyle('');
+      setSubStyle('', '');
+      setSubStyleLocal('');
     }
     
     // 设置默认画风（第一个）
@@ -262,7 +281,10 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
   };
 
   const handleSubStyleChange = (subStyleId: string) => {
-    setSubStyle(subStyleId);
+    // 本地展示态 + store 持久态（含 promptHint）双写，供 step3 片段分解/视频生成读取
+    const selected = currentSubStyles.find((s) => s.id === subStyleId);
+    setSubStyle(subStyleId, selected?.promptHint);
+    setSubStyleLocal(subStyleId);
   };
 
   const handleArtStyleChange = (artStyleId: string) => {

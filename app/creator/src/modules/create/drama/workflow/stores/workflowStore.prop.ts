@@ -75,12 +75,15 @@ export function createPropSlice(set: SetFn, get: GetFn) {
 
     generatePropImages: async (propId: string, model?: string) => {
       const prop = (get().props || []).find((p) => p.id === propId);
-      const { artStylePromptHint, imageModels } = get();
+      const { artStylePromptHint, imageModels, era } = get();
       if (!prop) return;
 
       const numImages = PROP_NUM_IMAGES; // 道具固定生成 1 张（默认单图，避免多余计费）
 
       const fullPrompt = buildPropFullPrompt(prop, artStylePromptHint);
+      // 道具与场景同为无人物物体：globalPrompt 对齐场景用 sceneStylePrompt（纯色调/光影/质感，禁人物），
+      // 原实现传 undefined 导致道具脱离全片风格（2026-10-22 用户测试反馈）
+      const propGlobalPrompt = era?.sceneStylePrompt || undefined;
 
       // 比例：env 下发（sceneImageAspectRatio）优先，回退项目比例
       const aspectRatio = get().sceneImageAspectRatio || getCurrentProjectAspectRatio();
@@ -112,7 +115,7 @@ export function createPropSlice(set: SetFn, get: GetFn) {
             fullPrompt,
             model || prop.model || get().imageModel,
             numImages,
-            undefined,
+            propGlobalPrompt,
             aspectRatio,
             undefined,
             undefined,
@@ -224,7 +227,7 @@ export function createPropSlice(set: SetFn, get: GetFn) {
               fullPrompt,
               model || prop.model || get().imageModel,
               numImages,
-              undefined,
+              propGlobalPrompt,
               aspectRatio,
               true,
             ),
@@ -243,10 +246,12 @@ export function createPropSlice(set: SetFn, get: GetFn) {
      */
     regeneratePropImage: async (propId: string, index: number) => {
       const prop = (get().props || []).find((p) => p.id === propId);
-      const { artStylePromptHint, imageModels } = get();
+      const { artStylePromptHint, imageModels, era } = get();
       if (!prop) return;
 
       const fullPrompt = buildPropFullPrompt(prop, artStylePromptHint);
+      // 与 generatePropImages 同源：globalPrompt 用 sceneStylePrompt（无人物风格，对齐场景图）
+      const propGlobalPrompt = era?.sceneStylePrompt || undefined;
       const aspectRatio = get().sceneImageAspectRatio || getCurrentProjectAspectRatio();
 
       const doGenerate = async () => {
@@ -276,7 +281,7 @@ export function createPropSlice(set: SetFn, get: GetFn) {
             fullPrompt,
             prop.model || get().imageModel,
             1,
-            undefined,
+            propGlobalPrompt,
             aspectRatio,
             undefined,
             undefined,
@@ -368,7 +373,7 @@ export function createPropSlice(set: SetFn, get: GetFn) {
               fullPrompt,
               prop.model || get().imageModel,
               1,
-              undefined,
+              propGlobalPrompt,
               aspectRatio,
               true,
             ),

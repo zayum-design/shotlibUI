@@ -190,6 +190,15 @@ export interface Episode {
   // （生成时自动截上一视频末帧注入分镜1；片段分解时同场景相邻片段由后端标记自动开启；
   // 第1个片段无此开关；任一片段开启时禁止批量生成，必须串行）
   isDerivative?: boolean;
+  // 衍生适用性四项自检（片段分解 LLM 输出 continuity 透传，与后端三级判定同源）：
+  // 同场景只是必要条件——同场景但换人物组（串脸）/时间跳跃（硬接旧光线）/上段结尾已收束
+  // （无动作可承接）均不可衍生；四项全 true 才适合衍生生成
+  continuity?: {
+    sameScene: boolean;
+    sameCast: boolean;
+    timeContinuous: boolean;
+    anchorEnding: boolean;
+  };
   // 衍生参考方式（isDerivative 开启时生效，缺省 'first_frame'）：
   // - 'video' 参考视频：上一片段视频作为 reference_video（视频1）提交，视频延长接续
   // - 'first_frame' 首帧参考（默认）：不提交上一视频，改将已截取的上一视频尾帧作图1首帧参照（静态软锚点）

@@ -576,6 +576,35 @@ export function filterEpisodeProps<T extends { id: string; name?: string }>(
   return list;
 }
 
+/** 剥离末尾「-数字」后缀取复制用基础名（只剥一层，与副本命名规则配套）；
+ *  空名/剥后为空回退「未命名」 */
+export function stripDuplicateSuffix(name: string | undefined): string {
+  const trimmed = (name || '').trim();
+  if (!trimmed) return '未命名';
+  return trimmed.replace(/-\d+$/, '').trim() || '未命名';
+}
+
+/**
+ * 生成不冲突的副本名：基础名-1、基础名-2…（丽丽→丽丽-1，再复制→丽丽-2）。
+ * existingNames 必须传「全部同类资产名」（不分集、不过滤活跃）：后端对项目级
+ * 同名资产做合并并回写 idRemap，副本与任何现有同类同名都会被吞掉 id。
+ */
+export function buildDuplicateName(
+  rawName: string | undefined,
+  existingNames: Array<string | undefined>,
+): string {
+  const base = stripDuplicateSuffix(rawName);
+  const taken = new Set(
+    existingNames.map((n) => (n || '').trim()).filter(Boolean),
+  );
+  // n 个已占名最多占 n 个序号，上限 n+1 次必然命中
+  for (let i = 1; i <= existingNames.length + 1; i++) {
+    const candidate = `${base}-${i}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  return `${base}-${Date.now()}`; // 理论不可达，防御
+}
+
 /**
  * 解析首帧/尾帧的HTML提示词
  * 将 <scene> 和 <role> 标签转换为 名称[图片N] 格式，并收集对应的参考图片URL
@@ -862,4 +891,22 @@ export function filterCharacterPortraitsByEpisode(
       }),
     };
   });
+}
+
+/**
+ * globalPrompt 尾部并入 step1 视觉风格提示词（子风格 hint + 画风 hint）：
+ * 角色图片/首末帧/分镜参考图与场景图 buildSceneFullPrompt 同一基调，统一全片画面风格。
+ * - 兼容存量脏数据（globalPrompt 为 "undefined" 字符串时按空处理）
+ * - hint 皆空时返回原 globalPrompt（或 undefined），旧项目/无风格项目零影响
+ */
+export function withStyleGlobalPrompt(
+  globalPrompt: string | undefined,
+  hints: Array<string | undefined>,
+): string | undefined {
+  const base = globalPrompt && !String(globalPrompt).startsWith('undefined') ? globalPrompt : '';
+  const parts = (hints || [])
+    .map((h) => (h || '').trim())
+    .filter(Boolean);
+  const merged = [base, ...parts].filter(Boolean).join('，');
+  return merged || undefined;
 }

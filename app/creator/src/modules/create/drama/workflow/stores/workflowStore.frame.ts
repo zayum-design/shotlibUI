@@ -1,6 +1,6 @@
 import type { StoreApi } from 'zustand';
 import * as workflowApi from '../api/workflowApi';
-import { getCurrentProjectAspectRatio, parseFramePrompt, saveWorkflowStateToLocal, filterCharacterPortraitsByEpisode } from '../utils/workflowUtils';
+import { getCurrentProjectAspectRatio, parseFramePrompt, saveWorkflowStateToLocal, filterCharacterPortraitsByEpisode, withStyleGlobalPrompt } from '../utils/workflowUtils';
 import { convertPromptToHtml } from './workflowStore.episode.utils';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
@@ -32,7 +32,7 @@ export function createFrameSlice(set: SetFn, get: GetFn) {
 	    characters
 	  );
 	  const frameModel = model || episode.frameModel || get().imageModel;
-	  const filteredGlobalPrompt = era?.globalPrompt && !String(era.globalPrompt).startsWith('undefined') ? era.globalPrompt : undefined;
+	  const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
 
 	  const doGenerate = async () => {
 	    set((state) => ({
@@ -225,7 +225,7 @@ export function createFrameSlice(set: SetFn, get: GetFn) {
 	    characters
 	  );
 	  const frameModel = model || episode.frameModel || get().imageModel;
-	  const filteredGlobalPrompt = era?.globalPrompt && !String(era.globalPrompt).startsWith('undefined') ? era.globalPrompt : undefined;
+	  const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
 
 	  const doGenerate = async () => {
 	    set((state) => ({

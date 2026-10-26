@@ -23,6 +23,88 @@ import { createEpisodeVideoSlice } from './workflowStore.episode.video';
 import { createEpisodeFrameSlice } from './workflowStore.episode.frame';
 import { createEpisodeDeriveSlice } from './workflowStore.episode.derive';
 
+/**
+ * 生成产物后处理（整集生成与单片段按简介重新生成共用，与后端 enrich 单 episode 产物对接）：
+ * - 分镜时长钳制 + 机械注入形象照标记(兜底 LLM 漏标) + 标记转 HTML + 保留原始提示词
+ * - 首末帧提示词回退构建(基于 rawPrompt)与 inject/convert
+ * - firstLastFrameVideoPrompt 纯文本化
+ * - htmlPrompt(videoPrompt 的 HTML 版)重建
+ * existing=同 id 已存在片段(重新生成场景即目标片段自身)：保留用户已选模型/时长/首帧模型/生成方式；
+ * overrides 供重新生成场景覆盖占位字段(id/index/衍生归属——结构属性不重算)。
+ */
+function processGeneratedEpisode(
+  ep: any,
+  characters: any[],
+  scenes: any[],
+  props: any[] | undefined,
+  episodeNumber: number,
+  opts: {
+    maxShotDuration: number;
+    fallbackVideoModel?: string;
+    existing?: Episode;
+    index: number;
+    overrides?: Partial<Episode>;
+  },
+): Episode {
+  const { existing, index, overrides } = opts;
+  const preservedModel = existing?.model || opts.fallbackVideoModel || ep.model;
+  const preservedVideoDuration = existing?.videoDuration || ep.videoDuration || 5;
+  const preservedFrameModel = existing?.frameModel;
+  const preservedVideoGenerationMode = existing?.videoGenerationMode || ep.videoGenerationMode || 'reference_image';
+  const preservedFirstFramePrompt = existing?.firstFramePrompt || ep.firstFramePrompt || '';
+  const preservedLastFramePrompt = existing?.lastFramePrompt || ep.lastFramePrompt || '';
+
+  // 处理分镜提示词：限制时长 + 机械注入形象照标记（兜底 LLM 漏标）+ 转换标记为 HTML 标签 + 保留原始提示词
+  const maxShotDuration = opts.maxShotDuration;
+  const processedShots = (ep.shots || []).map((shot: any) => {
+    const rawPromptWithPortrait = injectPortraitMarkers(shot.prompt || '', characters, episodeNumber);
+    const rawRefWithPortrait = shot.referencePrompt ? injectPortraitMarkers(shot.referencePrompt, characters, episodeNumber) : '';
+    return {
+      ...shot,
+      duration: Math.min(shot.duration || 1, maxShotDuration),
+      prompt: convertPromptToHtml(rawPromptWithPortrait, characters, scenes, props, episodeNumber),
+      rawPrompt: rawPromptWithPortrait, // 保留原始提示词，供首尾帧回退等下游使用
+      referencePrompt: rawRefWithPortrait ? convertPromptToHtml(rawRefWithPortrait, characters, scenes, props, episodeNumber) : '',
+      rawReferencePrompt: rawRefWithPortrait,
+    };
+  }) || [];
+
+  // 若后端未返回首帧/尾帧提示词，基于原始分镜提示词构建回退提示词
+  // 使用 rawPrompt（原始未转换文本），避免 HTML 标签污染图片 AI 提示词
+  let firstFramePrompt = preservedFirstFramePrompt;
+  let lastFramePrompt = preservedLastFramePrompt;
+  if (!firstFramePrompt && processedShots.length > 0) {
+    const rawPrompt = processedShots[0].rawPrompt || processedShots[0].prompt || '';
+    firstFramePrompt = `静态画面，${rawPrompt}`;
+  }
+  if (!lastFramePrompt && processedShots.length > 0) {
+    const rawPrompt = processedShots[processedShots.length - 1].rawPrompt || processedShots[processedShots.length - 1].prompt || '';
+    lastFramePrompt = `静态画面，${rawPrompt}`;
+  }
+
+  // 首尾帧视频生成提示词：仅作文字指导（首/尾帧图片才是参考图），保留纯文本，不做角色/场景标签化
+  let firstLastFrameVideoPrompt = ep.firstLastFrameVideoPrompt || '';
+  if (firstLastFrameVideoPrompt) {
+    firstLastFrameVideoPrompt = stripPromptToText(firstLastFrameVideoPrompt);
+  }
+
+  return {
+    ...ep,
+    model: preservedModel,
+    videoDuration: preservedVideoDuration,
+    frameModel: preservedFrameModel,
+    videoGenerationMode: preservedVideoGenerationMode,
+    shots: processedShots,
+    firstFramePrompt: firstFramePrompt ? convertPromptToHtml(injectPortraitMarkers(firstFramePrompt, characters, episodeNumber), characters, scenes, props, episodeNumber) : '',
+    lastFramePrompt: lastFramePrompt ? convertPromptToHtml(injectPortraitMarkers(lastFramePrompt, characters, episodeNumber), characters, scenes, props, episodeNumber) : '',
+    firstLastFrameVideoPrompt,
+    htmlPrompt: ep.htmlPrompt || convertPromptToHtml(injectPortraitMarkers(ep.videoPrompt || '', characters, episodeNumber), characters, scenes, props, episodeNumber),
+    index,
+    ...overrides,
+  };
+}
+
+
 type SetFn = StoreApi<WorkflowState>['setState'];
 type GetFn = StoreApi<WorkflowState>['getState'];
 
@@ -48,6 +130,17 @@ export interface EpisodeSliceActions {
 
   generateEpisodes: () => Promise<void>;
   updateEpisode: (id: string, updates: any) => void;
+  /**
+   * 按修改后的片段简介重新生成本片段全部分镜提示词（Step4 片段卡片按钮）。
+   * LLM 清单按当前分集 activeCharacterIds/activeSceneIds/activePropIds 过滤；
+   * 保留原 id/index/视频模型/衍生归属/已生成视频；清空首末帧图与分镜参考图引用。
+   * deepThinking 且模型为推理变体时走 SSE 流式（思考过程可见）；否则进 AI 队列
+   * （任务面板可见进度，完成后自动应用）。返回提交是否成功（队列模式不代表生成完成）。
+   */
+  regenerateEpisodeShotsByDescription: (
+    episodeId: string,
+    opts?: { model?: string; deepThinking?: boolean },
+  ) => Promise<boolean>;
   // 把一个片段选定的视频设置（分辨率/模型等）同步到本集所有未删除片段，并一次性持久化
   // （computeUpdates 按片段计算补丁，支持时长范围等逐片段差异；同时更新 store 级 videoModel 默认值，
   //  之后新增的片段沿用本次选择）
@@ -123,7 +216,7 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
           if (useDeepThinking) {
             loading.show({ title: '深度思考生成片段...', description: '思考过程将逐行显示...' });
             const thinking = createThinkingSink(loading.appendThinkingLine);
-            const streamResult: { episodes?: any[] } = {};
+            const streamResult: { episodes?: any[]; truncated?: boolean } = {};
             let streamError: string | null = null;
 
             await workflowApi.generateEpisodesStreamApi(
@@ -135,6 +228,7 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
                     thinking.push(ev.delta);
                   } else if (ev.type === 'done') {
                     streamResult.episodes = ev.episodes;
+                    streamResult.truncated = ev.truncated;
                   } else if (ev.type === 'error') {
                     streamError = ev.message;
                   }
@@ -156,6 +250,11 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
             if (!Array.isArray(streamResult.episodes) || streamResult.episodes.length === 0) {
               failTask(taskId, '流式返回未包含片段数据');
               throw new Error('生成片段失败：未生成分段');
+            }
+            // 截断透明化：JSON 半截被后端修复管线截到最后一个完整片段时，
+            // 保留结果但明确告警——「静默不全」变可见，用户可决定重新生成
+            if (streamResult.truncated) {
+              message.warning(`模型输出被截断，本次仅生成 ${streamResult.episodes.length} 个片段，建议重新生成或检查内容完整性`);
             }
             data = { episodes: streamResult.episodes };
           } else {
@@ -205,6 +304,15 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
             throw new Error(errorMsg);
           }
 
+          // 截断透明化（队列路径）：后端修复管线把半截 JSON 裁到最后一个完整片段时
+          // data.truncated=true——与流式分支同文案告警，「静默不全」变可见
+          if ((data as any)?.truncated) {
+            message.warning(`模型输出被截断，本次仅生成 ${((data as any)?.episodes || []).length} 个片段，建议重新生成或检查内容完整性`);
+            console.warn(
+              `[generateEpisodes] 队列路径截断告警: truncated=true, repairStrategy=${(data as any)?.repairStrategy}`,
+            );
+          }
+
           // 将角色名和场景名替换为 HTML 格式的标记
           const rawEpisodes = (data as any)?.episodes || data;
           if (!Array.isArray(rawEpisodes)) {
@@ -216,63 +324,14 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
             throw new Error('生成片段失败：未生成分段');
           }
 
-          const episodesWithHtml = rawEpisodes.map((ep: any, index: number) => {
-            const existing = existingEpisodes.find((e) => e.id === ep.id);
-            const preservedModel = existing?.model || videoModel;
-            const preservedVideoDuration = existing?.videoDuration || ep.videoDuration || 5;
-            const preservedFrameModel = existing?.frameModel;
-            const preservedVideoGenerationMode = existing?.videoGenerationMode || ep.videoGenerationMode || 'reference_image';
-            const preservedFirstFramePrompt = existing?.firstFramePrompt || ep.firstFramePrompt || '';
-            const preservedLastFramePrompt = existing?.lastFramePrompt || ep.lastFramePrompt || '';
-
-            // 处理分镜提示词：限制时长 + 机械注入形象照标记（兜底 LLM 漏标）+ 转换标记为 HTML 标签 + 保留原始提示词
-            const maxShotDuration = get().episodeMaxDuration || 15;
-            const processedShots = ep.shots?.map((shot: any) => {
-              const rawPromptWithPortrait = injectPortraitMarkers(shot.prompt || '', characters, episodeNumberAtStart);
-              const rawRefWithPortrait = shot.referencePrompt ? injectPortraitMarkers(shot.referencePrompt, characters, episodeNumberAtStart) : '';
-              return {
-                ...shot,
-                duration: Math.min(shot.duration || 1, maxShotDuration),
-                prompt: convertPromptToHtml(rawPromptWithPortrait, characters, scenes, props, episodeNumberAtStart),
-                rawPrompt: rawPromptWithPortrait, // 保留原始提示词，供首尾帧回退等下游使用
-                referencePrompt: rawRefWithPortrait ? convertPromptToHtml(rawRefWithPortrait, characters, scenes, props, episodeNumberAtStart) : '',
-                rawReferencePrompt: rawRefWithPortrait,
-              };
-            }) || [];
-
-            // 若后端未返回首帧/尾帧提示词，基于原始分镜提示词构建回退提示词
-            // 使用 rawPrompt（原始未转换文本），避免 HTML 标签污染图片 AI 提示词
-            let firstFramePrompt = preservedFirstFramePrompt;
-            let lastFramePrompt = preservedLastFramePrompt;
-            if (!firstFramePrompt && processedShots.length > 0) {
-              const rawPrompt = processedShots[0].rawPrompt || processedShots[0].prompt || '';
-              firstFramePrompt = `静态画面，${rawPrompt}`;
-            }
-            if (!lastFramePrompt && processedShots.length > 0) {
-              const rawPrompt = processedShots[processedShots.length - 1].rawPrompt || processedShots[processedShots.length - 1].prompt || '';
-              lastFramePrompt = `静态画面，${rawPrompt}`;
-            }
-
-            // 首尾帧视频生成提示词：仅作文字指导（首/尾帧图片才是参考图），保留纯文本，不做角色/场景标签化
-            let firstLastFrameVideoPrompt = ep.firstLastFrameVideoPrompt || '';
-            if (firstLastFrameVideoPrompt) {
-              firstLastFrameVideoPrompt = stripPromptToText(firstLastFrameVideoPrompt);
-            }
-
-            return {
-              ...ep,
-              model: preservedModel,
-              videoDuration: preservedVideoDuration,
-              frameModel: preservedFrameModel,
-              videoGenerationMode: preservedVideoGenerationMode,
-              shots: processedShots,
-              firstFramePrompt: firstFramePrompt ? convertPromptToHtml(injectPortraitMarkers(firstFramePrompt, characters, episodeNumberAtStart), characters, scenes, props, episodeNumberAtStart) : '',
-              lastFramePrompt: lastFramePrompt ? convertPromptToHtml(injectPortraitMarkers(lastFramePrompt, characters, episodeNumberAtStart), characters, scenes, props, episodeNumberAtStart) : '',
-              firstLastFrameVideoPrompt,
-              htmlPrompt: ep.htmlPrompt || convertPromptToHtml(injectPortraitMarkers(ep.videoPrompt || '', characters, episodeNumberAtStart), characters, scenes, props, episodeNumberAtStart),
+          const episodesWithHtml = rawEpisodes.map((ep: any, index: number) =>
+            processGeneratedEpisode(ep, characters, scenes, props, episodeNumberAtStart, {
+              maxShotDuration: get().episodeMaxDuration || 15,
+              fallbackVideoModel: videoModel,
+              existing: existingEpisodes.find((e) => e.id === ep.id),
               index,
-            };
-          });
+            }),
+          );
 
           set({ episodes: episodesWithHtml, isGeneratingEpisodes: false, composedVideoUrl: '' });
 
@@ -437,11 +496,38 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
         const ep = get().episodes.find((e) => e.id === id);
         const model = get().videoModels.find((m) => m.id === ep?.model);
         if (model?.supports?.context_ir === true) {
-          console.log(`[updateEpisode] H3 片段提示词/首末帧变更,重置 IR 状态 episode=${id} 变更字段=${PROMPT_INVALIDATE_FIELDS.filter((f) => f in updates)}`);
-          // fire-and-forget:即使失败,adapter 侧快照比对也会自动识别并重处理(双保险)
-          resetMinimaxH3IrApi(id).catch((e) =>
-            console.warn(`[updateEpisode] IR 重置请求失败(忽略,提交时有快照兜底) episode=${id}:`, e?.message),
-          );
+          // fixes-20261023-1/20261024-1 衍生尾帧与 IR 解耦:衍生片段(first_frame 模式,H3 新契约)
+          // 的尾帧走 derivativeFirstFrames 字段,根本不进 IR 输入(IR 只吃片段基础态),重截尾帧
+          // (前序重出/勾「包含已生成」重跑)不该作废 IR 缓存——否则 IR 复用收益残缺,每个衍生
+          // 片段仍重复 IR 重复付费。
+          // 放行条件:衍生 first_frame 模式 + H3 模型 + 变更仅命中衍生尾帧三字段。
+          // 依赖前置:衍生场景资产(尾帧截图)入库即 isCompliant=true,追加场景只在本体送审
+          // 完毕后才添加(见 CLAUDE.md 合规机制),否则放行会让未审尾帧被循环提交。
+          // fl2v(首尾帧模式,IR 输入含 firstFrameUrl)与其他模型不在此列,照旧 reset;
+          // videoPrompt/shots 等其他字段变化照旧 reset(IR 提示词快照含这些字段)。
+          const isDerivativeFirstFrameH3 =
+            ep?.isDerivative === true &&
+            (ep as any).derivativeRefMode !== 'video' &&
+            model?.supports?.context_ir === true;
+          const derivativeTailFieldsOnly =
+            isDerivativeFirstFrameH3 &&
+            PROMPT_INVALIDATE_FIELDS.every(
+              (f) =>
+                !(f in updates) ||
+                JSON.stringify((updates as any)[f]) === JSON.stringify((prevEpisode as any)[f]) ||
+                f === 'firstFrameImageUrl' ||
+                f === 'firstFrameImageAssetId' ||
+                f === 'firstFrameSourceVideoUrl',
+            );
+          if (derivativeTailFieldsOnly) {
+            console.log(`[updateEpisode] 衍生尾帧字段变化(已IR剥离,不重置IR缓存) episode=${id} 变更字段=${PROMPT_INVALIDATE_FIELDS.filter((f) => f in updates)}`);
+          } else {
+            console.log(`[updateEpisode] H3 片段提示词/首末帧变更,重置 IR 状态 episode=${id} 变更字段=${PROMPT_INVALIDATE_FIELDS.filter((f) => f in updates)}`);
+            // fire-and-forget:即使失败,adapter 侧快照比对也会自动识别并重处理(双保险)
+            resetMinimaxH3IrApi(id).catch((e) =>
+              console.warn(`[updateEpisode] IR 重置请求失败(忽略,提交时有快照兜底) episode=${id}:`, e?.message),
+            );
+          }
         }
       }
 
@@ -453,6 +539,221 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
         saveToServer(currentState, episodeNumber).catch((e: any) => {
           console.error('[updateEpisode] 同步到后端失败:', e);
         });
+      }
+    },
+
+    regenerateEpisodeShotsByDescription: async (episodeId, opts) => {
+      const state = get();
+      const target = state.episodes.find((ep) => ep.id === episodeId);
+      if (!target) {
+        message.error('片段不存在');
+        return false;
+      }
+      if (!target.description?.trim()) {
+        message.warning('请先填写片段简介');
+        return false;
+      }
+
+      const episodeNumber = state.currentEpisodeNumber ?? 1;
+      // 片段在整集中的真实下标：按 index 升序、过滤 deleted（与后端 enrichSingleEpisode 的
+      // index 语义一致，衍生判定"第 1 个片段恒 false"依赖真实位置）
+      const sortedEpisodes = state.episodes
+        .filter((ep) => !ep.deleted)
+        .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+      const episodeIndex = sortedEpisodes.findIndex((ep) => ep.id === episodeId);
+      if (episodeIndex < 0) {
+        message.error('片段不在有效列表中');
+        return false;
+      }
+      // 相邻片段锚点：首镜承接上一片段结尾，末镜衔接下一片段首帧（无则省略）
+      const prevEp = episodeIndex > 0 ? sortedEpisodes[episodeIndex - 1] : undefined;
+      const nextEp = episodeIndex < sortedEpisodes.length - 1 ? sortedEpisodes[episodeIndex + 1] : undefined;
+
+      const model = opts?.model || state.textModel;
+      const deepThinkingFlag = opts?.deepThinking === true;
+      const modelReasoningFlag = (state.textModels || []).find((m) => m.id === model)?.reasoning === true;
+      const useDeepThinking = deepThinkingFlag && modelReasoningFlag;
+      console.log(
+        `[regenerateEpisodeShotsByDescription] 分流判定: deepThinking=${deepThinkingFlag}` +
+        ` model=${model} reasoning=${modelReasoningFlag} → ${useDeepThinking ? 'SSE 流式' : 'AI 队列'}`,
+      );
+      // 深开但模型不支持：降级普通队列并明示（对齐 generateEpisodes 行为，不静默）
+      if (deepThinkingFlag && !modelReasoningFlag) {
+        message.warning(`当前文本模型(${model})不支持深度思考，已按普通模式生成`);
+      }
+
+      // 应用段（两种模式共用）：processGeneratedEpisode 后处理 + 清图 + updateEpisode
+      const applyRegeneratedEpisode = (rawEpisode: any, truncated?: boolean, repairStrategy?: string) => {
+        const processed = processGeneratedEpisode(
+          rawEpisode,
+          state.characters,
+          state.scenes,
+          state.props,
+          episodeNumber,
+          {
+            maxShotDuration: state.episodeMaxDuration || 15,
+            existing: target,
+            index: target.index ?? episodeIndex,
+            overrides: {
+              id: target.id,
+              index: target.index ?? episodeIndex,
+              isDerivative: target.isDerivative,
+              continuity: target.continuity,
+            },
+          },
+        ) as Episode;
+        // 分镜与首末帧提示词已换血：旧首末帧图/分镜参考图与新提示词不匹配，清空引用
+        // （不删 image_asset 行）；视频生成字段(generatedVideoUrl/videoTaskId 等)保留
+        const clearedShots = (processed.shots || []).map((shot: any) => ({
+          ...shot,
+          referenceImageUrl: '',
+          referenceImageAssetId: '',
+          isGeneratingReferenceImage: false,
+          useReferenceAsFirstFrame: false,
+        }));
+        get().updateEpisode(episodeId, {
+          description: processed.description || target.description,
+          title: processed.title || target.title,
+          shots: clearedShots,
+          videoPrompt: processed.videoPrompt,
+          firstFramePrompt: processed.firstFramePrompt,
+          lastFramePrompt: processed.lastFramePrompt,
+          firstLastFrameVideoPrompt: processed.firstLastFrameVideoPrompt,
+          htmlPrompt: (processed as any).htmlPrompt,
+          firstFrameImageUrl: '',
+          firstFrameImageAssetId: '',
+          lastFrameImageUrl: '',
+          lastFrameImageAssetId: '',
+        });
+        console.log(`[regenerateEpisodeShotsByDescription] 完成 episode=${episodeId} shots=${clearedShots.length} truncated=${truncated ?? false} repair=${repairStrategy || '(无)'}`);
+      };
+
+      // LLM 清单：按当前分集 activeIds 收窄（空则全量兜底），避免引用其它分集资产
+      const buildPayloads = () =>
+        workflowApi.buildEpisodeAssetPayloads(
+          get().characters,
+          get().scenes,
+          get().props,
+          episodeNumber,
+          {
+            characterIds: get().activeCharacterIds,
+            sceneIds: get().activeSceneIds,
+            propIds: get().activePropIds,
+          },
+        );
+      const buildBodyBase = () => {
+        const { filteredCharacters, filteredScenes, filteredProps } = buildPayloads();
+        return {
+          model,
+          title: target.title,
+          description: target.description,
+          episodeIndex,
+          characters: filteredCharacters,
+          scenes: filteredScenes,
+          props: filteredProps,
+          episodeNumber,
+          maxEpisodeDuration: state.episodeMaxDuration || 15,
+          creationMode: state.creationMode,
+          agentType: state.agentType || undefined,
+          subStyle: state.subStyle || undefined,
+          artStyle: state.artStyle || undefined,
+          anchorPrevious: prevEp?.lastFramePrompt || undefined,
+          anchorNext: nextEp?.firstFramePrompt || undefined,
+        };
+      };
+
+      try {
+        if (useDeepThinking) {
+          // ===== SSE 流式（深度思考）：loading 逐行展示思考过程，done 携带 episode =====
+          const loading = useLoadingStore.getState();
+          loading.show({ title: '深度思考重新生成分镜...', description: '思考过程将逐行显示...' });
+          const thinking = createThinkingSink(loading.appendThinkingLine);
+          const streamResult: { episode?: any; truncated?: boolean; repairStrategy?: string } = {};
+          let streamError: string | null = null;
+          try {
+            await workflowApi.regenerateEpisodeShotsStreamApi(buildBodyBase(), {
+              onEvent: (ev) => {
+                if (ev.type === 'reasoning') {
+                  thinking.push(ev.delta);
+                } else if (ev.type === 'done') {
+                  streamResult.episode = ev.episode;
+                  streamResult.truncated = ev.truncated;
+                  streamResult.repairStrategy = ev.repairStrategy;
+                } else if (ev.type === 'error') {
+                  streamError = ev.message;
+                }
+              },
+              onError: (e) => { streamError = streamError || e.message; },
+            });
+          } finally {
+            loading.hide();
+          }
+          if (streamError) {
+            message.error(streamError);
+            return false;
+          }
+          if (!streamResult.episode) {
+            message.error('重新生成分镜失败：流式返回未包含片段数据');
+            return false;
+          }
+          if (streamResult.truncated) {
+            message.warning('模型输出被截断，分镜可能不完整，建议重新生成');
+          }
+          applyRegeneratedEpisode(streamResult.episode, streamResult.truncated, streamResult.repairStrategy);
+          message.success('分镜提示词已重新生成');
+          return true;
+        }
+
+        // ===== AI 队列（普通模式）：任务面板可见进度，不阻塞；轮询结果后自动应用 =====
+        const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
+        const taskId = addTask({
+          type: 'episode-shots-regeneration',
+          name: `重新生成分镜: ${target.title}`,
+          status: 'running',
+          prompt: target.description,
+          modelVariant: model,
+          metadata: { kind: 'episode-shots-regeneration', episodeId },
+        });
+        try {
+          const response = await workflowApi.regenerateEpisodeShotsApi({ ...buildBodyBase(), async: true });
+          if (!response.success || !response.data?.jobId) {
+            failTask(taskId, response.message || '提交失败');
+            message.error(response.message || '提交失败');
+            return false;
+          }
+          // 轮询队列 job（后台不 await，完成后自动应用；结果失败不丢任务条目，可重试）
+          (async () => {
+            const pollResult = await workflowApi.pollJobStatus<{ episode: any; truncated?: boolean; repairStrategy?: string }>(
+              response.data!.jobId!,
+              {
+                taskEntryId: taskId,
+                interval: 3000,
+                maxWaitTime: 60 * 60 * 1000,
+                onPoll: () => incrementPollCount(taskId),
+              },
+            );
+            if (!pollResult.success || !pollResult.data?.episode) {
+              failTask(taskId, pollResult.error || '任务执行失败');
+              message.error(pollResult.error || '重新生成分镜失败');
+              return;
+            }
+            completeTask(taskId, { shots: pollResult.data.episode?.shots?.length ?? 0 });
+            if (pollResult.data.truncated) {
+              message.warning('模型输出被截断，分镜可能不完整，建议重新生成');
+            }
+            applyRegeneratedEpisode(pollResult.data.episode, pollResult.data.truncated, pollResult.data.repairStrategy);
+            message.success('分镜提示词已重新生成');
+          })();
+          message.info('已加入任务队列，完成后自动应用');
+          return true;
+        } catch (err: any) {
+          removeTask(taskId);
+          throw err;
+        }
+      } catch (err: any) {
+        console.error('[regenerateEpisodeShotsByDescription] 失败:', err);
+        message.error(err?.message || '重新生成分镜失败');
+        return false;
       }
     },
 

@@ -130,6 +130,36 @@ async function saveWithRetry<T>(
 
 // ========== 保存函数：项目级 ==========
 
+/** 风格锚点降级检测基准：记录上次成功保存的锚点值（模块级，会话内有效） */
+let lastSavedStyleAnchors: {
+  projectId: string;
+  subStyle?: string;
+  artStyle?: string;
+  era?: unknown;
+  relationshipNetwork?: unknown;
+} | null = null;
+
+/**
+ * 风格锚点降级检测（强日志，不阻断保存）。
+ * 后端 saveProjectData 对 data 列做全量替换，「非空→空/null」一旦落库，项目的画风锚点
+ * （subStyle/artStyle/hints/era/关系网）即被摧毁，后续剧本生成契约缺项静默跳过、
+ * 模型自由发挥，全片风格漂移且无任何前端提示（生产事故：动漫项目被导入路径清空后变写实）。
+ * 用户主动切换主风格时 handleAgentTypeChange 会级联非空新值，不会触发本告警。
+ */
+function warnStyleAnchorDowngrade(projectId: string, data: Record<string, any>): void {
+  const prev = lastSavedStyleAnchors;
+  if (prev && prev.projectId === projectId) {
+    const downgrades: string[] = [];
+    if (prev.subStyle && !data.subStyle) downgrades.push(`subStyle: ${prev.subStyle} -> 空`);
+    if (prev.artStyle && !data.artStyle) downgrades.push(`artStyle: ${prev.artStyle} -> 空`);
+    if (prev.era && data.era == null) downgrades.push('era: 非空 -> null');
+    if (prev.relationshipNetwork && data.relationshipNetwork == null) downgrades.push('relationshipNetwork: 非空 -> null');
+    if (downgrades.length > 0) {
+      console.warn(`[workflowStore] ⚠️ 项目风格锚点降级（${downgrades.join('；')}）——若非有意操作，请排查导入/重置路径，本次保存已照常提交`);
+    }
+  }
+}
+
 /** 保存项目级字段到 creator_project_data */
 export async function saveProjectData(
   state: WorkflowState,
@@ -146,10 +176,21 @@ export async function saveProjectData(
   } catch { /* ignore */ }
 
   const projectData = extractProjectData(state);
+  warnStyleAnchorDowngrade(projectId, projectData);
   const result = await saveWithRetry('项目数据', () =>
     projectSyncApi.saveProjectData(projectId, { category, data: projectData }),
     { silentConflict: options?.silentConflict },
   );
+  // 保存成功才更新降级检测基准（失败时保留旧基准，下次保存继续对比告警）
+  if (result !== null) {
+    lastSavedStyleAnchors = {
+      projectId,
+      subStyle: projectData.subStyle,
+      artStyle: projectData.artStyle,
+      era: projectData.era,
+      relationshipNetwork: projectData.relationshipNetwork,
+    };
+  }
   return result !== null;
 }
 

@@ -55,25 +55,36 @@ function buildEpisodeOutlineText(episodeNumber?: number): string | undefined {
 }
 
 /**
- * 构建片段生成请求体（队列/同步与流式深度思考端点共用）：
- * 分集过滤形象照、字段过滤（对齐后端 DTO）、事件分桶、时长上限
+ * 构建 LLM 资产清单（整集生成与单片段按简介重新生成共用）：
+ * 1. 可选 activeIds 过滤（单片段重生成按当前分集 activeCharacterIds/activeSceneIds/activePropIds
+ *    收窄清单，避免 LLM 引用其它分集资产；active 为空时回退全量）
+ * 2. 按分集过滤形象照，避免引用其他分集的形象照
+ * 3. 字段过滤（对齐后端 DTO）+形象照名附加进 description 供 AI 标注
  */
-function buildGenerateEpisodesBody(
-  script: string,
+export function buildEpisodeAssetPayloads(
   characters: Character[],
   scenes: Scene[],
-  model: string,
-  preview: boolean | undefined,
-  asyncMode: boolean | undefined,
-  episodeNumber: number | undefined,
-  maxEpisodeDuration: number | undefined,
   props: Prop[] | undefined,
-  creationMode?: string,
+  episodeNumber: number | undefined,
+  activeIds?: { characterIds?: string[]; sceneIds?: string[]; propIds?: string[] },
 ) {
+  const characterSource =
+    activeIds?.characterIds?.length
+      ? characters.filter((c) => activeIds.characterIds!.includes(c.id))
+      : characters;
+  const sceneSource =
+    activeIds?.sceneIds?.length
+      ? scenes.filter((s) => activeIds.sceneIds!.includes(s.id))
+      : scenes;
+  const propSource =
+    activeIds?.propIds?.length
+      ? (props || []).filter((p) => activeIds.propIds!.includes(p.id))
+      : (props || []);
+
   // 按分集过滤形象照，避免片段生成时引用其他分集的形象照
   const episodeCharacters = episodeNumber !== undefined
-    ? filterCharacterPortraitsByEpisode(characters, episodeNumber)
-    : characters;
+    ? filterCharacterPortraitsByEpisode(characterSource, episodeNumber)
+    : characterSource;
 
   // 过滤字段，只保留后端 DTO 中定义的属性，避免 400 Bad Request
   const filteredCharacters = episodeCharacters.map((c) => {
@@ -94,14 +105,14 @@ function buildGenerateEpisodesBody(
       id: c.id,
       name: c.name,
       description: (c.description || '') + portraitInfo,
-      // 年龄信息：帮助片段生成区分年龄阶段拆分角色（如「李丝丝-童年」4岁 vs「李丝丝-成年」25岁）
+      // 年龄信息：帮助片段生成区分年龄阶段拆分角色
       age: c.age != null ? String(c.age) : undefined,
       avatarUrl: c.avatarImages?.[c.currentAvatarIndex || 0]?.imageUrl,
       fullBodyUrl: c.multiViewImages?.[0]?.imageUrl,
     };
   });
 
-  const filteredScenes = scenes.map((s) => ({
+  const filteredScenes = sceneSource.map((s) => ({
     id: s.id,
     name: s.name,
     description: s.description,
@@ -109,12 +120,34 @@ function buildGenerateEpisodesBody(
   }));
 
   // 道具清单：分镜提示词通过【道具:名】标记引用，图片 URL 供参考图关联
-  const filteredProps = (props || []).map((p) => ({
+  const filteredProps = propSource.map((p) => ({
     id: p.id,
     name: p.name,
     description: p.description,
     imageUrl: p.resolvedImageUrls?.[0] || p.imageUrls?.[0],
   }));
+
+  return { filteredCharacters, filteredScenes, filteredProps };
+}
+
+/**
+ * 构建片段生成请求体（队列/同步与流式深度思考端点共用）：
+ * 分集过滤形象照、字段过滤（对齐后端 DTO）、事件分桶、时长上限
+ */
+function buildGenerateEpisodesBody(
+  script: string,
+  characters: Character[],
+  scenes: Scene[],
+  model: string,
+  preview: boolean | undefined,
+  asyncMode: boolean | undefined,
+  episodeNumber: number | undefined,
+  maxEpisodeDuration: number | undefined,
+  props: Prop[] | undefined,
+  creationMode?: string,
+) {
+  const { filteredCharacters, filteredScenes, filteredProps } =
+    buildEpisodeAssetPayloads(characters, scenes, props, episodeNumber);
 
   return {
     script,
@@ -133,7 +166,90 @@ function buildGenerateEpisodesBody(
     maxEpisodeDuration,
     // 创作模式（项目级，step1 选择）：后端据此注入片段分解的模式叠加层（drama/story/mood）
     creationMode,
+    // 风格三要素（step1 选择，项目级）：后端解析为视觉风格契约 styleGuide 注入片段分解系统提示词
+    agentType: useWorkflowStore.getState().agentType || undefined,
+    subStyle: useWorkflowStore.getState().subStyle || undefined,
+    artStyle: useWorkflowStore.getState().artStyle || undefined,
   };
+}
+
+/** 按片段简介重新生成分镜的请求体(由 store 组装) */
+export interface RegenerateEpisodeShotsApiBody {
+  model?: string;
+  /** true=进 AI 队列（任务面板可见进度，前端轮询结果）；缺省=同步（保留兼容） */
+  async?: boolean;
+  title?: string;
+  description: string;
+  episodeIndex: number;
+  characters?: any[];
+  scenes?: any[];
+  props?: any[];
+  episodeNumber?: number;
+  episodeOutline?: string;
+  maxEpisodeDuration?: number;
+  creationMode?: string;
+  agentType?: string;
+  subStyle?: string;
+  artStyle?: string;
+  anchorPrevious?: string;
+  anchorNext?: string;
+}
+
+export interface RegenerateEpisodeShotsResponse {
+  episode: any;
+  truncated?: boolean;
+  repairStrategy?: string;
+}
+
+/** 分镜重生成流事件：done 携带单片段 episode（与 EpisodeStreamEvent 同构） */
+export type ShotsRegenerationStreamEvent =
+  | { type: 'reasoning'; delta: string }
+  | { type: 'content'; delta: string }
+  | { type: 'done'; episode: any; truncated?: boolean; repairStrategy?: string }
+  | { type: 'error'; message: string };
+
+/**
+ * POST /api/creator/episode/regenerate-shots-stream（SSE）
+ * 深度思考模型流式重新生成分镜：思考过程逐事件下发，done 携带 episode
+ */
+export async function regenerateEpisodeShotsStreamApi(
+  body: RegenerateEpisodeShotsApiBody,
+  handlers: { onEvent: (ev: ShotsRegenerationStreamEvent) => void; onDone?: () => void; onError?: (err: Error) => void },
+): Promise<void> {
+  try {
+    const res = await loggedFetch(buildUrl(API_ENDPOINTS.EPISODE_REGENERATE_SHOTS_STREAM), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...body, projectId: getProjectId() }),
+    });
+    if (!res.ok) {
+      handlers.onError?.(new Error(`请求失败: ${res.status}`));
+      return;
+    }
+    await consumeSseStream(res, (ev) => handlers.onEvent(ev as ShotsRegenerationStreamEvent), handlers.onDone);
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      handlers.onDone?.();
+      return;
+    }
+    handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
+  }
+}
+
+/**
+ * POST /api/creator/episode/regenerate-shots
+ * 单片段按新简介重新生成分镜提示词(Step4 片段卡片「重新生成分镜提示词」按钮)
+ */
+export async function regenerateEpisodeShotsApi(
+  body: RegenerateEpisodeShotsApiBody,
+): Promise<ApiResponse<RegenerateEpisodeShotsResponse>> {
+  const url = buildUrl(API_ENDPOINTS.EPISODE_REGENERATE_SHOTS);
+  return apiRequest<ApiResponse<RegenerateEpisodeShotsResponse>>(url, {
+    method: 'POST',
+    // 与整集生成同量级(单片段约 1 分钟内),同步 10 分钟兜底
+    timeout: 10 * 60 * 1000,
+    body: { ...body, projectId: getProjectId() },
+  });
 }
 
 /**
@@ -164,11 +280,11 @@ export async function generateEpisodesApi(
 
 // ============ 流式生成片段 API（深度思考模型专用，SSE） ============
 
-/** 片段生成流事件：done 携带解析补全好的 episodes 数组 */
+/** 片段生成流事件：done 携带解析补全好的 episodes 数组（truncated=输出截断经修复的部分结构标记） */
 export type EpisodeStreamEvent =
   | { type: 'reasoning'; delta: string }
   | { type: 'content'; delta: string }
-  | { type: 'done'; episodes: any[] }
+  | { type: 'done'; episodes: any[]; truncated?: boolean; repairStrategy?: string }
   | { type: 'error'; message: string };
 
 /**
@@ -277,6 +393,12 @@ export interface GenerateEpisodeVideoWithReferencesRequest {
   firstFrameUrl?: string;
   /** 最后一个分镜的参考图URL（供 VolcEngine 全能参考模式尾帧引导语用） */
   lastFrameUrl?: string;
+  /**
+   * 衍生尾帧后置拼接(H3 Context-IR 新契约):仅在 model.supports.context_ir 的模型上发送。
+   * 尾帧图不混入 referenceImageUrls、提示词不含首帧引导语(IR 只吃片段基础态,缓存签名稳定);
+   * 由 ComfyUI 适配器在 IR 返回后追加为参考数组最后一张并按分镜注入「首帧严格参考 <Picture N>」。
+   */
+  derivativeFirstFrames?: Array<{ shotIndex: number; imageUrl: string }>;
 }
 
 export interface GenerateEpisodeVideoWithReferencesResponse {

@@ -296,11 +296,17 @@ export const ScriptReviewButton: React.FC<ScriptReviewButtonProps> = ({ disabled
         </div>
       </Modal>
 
-      {/* 修改差异对比弹窗：确认后才应用新剧本 */}
+      {/* 修改差异对比弹窗：确认后才应用新剧本（空白/蒙层点击不关闭，防误触丢失修改结果） */}
       <Modal
         title="剧本修改差异对比"
         open={pendingDiff !== null}
-        onCancel={() => !isApplyingDiff && setPendingDiff(null)}
+        onCancel={(e) => {
+          // 防空白误关双保险:事件源在弹窗面板(.ant-modal-container)之外 = 蒙层/空白点击,直接忽略;
+          // 右上角 X、Esc、footer 按钮等显式关闭不受影响(antd6 mask.closable 已设 false,此为运行时兜底)
+          const el = e.target as HTMLElement | null;
+          if (el && typeof el.closest === 'function' && !el.closest('.ant-modal-container')) return;
+          if (!isApplyingDiff) setPendingDiff(null);
+        }}
         footer={
           <div className="flex justify-end gap-2">
             <Button onClick={() => setPendingDiff(null)} disabled={isApplyingDiff}>

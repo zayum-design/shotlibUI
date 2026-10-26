@@ -6,7 +6,7 @@
  */
 import type { StoreApi } from 'zustand';
 import * as workflowApi from '../api/workflowApi';
-import { getCurrentProjectAspectRatio, saveWorkflowStateToLocal, generateShotPrompt, parseFramePrompt, filterCharacterPortraitsByEpisode } from '../utils/workflowUtils';
+import { getCurrentProjectAspectRatio, saveWorkflowStateToLocal, generateShotPrompt, parseFramePrompt, filterCharacterPortraitsByEpisode, withStyleGlobalPrompt } from '../utils/workflowUtils';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { shouldPreview, triggerPreview, setSkipPreview } from './workflowStore';
@@ -73,7 +73,7 @@ export function createEpisodeFrameSlice(set: SetFn, get: GetFn): EpisodeFrameSli
             finalPrompt,
             frameModel,
             1,
-            era?.globalPrompt,
+            withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]),
             getCurrentProjectAspectRatio(),
             undefined,
             undefined,
@@ -216,7 +216,7 @@ export function createEpisodeFrameSlice(set: SetFn, get: GetFn): EpisodeFrameSli
               finalPrompt,
               frameModel,
               1,
-              era?.globalPrompt,
+              withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]),
               getCurrentProjectAspectRatio(),
               referenceImageUrls,
               get().imageModels.find((m) => m.id === frameModel)?.supports?.sequential_image_generation,
@@ -250,7 +250,7 @@ export function createEpisodeFrameSlice(set: SetFn, get: GetFn): EpisodeFrameSli
               body: workflowApi.buildGenerateFirstFrameRequestBody(
                 cleanPrompt,
                 frameModel,
-                era?.globalPrompt,
+                withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]),
                 referenceImageUrls,
                 getCurrentProjectAspectRatio(),
                 true,
@@ -271,7 +271,7 @@ export function createEpisodeFrameSlice(set: SetFn, get: GetFn): EpisodeFrameSli
               body: workflowApi.buildGenerateLastFrameRequestBody(
                 cleanPrompt,
                 frameModel,
-                era?.globalPrompt,
+                withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]),
                 referenceImageUrls,
                 getCurrentProjectAspectRatio(),
                 true,
@@ -297,7 +297,7 @@ export function createEpisodeFrameSlice(set: SetFn, get: GetFn): EpisodeFrameSli
               cleanPrompt,
               frameModel,
               1,
-              era?.globalPrompt,
+              withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]),
               getCurrentProjectAspectRatio(),
               referenceImageUrls,
               get().imageModels.find((m) => m.id === frameModel)?.supports?.sequential_image_generation,
@@ -360,7 +360,7 @@ export function createEpisodeFrameSlice(set: SetFn, get: GetFn): EpisodeFrameSli
               cleanPrompt,
               frameModel,
               1,
-              era?.globalPrompt,
+              withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]),
               getCurrentProjectAspectRatio(),
               referenceImageUrls,
               get().imageModels.find((m) => m.id === frameModel)?.supports?.sequential_image_generation,
@@ -417,7 +417,7 @@ export function createEpisodeFrameSlice(set: SetFn, get: GetFn): EpisodeFrameSli
               body: workflowApi.buildGenerateFirstFrameRequestBody(
                 cleanPrompt,
                 frameModel,
-                era?.globalPrompt,
+                withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]),
                 referenceImageUrls,
                 getCurrentProjectAspectRatio(),
                 true,
@@ -438,7 +438,7 @@ export function createEpisodeFrameSlice(set: SetFn, get: GetFn): EpisodeFrameSli
               body: workflowApi.buildGenerateLastFrameRequestBody(
                 cleanPrompt,
                 frameModel,
-                era?.globalPrompt,
+                withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]),
                 referenceImageUrls,
                 getCurrentProjectAspectRatio(),
                 true,

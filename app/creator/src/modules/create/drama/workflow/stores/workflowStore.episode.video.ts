@@ -13,15 +13,27 @@ import { useLoadingStore } from '@/shared/stores/useLoadingStore';
 import { shouldPreview, triggerPreview, useWorkflowStore } from './workflowStore';
 import type { WorkflowState } from './workflowStore';
 import { message } from '../../../../../shared/utils/message';
-import { buildActingPrefix, buildUniversalReferenceRequest, convertPromptToHtml, withVideoPromptSuffix, withDerivativeGuidance } from './workflowStore.episode.utils';
+import { workerSleep } from '../../../../../shared/utils/workerTimer';
+import { buildActingPrefix, buildUniversalReferenceRequest, convertPromptToHtml, withVideoPromptSuffix, withVisualStyleSuffix, withDerivativeGuidance } from './workflowStore.episode.utils';
 import { saveToServer } from './workflowStore.sync';
 import { getVideoPromptFormatter } from '../providers/video-prompt-factory';
 import { getComplianceHelpers, readAnyCompliance } from '../providers/compliance-factory';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { calcSimulatedProgress, VIDEO_PROGRESS_TICK, VIDEO_PROGRESS_START } from '@/shared/utils/videoProgress';
+import { launchIrEntry, irPrewarmedThisSession } from './workflowStore.irEntry';
 
 type SetFn = StoreApi<WorkflowState>['setState'];
 type GetFn = StoreApi<WorkflowState>['getState'];
+
+/**
+ * step1 视觉风格提示词（子风格 hint + 画风 hint）：
+ * 提交视频/首末帧生成时追加到提示词尾部，统一全片画面基调（与场景图 buildSceneFullPrompt 同思路）。
+ * 皆空时下游 withVisualStyleSuffix 原样返回，instant 页面/旧项目零影响。
+ */
+const getVisualStyleHints = (get: GetFn): Array<string | undefined> => [
+  get().subStyleHint || undefined,
+  get().artStylePromptHint || undefined,
+];
 
 // ===== 视频生成模拟进度计时器 =====
 // 后端视频生成是异步任务，真实进度无法获取；前端用基于已耗时间的减速渐近曲线模拟进度，
@@ -154,6 +166,8 @@ export interface VideoSubmitDeps {
   buildUniversalReferenceRequestLocal: (passThroughAssetIdMap?: Map<string, string>) => any;
   /** 外部传入的 assetIdMap(排查日志/参考请求透传用) */
   assetIdMap?: Map<string, string>;
+  /** step1 视觉风格提示词（子风格 hint + 画风 hint），first_last_frame 模式追加到 videoPrompt */
+  styleHints: Array<string | undefined>;
 }
 
 /**
@@ -253,10 +267,10 @@ export function prepareVideoSubmitDeps(
     const derivativePrevVideoUrl = isDerivativeVideoRefMode(episode)
       ? (getPrevVisibleEpisode(get().episodes, episodeId)?.generatedVideoUrl || '')
       : '';
-    return buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, finalAssetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl, get().currentEpisodeNumber ?? 1);
+    return buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, finalAssetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl, get().currentEpisodeNumber ?? 1, getVisualStyleHints(get));
   };
 
-  return { episode, characters, scenes, generationMode, videoModels, replaceUrlWithAssetId, buildUniversalReferenceRequestLocal, assetIdMap };
+  return { episode, characters, scenes, generationMode, videoModels, replaceUrlWithAssetId, buildUniversalReferenceRequestLocal, assetIdMap, styleHints: getVisualStyleHints(get) };
 }
 
 /** 视频提交计划：invoke 为真实提交;prewarm 为 H3 Context-IR 预热端点参数(与 invoke 同源构造) */
@@ -275,6 +289,63 @@ export interface EpisodeVideoSubmitPlan {
 }
 
 /**
+ * fixes-20261024-1: H3 Context-IR 批量预热(新启动/续跑/单片段生成三路径共用出口)。
+ * 原在 workflowStore.batchVideoQueue.ts 闭包内,因依赖 prepareVideoSubmitDeps 与
+ * buildEpisodeVideoSubmitRequest(均在本文件)且单片段 generateEpisodeVideo 需复用,
+ * 提取至此。IR 条目生命周期(launchIrEntry/settleIrEntries)在 workflowStore.irEntry.ts。
+ * 与真实提交共用 buildEpisodeVideoSubmitRequest 构造(plan.prewarm),参数字节级一致;
+ * 后端 preprocessEpisode 有缓存判定(isRowUsable),重复预热命中 cached 零成本;
+ * resolveForSubmit 进程内单飞,同片段并发只调一次 MiniMax。
+ * irPrewarmedThisSession 登记防「批量预热+单片段生成」对同一片段双发。
+ */
+export function prewarmH3IrItems(
+  items: Array<{ episodeId: string; title: string }>,
+  projectId: string,
+  tag: string,
+) {
+  const get = useWorkflowStore.getState;
+  const h3PrewarmItems = items.filter((it) => {
+    if (irPrewarmedThisSession.has(it.episodeId)) return false;
+    const ep = get().episodes.find((e: any) => e.id === it.episodeId);
+    if (!ep) {
+      console.warn(`[episode.video] ${tag}预热跳过 ${it.title}: 片段未加载(deps 不可构造,不占预热登记位)`);
+      return false;
+    }
+    const model = get().videoModels.find((m: any) => m.id === ep.model);
+    return model?.supports?.context_ir === true;
+  });
+  if (h3PrewarmItems.length === 0) return;
+  console.log(`[episode.video] H3 Context-IR ${tag}预热 ${h3PrewarmItems.length} 个片段(MiniMax 云端并发,含衍生片段,尾帧已在后端IR视角剥离): ${h3PrewarmItems.map((i) => i.title).join(' | ')}`);
+  const prewarmStartedAt = Date.now();
+  void Promise.allSettled(
+    h3PrewarmItems.map(async (it) => {
+      const deps = prepareVideoSubmitDeps(get, it.episodeId);
+      if (!deps) {
+        console.warn(`[episode.video] ${tag}预热跳过 ${it.episodeId}: deps 构造失败(不占预热登记位)`);
+        return;
+      }
+      const plan = buildEpisodeVideoSubmitRequest(deps, it.episodeId);
+      // 防御:空提示词不预热(后端会 400);NaN/Infinity 时长省略(后端按默认处理)
+      if (!plan.prewarm.videoPrompt?.trim()) {
+        console.warn(`[episode.video] ${tag}预热跳过 ${it.title}: 提示词为空`);
+        return;
+      }
+      const rawDur = Number(plan.prewarm.duration);
+      const body = {
+        ...plan.prewarm,
+        duration: Number.isFinite(rawDur) && rawDur > 0 ? rawDur : undefined,
+      };
+      // 提交前登记:同一片段并发路径只发一次。登记在真正可提交之后,上面两个 return 分支均未占坑。
+      irPrewarmedThisSession.add(it.episodeId);
+      await launchIrEntry(it.episodeId, it.title, body, projectId);
+    }),
+  ).then((results) => {
+    const failed = results.filter((r) => r.status === 'rejected').length;
+    console.log(`[episode.video] ${tag}预热请求全部受理完成 用时=${Date.now() - prewarmStartedAt}ms 失败=${failed}(提交即失败的条目已标失败可点重试;视频轮到该片段时 adapter 仍会兜底 IR)`);
+  });
+}
+
+/**
  * 构造视频提交计划(原 doGenerate 内的 API 调用构造,逐行搬移)。
  * doGenerate 调 invoke(); 批量预热调 prewarm —— 参数与真实提交字节级一致。
  */
@@ -284,6 +355,7 @@ export function buildEpisodeVideoSubmitRequest(
 ): EpisodeVideoSubmitPlan {
   const { episode, characters, scenes, videoModels, replaceUrlWithAssetId, buildUniversalReferenceRequestLocal, assetIdMap } = deps;
   const generationMode = deps.generationMode;
+  const styleHints = deps.styleHints;
 
   if (generationMode === 'first_last_frame') {
     const rawPrompt = (episode.firstLastFrameVideoPrompt || episode.videoPrompt || '')
@@ -295,9 +367,10 @@ export function buildEpisodeVideoSubmitRequest(
       .replace(/\[图\d+\]/g, '')
       .replace(/\s+/g, ' ')
       .trim();
-    // 提交时统一追加约束后缀（剥离旧后缀防重复，含方言禁令），并前置表演指令
+    // 提交时统一追加约束后缀（剥离旧后缀防重复，含方言禁令），并前置表演指令；
+    // 尾部再追加 step1 视觉风格提示词（子风格+画风），统一全片画面基调
     const actingPrefix = buildActingPrefix(characters, episode);
-    const videoPrompt = withVideoPromptSuffix(`${actingPrefix}\n\n${rawPrompt}`);
+    const videoPrompt = withVisualStyleSuffix(withVideoPromptSuffix(`${actingPrefix}\n\n${rawPrompt}`), styleHints);
     const selectedModel = videoModels.find((m: any) => m.id === episode.model);
     const supports = selectedModel?.supports || {};
     const hasFirstFrame = !!supports.first_frame;
@@ -373,16 +446,23 @@ export function buildEpisodeVideoSubmitRequest(
         mode: 'references',
         invoke: () => workflowApi.generateEpisodeVideoWithReferencesApi(
           episodeId, finalPrompt, referenceImageUrls, refData.referenceModel, ratio, refData.totalDuration,
-          refData.referenceAudios.length > 0 || Object.keys(refData.referenceAudioMap).length > 0 || refData.referenceVideos.length > 0
+          refData.referenceAudios.length > 0 || Object.keys(refData.referenceAudioMap).length > 0 || refData.referenceVideos.length > 0 || (refData.derivativeFirstFrames?.length ?? 0) > 0
             ? {
                 resolution: episode.videoResolution,
                 referenceVideos: refData.referenceVideos.length > 0 ? refData.referenceVideos : undefined,
                 referenceAudios: refData.referenceAudios.length > 0 ? refData.referenceAudios : undefined,
                 referenceAudioMap: Object.keys(refData.referenceAudioMap).length > 0 ? refData.referenceAudioMap : undefined,
+                // 衍生尾帧后置拼接(H3 Context-IR 新契约):仅基础态进 IR,尾帧由适配器在 IR 返回后拼接
+                derivativeFirstFrames: refData.derivativeFirstFrames?.length ? refData.derivativeFirstFrames : undefined,
               }
-            : { resolution: episode.videoResolution },
+            : {
+                resolution: episode.videoResolution,
+                derivativeFirstFrames: refData.derivativeFirstFrames?.length ? refData.derivativeFirstFrames : undefined,
+              },
           true, VIDEO_GENERATION_API_TIMEOUT,
         ),
+        // prewarm 保持基础态(不含 derivativeFirstFrames,与 IR 输入口径一致,预热结果提交时直接命中);
+        // 与真实提交「基础部分字节级一致」
         prewarm: {
           videoPrompt: finalPrompt, model: refData.referenceModel,
           duration: refData.totalDuration, ratio, referenceImageUrls,
@@ -714,8 +794,8 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
       if (generationMode === 'first_last_frame') {
         let rawPrompt = episode.firstLastFrameVideoPrompt || episode.videoPrompt || '';
         rawPrompt = rawPrompt.replace(/@<role\s+character-id="[^"]+">([^<]*)<img[^>]*><\/role>/g, '$1').replace(/@<role\s+character-id="[^"]+">([^<]*)<\/role>/g, '$1').replace(/#<scene\s+scene-id="[^"]+">([^<]*)<img[^>]*><\/scene>/g, '$1').replace(/#<scene\s+scene-id="[^"]+">([^<]*)<\/scene>/g, '$1').replace(/<img[^>]*>/g, '').replace(/\[图\d+\]/g, '').replace(/\s+/g, ' ').trim();
-        // 预览与真实提交一致：统一追加约束后缀（剥离旧后缀防重复）
-        const videoPrompt = withVideoPromptSuffix(rawPrompt);
+        // 预览与真实提交一致：统一追加约束后缀（剥离旧后缀防重复）+ step1 视觉风格提示词
+        const videoPrompt = withVisualStyleSuffix(withVideoPromptSuffix(rawPrompt), getVisualStyleHints(get));
         const selectedModel = videoModels.find((m) => m.id === episode.model);
         const supports = selectedModel?.supports || {};
         const hasFirstFrame = !!supports.first_frame;
@@ -744,14 +824,14 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         const derivativePrevVideoUrl = isDerivativeVideoRefMode(episode)
           ? (getPrevVisibleEpisode(episodes, episodeId)?.generatedVideoUrl || '')
           : '';
-        const refData = buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, assetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl, get().currentEpisodeNumber ?? 1);
+        const refData = buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, assetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl, get().currentEpisodeNumber ?? 1, getVisualStyleHints(get));
         if (refData.referenceImages.length === 0 && refData.referenceAudios.length === 0 && refData.referenceVideos.length === 0) {
           previewRequestData = { endpoint: `/api/creator/episode/${episodeId}/video`, body: { videoPrompt: refData.processedPrompt, model: episode.model, ratio: getCurrentProjectAspectRatio(), duration: refData.totalDuration, resolution: episode.videoResolution } };
         } else {
           // 衍生片段（参考视频=视频延长方式）：首帧引导语（延续视频1=上一片段视频）仅该方式注入；
           // 首帧参考方式无视频1，由 buildUniversalReferenceRequest 的图1首帧机制引导
           const derivativeGuidance = isDerivativeVideoRefMode(episode) ? '向后延续<Video 1>，画面无缝延续，' : '';
-          previewRequestData = { endpoint: `/api/creator/episode/${episodeId}/video-with-references`, body: { videoPrompt: withDerivativeGuidance(refData.processedPrompt, derivativeGuidance), referenceImageUrls: refData.referenceImages.map((u) => replaceUrlWithAssetId(u) || u), referenceVideos: refData.referenceVideos.length > 0 ? refData.referenceVideos : undefined, referenceAudios: refData.referenceAudios.length > 0 ? refData.referenceAudios : undefined, referenceAudioMap: Object.keys(refData.referenceAudioMap).length > 0 ? refData.referenceAudioMap : undefined, model: refData.referenceModel, ratio: getCurrentProjectAspectRatio(), duration: refData.totalDuration, resolution: episode.videoResolution } };
+          previewRequestData = { endpoint: `/api/creator/episode/${episodeId}/video-with-references`, body: { videoPrompt: withDerivativeGuidance(refData.processedPrompt, derivativeGuidance), referenceImageUrls: refData.referenceImages.map((u) => replaceUrlWithAssetId(u) || u), referenceVideos: refData.referenceVideos.length > 0 ? refData.referenceVideos : undefined, referenceAudios: refData.referenceAudios.length > 0 ? refData.referenceAudios : undefined, referenceAudioMap: Object.keys(refData.referenceAudioMap).length > 0 ? refData.referenceAudioMap : undefined, derivativeFirstFrames: refData.derivativeFirstFrames?.length ? refData.derivativeFirstFrames : undefined, model: refData.referenceModel, ratio: getCurrentProjectAspectRatio(), duration: refData.totalDuration, resolution: episode.videoResolution } };
         }
       }
 
@@ -775,6 +855,20 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         return;
       }
       const { generationMode } = deps;
+
+      // fixes-20261024-1: 单片段生成同步发起 H3 Context-IR 预热(与批量走同一出口)。
+      // 此前 IR 仅在服务端视频提交内静默执行,历史任务面板看不到——IR 耗 20~95s 期间
+      // 面板只有「生成视频」一条,用户无法感知 IR 进度/失败。现与批量一样:
+      // 面板出现「IR优化」条目 + 共享结算轮询(3s 一拍)在途/终态落条目。
+      // 防双发:irPrewarmedThisSession 登记——同片段若本轮批量已预热,此处自动跳过,
+      // 提交时 adapter 复用缓存/preprocess 单飞,不会重复调 MiniMax。后台 tab 不受
+      // Chrome 节流影响(请求 await 由微任务驱动,轮询在 irEntry 模块独立 setInterval)。
+      const projectIdForPrewarm = get().currentProjectId;
+      if (projectIdForPrewarm) {
+        prewarmH3IrItems([{ episodeId, title: episode.title || '未命名片段' }], projectIdForPrewarm, '单片段');
+      } else {
+        console.warn(`[generateEpisodeVideo] projectId 缺失,跳过 IR 预热(提交时 adapter 仍会兜底 IR) episode=${episodeId}`);
+      }
 
       const previewRequestData = get().getEpisodeVideoPreviewData(episodeId);
 
@@ -1163,8 +1257,10 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             // 后端完成态要下载 ComfyUI 产物并转存 OSS,慢链路(大视频/弱网)可能超过
             // 15s——超时前端会再发一次查询,后端重复转存出新 OSS URL,同一任务两次
             // 写回把首个 URL 归档成「历史视频」,占位出现 2 个视频(衍生片段双视频根因之一)
+            // 计时放 Web Worker:后台 tab 中主线程 setTimeout 被节流为 1 次/分钟,超时判定的
+            // 60s 会被拖成 60s+(不提前误判,但依赖此超时的重试节奏失真);Worker timer 不受节流
             new Promise<never>((_, reject) =>
-              setTimeout(() => reject(new Error('查询任务状态超时')), 60000),
+              workerSleep(60000).then(() => reject(new Error('查询任务状态超时'))),
             ),
           ]);
 
@@ -1300,7 +1396,8 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
 
           // 进度由独立的模拟计时器（startVideoProgressTimer）平滑更新，轮询循环无需再计算
 
-          await new Promise(resolve => setTimeout(resolve, interval));
+          // 后台 tab 防节流:Worker timer 不受页面可见性影响,轮询间隔在后台仍为真实 interval
+          await workerSleep(interval);
         } catch (error: any) {
           console.error(`[pollVideoTaskStatus] 轮询失败:`, error);
           const errMsg = error?.message || String(error);
@@ -1349,7 +1446,8 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             ACTIVE_VIDEO_POLLS.delete(pollKey);
             throw error;
           }
-          await new Promise(resolve => setTimeout(resolve, interval));
+          // 后台 tab 防节流:Worker timer 不受页面可见性影响,轮询间隔在后台仍为真实 interval
+          await workerSleep(interval);
         }
       }
 
@@ -1916,7 +2014,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             ACTIVE_BULL_POLLS.delete(jobId);
             return;
           }
-          setTimeout(poll, 5000);
+          void workerSleep(5000).then(poll);
           return;
         }
 
@@ -2039,10 +2137,12 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
           });
         }
 
-        setTimeout(poll, 5000);
+        // 后台 tab 防节流:Bull job 轮询自调度移入 Worker timer——单片段提交与批量队列的
+        // 状态写回(isGenerating/generatedVideoUrl)都依赖本循环,后台被节流会导致下一片段提交空窗分钟级
+        void workerSleep(5000).then(poll);
       };
 
-      setTimeout(poll, 3000);
+      void workerSleep(3000).then(poll);
     },
   };
 }

@@ -1,6 +1,6 @@
 import { Card, Input, Select, Spin, Tooltip, Tag, Modal, Checkbox } from 'antd';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
-import { MapPin, Sun, Cloud, RefreshCw, Image as ImageIcon, ChevronLeft, ChevronRight, Sparkles, ZoomIn, Upload, Eye, Bookmark, Trash2 } from 'lucide-react';
+import { MapPin, Sun, Cloud, RefreshCw, Image as ImageIcon, ChevronLeft, ChevronRight, Sparkles, ZoomIn, Upload, Eye, Bookmark, Trash2, Copy } from 'lucide-react';
 import type { Scene } from '../../types';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { useProjectStore } from '../../stores/projectStore';
@@ -25,7 +25,7 @@ interface SceneCardProps {
 }
 
 export const SceneCard: React.FC<SceneCardProps> = ({ scene }) => {
-  const { updateScene, regenerateSceneImage, generateSceneImages, imageModels, currentProjectId, currentEpisodeNumber, sceneImageAspectRatio, activeSceneIds } = useWorkflowStore();
+  const { updateScene, regenerateSceneImage, generateSceneImages, imageModels, currentProjectId, currentEpisodeNumber, sceneImageAspectRatio, activeSceneIds, duplicateScene } = useWorkflowStore();
   const [isEditingPrompt, setIsEditingPrompt] = useState(false);
   const [currentImageIndex, setCurrentImageIndex] = useState(0);
   const [sceneUploadDialogOpen, setSceneUploadDialogOpen] = useState(false);
@@ -358,6 +358,15 @@ export const SceneCard: React.FC<SceneCardProps> = ({ scene }) => {
           >
             <Upload size={14} />
             上传
+          </button>
+        </Tooltip>
+        <Tooltip title="复制场景（仅复制文字，不带图片）">
+          <button
+            onClick={() => duplicateScene(scene.id)}
+            className="flex items-center gap-1.5 px-3 py-2 border border-border text-text-secondary rounded-lg hover:border-accent-primary/60 hover:text-accent-primary transition-colors text-sm"
+          >
+            <Copy size={14} />
+            复制
           </button>
         </Tooltip>
         <AvatarUploadDialog

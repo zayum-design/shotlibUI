@@ -281,9 +281,30 @@ generateScript: async (subStyle?: string, artStyle?: string, regenerateSummary?:
   // 是否忽略当前故事梗概，重新生成整个故事
   const shouldRegenerateSummary = regenerateSummary === true || !summary.trim();
 
-  // 如果存在上一集故事梗概，构建包含上下文的复合提示词（续集）
+  // 如果存在上一集故事梗概/剧本/逐片段概述，构建包含上下文的复合提示词（续集）
   let actualTopic = topic;
-  if (previousEpisodeSummary || previousEpisodeScript) {
+  // 衔接依据一：上一集逐片段概述（每片段的标题+详细描述按顺序合并，
+  // 能完整还原上一集剧情脉络，避免只凭压缩梗概续写导致剧情断裂）。
+  // 旧数据无片段概述时回退到上一集剧本结尾原文
+  const prevFragments = get().previousEpisodeFragments || [];
+  const prevFragmentsText = prevFragments
+    .filter((f) => f.description)
+    .map((f, i) => `片段${i + 1}「${f.title || '未命名'}」：${f.description}`)
+    .join('\n');
+  const prevScriptTail = !prevFragmentsText && previousEpisodeScript
+    ? previousEpisodeScript.slice(-1500)
+    : '';
+  // 续集判定：梗概/剧本/逐片段概述 任一存在即视为续集。
+  // 历史生产事故（第7集变新故事）：旧门禁只认梗概/剧本，数据里只有片段概述时
+  // 被当成第1集全新创作，发给模型的只剩裸话题
+  const hasPrevSummaryOrScript = !!(previousEpisodeSummary || previousEpisodeScript);
+  const hasContinuationContext = hasPrevSummaryOrScript || prevFragments.length > 0;
+  if (!hasPrevSummaryOrScript && prevFragments.length > 0) {
+    console.warn(
+      `[generateScript] 续集上下文部分缺失：previousEpisodeScript/Summary 为空，仅 ${prevFragments.length} 条片段概述可用于衔接`,
+    );
+  }
+  if (hasContinuationContext) {
     // 构建故事背景描述
     const eraParts: string[] = [];
     if (era) {
@@ -297,18 +318,11 @@ generateScript: async (subStyle?: string, artStyle?: string, regenerateSummary?:
       if (era.globalPrompt) eraParts.push(`全局设定：${era.globalPrompt}`);
     }
     const eraText = eraParts.length > 0 ? eraParts.join('\n') : '暂无详细背景设定';
-    const previousContext = previousEpisodeSummary || previousEpisodeScript;
+    const previousContext = previousEpisodeSummary || previousEpisodeScript || '';
 
-    // 衔接依据一：上一集逐片段概述（每片段的标题+详细描述按顺序合并，
-    // 能完整还原上一集剧情脉络，避免只凭压缩梗概续写导致剧情断裂）。
-    // 旧数据无片段概述时回退到上一集剧本结尾原文
-    const prevFragments = get().previousEpisodeFragments || [];
-    const prevFragmentsText = prevFragments
-      .filter((f) => f.description)
-      .map((f, i) => `片段${i + 1}「${f.title || '未命名'}」：${f.description}`)
-      .join('\n');
-    const prevScriptTail = !prevFragmentsText && previousEpisodeScript
-      ? previousEpisodeScript.slice(-1500)
+    // 梗概/剧本均缺失但片段概述存在时，省略空梗概段——逐片段概述段即最高优先级衔接依据
+    const prevSummarySection = previousContext
+      ? `\n\n【上一集故事梗概】\n${previousContext}`
       : '';
 
     // 衔接依据二：上一集已分解的形象照/场景/道具清单（项目级资产）。
@@ -374,9 +388,7 @@ ${topic}${currentSummarySection}
 
 【故事背景设定】
 ${eraText}
-
-【上一集故事梗概】
-${previousContext}${prevPlotSection}${prevAssetsSection}${prevCharactersSection}
+${prevSummarySection}${prevPlotSection}${prevAssetsSection}${prevCharactersSection}
 
 创作要求：
 1. 本集是上一集的直接延续，剧情必须自然衔接、连贯发展；上一集逐片段概述中的关键事件、人物状态变化、伏笔都必须视为已发生的事实，禁止与之矛盾
@@ -1109,7 +1121,13 @@ reviewAssetPrompts: async (mode: 'review' | 'modify', requirement?: string) => {
     }
 
     // 修改提示词：返回修改结果，由调用方展示勾选对比，确认后再调用 applyAssetPromptChanges 应用
-    const changes = resultData.changes || { characters: [], scenes: [] };
+    // changes 缺失不再静默当「空修改」成功（后端异常曾被误显示为"提示词无需修改"）
+    if (!resultData.changes) {
+      failTask(taskId, '任务完成但未返回修改内容');
+      message.error('任务完成但未返回修改内容，请重试');
+      return null;
+    }
+    const changes = resultData.changes;
     completeTask(taskId, { text: '修改结果已生成' });
     return changes;
   } catch (error: any) {
@@ -1289,7 +1307,25 @@ reviewEpisodePrompts: async (mode: 'review' | 'modify', requirement?: string) =>
         completeTask(taskId, { text: '校验审阅完成' });
         return report;
       }
-      const changes = done?.changes || { episodes: [] };
+      // modify：done/changes 缺失不再静默当「空修改」成功（流断/异常曾被误显示为"提示词无需修改"）
+      if (!done || !done.changes) {
+        failTask(taskId, '任务完成但未返回修改内容');
+        message.error('任务完成但未返回修改内容，请重试');
+        return null;
+      }
+      if (done.truncated) {
+        message.warning('模型输出被截断，仅返回部分修改条目，请核对后应用');
+      }
+      const changes = done.changes;
+      const episodeChanges = Array.isArray((changes as { episodes?: unknown[] }).episodes)
+        ? (changes as { episodes: unknown[] }).episodes
+        : [];
+      if (episodeChanges.length === 0) {
+        // 合法空结果（模型判断无需修改）不算失败，但明确提示而非无声通过
+        completeTask(taskId, { text: '修改结果已生成' });
+        message.info('模型未返回需要修改的条目');
+        return changes;
+      }
       completeTask(taskId, { text: '修改结果已生成' });
       return changes;
     }
@@ -1361,7 +1397,21 @@ reviewEpisodePrompts: async (mode: 'review' | 'modify', requirement?: string) =>
     }
 
     // 修改提示词：返回修改结果，由调用方展示勾选对比，确认后再调用 applyEpisodePromptChanges 应用
-    const changes = resultData.changes || { episodes: [] };
+    // changes 缺失不再静默当「空修改」成功（后端异常曾被误显示为"提示词无需修改"）
+    if (!resultData.changes) {
+      failTask(taskId, '任务完成但未返回修改内容');
+      message.error('任务完成但未返回修改内容，请重试');
+      return null;
+    }
+    const changes = resultData.changes;
+    const episodeChanges = Array.isArray((changes as { episodes?: unknown[] }).episodes)
+      ? (changes as { episodes: unknown[] }).episodes
+      : [];
+    if (episodeChanges.length === 0) {
+      completeTask(taskId, { text: '修改结果已生成' });
+      message.info('模型未返回需要修改的条目');
+      return changes;
+    }
     completeTask(taskId, { text: '修改结果已生成' });
     return changes;
   } catch (error: any) {
@@ -1419,22 +1469,63 @@ applyEpisodePromptChanges: async (items: EpisodePromptChangeItem[]) => {
       const rawShots = Array.isArray(raw.shots) ? raw.shots : [];
       const shotDurations = normalizeAddedShotDurations(rawShots, state.episodeMaxDuration || 15);
       const totalShotDuration = shotDurations.reduce((sum, d) => sum + d, 0);
-      // 衍生标记:修改端 LLM 输出 continuesFromPrevious 则宽松转换(兼容字符串 "true");
-      // 字段缺失时按同场景兜底(与最后一个未删除片段首个【场景:X】标记一致 → 视为延续)
+      // 衍生标记(与后端 finalizeGeneratedEpisodes 同款三级判定,宁 false 勿 true):
+      // ① LLM 输出 continuity 四项自检 → 全 true 才衍生(同场景只是必要条件:
+      //    换人物组串脸/时间跳跃硬接/上段结尾收束无动作可承接均不可衍生)
+      // ② continuity 缺失 → 回退 continuesFromPrevious(宽松解析布尔/字符串)
+      // ③ 旧字段也缺失 → 机械兜底:同场景 + 末镜/首镜出镜角色有交集
+      //    (【角色:X】标记提取;双方都无角色标记时退回纯同场景)
       const rawContinues = raw.continuesFromPrevious;
+      const rawContinuity = raw.continuity;
+      const looseBool = (v: any): boolean =>
+        v === true || (typeof v === 'string' && v.trim().toLowerCase() === 'true');
       const newScene = extractSceneMarker(
         `${raw.description || ''}\n` + rawShots.map((s: any) => s?.prompt || '').join('\n'),
       );
-      const isDerivative =
-        rawContinues === true ||
-        (typeof rawContinues === 'string' && rawContinues.trim().toLowerCase() === 'true')
-          ? true
-          : rawContinues === undefined || rawContinues === null
-            ? !!prevScene && prevScene === newScene
-            : false;
+      const prevEpisodeRaw = [...(state.episodes || [])].filter(
+        (e: any) => !e.deleted && !itemDeletes.has(e.id),
+      ).pop();
+      const castOf = (text: string): string[] =>
+        Array.from(text.matchAll(/【\s*角色\s*[:：]\s*([^】（]+)/g)).map((m) => m[1].trim());
+      const prevEpisodeShots = (prevEpisodeRaw?.shots || []).map((s: any) => s?.rawPrompt || s?.prompt || '');
+      const prevEpisodeCast = castOf(prevEpisodeShots[prevEpisodeShots.length - 1] || '');
+      const curCast = castOf(rawShots.map((s: any) => s?.prompt || '')[0] || '');
+      let isDerivative = false;
+      let continuityOut: any;
+      if (rawContinuity && typeof rawContinuity === 'object' && Object.keys(rawContinuity).length > 0) {
+        const c = {
+          sameScene: looseBool(rawContinuity.sameScene),
+          sameCast: looseBool(rawContinuity.sameCast),
+          timeContinuous: looseBool(rawContinuity.timeContinuous),
+          anchorEnding: looseBool(rawContinuity.anchorEnding),
+        };
+        isDerivative = Object.values(c).every(Boolean);
+        continuityOut = c;
+        if (isDerivative !== looseBool(rawContinues)) {
+          console.warn(
+            `[applyEpisodePromptChanges] 新增片段「${raw.title || '新片段'}」continuity 与 continuesFromPrevious 矛盾 → 以 continuity 为准`,
+          );
+        }
+      } else if (rawContinues === undefined || rawContinues === null) {
+        const sameScene = !!prevScene && prevScene === newScene;
+        let castOverlap: boolean | null = null;
+        if (sameScene && prevEpisodeCast.length > 0 && curCast.length > 0) {
+          castOverlap = prevEpisodeCast.some((c) => curCast.includes(c));
+        }
+        isDerivative = sameScene && castOverlap !== false;
+        continuityOut = {
+          sameScene,
+          sameCast: castOverlap !== false,
+          timeContinuous: sameScene,
+          anchorEnding: sameScene,
+        };
+      } else {
+        isDerivative = looseBool(rawContinues);
+      }
       console.log(
         `[applyEpisodePromptChanges] 新增片段「${raw.title || '新片段'}」衍生判定: ` +
-        `continuesFromPrevious=${JSON.stringify(rawContinues)} 上场景=${prevScene || '(无)'} 本场景=${newScene || '(无)'} → isDerivative=${isDerivative}`,
+        `continuity=${JSON.stringify(continuityOut)} continuesFromPrevious=${JSON.stringify(rawContinues)} ` +
+        `上场景=${prevScene || '(无)'} 本场景=${newScene || '(无)'} → isDerivative=${isDerivative}`,
       );
       // 本片段场景记入承接链,供下一个新增片段比对
       prevScene = newScene || prevScene;
@@ -1448,6 +1539,7 @@ applyEpisodePromptChanges: async (items: EpisodePromptChangeItem[]) => {
         videoGenerationMode: 'reference_image',
         deleted: false,
         isDerivative,
+        continuity: continuityOut,
         videoPrompt: raw.videoPrompt || '',
         rawVideoPrompt: raw.videoPrompt || '',
         htmlPrompt: toHtml(raw.videoPrompt || ''),
@@ -1591,7 +1683,15 @@ parseScript: async (options?: { replace?: boolean; deepThinking?: boolean }) => 
         let streamError: string | null = null;
 
         await workflowApi.parseScriptStreamApi(
-          { script, model: textModel, previousCharacters },
+          {
+            script,
+            model: textModel,
+            previousCharacters,
+            // 风格三要素（step1 选择）：后端解析为 styleGuide 注入解析提示词
+            agentType: get().agentType || undefined,
+            subStyle: get().subStyle || undefined,
+            artStyle: get().artStyle || undefined,
+          },
           {
             onEvent: (ev) => {
               if (ev.type === 'reasoning') {

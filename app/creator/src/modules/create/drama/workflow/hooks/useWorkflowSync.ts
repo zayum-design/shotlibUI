@@ -367,6 +367,10 @@ export function useWorkflowSync(projectId: string | undefined) {
         agentType: state.agentType,
         artStyle: state.artStyle,
         artStylePromptHint: state.artStylePromptHint,
+        // subStyle/subStyleHint 此前漏导出：导出再导入后子风格被清空，
+        // 片段分解/角色图/视频的风格 hints 全丢（与 useWorkflowImport 的兜底保留当前值配套）
+        subStyle: state.subStyle,
+        subStyleHint: state.subStyleHint,
         skills: state.skills,
         genre: state.genre,
         characters: uniqueCharacters,

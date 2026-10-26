@@ -78,6 +78,117 @@ export function withVideoPromptSuffix(prompt: string): string {
   return clean ? `${clean}，${VIDEO_PROMPT_SUFFIX}` : VIDEO_PROMPT_SUFFIX;
 }
 
+/**
+ * 3D 动漫风格信号词（与后端 characters.service detectRenderKind 同源，2026-10-25）：
+ * 检测画风 hint 是否为 3D 动画电影/二次元3D类（皮克斯/梦工厂/迪士尼/照明娱乐/国漫3D/原神式）。
+ * 检测顺序必须先于 2D 词表——「3D动漫/二次元3D」同时含两类信号词，3D 优先才不被 2D 吞掉。
+ */
+const ANIME_3D_STYLE_SIGNALS = [
+  // 3D动/3D动漫/3D动画 需同时存大小写变体（前端判定无 toLowerCase，hint 常见"3D动漫"大写 D 写法）
+  '3d动漫', '3D动漫', '3d动画', '3D动画', '3d动', '3D动',
+  '皮克斯', 'pixar', 'Pixar', '梦工厂', 'dreamworks', 'Dreamworks', 'DreamWorks',
+  '迪士尼3d', '迪士尼3D', '照明娱乐', 'illumination', 'Illumination',
+  '原神', '星穹铁道', '二次元3d', '二次元3D', '国漫3d', '国漫3D',
+  '三渲二', '卡通渲染', 'cel-shading', 'cel shading', 'Cel-Shading',
+  '3dcg', '3dCG', '3D CG', '3d cg',
+];
+
+/**
+ * 动漫风格信号词：检测画风 hint 是否为动漫/插画类画风
+ * （覆盖内置预设 anime_* 系列：新海诚/吉卜力/京阿尼/扳机社/MAPPA/飞碟社/Q版/复古赛璐璐等）
+ */
+const ANIME_STYLE_SIGNALS = [
+  '动漫', '动画', '漫画', 'anime', 'Anime', 'ANIME',
+  '新海诚', '吉卜力', '宫崎骏', '京阿尼', '京都动画', '扳机社', 'TRIGGER',
+  'MAPPA', '飞碟社', 'Ufotable', '赛璐', 'Q版', '卡通', '二次元', '韩漫',
+  // 与后端词表对齐（后端 toLowerCase 匹配，前端需存大小写变体）:
+  // webtoon/2D动 + 2026-10-25 补漏的 7 组工作室厂牌词(骨头社/MADHOUSE/EVA/SHAFT/
+  // 今敏/汤浅政明/大友克洋的 hint 无泛化信号词,漏判会走写实分支)
+  'webtoon', 'Webtoon', 'WEBTOON', '2d动', '2D动',
+  '骨头社', 'BONES', 'bones', 'MADHOUSE', 'madhouse',
+  'SHAFT', 'shaft', '今敏', '汤浅政明', '汤浅',
+  '大友克洋', '阿基拉', 'AKIRA', 'akira', '庵野秀明', '福音战士',
+];
+
+/**
+ * 绘画系信号词（与后端 PAINTING_SIGNALS 同源，2026-10-25 painting 第四态）：
+ * 水彩/油画/水墨/浮世绘/插画等手绘绘画质感。全中文词无大小写问题。
+ * 刻意不含裸'绘画'（子风格"音乐绘画"误命中陷阱，后端同样排除）。
+ * 检测顺序在 2D 之后——动漫分类的 sketch/ink_wash（蜡笔/水墨）被 2D 先命中。
+ */
+const PAINTING_STYLE_SIGNALS = [
+  '水彩', '油画', '水墨', '浮世绘', '插画', '绘本', '印象派', '蜡笔',
+  '马赛克', '拜占庭', '文艺复兴', '达芬奇', '米开朗基罗',
+  '达利', '马格利特', '丙烯', '版画',
+  // '手绘':painting 锚定句含"手绘绘画艺术质感",回流检测时命中(子串已验证零误伤)
+  '手绘',
+];
+
+/**
+ * 动漫项目视频提示词的画风锚定句（H3/Seedance 通用）：
+ * MiniMax H3 r2v 的画风保持机制 = 参考图定角色 + 提示词定风格（社区实证：提示词无显式
+ * 2D 风格锚时模型回退写实真人先验）；且 H3 无独立负面词通道，排除词必须写进正文。
+ * 关键词选自社区 anime prompt guide 验证词：2D anime / flat cel shading / clean line art。
+ */
+const ANIME_VIDEO_ANCHOR =
+  '画面为2D动漫赛璐璐平涂上色，清晰线条描边，人物与场景严格保持参考图的动漫画风，非3D渲染，非真人实拍质感';
+
+/**
+ * 3D 动漫项目视频提示词的画风锚定句：
+ * 与 2D 锚定互斥——2D 句的「非3D渲染」会把 3D 动漫项目压回平面。3D 句锚定
+ * 三维渲染动画电影质感（角色定风格、提示词锚质感），同时排除真人实拍与写实仿真CG。
+ */
+const ANIME_3D_VIDEO_ANCHOR =
+  '画面为3D渲染动画电影质感，三维角色造型圆润饱满，卡通渲染材质细腻，人物与场景严格保持参考图的3D动漫画风，非真人实拍，非写实仿真人';
+
+/**
+ * 绘画系项目视频提示词的画风锚定句（2026-10-25 painting 第四态）：
+ * 与动漫锚定同理——H3 写实先验对绘画系同样存在（提示词无显式绘画锚时回退写实真人），
+ * 锚定手绘绘画质感并排除照片写实；画种（水彩/油画/水墨）由画风 hint 主导，锚句不写死。
+ */
+const PAINTING_VIDEO_ANCHOR =
+  '画面为手绘绘画艺术质感，保留笔触与颜料肌理的手绘质感，人物与场景严格保持参考图的绘画画风，非真人实拍，非照片写实质感';
+
+/**
+ * 为视频/首末帧提示词追加 step1 选择的视觉风格提示词（子风格 hint + 画风 hint）。
+ *
+ * - 与场景图 buildSceneFullPrompt 的画风拼接同一思路：风格词落在画面描述尾部，
+ *   作用于光影/色调/质感，不改变画面内容结构。
+ * - 非写实画风追加画风锚定句（H3 写实先验 + turbo LoRA 风格漂移的最小代价修正：
+ *   参考图定角色、提示词锚画风）。四态检测顺序与后端 detectRenderKind 同源：
+ *   3D 动漫 → 2D 动漫 → 手绘绘画 → 写实（无锚，仅拼 hint）。
+ *   三类锚定句互斥：2D 句含"非3D渲染"会把 3D 项目压回平面；绘画句锚手绘质感、
+ *   画种由画风 hint 主导（锚句不写死水彩/油画）。
+ * - 幂等：hint 已包含在 prompt 中即跳过（preview/重试每次从原始 prompt 重新组装，不会累积）。
+ * - 全部 hint 为空时原样返回（instant 页面/旧项目无风格选择，零影响）。
+ */
+export function withVisualStyleSuffix(
+  prompt: string,
+  hints?: Array<string | undefined>,
+): string {
+  if (!prompt) return prompt;
+  const parts = (hints || [])
+    .map((h) => (h || '').trim())
+    .filter((h, idx, arr) => h && arr.indexOf(h) === idx);
+  if (parts.length === 0) return prompt;
+  const missing = parts.filter((p) => !prompt.includes(p));
+  if (missing.length === 0) return prompt;
+  const joined = missing.join('，');
+  // 四态互斥检测：顺序即优先级（3D → 2D → painting）
+  const anchor = ANIME_3D_STYLE_SIGNALS.some((s) => joined.includes(s))
+    ? ANIME_3D_VIDEO_ANCHOR
+    : ANIME_STYLE_SIGNALS.some((s) => joined.includes(s))
+      ? ANIME_VIDEO_ANCHOR
+      : PAINTING_STYLE_SIGNALS.some((s) => joined.includes(s))
+        ? PAINTING_VIDEO_ANCHOR
+        : '';
+  const styleText =
+    anchor && !prompt.includes(anchor)
+      ? `${joined}，${anchor}`
+      : joined;
+  return `${prompt}，${styleText}`;
+}
+
 
 /**
  * 把衍生片段首帧引导语（如「首帧为图片1，」）插入到【分镜时间线】之前。
@@ -586,6 +697,9 @@ export interface UniversalReferenceData {
   totalDuration: number;
   firstShotReferenceImageUrl?: string;
   lastShotReferenceImageUrl?: string;
+  /** 衍生尾帧后置拼接(H3 Context-IR 新契约,仅 supports.context_ir 模型非空):
+   * 尾帧不进 referenceImages、提示词不含首帧引导语;由 ComfyUI 适配器在 IR 返回后拼接 */
+  derivativeFirstFrames?: Array<{ shotIndex: number; imageUrl: string }>;
 }
 
 /**
@@ -631,6 +745,9 @@ export function buildUniversalReferenceRequest(
   derivativePrevVideoUrl?: string,
   /** 当前分集号：形象照名解析只收录本集与未标记分集的形象照（未来分集照不解析，防串装束） */
   currentEpisodeNumber?: number,
+  /** step1 视觉风格提示词（子风格 hint + 画风 hint）：追加到 processedPrompt 尾部，统一画面基调；
+   *  缺省/全空不追加（instant 页面与旧项目零影响） */
+  styleHints?: Array<string | undefined>,
 ): UniversalReferenceData {
   // 统一把每个 shot.prompt 中的 `【角色:xxx】` / `【场景:xxx】` / `【道具:xxx】` 转换为结构化标签，
   // 确保 buildUniversalReferenceRequest 扫描时一定能识别参考图
@@ -809,12 +926,20 @@ export function buildUniversalReferenceRequest(
   const shotFirstFrameMap = new Map<number, number>();
   // 衍生片段「首帧参考」方式（isDerivative 且 derivativeRefMode='first_frame'）：不提交上一视频
   // （视频延长），改将已截取的上一视频尾帧（episode.firstFrameImageUrl，prepareDerivativeFirstFrame
-  // 生成前置准备）作图1 静态软锚点，并复用 shotFirstFrameMap 机制在【分镜1|前注入「首帧严格参考 [图1]」。
-  // 需在普通分镜首帧收集之前执行，保证尾帧图始终为图1。
+  // 生成前置准备）作图1 静态软锚点。
+  // H3 Context-IR 模型(supports.context_ir)走后置拼接新契约:尾帧不进 referenceImageUrls、
+  // 提示词不注入引导语(IR 只吃片段基础态,IR 缓存签名不含运行时尾帧 → 批量预热有效);
+  // 由 ComfyUI 适配器在 IR 返回后追加为参考数组最后一张并按分镜注入「首帧严格参考 <Picture N>」。
+  // 其他厂商(volcengine/aliyun)维持旧契约:尾帧置顶图1 + 复用 shotFirstFrameMap 注入引导语。
+  // 需在普通分镜首帧收集之前执行，保证旧契约下尾帧图始终为图1。
   // 注意：必须 shots.length > 0 才收集——无分镜走 fallback 提示词路径，不消费 shotFirstFrameMap，
   // 收集了会产生「请求带图1但提示词无[图1]引用」的孤儿参考图（Seedance 可能拒收）
   const isDerivativeFirstFrameMode =
     episode.isDerivative && (episode.derivativeRefMode ?? 'first_frame') === 'first_frame';
+  // 门控与提交模型严格同源:复用 L720 的目标模型解析(currentModelConfig 不支持 reference_image
+  // 时回退到首个 reference_image 模型),与最终 referenceModel 一致
+  const useDerivativeDeferredSplice = !!refTargetModelConfig?.supports?.context_ir;
+  const derivativeFirstFrames: Array<{ shotIndex: number; imageUrl: string }> = [];
   if (isDerivativeFirstFrameMode && shots.length > 0 && episode.firstFrameImageUrl) {
     let tailFrameUrl = episode.firstFrameImageUrl;
     if (needsCompliance && complianceHelpers && episode.firstFrameImageAssetId) {
@@ -822,9 +947,14 @@ export function buildUniversalReferenceRequest(
       const compliance = imgData ? readAnyCompliance(imgData) : undefined;
       tailFrameUrl = complianceHelpers.resolveReferenceUrl(tailFrameUrl, compliance?.assetId, passThroughAssetIdMap);
     }
-    const imgNum = addImageUrl(tailFrameUrl);
-    shotFirstFrameMap.set(0, imgNum);
-    console.log(`[buildUniversalReferenceRequest] 衍生首帧参考: 上一视频尾帧作图${imgNum}（图1 首帧软锚点）`);
+    if (useDerivativeDeferredSplice) {
+      derivativeFirstFrames.push({ shotIndex: 0, imageUrl: tailFrameUrl });
+      console.log(`[buildUniversalReferenceRequest] 衍生首帧参考(H3后置拼接): 尾帧不进IR输入, 交给adapter拼接: ${tailFrameUrl}`);
+    } else {
+      const imgNum = addImageUrl(tailFrameUrl);
+      shotFirstFrameMap.set(0, imgNum);
+      console.log(`[buildUniversalReferenceRequest] 衍生首帧参考: 上一视频尾帧作图${imgNum}（图1 首帧软锚点）`);
+    }
   }
   // 视频延长任务（衍生片段）：derivativePrevVideoUrl 为上一片段视频（公网 URL，官方延长示例同款；
   // asset:// 仅真人人像素材强制，AIGC 视频资产用作 reference_video 会被火山判 500），
@@ -847,9 +977,10 @@ export function buildUniversalReferenceRequest(
       // 普通分镜（shot.referenceImageUrl 勾选"作为分镜首帧图"）：收集并记录 shotFirstFrameMap。
       // 衍生场景尾帧图已不在此收集（视频1 末帧即首帧，见上方注释 1）
       if (shot.useReferenceAsFirstFrame && shot.referenceImageUrl) {
-        // 衍生「首帧参考」方式：分镜1首帧以衍生尾帧为准（已作图1），跳过其自有首帧参照，
-        // 否则 shotFirstFrameMap.set(0, ...) 会覆盖尾帧条目，尾帧沦为提示词未引用的孤儿图1
-        if (idx === 0 && isDerivativeFirstFrameMode) {
+        // 衍生「首帧参考」方式(旧契约):分镜1首帧以衍生尾帧为准（已作图1），跳过其自有首帧参照，
+        // 否则 shotFirstFrameMap.set(0, ...) 会覆盖尾帧条目，尾帧沦为提示词未引用的孤儿图1。
+        // H3 后置拼接新契约下 shotFirstFrameMap 无衍生条目,不跳过(shot[0] 自有首帧属基础态,照常收集)
+        if (idx === 0 && isDerivativeFirstFrameMode && !useDerivativeDeferredSplice) {
           console.log(`[buildUniversalReferenceRequest] 衍生首帧参考模式: 跳过 shot[0] 自有首帧参照（尾帧已作图1）: ${shot.referenceImageUrl}`);
           return;
         }
@@ -1052,6 +1183,9 @@ export function buildUniversalReferenceRequest(
       .replace(/<img[^>]*>/gi, '').replace(/<\/?[a-z][^>]*>/gi, '').trim().replace(/#([一-龥])/g, '$1').replace(/@([一-龥])/g, '$1');
     // 分镜标题实际格式为「【分镜1 | 9s】」（序号与竖线之间有空格），正则必须容忍 \\s*，
     // 否则注入静默失败：请求带图1但提示词无 [图1] 引用，首帧软锚点失效（E2E 实测抓包证实）
+    // 注:旧契约(非 context_ir 模型)的衍生尾帧引导语也在本循环注入;H3 新契约下衍生条目在
+    // derivativeFirstFrames 中,提示词不含任何首帧引导语,由后端 ComfyUI 适配器在 IR 返回后注入。
+    // 后端 deriveIrView/DERIVATIVE_GUIDANCE_MARKER 剥离机制已随新契约移除,不再有格式同步约束。
     for (const [shotIndex, imgNum] of shotFirstFrameMap) { processedPrompt = processedPrompt.replace(new RegExp(`【分镜${shotIndex + 1}\\s*\\|`, 'i'), `首帧严格参考 [图${imgNum}]，【分镜${shotIndex + 1} |`); }
   }
 
@@ -1071,7 +1205,7 @@ export function buildUniversalReferenceRequest(
   });
   if (formatter) {
     // formatter 输出的最终视频提示词同样统一追加约束后缀（剥离旧后缀防重复）
-    return { processedPrompt: withVideoPromptSuffix(`${actingPrefix}\n\n${formatter(shots, characters, scenes, charIdToFaceImageNum, charIdToCostumeImageNum, charIdToAudioNum, sceneIdToImageNum, shotFirstFrameMap, charIdToPortraitImageNum)}`), referenceImages: imageUrls, referenceVideos, referenceAudios, referenceAudioMap, referenceModel, originalModel: episode.model || '', totalDuration, firstShotReferenceImageUrl: shots[0]?.referenceImageUrl, lastShotReferenceImageUrl: shots[shots.length - 1]?.referenceImageUrl };
+    return { processedPrompt: withVisualStyleSuffix(withVideoPromptSuffix(`${actingPrefix}\n\n${formatter(shots, characters, scenes, charIdToFaceImageNum, charIdToCostumeImageNum, charIdToAudioNum, sceneIdToImageNum, shotFirstFrameMap, charIdToPortraitImageNum)}`), styleHints), referenceImages: imageUrls, referenceVideos, referenceAudios, referenceAudioMap, referenceModel, originalModel: episode.model || '', totalDuration, firstShotReferenceImageUrl: shots[0]?.referenceImageUrl, lastShotReferenceImageUrl: shots[shots.length - 1]?.referenceImageUrl, derivativeFirstFrames };
   }
   // 无 formatter 的兜底路径（minimaxi/aliyun/comfyui 等）：正文仍是内联 [图N] 引用风格，
   // 提交前仿 seedance formatter 前置「参考锁定」块——先声明角色/场景参考，再进入分镜正文，
@@ -1118,5 +1252,5 @@ export function buildUniversalReferenceRequest(
   const fallbackPrompt = refBlockLines.length > 0
     ? `${refBlockLines.join('\n')}\n\n${cleanedPrompt}`
     : cleanedPrompt;
-  return { processedPrompt: withVideoPromptSuffix(`${actingPrefix}\n\n${fallbackPrompt}`), referenceImages: imageUrls, referenceVideos, referenceAudios, referenceAudioMap, referenceModel, originalModel: episode.model || '', totalDuration, firstShotReferenceImageUrl: shots[0]?.referenceImageUrl, lastShotReferenceImageUrl: shots[shots.length - 1]?.referenceImageUrl };
+  return { processedPrompt: withVisualStyleSuffix(withVideoPromptSuffix(`${actingPrefix}\n\n${fallbackPrompt}`), styleHints), referenceImages: imageUrls, referenceVideos, referenceAudios, referenceAudioMap, referenceModel, originalModel: episode.model || '', totalDuration, firstShotReferenceImageUrl: shots[0]?.referenceImageUrl, lastShotReferenceImageUrl: shots[shots.length - 1]?.referenceImageUrl, derivativeFirstFrames };
 }

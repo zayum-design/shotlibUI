@@ -187,6 +187,7 @@ export type TaskType =
   | 'scene-image'
   | 'prop-image'
   | 'episode-generate'
+  | 'episode-shots-regeneration'
   | 'episode-video'
   | 'minimaxh3-ir'
   | 'first-frame'
@@ -593,6 +594,37 @@ export const useTaskQueueStore = create<TaskQueueState>((set, get) => ({
 useTaskQueueStore.subscribe((state) => {
   saveTasksToLocalStorage(state.tasks);
 });
+
+// ===== fixes-20261024-1 dev 诊断埋点 =====
+// 定位「Maximum update depth exceeded」:IR 条目在途结算轮询(每 3s 一拍写 tasks)期间
+// 页面崩溃,批量场景同样中招。记录 tasks 连续变更链——相邻两次变更间隔 <100ms 记为同一段
+// 突发并逐条打调用栈首行(来源函数),单段突发 ≥25 条即高度疑似同步渲染环路,整段输出到
+// 控制台;崩后可在控制台执行 __tqTrace() 取最后一段链路。定位收敛后本段可整段移除。
+const TQ_TRACE_BURST_LIMIT = 40;
+let tqTraceSeq = 0;
+let tqTraceBurst: Array<{ n: number; stack: string; at: number }> = [];
+let tqTraceLastAt = 0;
+if (import.meta.env.DEV) {
+  (window as any).__tqTrace = () => tqTraceBurst;
+  useTaskQueueStore.subscribe((state, prev) => {
+    if (state.tasks === prev.tasks) return;
+    const now = Date.now();
+    if (now - tqTraceLastAt > 100) tqTraceBurst = [];
+    tqTraceLastAt = now;
+    tqTraceBurst.push({
+      n: ++tqTraceSeq,
+      stack: (new Error().stack || '').split('\n').slice(2, 6).join(' <- '),
+      at: now,
+    });
+    if (tqTraceBurst.length <= TQ_TRACE_BURST_LIMIT) {
+      const last = tqTraceBurst[tqTraceBurst.length - 1];
+      console.log(`[tqTrace] #${last.n} burst=${tqTraceBurst.length} ${last.stack}`);
+    }
+    if (tqTraceBurst.length === 25) {
+      console.error('[tqTrace] ⚠️ 单段突发已 25 条,疑似同步渲染环路,链路:', tqTraceBurst);
+    }
+  });
+}
 
 /** 页面加载后尝试从后端恢复中断的任务 */
 async function recoverInterruptedTasks() {

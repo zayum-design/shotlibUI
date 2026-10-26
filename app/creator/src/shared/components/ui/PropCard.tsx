@@ -1,6 +1,6 @@
 import { Card, Input, Select, Spin, Tooltip } from 'antd';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
-import { Image as ImageIcon, ChevronLeft, ChevronRight, Sparkles, ZoomIn, Upload, Bookmark, Trash2 } from 'lucide-react';
+import { Image as ImageIcon, ChevronLeft, ChevronRight, Sparkles, ZoomIn, Upload, Bookmark, Trash2, Copy } from 'lucide-react';
 import type { Prop } from '../../types';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { useProjectStore } from '../../stores/projectStore';
@@ -20,7 +20,7 @@ interface PropCardProps {
 }
 
 export const PropCard: React.FC<PropCardProps> = ({ prop }) => {
-  const { updateProp, generatePropImages, imageModels, currentProjectId, sceneImageAspectRatio, activePropIds, currentEpisodeNumber } = useWorkflowStore();
+  const { updateProp, generatePropImages, imageModels, currentProjectId, sceneImageAspectRatio, activePropIds, currentEpisodeNumber, duplicateProp } = useWorkflowStore();
   const [isEditingPrompt, setIsEditingPrompt] = useState(false);
   const [currentImageIndex, setCurrentImageIndex] = useState(0);
   const [propUploadDialogOpen, setPropUploadDialogOpen] = useState(false);
@@ -295,6 +295,15 @@ export const PropCard: React.FC<PropCardProps> = ({ prop }) => {
           >
             <Upload size={14} />
             上传
+          </button>
+        </Tooltip>
+        <Tooltip title="复制道具（仅复制文字，不带图片）">
+          <button
+            onClick={() => duplicateProp(prop.id)}
+            className="flex items-center gap-1.5 px-3 py-2 border border-border text-text-secondary rounded-lg hover:border-accent-primary/60 hover:text-accent-primary transition-colors text-sm"
+          >
+            <Copy size={14} />
+            复制
           </button>
         </Tooltip>
         <AvatarUploadDialog

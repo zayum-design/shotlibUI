@@ -1,7 +1,7 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { Card, Button, Input, Spin, Tooltip, Modal, Slider, Checkbox, Popconfirm, Divider, Select, Tabs, Radio, Switch } from 'antd';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
-import { Edit3, Play, Video, Plus, Trash2, Film, Image as ImageIcon, ZoomIn, CheckCircle2, ChevronLeft, ChevronRight, AlertTriangle, GitBranch } from 'lucide-react';
+import { Edit3, Play, Video, Plus, Trash2, RefreshCw, Film, Image as ImageIcon, ZoomIn, CheckCircle2, ChevronLeft, ChevronRight, AlertTriangle, GitBranch } from 'lucide-react';
 import type { Episode, CameraMovement, ShotType, CameraAngle, LightingType, MoodType } from '../../types';
 import { CAMERA_MOVEMENTS, SHOT_TYPES, CAMERA_ANGLES, LIGHTING_TYPES, MOOD_TYPES } from '../../types';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
@@ -16,6 +16,7 @@ import { HoverImagePreview, type HoverPreviewState } from './HoverImagePreview';
 import { VideoComplianceDialog } from './VideoComplianceDialog';
 import { EpisodeCardVideoPanel } from './EpisodeCardVideoPanel';
 import { PromptEditModal } from './PromptEditModal';
+import { EpisodeDeepThinkingSwitch } from '@/modules/create/drama/workflow/components/steps/ScriptInput';
 import { ShotEditModal } from './ShotEditModal';
 import { EpisodeShotListSection } from './EpisodeShotListSection';
 import { EpisodeFirstLastFrameSection } from './EpisodeFirstLastFrameSection';
@@ -56,6 +57,12 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
 
   const [isEditingTitle, setIsEditingTitle] = useState(false);
 
+  // 片段简介编辑（失焦保存草稿，对齐标题编辑交互但避免每键触发持久化）
+  const [isEditingDescription, setIsEditingDescription] = useState(false);
+  const [descriptionDraft, setDescriptionDraft] = useState('');
+  // 「重新生成分镜提示词」进行态（本地 state，不污染 Episode 类型）
+  const [isRegeneratingShots, setIsRegeneratingShots] = useState(false);
+
   // 角色/场景/形象照 hover 预览（fixed 定位，避免被 overflow 裁剪）
   const [hoverPreview, setHoverPreview] = useState<HoverPreviewState | null>(null);
 
@@ -66,6 +73,10 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
 
   const {
     updateEpisode,
+    regenerateEpisodeShotsByDescription,
+    textModels,
+    textModel,
+    episodeDeepThinking,
     generateEpisodeVideo,
     generateFirstFrame,
     generateLastFrame,
@@ -81,6 +92,18 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
     prepareDerivativeFirstFrame,
     syncVideoSettingsToAllEpisodes,
   } = useWorkflowStore();
+
+  // 分镜重生成的模型选择（本地 state，初值当前文本模型；声明须在 store 解构之后）
+  const [shotsModel, setShotsModel] = useState(textModel);
+
+  // 模型列表异步加载后校正 shotsModel（同 ScriptSplit batchModel 的初值竞态修复）：
+  // 之前选中的仍在列表则保留，否则回退当前 textModel
+  useEffect(() => {
+    if (!textModels.length) return;
+    if (textModels.some((m) => m.id === shotsModel && !m.disabled)) return;
+    setShotsModel(textModel);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [textModels]);
 
   // 道具伪资产：把有图的道具转为 ShotReferenceAsset（type=image），
   // 注入各提示词编辑器的 ! 下拉；!<ref url="道具图URL" type="image"> 标签
@@ -318,6 +341,43 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
   const handleTitleChange = (title: string) => {
     updateEpisode(episode.id, { title });
     setIsEditingTitle(false);
+  };
+
+  // 简介失焦保存：与当前值不同才落库（updateEpisode 自带持久化+IR失效检测）
+  const saveDescription = () => {
+    const next = descriptionDraft.trim();
+    if (next && next !== episode.description) {
+      updateEpisode(episode.id, { description: next });
+    }
+    setIsEditingDescription(false);
+  };
+
+  // 「重新生成分镜提示词」：按当前简介重生成全部分镜（确认后调用 store action；
+  // blur 先于 click，编辑中的草稿已入库，action 读 store 最新值）
+  const handleRegenerateShotsClick = () => {
+    if (!episode.description?.trim()) {
+      message.warning('请先填写片段简介');
+      return;
+    }
+    Modal.confirm({
+      title: '重新生成分镜提示词',
+      content:
+        '将按当前简介重新生成本片段的全部分镜提示词，现有分镜、分镜参考图、首尾帧及已生成图片将被覆盖；已生成视频保留但可能与新分镜不匹配，建议删除后重新生成。是否继续？',
+      okText: '重新生成',
+      cancelText: '取消',
+      onOk: async () => {
+        setIsRegeneratingShots(true);
+        try {
+          // 模型用本地下拉选中值；深度思考开关为全局 flag（与生成片段按钮共用）
+          await regenerateEpisodeShotsByDescription(episode.id, {
+            model: shotsModel,
+            deepThinking: episodeDeepThinking === true,
+          });
+        } finally {
+          setIsRegeneratingShots(false);
+        }
+      },
+    });
   };
 
   const handleGenerate = async () => {
@@ -925,7 +985,62 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
               </Popconfirm>
             </div>
 
-            <p className="text-sm text-text-secondary">{episode.description}</p>
+            {isEditingDescription ? (
+              <Input.TextArea
+                value={descriptionDraft}
+                onChange={(e) => setDescriptionDraft(e.target.value)}
+                onBlur={saveDescription}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') setIsEditingDescription(false);
+                }}
+                autoFocus
+                autoSize={{ minRows: 2, maxRows: 6 }}
+                className="text-sm bg-bg-tertiary border-border"
+                placeholder="片段简介（80-150字自含概述：场景人物/动作冲突/对白要点/状态变化/结尾定格）"
+              />
+            ) : (
+              <p
+                onClick={() => {
+                  if (isRegeneratingShots) return;
+                  setDescriptionDraft(episode.description || '');
+                  setIsEditingDescription(true);
+                }}
+                className="text-sm text-text-secondary cursor-pointer hover:text-accent-primary transition-colors whitespace-pre-wrap"
+                title="点击编辑片段简介"
+              >
+                {episode.description || '点击填写片段简介'}
+                <Edit3 size={13} className="inline ml-1 opacity-40" />
+              </p>
+            )}
+            <div className="mt-2 flex items-center gap-2 flex-wrap">
+              <span className="text-xs text-text-muted whitespace-nowrap">文本模型:</span>
+              <Select
+                value={shotsModel}
+                onChange={setShotsModel}
+                disabled={isRegeneratingShots}
+                options={(textModels || []).map((m) => ({
+                  value: m.id,
+                  label: (
+                    <Tooltip title={m.description}>
+                      <span>{m.name}</span>
+                    </Tooltip>
+                  ),
+                  disabled: m.disabled,
+                }))}
+                size="small" popupMatchSelectWidth={false}
+              />
+              <EpisodeDeepThinkingSwitch />
+              <Button
+                size="small"
+                icon={<RefreshCw size={13} />}
+                loading={isRegeneratingShots}
+                disabled={isRegeneratingShots}
+                onClick={handleRegenerateShotsClick}
+                className="border-border text-text-secondary hover:text-accent-primary hover:border-accent-primary/60"
+              >
+                重新生成分镜提示词
+              </Button>
+            </div>
           </div>
 
           {/* 片段衔接：衍生片段开关（原位于右侧生成按钮前，迁移至左侧内容区）。

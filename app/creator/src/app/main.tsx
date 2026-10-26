@@ -5,6 +5,8 @@
  */
 import { StrictMode, useEffect } from 'react'
 import { createRoot } from 'react-dom/client'
+// 必须最先引入:非安全上下文(局域网 IP)下 crypto.randomUUID 缺失的兜底
+import '@/shared/utils/cryptoPolyfill'
 import './index.css'
 import AppRouter from './AppRouter.tsx'
 import { useThemeStore } from '@/shared/stores/themeStore'

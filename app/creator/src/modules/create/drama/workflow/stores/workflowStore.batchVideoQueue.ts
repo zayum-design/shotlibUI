@@ -16,13 +16,16 @@ import {
   getPrevVisibleEpisode,
   prepareVideoSubmitDeps,
   buildEpisodeVideoSubmitRequest,
+  prewarmH3IrItems,
   clearCancelledGenerationFlags,
-  isDerivativeVideoRefMode,
 } from './workflowStore.episode.video';
-import { preprocessMinimaxH3IrApi, fetchMinimaxH3IrStatusApi } from '../api/episodeApi';
+// fixes-20261024-1: IR 任务条目生命周期已提取到 workflowStore.irEntry.ts(模块级共享,
+// 供批量预热/单片段生成/面板重试三条路径共用),本文件闭包内原定义已删除。
 import { clearVideoQueueApi } from '../api/aiJobApi';
 import type { WorkflowState } from './workflowStore';
 import { message } from '../../../../../shared/utils/message';
+import { workerSleep } from '../../../../../shared/utils/workerTimer';
+import { launchIrEntry, irPrewarmedThisSession } from './workflowStore.irEntry';
 
 type SetFn = (partial: Partial<WorkflowState> | ((state: WorkflowState) => Partial<WorkflowState>)) => void;
 type GetFn = () => WorkflowState;
@@ -123,7 +126,7 @@ export interface BatchVideoQueueSliceActions {
 
 export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQueueSliceState & BatchVideoQueueSliceActions {
   // 版本标记:确认当前页面加载的是最新批量队列代码(排查多标签页时先核对这个)
-  console.info('[batchVideoQueue] fixes-20261020-11 已加载: 条目失败不熔断(继续后续+任务历史重试按钮)/跳过按钮(运行中条目,复用cancelEpisodeVideo)/IR条目生命周期提取共享(预热+手动重试)/IR预热=任务面板条目(轮询结算)/H3预热覆盖全部片段含衍生/停止=一键清空后端队列/衍生链预检/全链路日志');
+  console.info('[batchVideoQueue] fixes-20261024-1 已加载: IR条目生命周期提取至workflowStore.irEntry.ts(模块级,批量预热/单片段生成/面板重试三路径共用)/单片段生成同建IR任务条目(面板可见)/在途结算轮询诊断埋点(irDiag开关+tqTrace); 原fixes-20261020-11: 条目失败不熔断(继续后续+任务历史重试按钮)/跳过按钮(运行中条目,复用cancelEpisodeVideo)/IR预热=任务面板条目(轮询结算)/H3预热覆盖全部片段含衍生/停止=一键清空后端队列/衍生链预检/全链路日志');
   /** 本次页面会话的运行令牌：停止/重启时令牌 +1，旧循环在下一个检查点退出 */
   let runToken = 0;
   /** 启动同步锁：startBatchVideoQueue 首个 await 落库前挡住连点/双击的并发进入
@@ -133,118 +136,7 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
   /** 本会话已对哪条持久化队列弹过恢复确认（防 effect 重复触发反复弹窗） */
   const promptedQueues = new Set<string>();
 
-  // ===== H3 Context-IR 任务条目生命周期（批量预热与面板「重试」共用出口） =====
-  /** episodeId → IR 任务条目id；模块级共享，全部条目终态后共享轮询自动停止 */
-  const irEntryByEpisode = new Map<string, string>();
-  /** 共享的 IR 条目结算轮询（懒启动，3s 一拍；无在途条目时自我清理） */
-  let irPoller: ReturnType<typeof setInterval> | null = null;
-
-  /** 结算所有在途 IR 条目：查后端 status 端点，终态落任务条目，在途计 pollCount + 重试进度 */
-  const settleIrEntries = async () => {
-    const running = [...irEntryByEpisode.entries()].filter(([, entryId]) => {
-      const t = useTaskQueueStore.getState().tasks.find((x) => x.id === entryId);
-      return t && (t.status === 'running' || t.status === 'polling');
-    });
-    if (running.length === 0) return;
-    const ids = running.map(([epId]) => epId);
-    try {
-      const resp = await fetchMinimaxH3IrStatusApi(ids);
-      const statuses = (resp as any)?.data || {};
-      for (const [epId, entryId] of running) {
-        const st = statuses[epId];
-        if (!st) continue;
-        const t0 = useTaskQueueStore.getState().tasks.find((x) => x.id === entryId);
-        const startedAt = t0?.createdAt || Date.now();
-        if (st.irProcessed && !st.processing) {
-          useTaskQueueStore.getState().completeTask(entryId, { ir: 'completed' }, Date.now() - startedAt);
-          console.log(`[batchVideoQueue] IR任务完成 ${t0?.name} episode=${epId.slice(0, 8)}`);
-          irEntryByEpisode.delete(epId);
-        } else if (!st.processing && st.error) {
-          useTaskQueueStore.getState().failTask(entryId, st.error, Date.now() - startedAt);
-          console.warn(`[batchVideoQueue] IR任务失败 ${t0?.name}: ${st.error}`);
-          irEntryByEpisode.delete(epId);
-        } else {
-          // 在途（含后端自动重试中）：把重试进度写进条目 metadata，面板轮询区可展示
-          useTaskQueueStore.getState().updateTask(entryId, {
-            metadata: {
-              ...useTaskQueueStore.getState().tasks.find((x) => x.id === entryId)?.metadata,
-              irAttempts: st.attempts,
-            },
-          });
-          useTaskQueueStore.getState().incrementPollCount(entryId);
-        }
-      }
-    } catch {
-      // 状态查询瞬断:下一轮重试
-    }
-  };
-
-  /** 懒启动共享结算轮询（幂等） */
-  const ensureIrPoller = () => {
-    if (irPoller) return;
-    irPoller = setInterval(() => {
-      if (irEntryByEpisode.size === 0) {
-        if (irPoller) {
-          clearInterval(irPoller);
-          irPoller = null;
-        }
-        return;
-      }
-      void settleIrEntries();
-    }, 3000);
-  };
-
-  /**
-   * 发起一个 IR 优化任务条目（预热与「重试」共用出口）：
-   * 建/复用条目 → 提交 preprocess → 注册共享轮询至终态结算。
-   * 提交即失败（网络/400）直接 failTask（旧实现条目会永远挂在 running，无兜底）；
-   * 返回条目 id，无法发起返回 null。
-   */
-  const launchIrEntry = async (
-    episodeId: string,
-    title: string,
-    body: Parameters<typeof preprocessMinimaxH3IrApi>[1],
-    projectId: string,
-    reuseEntryId?: string,
-  ): Promise<string | null> => {
-    const tq = useTaskQueueStore.getState();
-    let entryId = reuseEntryId;
-    if (!entryId) {
-      entryId = tq.addTask({
-        type: 'minimaxh3-ir',
-        name: `IR优化: ${title}`,
-        status: 'running',
-        modelVariant: body.model,
-        metadata: { episodeId, projectId, projectType: 'drama' },
-      });
-    } else {
-      // 复用旧失败条目：重置为在途，backendId 延续（updateTask 仅 cancelled 同步后端，
-      // running 态短暂不一致属已知 cosmetic 限制，终态 complete/fail 会纠正落库记录）
-      tq.updateTask(entryId, { status: 'running', error: undefined, pollCount: 0 });
-    }
-    irEntryByEpisode.set(episodeId, entryId);
-    ensureIrPoller();
-    console.log(`[batchVideoQueue] IR优化提交 ${title} promptLen=${body.videoPrompt.length} model=${body.model} duration=${body.duration} ratio=${body.ratio || '(默认)'} refImages=${body.referenceImageUrls?.length ?? 0} 复用条目=${!!reuseEntryId}`);
-    try {
-      const resp = await preprocessMinimaxH3IrApi(episodeId, body);
-      const status = resp?.data?.status;
-      console.log(`[batchVideoQueue] IR优化响应 ${title}: status=${status ?? JSON.stringify(resp)}`);
-      if (status === 'cached') {
-        useTaskQueueStore.getState().completeTask(entryId, { ir: 'cached' }, Date.now() - (useTaskQueueStore.getState().tasks.find((x) => x.id === entryId)?.createdAt || Date.now()));
-        irEntryByEpisode.delete(episodeId);
-      } else if (status === 'skipped') {
-        useTaskQueueStore.getState().removeTask(entryId);
-        irEntryByEpisode.delete(episodeId);
-      }
-      return entryId;
-    } catch (e: any) {
-      // 提交即失败：条目直接结算失败（出现重试按钮），不再等轮询
-      useTaskQueueStore.getState().failTask(entryId, e?.message || 'IR 优化提交失败', 0);
-      irEntryByEpisode.delete(episodeId);
-      console.warn(`[batchVideoQueue] IR优化提交失败 ${title}: ${e?.message}`);
-      return null;
-    }
-  };
+  // fixes-20261024-1: IR 条目生命周期已提取到 workflowStore.irEntry.ts(模块级共享)
 
   const persist = (queue: BatchVideoQueue | null) => {
     set({ batchVideoQueue: queue });
@@ -287,9 +179,17 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
         console.log(
           `[batchVideoQueue] waitDone 判定 episode=${episodeId} title=${ep.title} ok=${!!ep.generatedVideoUrl} url=${ep.generatedVideoUrl || '(无)'} generatedVideos=[${(ep.generatedVideos || []).map((v) => v.url.split('/').pop()).join(' | ') || '(空)'}]`,
         );
+        if (!ep.generatedVideoUrl) {
+          // 失败快照:进入失败分支前打印片段状态全貌——「跳段」排查线索(真实失败 vs 误判),
+          // 配合下方 runQueue 的 ❌条目失败 日志一起看
+          console.warn(
+            `[batchVideoQueue] waitEpisodeVideoDone 判定失败快照 ep=${episodeId} title=${ep.title} isGenerating=${ep.isGenerating} videoTaskStatus=${ep.videoTaskStatus ?? '无'} videoTaskError=${ep.videoTaskError ?? '无'}`,
+          );
+        }
         return ep.generatedVideoUrl ? { ok: true } : { ok: false, error: ep.videoTaskError || '生成失败' };
       }
-      await new Promise((r) => setTimeout(r, 2000));
+      // 后台 tab 防节流:主线程 setTimeout 在隐藏≥5分钟后被 Chrome 降为 1 次/分钟,推进变分钟级
+      await workerSleep(2000);
     }
   };
 
@@ -309,7 +209,7 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       const ep = get().episodes.find((e) => e.id === episodeId);
       if (!ep || ep.deleted) return 'stopped';
       if (ep.generatedVideoUrl || ep.isGenerating || ep.videoTaskId) return 'taken';
-      await new Promise((r) => setTimeout(r, 2000));
+      await workerSleep(2000);
     }
     return 'timeout';
   };
@@ -399,7 +299,7 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
           const deadline = Date.now() + 60000;
           while (get().episodes.length === 0 && Date.now() < deadline) {
             if (token !== runToken) return;
-            await new Promise((r) => setTimeout(r, 500));
+            await workerSleep(500);
           }
         }
         const item = queue.items[queue.currentIndex];
@@ -672,57 +572,14 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       // H3 Context-IR 并行预热(仅新启动,续跑不预热):IR 与 ComfyUI 不同,MiniMax 云端
       // 支持多任务并发——批量开始即把 IR 同时发出,20~95s/个的耗时被并行化;视频仍由
       // runQueue 从片段1开始串行,轮到某段时 IR 大概率已完成入表,adapter 直接复用。
-      // 衍生片段按参考模式区分(fixes-20261022-1):
-      // - 视频延长模式(derivativeRefMode='video'):上一片段视频 URL 只传 ComfyUI 参考
-      //   视频槽,不进 IR 输入,IR 输入(提示词+参考图)启动即定,可预热。
-      // - 首帧参考模式(默认 first_frame):IR 输入包含「截取的上一视频尾帧(图1)+『首帧
-      //   严格参考 [图1]』引导语」,而尾帧要等 runQueue 轮到该片段时才截取(prepareDerivative
-      //   FirstFrame),启动时预热的是无首帧版本,提交时必 miss 再 IR 一遍——预热结果必然
-      //   被 reset 作废(纯浪费一次 MiniMax 调用),故一律不预热,提交时现场 IR/续查复用。
-      const h3PrewarmExcluded: string[] = [];
-      const h3PrewarmItems = items.filter((it) => {
-        const ep = get().episodes.find((e) => e.id === it.episodeId);
-        const model = get().videoModels.find((m) => m.id === ep?.model);
-        if (model?.supports?.context_ir !== true) return false;
-        if (ep?.isDerivative && !isDerivativeVideoRefMode(ep)) {
-          h3PrewarmExcluded.push(it.title);
-          return false;
-        }
-        return true;
-      });
-      if (h3PrewarmExcluded.length > 0) {
-        console.log(
-          `[batchVideoQueue] H3 预热排除 ${h3PrewarmExcluded.length} 个首帧参考模式衍生片段(IR 输入依赖运行时截帧,启动预热必被作废,提交时现场处理): ${h3PrewarmExcluded.join(' | ')}`,
-        );
-      }
-      if (h3PrewarmItems.length > 0) {
-        console.log(`[batchVideoQueue] H3 Context-IR 并行预热 ${h3PrewarmItems.length}/${items.length} 个片段(MiniMax 云端并发): ${h3PrewarmItems.map((i) => i.title).join(' | ')}`);
-        const prewarmStartedAt = Date.now();
-        void Promise.allSettled(
-          h3PrewarmItems.map(async (it) => {
-            const deps = prepareVideoSubmitDeps(get, it.episodeId);
-            if (!deps) {
-              console.warn(`[batchVideoQueue] 预热跳过 ${it.episodeId}: deps 构造失败`);
-              return;
-            }
-            const plan = buildEpisodeVideoSubmitRequest(deps, it.episodeId);
-            // 防御:空提示词不预热(后端会 400);NaN/Infinity 时长省略(后端按默认处理)
-            if (!plan.prewarm.videoPrompt?.trim()) {
-              console.warn(`[batchVideoQueue] 预热跳过 ${it.title}: 提示词为空`);
-              return;
-            }
-            const rawDur = Number(plan.prewarm.duration);
-            const body = {
-              ...plan.prewarm,
-              duration: Number.isFinite(rawDur) && rawDur > 0 ? rawDur : undefined,
-            };
-            await launchIrEntry(it.episodeId, it.title, body, projectId);
-          }),
-        ).then((results) => {
-          const failed = results.filter((r) => r.status === 'rejected').length;
-          console.log(`[batchVideoQueue] 预热请求全部受理完成 用时=${Date.now() - prewarmStartedAt}ms 失败=${failed}(提交即失败的条目已标失败可点重试;视频轮到该片段时 adapter 仍会兜底 IR)`);
-        });
-      }
+      // fixes-20261023-1→20261024-1:衍生片段(含 first_frame 模式)不再排除预热,且 IR 输入
+      // 改为契约式基础态——前端按 model.supports.context_ir 门控,衍生尾帧走 derivativeFirstFrames
+      // 字段不进预热 body,IR 输入启动即定(不含运行时截帧的尾帧),预热与提交天然同源,
+      // 缓存签名稳定;尾帧由 ComfyUI 适配器在 IR 返回后追加拼接(后端剥离机制已移除)。
+      // 预热 body 仍是 buildEpisodeVideoSubmitRequest 的 prewarm(基础态,与提交基础部分字节级一致)。
+      // fixes-20261023-2:预热逻辑提取为 prewarmH3IrItems,与续跑路径共用(此前续跑零预热
+      // → 每个片段提交时串行重跑 5 分钟 IR,实测片段17 拖出近 7 分钟提交空窗)。
+      prewarmH3IrItems(items, projectId, '并行');
 
       pageLoading.hide();
       const { setTaskPanelOpen } = useTaskQueueStore.getState();
@@ -805,6 +662,11 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
           if (get().batchVideoQueue?.status === 'running') return;
           persist(q);
           message.info(`继续批量生成队列（剩余 ${remaining} 个片段），将按片段顺序逐个生成`);
+          // fixes-20261023-2:续跑补齐 IR 预热(与新启动共用出口)。此前续跑零预热,
+          // 每个片段轮到提交时 adapter 发现缓存行失配(或不存在)→ 串行重跑 5 分钟 IR,
+          // 批量节奏从「每片段≈生成时长」劣化为「每片段≈生成+5min」。
+          // 仅用户确认后续跑(本 onOk),绝不静默自动预热(涉及真实 AI 计费,与恢复语义一致)。
+          prewarmH3IrItems(q.items.slice(q.currentIndex), q.projectId, '续跑');
           void runQueue(q, true);
         },
         onCancel: () => {

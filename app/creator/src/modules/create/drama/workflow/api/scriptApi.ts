@@ -4,6 +4,7 @@
 import type { Character, Scene, Prop, Era, RelationshipNetwork } from '@/shared/types/index';
 import { buildUrl, apiRequest, loggedFetch, API_ENDPOINTS } from '@/shared/config/api';
 import type { ApiResponse } from './types';
+import { useWorkflowStore } from '../stores/workflowStore';
 
 // ============ 剧本生成 API ============
 
@@ -261,9 +262,19 @@ export async function completeCharactersApi(
 ): Promise<ApiResponse<{ characters: any[] }>> {
   const url = buildUrl('/api/creator/script/complete-characters');
 
+  // 风格三要素（step1 选择，与解析/片段分解 body 同源读取）：后端解析为 styleGuide 注入补全提示词
+  const styleState = useWorkflowStore.getState();
+
   return apiRequest<ApiResponse<{ characters: any[] }>>(url, {
     method: 'POST',
-    body: { script, missing, model },
+    body: {
+      script,
+      missing,
+      model,
+      agentType: styleState.agentType || undefined,
+      subStyle: styleState.subStyle || undefined,
+      artStyle: styleState.artStyle || undefined,
+    },
     timeout: 10 * 60 * 1000,
   });
 }
@@ -394,11 +405,11 @@ export async function reviewEpisodesApi(
 
 // ============ 流式校验/修改片段提示词 API（深度思考模型专用，SSE） ============
 
-/** 片段提示词校验/修改流事件：思考增量 / 正文增量 / 完成 / 失败 */
+/** 片段提示词校验/修改流事件：思考增量 / 正文增量 / 完成 / 失败（truncated=输出截断经修复的部分结果标记） */
 export type ReviewEpisodesStreamEvent =
   | { type: 'reasoning'; delta: string }
   | { type: 'content'; delta: string }
-  | { type: 'done'; mode: 'review' | 'modify'; report?: string; changes?: EpisodePromptChanges }
+  | { type: 'done'; mode: 'review' | 'modify'; report?: string; changes?: EpisodePromptChanges; truncated?: boolean; repairStrategy?: string }
   | { type: 'error'; message: string };
 
 /**
@@ -529,6 +540,11 @@ export interface ParseScriptRequest {
   model?: string;
   /** 前面分集角色清单（name+age 年龄基线）：续集解析时后端据此判定同名角色跨年龄桶拆分命名 */
   previousCharacters?: Array<{ name: string; age?: string }>;
+  /** 风格三要素（step1 选择）：后端解析为视觉风格契约 styleGuide 注入剧本解析提示词，
+   *  使产出的角色 avatarPrompt/imagePrompt/形象照 prompt 与全片风格一致 */
+  agentType?: string;
+  subStyle?: string;
+  artStyle?: string;
 }
 
 export interface ParseScriptResponse {
@@ -552,11 +568,23 @@ export async function parseScriptApi(
 ): Promise<ApiResponse<ParseScriptResponse>> {
   const url = buildUrl(API_ENDPOINTS.SCRIPT_PARSE);
 
+  // 风格三要素（step1 选择，与片段分解 body 同源读取）：后端解析为 styleGuide 注入解析提示词
+  const styleState = useWorkflowStore.getState();
+
   return apiRequest<ApiResponse<ParseScriptResponse>>(url, {
     method: 'POST',
     // 剧本解析耗时可超过默认 180s（不使用深度思考时无 SSE 保活），放宽到 10 分钟
     timeout: 10 * 60 * 1000,
-    body: { script, model, preview, async, previousCharacters },
+    body: {
+      script,
+      model,
+      preview,
+      async,
+      previousCharacters,
+      agentType: styleState.agentType || undefined,
+      subStyle: styleState.subStyle || undefined,
+      artStyle: styleState.artStyle || undefined,
+    },
   });
 }
 

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Button, Input, Select, Spin, Tooltip } from 'antd';
-import { Image as ImageIcon, ZoomIn, Upload, Check, Bookmark } from 'lucide-react';
+import { Image as ImageIcon, ZoomIn, Upload, Check, Bookmark, Copy } from 'lucide-react';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
 import { createCharacterComplianceAsset } from '@/shared/api/userMaterialApi';
 import { message } from '@/shared/utils/message';
@@ -56,7 +56,7 @@ export const CharacterAvatarSection: React.FC<CharacterAvatarSectionProps> = ({
   const [isAddingToLibrary, setIsAddingToLibrary] = useState(false);
   // 新增角标：isNew 是项目级标记，仅对第2集+且属于当前分集活跃集的角色显示——
   // 第1集作为首集不应出现「新增」角标，也避免第2集新增角色的角标串到第1集视图
-  const { activeCharacterIds, currentEpisodeNumber } = useWorkflowStore();
+  const { activeCharacterIds, currentEpisodeNumber, duplicateCharacter } = useWorkflowStore();
   const showNewBadge =
     !!character.isNew &&
     (currentEpisodeNumber ?? 1) > 1 &&
@@ -264,6 +264,14 @@ export const CharacterAvatarSection: React.FC<CharacterAvatarSectionProps> = ({
             <Button
               onClick={onOpenAvatarUpload}
               icon={<Upload size={14} />}
+              size="small"
+              className="text-text-secondary border-border"
+            />
+          </Tooltip>
+          <Tooltip title="复制角色（仅复制文字，不带图片/音频）">
+            <Button
+              onClick={() => duplicateCharacter(character.id)}
+              icon={<Copy size={14} />}
               size="small"
               className="text-text-secondary border-border"
             />

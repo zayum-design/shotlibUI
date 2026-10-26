@@ -6,7 +6,7 @@ import {
   buildRegenerateViewRequestBody,
   buildGenerateCharacterPortraitRequestBody,
 } from '../api/characterApi';
-import { saveWorkflowStateToLocal, syncEpisodePromptImages } from '../utils/workflowUtils';
+import { saveWorkflowStateToLocal, syncEpisodePromptImages, withStyleGlobalPrompt } from '../utils/workflowUtils';
 import { MAX_PORTRAITS_PER_CHARACTER } from '@/shared/types/index';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
@@ -47,13 +47,12 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
       const era = get().era;
       if (!character) return;
 
-      // 不再拼接 artStylePromptHint：step1 选中的"画风"含场景/构图/光影/情绪词汇
-      // （如"幽闭空间，封闭构图，压迫感，无处可逃，心理恐惧"），会污染
-      // step3 头像（要求纯白背景、面部特写）的一致性，故头像 prompt 直接
-      // 使用 character.avatarPrompt，不再追加画风。
+      // 2026-10-22 起按用户要求注入 step1 风格（子风格 hint + 画风 hint）：原"防画风污染头像"
+      // 决策废止，画风词经 globalPrompt 尾部统一注入，与场景/首末帧同一基调（全片风格一致）。
+      // avatarPrompt 保持角色专属描述不变，风格只落在 globalPrompt 层。
       const avatarPromptWithStyle = character.avatarPrompt;
-      // globalPrompt 单点：doGenerate 与 triggerPreview 共用
-      const filteredGlobalPrompt = era?.globalPrompt && !String(era.globalPrompt).startsWith('undefined') ? era.globalPrompt : undefined;
+      // globalPrompt 单点：doGenerate 与 triggerPreview 共用（含风格 hint 并入）
+      const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
 
       // 年龄阶段拆分角色（如「林小满-童年」）：以同名家族中剧本首次出场阶段角色的头像为参考图，
       // 保证跨年龄段面部特征延续（各阶段 avatarPrompt 独立，但五官轮廓须一致）
@@ -291,7 +290,8 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           characterId,
           variantPrompt,
           model || character.model,
-          undefined,
+          // 年龄变体头像同样并入风格 hint（原实现连 era globalPrompt 都未传，此处补齐全片基调）
+          withStyleGlobalPrompt(undefined, [get().subStyleHint, get().artStylePromptHint]),
           undefined,
           undefined,
           true,
@@ -377,8 +377,8 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
       // 直接使用 imagePrompt 作为全身照提示词，不再拼接 character.description
       // 角色简介会污染多视图的生成效果（多视图要求纯白背景、人物站姿）
       const imagePrompt = character.imagePrompt || '';
-      // globalPrompt 单点：doGenerate 与 triggerPreview 共用
-      const filteredGlobalPrompt = era?.globalPrompt && !String(era.globalPrompt).startsWith('undefined') ? era.globalPrompt : undefined;
+      // globalPrompt 单点：doGenerate 与 triggerPreview 共用（含风格 hint 并入）
+      const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
 
       const doGenerate = async () => {
         set((state) => ({
@@ -531,7 +531,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
         console.log(`[regenerateFullBody] 默认图片模型 ${imageModel} 不支持参考图,自动切换到 ${effectiveImageModel}`);
       }
 
-      const filteredGlobalPrompt = era?.globalPrompt && !String(era.globalPrompt).startsWith('undefined') ? era.globalPrompt : undefined;
+      const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
       // args 单点：doGenerate 与 triggerPreview 共用（多视图/形象照均固定 16:9）
       const aspectRatio = '16:9';
       const currentEpisodeNumber = get().currentEpisodeNumber ?? 1;
@@ -711,7 +711,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
         }
       }
 
-      const filteredGlobalPrompt = era?.globalPrompt && !String(era.globalPrompt).startsWith('undefined') ? era.globalPrompt : undefined;
+      const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
       // 形象照按当前分集隔离：doGenerate 与 triggerPreview 共用
       const currentEpisodeNumber = get().currentEpisodeNumber ?? 1;
 
