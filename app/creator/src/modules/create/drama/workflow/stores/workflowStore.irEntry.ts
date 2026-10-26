@@ -46,6 +46,20 @@ let irPoller: ReturnType<typeof setInterval> | null = null;
  */
 export const irPrewarmedThisSession = new Set<string>();
 
+/**
+ * 片段提示词/参考被修改时由 updateEpisode/applyEpisodePromptChanges 调用:
+ * 后端缓存已被 reset(ir_processed=false),若不清除本会话预热登记,下次生成
+ * prewarmH3IrItems 会因登记位命中而跳过——面板不再出现「IR优化」条目,IR 退回
+ * 「adapter submit 内静默同步执行」(2026-10-26 实测:改提示词重新生成,
+ * 视频任务显示生成中但历史面板无 IR 条目)。清除后下轮生成重新预热建条目,
+ * 且后端 preprocessEpisode/resolveForSubmit 单飞 + 缓存判定保证不双跑。
+ */
+export const invalidateIrPrewarm = (episodeId: string): void => {
+  if (irPrewarmedThisSession.delete(episodeId)) {
+    console.log(`[irEntry] 片段提示词已修改,清除预热登记 episode=${episodeId.slice(0, 8)}(下轮生成将重建 IR 条目并重新预热)`);
+  }
+};
+
 /** 结算所有在途 IR 条目：查后端 status 端点，终态落任务条目，在途计 pollCount + 重试进度 */
 const settleIrEntries = async () => {
   const running = [...irEntryByEpisode.entries()].filter(([, entryId]) => {

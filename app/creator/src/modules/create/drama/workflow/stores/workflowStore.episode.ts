@@ -8,6 +8,7 @@ import { Modal } from 'antd';
 import type { StoreApi } from 'zustand';
 import * as workflowApi from '../api/workflowApi';
 import { resetMinimaxH3IrApi } from '../api/episodeApi';
+import { invalidateIrPrewarm } from './workflowStore.irEntry';
 import { saveWorkflowStateToLocal } from '../utils/workflowUtils';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
@@ -62,48 +63,100 @@ function processGeneratedEpisode(
   // 依据：视频生成 formatter 的角色装束/场景约束为全局前缀自动拼接、参考图按角色/场景
   // 全局收集一次——后续 shot 的标记重复纯属冗余；首末帧/referencePrompt 是独立图片生成
   // 任务（标记必须完整取参考图），不参与去重；rawPrompt 保留 LLM 原样作存档与首末帧回退。
-  // 片段内替换标记去重（convert 产物层硬保证）：convertPromptToHtml 的最终输出是
-  // @<role character-id="x">名</role> / @<portrait ...> / #<scene ...> 文本标签（data-role-tag
-  // 带图 span 是展示组件渲染时才生成的），每个 shot 的显式标记与裸名都会被包装——必须在
-  // convert 之后按"片段内首次出现"判重：重复的 角色/场景 标签降级为纯名字，形象照标签剥除。
-  // 依据：视频生成 formatter 的角色装束/场景约束为全局前缀自动拼接、参考图按角色/场景全局
-  // 收集一次——后续 shot 的标记重复纯属冗余；首末帧/referencePrompt 是独立图片生成任务
-  // （标记必须完整取参考图），不走本去重；rawPrompt 保留原样作存档与首末帧回退。
+  // 片段内替换标记去重（convert 产物层硬保证）：convertPromptToHtml 输出两种形态——
+  // ① 方括号包裹【角色:@<role…>名</role>】（注释，含【形象照:名】/【场景:#<scene…>】）
+  // ② 裸标签 @<role …>名</role> / #<scene …>名</scene> / @<portrait …>名</portrait>。
+  // 同一场景/角色(+形象照)只在该片段首次出现处保留完整形式，后续降级为纯名字。
+  // 包裹形态先占位保护再处理裸标签（防内嵌标签被二次命中把首镜拆坏）；判重优先
+  // character-id/scene-id。依据：视频 formatter 的角色装束/场景约束为全局前缀、参考图按
+  // 角色/场景全局收集一次——后续 shot 重复纯属冗余；首末帧/referencePrompt 不参与；
+  // rawPrompt 保留原样作存档与首末帧回退。
   const htmlSeen = new Set<string>();
   const dedupeHtmlMarkers = (text: string): string => {
     if (!text) return text;
     let r = text;
-    // 形象照标签：重复（按 character-id）→ 整个剥除
+    const protectedSpans: { placeholder: string; content: string }[] = [];
+    let protectCounter = 0;
+    const protect = (content: string): string => {
+      const placeholder = `__EPDEDUP_${protectCounter++}__`;
+      protectedSpans.push({ placeholder, content });
+      return placeholder;
+    };
+
+    // ① 角色（方括号包裹形态）：重复 → 纯名（外壳与括号注释一并剥除）；首次 → 占位保护
+    r = r.replace(
+      /【角色:(?:@<role\s[^>]*character-id="([^"]+)"[^>]*>)?([^】（]*?)(?:<\/role>)?】(（[^）]*）)?/g,
+      (m, charId: string | undefined, name: string, paren?: string) => {
+        const trimmed = name.replace(/^>/, '').trim();
+        const key = charId ? `c:${charId}` : `ct:${trimmed}`;
+        if (htmlSeen.has(key)) return trimmed;
+        htmlSeen.add(key);
+        if (!paren) return protect(m);
+        // 括号内形象照按"角色::照名"判重（同名照不同角色互不干扰）+ 残尾逗号清理
+        const newParen = paren
+          .replace(/【形象照:([^】]+)】/g, (pm, pname: string) => {
+            const pkey = charId ? `p:${charId}` : `p:${trimmed}::${pname.trim()}`;
+            if (htmlSeen.has(pkey)) return '';
+            htmlSeen.add(pkey);
+            return pm;
+          })
+          .replace(/([,，、])\s*）$/, '）');
+        return protect(m.replace(paren, newParen));
+      },
+    );
+    // ② 场景（方括号包裹形态）：重复 → 纯名；首次 → 占位保护
+    r = r.replace(
+      /【场景:(?:#<scene\s[^>]*scene-id="([^"]+)"[^>]*>)?([^】]*?)(?:<\/scene>)?】/g,
+      (m, sceneId: string | undefined, name: string) => {
+        const trimmed = name.replace(/^>/, '').trim();
+        const key = sceneId ? `s:${sceneId}` : `st:${trimmed}`;
+        if (htmlSeen.has(key)) return trimmed;
+        htmlSeen.add(key);
+        return protect(m);
+      },
+    );
+    // ③ 角色（裸标签形态）：重复 → 纯名
+    r = r.replace(
+      /@<role\s[^>]*character-id="([^"]+)"[^>]*>([^<]*)(?:<img[^>]*>)?<\/role>/g,
+      (m, charId: string, name: string) => {
+        const key = `c:${charId}`;
+        if (htmlSeen.has(key)) return name;
+        htmlSeen.add(key);
+        return m;
+      },
+    );
+    // ④ 场景（裸标签形态）：重复 → 纯名
+    r = r.replace(
+      /#<scene\s[^>]*scene-id="([^"]+)"[^>]*>([^<]*)<\/scene>/g,
+      (m, sceneId: string, name: string) => {
+        const key = `s:${sceneId}`;
+        if (htmlSeen.has(key)) return name;
+        htmlSeen.add(key);
+        return m;
+      },
+    );
+    // ⑤ 形象照（裸标签形态，injectPortraitMarkers 产物）：重复 → 整个剥除
     r = r.replace(
       /@<portrait\s[^>]*character-id="([^"]+)"[^>]*>([^<]*)<\/portrait>/g,
       (m, charId: string) => {
-        const key = `hp:${charId}`;
+        const key = `p:${charId}`;
         if (htmlSeen.has(key)) return '';
         htmlSeen.add(key);
         return m;
       },
     );
-    // 角色标签：重复 → 降级为纯名字
-    r = r.replace(
-      /@<role\s[^>]*character-id="([^"]+)"[^>]*>([^<]*)<\/role>/g,
-      (m, charId: string, name: string) => {
-        const key = `hc:${charId}`;
-        if (htmlSeen.has(key)) return name;
-        htmlSeen.add(key);
-        return m;
-      },
-    );
-    // 场景标签：重复 → 降级为纯名字
-    r = r.replace(
-      /#<scene\s[^>]*scene-id="([^"]+)"[^>]*>([^<]*)<\/scene>/g,
-      (m, sceneId: string, name: string) => {
-        const key = `hs:${sceneId}`;
-        if (htmlSeen.has(key)) return name;
-        htmlSeen.add(key);
-        return m;
-      },
-    );
-    // 形象照标签剥除后的空括号/残尾逗号清理："（28岁，）"→""，"（28岁，"→"（28岁）"
+    // ⑥ 形象照（文本标记形态）：按名判重，重复剥除
+    r = r.replace(/【形象照:([^】]+)】/g, (m, pname: string) => {
+      const key = `pt:${pname.trim()}`;
+      if (htmlSeen.has(key)) return '';
+      htmlSeen.add(key);
+      return m;
+    });
+    // 恢复占位（函数回调防 $ 替换符误解析）
+    for (const { placeholder, content } of protectedSpans) {
+      r = r.replace(placeholder, () => content);
+    }
+    // ⑦ 形象照剥除后的空括号/残尾逗号清理："（28岁，）"→""，"（28岁，"→"（28岁）"
     r = r.replace(/（(\d+岁)?[,，、]）/g, '').replace(/([,，、])）/g, '）');
     return r;
   };
@@ -578,6 +631,9 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
             resetMinimaxH3IrApi(id).catch((e) =>
               console.warn(`[updateEpisode] IR 重置请求失败(忽略,提交时有快照兜底) episode=${id}:`, e?.message),
             );
+            // 同步清除本会话预热登记:否则下次生成 prewarm 因登记位命中跳过,
+            // 面板不再出现 IR 条目,IR 退回 adapter 内静默执行
+            invalidateIrPrewarm(id);
           }
         }
       }

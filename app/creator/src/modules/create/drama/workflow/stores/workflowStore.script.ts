@@ -1,6 +1,7 @@
 import type { StoreApi } from 'zustand';
 import * as workflowApi from '../api/workflowApi';
 import { resetMinimaxH3IrApi } from '../api/episodeApi';
+import { invalidateIrPrewarm } from './workflowStore.irEntry';
 import type { AssetPromptChanges, AssetPromptChangeItem, EpisodePromptChanges, EpisodePromptChangeItem, MissingCharacterInput, ReviewScriptResponse, ReviewStreamEvent, ReviewEpisodesStreamEvent } from '../api/scriptApi';
 import { completeCharactersApi } from '../api/scriptApi';
 import { saveWorkflowStateToLocal } from '../utils/workflowUtils';
@@ -1628,6 +1629,8 @@ applyEpisodePromptChanges: async (items: EpisodePromptChangeItem[]) => {
     const model = get().videoModels.find((m) => m.id === (ep as any).model);
     if (model?.supports?.context_ir === true) {
       resetMinimaxH3IrApi(ep.id).catch(() => {});
+      // 同步清除本会话预热登记(同 updateEpisode:不清除则下轮生成面板不出现 IR 条目)
+      invalidateIrPrewarm(ep.id);
     }
   }
 
