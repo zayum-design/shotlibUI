@@ -11,6 +11,7 @@ import { MusicProcessingModule } from '@/shared/processing/music/music-processin
 import { VideoComposeModule } from '@/shared/video-compose/video-compose.module';
 import { AiGenerationUtilsService } from '@/shared/application/services/ai-generation-utils.service';
 import { PresetService } from '@/shared/application/services/preset.service';
+import { StylePresetService } from '@/shared/application/services/style-preset.service';
 import { CharactersController } from './interfaces/controllers/characters.controller';
 import { CharactersService } from './application/services/characters.service';
 import { EpisodesController } from './interfaces/controllers/episodes.controller';
@@ -66,6 +67,7 @@ const redisEnabled = process.env.REDIS_ENABLED !== 'false';
     JianYingExportService,
     AiGenerationUtilsService,
     PresetService,
+    StylePresetService,
     ...(redisEnabled ? [AiJobProcessor] : []),
   ],
   exports: [CharactersService, EpisodesService],

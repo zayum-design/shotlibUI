@@ -12,6 +12,7 @@ import {
   GenerateVideoWithFramesResponse,
   GenerateVideoWithReferencesRequest,
   GenerateVideoWithReferencesResponse,
+  RegenerateEpisodeShotsRequest,
 } from '../dto/episode.dto';
 import { VideoProcessingService } from '@/shared/processing/video/video-processing.service';
 import {
@@ -31,6 +32,7 @@ import {
 } from '@/shared/processing/dto/image-processing.dto';
 import { CreatorDramaEpisodeEntity } from '../../../workspace/project-sync/entities/creator-drama-episode.entity';
 import { CreatorDramaEpisodeDataEntity } from '../../../workspace/project-sync/entities/creator-drama-episode-data.entity';
+import { StylePresetService } from '@/shared/application/services/style-preset.service';
 
 /**
  * Bull 队列处理器传入的重启防重参数（非 API 入参）：
@@ -129,6 +131,7 @@ export class EpisodesService {
     private readonly dramaEpisodeRepo: Repository<CreatorDramaEpisodeEntity>,
     @InjectRepository(CreatorDramaEpisodeDataEntity)
     private readonly dramaEpisodeDataRepo: Repository<CreatorDramaEpisodeDataEntity>,
+    private readonly stylePreset: StylePresetService,
   ) {}
 
   private getDefaultImageModelId(): string {
@@ -225,20 +228,27 @@ export class EpisodesService {
       body.episodeNumber,
     );
 
-    const episodes = await this.aiModelService.generateEpisodes(
-      model || 'deepseek',
-      {
-        script,
-        characters,
-        scenes,
-        props: body.props,
-        previousEndingState,
-        eventBuckets: body.episodeOutline || '',
-        maxEpisodeDuration: body.maxEpisodeDuration,
-        // 创作模式（项目级）：决定片段分解的模式叠加层（drama 默认）
-        creationMode: body.creationMode,
-      },
-    );
+    const { episodes, truncated, repairStrategy } =
+      await this.aiModelService.generateEpisodes(
+        model || 'deepseek',
+        {
+          script,
+          characters,
+          scenes,
+          props: body.props,
+          previousEndingState,
+          eventBuckets: body.episodeOutline || '',
+          maxEpisodeDuration: body.maxEpisodeDuration,
+          // 创作模式（项目级）：决定片段分解的模式叠加层（drama 默认）
+          creationMode: body.creationMode,
+          // 视觉风格契约（step1 电影风格/子风格/画风 → styleGuide）
+          styleGuide: this.stylePreset.resolveStyleGuide(
+            body.agentType,
+            body.subStyle,
+            body.artStyle,
+          ),
+        },
+      );
 
     console.log(`[API] 成功生成 ${episodes.length} 个片段`);
     console.log(
@@ -249,6 +259,12 @@ export class EpisodesService {
       `[API] 第一个片段 shots 数量:`,
       episodes[0]?.shots?.length ?? 0,
     );
+    // 截断决策链日志：修复管线丢弃性截断时 truncated=true（同步/异步队列路径透传给前端告警）
+    if (truncated) {
+      console.warn(
+        `[API] 片段生成输出被截断(truncated=true, strategy=${repairStrategy}), 已裁到最后一个完整片段(${episodes.length} 个)`,
+      );
+    }
 
     if (!episodes || episodes.length === 0) {
       throw new Error('AI 未返回任何片段，请重试');
@@ -256,8 +272,58 @@ export class EpisodesService {
 
     return {
       success: true,
-      data: { episodes },
+      // truncated/repairStrategy：JSON 半截被修复管线裁到最后一个完整片段时标记，
+      // 前端据此弹告警（与流式端点 done 事件同源），「静默不全」变可见
+      data: { episodes, truncated, repairStrategy },
     };
+  }
+
+  /**
+   * 单片段按新简介重新生成分镜提示词：
+   * LLM 清单已由前端按当前分集 activeIds 过滤（角色/场景/道具）+形象照按分集过滤，
+   * 此处仅组装风格契约并透传 enrich（衍生归属不重算——前端保留原 isDerivative/continuity，
+   * 返回 episode 的 id/model 为占位值，不被采用）。
+   */
+  async regenerateEpisodeShots(
+    body: RegenerateEpisodeShotsRequest,
+    memberId?: number,
+  ): Promise<{
+    success: true;
+    data: {
+      episode: any;
+      truncated?: boolean;
+      repairStrategy?: string;
+    };
+  }> {
+    console.log(
+      `[API] POST /api/creator/episode/regenerate-shots - 模型: ${body.model}, 片段下标: ${body.episodeIndex}, 简介: ${(body.description || '').slice(0, 50)}…`,
+    );
+
+    const { episode, truncated, repairStrategy } =
+      await this.aiModelService.regenerateEpisodeShots(body.model || 'deepseek', {
+        title: body.title,
+        description: body.description,
+        episodeIndex: body.episodeIndex,
+        characters: body.characters,
+        scenes: body.scenes,
+        props: body.props,
+        eventBuckets: body.episodeOutline || '',
+        anchorPrevious: body.anchorPrevious || '',
+        anchorNext: body.anchorNext || '',
+        maxEpisodeDuration: body.maxEpisodeDuration,
+        creationMode: body.creationMode,
+        // 视觉风格契约（step1 电影风格/子风格/画风 → styleGuide），与整集生成同源
+        styleGuide: this.stylePreset.resolveStyleGuide(
+          body.agentType,
+          body.subStyle,
+          body.artStyle,
+        ),
+      });
+
+    console.log(
+      `[API] 按简介重新生成分镜完成: shots=${episode.shots?.length ?? 0}, truncated=${truncated ?? false}`,
+    );
+    return { success: true, data: { episode, truncated, repairStrategy } };
   }
 
   async generateVideo(
@@ -636,6 +702,8 @@ export class EpisodesService {
         referenceAudios: body.referenceAudios,
         firstFrameUrl: body.firstFrameUrl,
         lastFrameUrl: body.lastFrameUrl,
+        // 衍生尾帧后置拼接(H3 Context-IR 新契约):缺省=旧格式(尾帧在 referenceImageUrls 内)
+        derivativeFirstFrames: body.derivativeFirstFrames,
         // 片段ID:ComfyUI 适配器据此读写 minimaxh3_prompt_cache 专用表(H3 Context-IR)
         episodeId: id,
         parameters: {

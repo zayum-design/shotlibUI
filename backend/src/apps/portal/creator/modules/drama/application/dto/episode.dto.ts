@@ -6,6 +6,7 @@ import {
   IsOptional,
   IsBoolean,
   IsIn,
+  IsNotEmpty,
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
@@ -399,6 +400,173 @@ export class GenerateEpisodeRequest {
   @IsOptional()
   @IsString()
   creationMode?: string;
+
+  @ApiProperty({
+    example: 'realism',
+    description:
+      '电影风格 id（step1 选择，注入片段分解提示词的视觉风格契约 styleGuide）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  agentType?: string;
+
+  @ApiProperty({
+    example: 'realism_urban',
+    description: '子风格 id（step1 选择，随 agentType 一起解析 styleGuide）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  subStyle?: string;
+
+  @ApiProperty({
+    example: 'cinematic',
+    description: '画风 id（step1 选择，随 agentType 一起解析 styleGuide）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  artStyle?: string;
+}
+
+export class RegenerateEpisodeShotsRequest {
+  @ApiProperty({ example: 'deepseek', description: '文本模型', required: false })
+  @IsOptional()
+  @IsString()
+  model?: string;
+
+  @ApiProperty({ example: '片段3：赌场对峙', description: '目标片段原标题', required: false })
+  @IsOptional()
+  @IsString()
+  title?: string;
+
+  @ApiProperty({
+    example: '深夜，赌场VIP厅，林宸与对手隔桌对峙……',
+    description: '用户修改后的片段简介（重新生成分镜的唯一剧情来源）',
+  })
+  @IsString()
+  @IsNotEmpty()
+  description: string;
+
+  @ApiProperty({
+    example: 2,
+    description: '片段在整集中的真实下标（衍生判定/默认标题回退用，前端按 index 升序过滤 deleted 后计算）',
+  })
+  @IsNumber()
+  episodeIndex: number;
+
+  @ApiProperty({
+    example: true,
+    description: '是否异步执行（返回 jobId，进 AI 队列）',
+    required: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  async?: boolean;
+
+  @ApiProperty({
+    description: '角色列表（前端已按当前分集 activeCharacterIds 过滤+形象照按分集过滤+精简）',
+    required: false,
+    type: () => CharacterInfoDto,
+    isArray: true,
+  })
+  @IsOptional()
+  @IsArray()
+  characters?: CharacterInfoDto[];
+
+  @ApiProperty({
+    description: '场景列表（前端已按当前分集 activeSceneIds 过滤）',
+    required: false,
+    type: () => SceneInfoDto,
+    isArray: true,
+  })
+  @IsOptional()
+  @IsArray()
+  scenes?: SceneInfoDto[];
+
+  @ApiProperty({
+    description: '道具列表（前端已按当前分集 activePropIds 过滤）',
+    required: false,
+    type: () => PropInfoDto,
+    isArray: true,
+  })
+  @IsOptional()
+  @IsArray()
+  props?: PropInfoDto[];
+
+  @ApiProperty({
+    example: 1,
+    description: '当前分集序号（仅作上下文记录，清单已按分集过滤）',
+    required: false,
+  })
+  @IsOptional()
+  @IsNumber()
+  episodeNumber?: number;
+
+  @ApiProperty({
+    description: '本集事件分桶文本（事件密度防火墙，可选）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  episodeOutline?: string;
+
+  @ApiProperty({
+    example: 15,
+    description: '片段时长上限（秒）:15 或 30',
+    required: false,
+  })
+  @IsOptional()
+  @IsIn([15, 30])
+  maxEpisodeDuration?: number;
+
+  @ApiProperty({ example: 'drama', description: '创作模式', required: false })
+  @IsOptional()
+  @IsString()
+  creationMode?: string;
+
+  @ApiProperty({ example: 'realism', description: '电影风格 id', required: false })
+  @IsOptional()
+  @IsString()
+  agentType?: string;
+
+  @ApiProperty({ example: 'realism_urban', description: '子风格 id', required: false })
+  @IsOptional()
+  @IsString()
+  subStyle?: string;
+
+  @ApiProperty({ example: 'cinematic', description: '画风 id', required: false })
+  @IsOptional()
+  @IsString()
+  artStyle?: string;
+
+  @ApiProperty({
+    example: 'a1b2c3d4',
+    description: '项目ID（用于AI资产目录隔离）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  projectId?: string;
+
+  @ApiProperty({
+    example: '林宸坐在赌桌旁，手中筹码散落……',
+    description: '上一片段结尾定格（首镜承接锚点，可选）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  anchorPrevious?: string;
+
+  @ApiProperty({
+    example: '对手推来一张支票……',
+    description: '下一片段首帧定格（末镜衔接锚点，可选）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  anchorNext?: string;
 }
 
 export class GenerateEpisodeResponse {
@@ -416,12 +584,19 @@ export class GenerateEpisodeResponse {
           shots: [],
         },
       ],
+      truncated: false,
+      repairStrategy: 'last-complete-element',
     },
-    description: '生成的片段列表',
+    description:
+      '生成的片段列表；truncated=true 表示模型输出被截断、修复管线已裁到最后一个完整片段，前端需告警',
     type: Object,
   })
   data: {
     episodes: EpisodeDto[];
+    /** JSON 半截被修复管线丢弃性截断时为 true（模型输出超预算等），前端据此弹告警 */
+    truncated?: boolean;
+    /** 触发截断修复的策略名（json-tail-drop/balance-cut/last-complete-element 等），仅排障用 */
+    repairStrategy?: string;
   };
 
   @ApiProperty({

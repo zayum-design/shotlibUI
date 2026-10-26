@@ -305,6 +305,33 @@ export class CompleteCharactersRequest {
   @IsOptional()
   @IsString()
   model?: string;
+
+  @ApiProperty({
+    example: 'realism',
+    description: '电影风格 id（step1 选择，解析为 styleGuide 使补全角色提示词与全片风格一致）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  agentType?: string;
+
+  @ApiProperty({
+    example: 'realism_urban',
+    description: '子风格 id（step1 选择，随 agentType 一起解析 styleGuide）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  subStyle?: string;
+
+  @ApiProperty({
+    example: 'cinematic',
+    description: '画风 id（step1 选择，随 agentType 一起解析 styleGuide）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  artStyle?: string;
 }
 
 export class VoicePromptCharacterDto {
@@ -545,6 +572,35 @@ export class ParseScriptRequest {
   @ValidateNested({ each: true })
   @Type(() => PreviousCharacterItem)
   previousCharacters?: PreviousCharacterItem[];
+
+  @ApiProperty({
+    example: 'realism',
+    description:
+      '电影风格 id（step1 选择，注入剧本解析提示词的视觉风格契约 styleGuide，' +
+      '使产出的角色 avatarPrompt/imagePrompt/形象照 prompt 与全片风格一致）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  agentType?: string;
+
+  @ApiProperty({
+    example: 'realism_urban',
+    description: '子风格 id（step1 选择，随 agentType 一起解析 styleGuide）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  subStyle?: string;
+
+  @ApiProperty({
+    example: 'cinematic',
+    description: '画风 id（step1 选择，随 agentType 一起解析 styleGuide）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  artStyle?: string;
 }
 
 /** 前面分集角色清单条目（年龄基线） */

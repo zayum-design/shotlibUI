@@ -32,6 +32,7 @@ import {
   GenerateVideoWithReferencesResponse,
   MinimaxH3IrPreprocessRequest,
   ComposeEpisodeVideosRequest,
+  RegenerateEpisodeShotsRequest,
 } from '../../application/dto/episode.dto';
 import { EpisodesService } from '../../application/services/episodes.service';
 import { VideoComposeService } from '@/shared/video-compose/video-compose.service';
@@ -46,6 +47,7 @@ import { AiGenerationUtilsService } from '@/shared/application/services/ai-gener
 import { CreatorLlmTaskService } from '@/shared/task-history/creator-llm-task.service';
 import { MinimaxH3IrService } from '@/shared/providers/comfyui/minimaxh3-ir.service';
 import { PromptLoaderService } from '@/shared/ai/application/services/prompt-loader.service';
+import { StylePresetService } from '@/shared/application/services/style-preset.service';
 
 @Controller('api/creator/episode')
 @ApiTags('episodes')
@@ -65,6 +67,7 @@ export class EpisodesController {
     private readonly minimaxH3Ir: MinimaxH3IrService,
     private readonly videoComposeService: VideoComposeService,
     private readonly promptLoader: PromptLoaderService,
+    private readonly stylePreset: StylePresetService,
     @Optional()
     @InjectQueue('creator-ai-generation')
     private readonly aiQueue?: Queue,
@@ -218,6 +221,12 @@ export class EpisodesController {
           props: propsText,
           episodeModeGuide:
             this.promptLoader.loadEpisodeModeOverlay(body.creationMode),
+          // 视觉风格契约（step1 电影风格/子风格/画风）：与真实生成同源解析，保证 preview 结构一致
+          styleGuide: this.stylePreset.resolveStyleGuide(
+            body.agentType,
+            body.subStyle,
+            body.artStyle,
+          ),
         },
         modelId,
       );
@@ -291,6 +300,10 @@ export class EpisodesController {
           maxEpisodeDuration: body.maxEpisodeDuration,
           // 创作模式必须随任务入队透传（processor 重建请求体），否则异步生成静默回退 drama 叠加层
           creationMode: body.creationMode,
+          // 风格三字段同样必须透传（processor 重建 styleGuide），否则异步生成丢失视觉风格契约
+          agentType: body.agentType,
+          subStyle: body.subStyle,
+          artStyle: body.artStyle,
         },
         { jobId: randomUUID() },
       );
@@ -339,6 +352,230 @@ export class EpisodesController {
     );
 
     return result;
+  }
+
+  @Post('regenerate-shots')
+  @ApiOperation({
+    summary: '按片段简介重新生成分镜提示词（单片段）',
+    description:
+      'Step4 片段卡片：用户修改片段简介后，按新简介重新生成本片段全部分镜。' +
+      '角色/场景/道具清单由前端按当前分集 activeIds 过滤传入；产物与整集生成同构' +
+      '（enrich 单 episode 处理），返回 episode 的 id/model/isDerivative 为占位值，前端保留原值。',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '成功重新生成分镜',
+    type: GenerateEpisodeResponse,
+  })
+  async regenerateEpisodeShots(
+    @Body() body: RegenerateEpisodeShotsRequest,
+    @CurrentUser('id') memberId: number,
+  ): Promise<any> {
+    // 异步模式：进 AI 队列，任务面板可见进度，完成后前端轮询结果自动应用
+    if (body.async) {
+      if (!this.aiQueue) {
+        return this.episodesService.regenerateEpisodeShots(body, memberId);
+      }
+      const modelId = body.model || this.getDefaultTextModelId();
+      const job = await this.aiQueue.add(
+        'regenerate-episode-shots',
+        {
+          memberId,
+          credits: {
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskType: 'drama-episode',
+          },
+          projectType: 'drama',
+          projectId: body.projectId,
+          episodeNumber: body.episodeNumber,
+          episodeOutline: body.episodeOutline,
+          title: body.title,
+          description: body.description,
+          episodeIndex: body.episodeIndex,
+          characters: body.characters,
+          scenes: body.scenes,
+          props: body.props,
+          model: body.model,
+          maxEpisodeDuration: body.maxEpisodeDuration,
+          creationMode: body.creationMode,
+          agentType: body.agentType,
+          subStyle: body.subStyle,
+          artStyle: body.artStyle,
+          anchorPrevious: body.anchorPrevious,
+          anchorNext: body.anchorNext,
+        },
+        { jobId: randomUUID() },
+      );
+
+      // 异步模式：job 创建后立即扣减积分
+      if (memberId) {
+        try {
+          await this.costPolicy.deduct({
+            userId: memberId,
+            provider: this.resolveModelProvider(modelId),
+            variantId: modelId,
+            taskId: String(job.id),
+            taskType: 'drama-episode',
+          });
+        } catch (creditError: any) {
+          try {
+            await job.remove();
+          } catch (removeError) {
+            console.warn(
+              `[EpisodesController] 移除 job ${job.id} 失败: ${removeError.message}`,
+            );
+          }
+          throw new HttpException(
+            creditError.message || '积分不足',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+      }
+
+      return {
+        success: true,
+        data: { jobId: job.id, status: 'queued' },
+      } as any;
+    }
+
+    const result = await this.episodesService.regenerateEpisodeShots(
+      body,
+      memberId,
+    );
+    // 同步模式：业务成功后扣减积分
+    const modelId = body.model || this.getDefaultTextModelId();
+    await this.deductDramaCredits(
+      memberId,
+      modelId,
+      `drama-episode-shots-${Date.now()}`,
+      'drama-episode',
+    );
+    return result;
+  }
+
+  @Post('regenerate-shots-stream')
+  @ApiOperation({
+    summary: '流式按片段简介重新生成分镜（深度思考模型专用）',
+    description:
+      'SSE 流式端点，仅支持 reasoning: true 的深度思考模型：思考过程逐事件下发，' +
+      '结束后下发 {type:"done", episode, truncated?, repairStrategy?}。事件格式与 generate-stream 一致。',
+  })
+  async regenerateEpisodeShotsStream(
+    @Body() body: RegenerateEpisodeShotsRequest,
+    @CurrentUser('id') memberId: number,
+    @Res() res: Response,
+  ): Promise<void> {
+    console.log(
+      `[API] POST /api/creator/episode/regenerate-shots-stream - 模型: ${body.model}, 片段下标: ${body.episodeIndex}`,
+    );
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+    const emit = (ev: unknown) => res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    try {
+      const modelId = body.model || this.getDefaultTextModelId();
+      if (!this.modelConfigService.isReasoningVariant(modelId)) {
+        emit({
+          type: 'error',
+          message: `模型 ${modelId} 不支持深度思考，请选择推理模型或关闭深度思考开关`,
+        });
+        return;
+      }
+      const adapter = this.modelRouterService.getAdapter(modelId);
+      if (!adapter?.streamProcess) {
+        emit({ type: 'error', message: '该模型的适配器不支持流式调用' });
+        return;
+      }
+
+      const regenerationOptions = {
+        title: body.title,
+        description: body.description,
+        episodeIndex: body.episodeIndex,
+        characters: body.characters as any,
+        scenes: body.scenes as any,
+        props: body.props as any,
+        eventBuckets: body.episodeOutline || '',
+        anchorPrevious: body.anchorPrevious || '',
+        anchorNext: body.anchorNext || '',
+        maxEpisodeDuration: body.maxEpisodeDuration,
+        creationMode: body.creationMode,
+        styleGuide: this.stylePreset.resolveStyleGuide(
+          body.agentType,
+          body.subStyle,
+          body.artStyle,
+        ),
+      };
+      const systemPrompt = this.aiModelService.buildEpisodeShotsRegenerationPrompt(
+        modelId,
+        regenerationOptions,
+      );
+      // 深度思考引导仅对推理模型的流式调用附加（与 generate-stream 同机制）
+      const userText = `片段简介：\n${body.description}\n${this.aiModelService.buildEpisodeThinkingInstruction()}`;
+
+      const abortController = new AbortController();
+      res.on('close', () => abortController.abort());
+
+      let content = '';
+      // 断点续传：优先带自动续传的流式入口（与 generate-stream 同机制）
+      const stream = (adapter.streamProcessWithResume ?? adapter.streamProcess).bind(adapter);
+      for await (const chunk of stream({
+        modelId,
+        taskType: 'text',
+        operation: 'generate',
+        input: { text: userText },
+        systemPrompt,
+        parameters: { temperature: 0.7, maxTokens: 16000 },
+        options: { timeout: 2400000, abortSignal: abortController.signal },
+      })) {
+        if (chunk.type === 'reasoning') {
+          emit({ type: 'reasoning', delta: chunk.delta });
+        } else {
+          content += chunk.delta;
+          emit({ type: 'content', delta: chunk.delta });
+        }
+      }
+
+      if (!content.trim()) {
+        emit({
+          type: 'error',
+          message: '模型返回内容为空（推理链可能耗尽输出预算），请重试或切换其他模型',
+        });
+        return;
+      }
+
+      const meta = this.aiModelService.finalizeShotsRegeneration(
+        content,
+        regenerationOptions,
+      );
+      emit({
+        type: 'done',
+        episode: meta.episode,
+        truncated: meta.truncated,
+        repairStrategy: meta.repairStrategy,
+      });
+
+      // 流式成功后扣减积分（与 generate-stream 一致的时序）
+      await this.deductDramaCredits(
+        memberId,
+        modelId,
+        `drama-episode-shots-stream-${Date.now()}`,
+        'drama-episode',
+      );
+    } catch (error: any) {
+      console.error(
+        `[API] regenerate-shots-stream 失败:`,
+        error?.message || error,
+      );
+      emit({
+        type: 'error',
+        message: error?.message || '重新生成分镜失败',
+      });
+    } finally {
+      res.end();
+    }
   }
 
   @Post('generate-stream')
@@ -399,6 +636,12 @@ export class EpisodesController {
           maxEpisodeDuration: body.maxEpisodeDuration,
           // 创作模式（项目级）：决定片段分解的模式叠加层（drama 默认）
           creationMode: body.creationMode,
+          // 视觉风格契约（step1 电影风格/子风格/画风 → styleGuide）
+          styleGuide: this.stylePreset.resolveStyleGuide(
+            body.agentType,
+            body.subStyle,
+            body.artStyle,
+          ),
         },
       );
       // 深度思考引导仅对推理模型的流式调用附加
@@ -435,15 +678,25 @@ export class EpisodesController {
           message: '模型返回内容为空（推理链可能耗尽输出预算），请重试或切换其他模型',
         });
       } else {
-        const episodes = this.aiModelService.finalizeGeneratedEpisodes(content, {
-          script: body.script,
-          characters: body.characters as any,
-          scenes: body.scenes as any,
-          props: body.props as any,
-          previousEndingState,
-          eventBuckets: body.episodeOutline || '',
-          maxEpisodeDuration: body.maxEpisodeDuration,
-        });
+        const meta = this.aiModelService.finalizeGeneratedEpisodesDetailed(
+          content,
+          {
+            script: body.script,
+            characters: body.characters as any,
+            scenes: body.scenes as any,
+            props: body.props as any,
+            previousEndingState,
+            eventBuckets: body.episodeOutline || '',
+            maxEpisodeDuration: body.maxEpisodeDuration,
+          },
+        );
+        // 截断透明化：JSON 半截被修复管线截到最后一个完整片段时不再静默，
+        // done 事件带 truncated 标记（条件展开，老前端拿到的事件逐字节一致）
+        if (meta.truncated) {
+          console.warn(
+            `[episode/generate-stream] 输出截断经修复仅保留 ${meta.episodes.length} 个片段 strategy=${meta.repairStrategy}`,
+          );
+        }
         // 成功后扣减积分（与同步分支同语义）
         await this.deductDramaCredits(
           memberId,
@@ -451,7 +704,13 @@ export class EpisodesController {
           `drama-episode-${Date.now()}`,
           'drama-episode',
         );
-        emit({ type: 'done', episodes });
+        emit({
+          type: 'done',
+          episodes: meta.episodes,
+          ...(meta.truncated
+            ? { truncated: true, repairStrategy: meta.repairStrategy }
+            : {}),
+        });
       }
     } catch (error: any) {
       emit({
@@ -1100,6 +1359,8 @@ export class EpisodesController {
           referenceAudioMap: body.referenceAudioMap,
           firstFrameUrl: body.firstFrameUrl,
           lastFrameUrl: body.lastFrameUrl,
+          // 衍生尾帧后置拼接(H3 Context-IR 新契约):缺省=旧格式,后端兼容
+          derivativeFirstFrames: body.derivativeFirstFrames,
           model: body.model,
           ratio: body.ratio,
           duration: body.duration,

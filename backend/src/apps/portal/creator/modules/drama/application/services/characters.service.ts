@@ -230,6 +230,154 @@ export class CharactersService {
   // 预览面板显示的请求缺少模板文本与布局参考图。以下 spec 方法统一供
   // generate* 与 controller 的 buildPreview 调用。
 
+  /**
+   * 渲染风格四态检测（词表与前端 withVisualStyleSuffix 的 ANIME_3D/STYLE/PAINTING_SIGNALS 同源）。
+   * 2026-10-25 起分 2D/3D 两态：动漫风格下新增 6 个 3D 动画画风（皮克斯/梦工厂/迪士尼/
+   * 照明娱乐/国漫3D/二次元3D），其质感与 2D 赛璐璐锚定（"严禁3D渲染"）正面冲突，
+   * 必须走 _3D 平行模板段。检测顺序先 3D 后 2D——"二次元3D/3D动漫"等 hint 同时含
+   * 两类信号词，3D 优先才不被 2D 吞掉。
+   * 2026-10-25 修复漂移：原 2D 词表缺「漫画/动画/卡通」等，导致条漫韩漫（anime_webtoon，
+   * hint="韩漫Webtoon风格，条漫画风……"）全不命中——webtoon 不含 anime 子串、
+   * 条漫画风不含动漫——头像/多视图/形象照全部误走写实模板（用户实测出真人头像）。
+   * 检测对象为请求携带的画风锚（globalPrompt=era.globalPrompt+step1 hint）与角色提示词
+   * （剧本解析注入的画风尾缀）。基础模板（AVATAR/FULLBODY/
+   * REGENERATE/CHARACTER_PORTRAIT）为写实硬编码（毛孔/原相机质感），动漫项目若沿用，
+   * 模板开头的强写实指令会压过尾部画风 hint（2026-10-23 实测出片仿真人）。
+   */
+  private detectRenderKind(
+    ...texts: (string | undefined)[]
+  ): 'anime3d' | 'anime2d' | 'painting' | 'photo' {
+    const ANIME_3D_SIGNALS = [
+      '3d动漫', '3d动画', '3d动', '皮克斯', 'pixar', '梦工厂', 'dreamworks',
+      '迪士尼3d', '照明娱乐', 'illumination', '原神', '星穹铁道',
+      '二次元3d', '国漫3d', '三渲二', '卡通渲染', 'cel-shading', 'cel shading',
+      '3dcg', '3d cg',
+    ];
+    const ANIME_2D_SIGNALS = [
+      '动漫', '动画', '漫画', 'anime', '新海诚', '吉卜力', '宫崎骏', '京阿尼',
+      '京都动画', '扳机社', 'TRIGGER', 'MAPPA', '飞碟社', 'Ufotable',
+      '赛璐', 'Q版', '卡通', '二次元', '2D动', 'webtoon', '韩漫',
+      // 2026-10-25 补漏:7 个工作室厂牌画风的 hint 不含任何泛化信号词
+      // (骨头社/MADHOUSE/EVA/SHAFT/今敏/汤浅政明/大友克洋),此前误判 photo 走写实模板。
+      // 全部词已验证全库(158画风+87子风格)零子串误命中;'eva'裸词不加(防用户文本误命中,
+      // EVA 画风靠'庵野秀明'/'福音战士'命中)
+      '骨头社', 'bones', 'madhouse', 'shaft',
+      '今敏', '汤浅政明', '汤浅', '大友克洋', '阿基拉', 'akira',
+      '庵野秀明', '福音战士',
+    ];
+    // 绘画系信号词(2026-10-25 painting 第四态):水彩/油画/水墨/浮世绘/插画等手绘绘画质感。
+    // 刻意不含裸'绘画'——子风格 romanticism_literary hint("音乐绘画,文学气息")会误命中。
+    // 全部词已验证:subStyles 零命中,artStyles 命中清单逐个人工确认合理
+    // (含 romanticism_rose/historical_euro 的"油画质感"表述,判 painting 正是用户意图)
+    const PAINTING_SIGNALS = [
+      '水彩', '油画', '水墨', '浮世绘', '插画', '绘本', '印象派', '蜡笔',
+      '马赛克', '拜占庭', '文艺复兴', '达芬奇', '米开朗基罗',
+      '达利', '马格利特', '丙烯', '版画',
+      // '手绘':painting 视频锚定句含"手绘绘画艺术质感",锚句回流检测时命中 painting;
+      // 已验证子串安全(命中 watercolor 目标 + ghibli/sketch 被 2D 先吞,零误伤)
+      '手绘',
+    ];
+    const joined = texts.filter(Boolean).join(' ').toLowerCase();
+    // 检测顺序即优先级:3D → 2D → painting → photo。
+    // 动漫分类下的 sketch/ink_wash 等含绘画词(蜡笔/水墨)的画风被 2D 先命中(设计意图:动漫系);
+    // 3D 词表先于 2D(「二次元3D/3D动漫」双命中时不被吞)
+    if (ANIME_3D_SIGNALS.some((s) => joined.includes(s.toLowerCase()))) {
+      return 'anime3d';
+    }
+    if (ANIME_2D_SIGNALS.some((s) => joined.includes(s.toLowerCase()))) {
+      return 'anime2d';
+    }
+    if (PAINTING_SIGNALS.some((s) => joined.includes(s.toLowerCase()))) {
+      return 'painting';
+    }
+    return 'photo';
+  }
+
+  /** 广义动漫判定（2D/3D 都算），供写实锚点剥离等"非写实即动漫"的分支复用 */
+  private isAnimeStyle(...texts: (string | undefined)[]): boolean {
+    return this.detectRenderKind(...texts) !== 'photo';
+  }
+
+  /**
+   * 剥离存量解析产出中的写实锚点短语（仅在动漫项目分支调用）。
+   * 旧版 SCRIPT_PARSING「照片感锚点」无条件要求 LLM 在 avatarPrompt/imagePrompt/
+   * globalPrompt 尾部写「写实摄影质感，真实皮肤纹理，自然毛孔与光影」等固定文案，
+   * 存量角色提示词不会随模板更新自动重写；这些词与 _ANIME 模板的
+   * 「严禁写实毛孔/照片质感」直接冲突，且 IMAGE_USER_PRIORITY_NOTE 用户优先，
+   * 不剥离则模板切了也会被拉回写实（2026-10-25 用户实测）。
+   * 只精确剥离固定短语，不碰五官/服装等正常描述；写实项目（isAnimeStyle=false）零调用。
+   */
+  private stripPhotorealisticAnchors(prompt: string): string {
+    if (!prompt) return prompt;
+    const ANCHORS = [
+      // 长短语在前(优先匹配):旧解析 era.globalPrompt 常见句式"同时保持高清写实摄影质感"
+      '同时保持高清写实摄影质感', '保持高清写实摄影质感',
+      '高清写实摄影质感', '写实摄影质感', '真实皮肤纹理', '自然毛孔与光影',
+      '自然毛孔', '真实材质纹理',
+    ];
+    let out = prompt;
+    for (const a of ANCHORS) out = out.split(a).join('');
+    // 清理剥离后残留的空标点（"，，"收拢、"，。"收尾、行首/行尾孤立顿逗）
+    out = out
+      .replace(/(，|、){2,}/g, '，')
+      .replace(/，\s*。/g, '。')
+      .replace(/^[，、\s]+/, '')
+      .replace(/[，、\s]+$/, '');
+    if (out !== prompt) {
+      console.log(
+        `[CharactersService] 动漫项目剥离存量写实锚点: ${prompt.length}字 → ${out.length}字`,
+      );
+    }
+    return out;
+  }
+
+  /** 渲染风格 → 模板段后缀映射（photo 为空串即基础段） */
+  private static readonly KIND_SUFFIX: Record<string, string> = {
+    anime3d: '_3D',
+    anime2d: '_ANIME',
+    painting: '_PAINTING',
+    photo: '',
+  };
+
+  /** 按渲染风格选 PROMPTS.md 模板段：3D 用 _3D 段、2D 用 _ANIME 段、绘画用 _PAINTING 段，段缺失时逐级回退（兼容旧部署） */
+  private pickTemplate(
+    baseKey: string,
+    kind: 'anime3d' | 'anime2d' | 'painting' | 'photo',
+  ): string {
+    const suffix = CharactersService.KIND_SUFFIX[kind] || '';
+    if (suffix && this.prompts[`${baseKey}${suffix}`]) {
+      return this.prompts[`${baseKey}${suffix}`];
+    }
+    // 3D 缺 _3D 段时回退 _ANIME（同属动漫大系，2D 锚定优于写实锚定）
+    if (kind === 'anime3d' && this.prompts[`${baseKey}_ANIME`]) {
+      return this.prompts[`${baseKey}_ANIME`];
+    }
+    // painting 缺 _PAINTING 段时不回退 _ANIME——动漫锚定句"赛璐璐平涂/非3D渲染"与绘画质感冲突，
+    // 只能回退基础段（写实），保持"代码新+资产旧"部署错位时的旧行为
+    return this.prompts[baseKey] || '';
+  }
+
+  /** 按渲染风格选 instant 目录形象照模板文件：3D 用 _3D 平行文件、2D 用 _ANIME、绘画用 _PAINTING，缺失逐级回退 */
+  private pickPortraitPrompt(
+    baseName: string,
+    kind: 'anime3d' | 'anime2d' | 'painting' | 'photo',
+  ): string {
+    const existsParallel = (suffix: string) => {
+      const src = path.join(process.cwd(), 'src/assets/prompts/drama/instant', `${baseName}${suffix}.md`);
+      const dist = path.join(process.cwd(), 'dist/assets/prompts/drama/instant', `${baseName}${suffix}.md`);
+      return fs.existsSync(src) || fs.existsSync(dist);
+    };
+    const suffix = CharactersService.KIND_SUFFIX[kind] || '';
+    if (suffix && existsParallel(suffix)) {
+      return this.loadPortraitPrompt(`${baseName}${suffix}`);
+    }
+    if (kind === 'anime3d' && existsParallel('_ANIME')) {
+      return this.loadPortraitPrompt(`${baseName}_ANIME`);
+    }
+    // painting 缺 _PAINTING 文件时不回退 _ANIME（锚定冲突），回退基础文件
+    return this.loadPortraitPrompt(baseName);
+  }
+
   /** 三视图生成规格 */
   buildViewsGenerationSpec(body: GenerateViewsRequest): {
     prompt: string;
@@ -238,9 +386,11 @@ export class CharactersService {
     aspectRatio?: string;
   } {
     const modelId = body.model || this.getDefaultImageModelId();
+    // 渲染风格判定一次算好:模板段选择与写实锚点剥离共用同一信号
+    const kind = this.detectRenderKind(body.globalPrompt, body.imagePrompt);
     // 按厂商标准化:无负面词通道的厂商(ComfyUI/阿里云部分变体)先剔除模板内嵌负面词行
     const basePrompt = this.stripInlineNegativeFromTemplate(
-      this.prompts['FULLBODY'].replace('{{variation}}', '1'),
+      this.pickTemplate('FULLBODY', kind).replace('{{variation}}', '1'),
       modelId,
     );
     // 纯文生图厂商(ComfyUI qwen-image-t2i)消费不了参考图:同步裁剪参考图,
@@ -257,7 +407,10 @@ export class CharactersService {
       this.modelMetadataService.getReferenceNoteStyle(modelId),
     );
     // 组装顺序:模板 → 用户描述 → 参考图说明+无脸+构图硬约束尾注(末尾权重最高)
-    const userImagePrompt = sanitizeUserPrompt(body.imagePrompt, '全身照提示词');
+    // 动漫项目(2D/3D)剥离存量写实锚点(旧解析写死的"写实摄影质感"尾缀与动漫模板直接冲突)
+    const userImagePrompt = kind !== 'photo'
+      ? this.stripPhotorealisticAnchors(sanitizeUserPrompt(body.imagePrompt, '全身照提示词'))
+      : sanitizeUserPrompt(body.imagePrompt, '全身照提示词');
     const prompt = userImagePrompt
       ? `${basePrompt}，${userImagePrompt}${note}`
       : `${basePrompt}${note}`;
@@ -278,9 +431,12 @@ export class CharactersService {
     aspectRatio?: string;
   } {
     const modelId = body.model || this.getDefaultImageModelId();
+    // 渲染风格判定一次算好:模板段选择与写实锚点剥离共用同一信号
+    const kind = this.detectRenderKind(body.globalPrompt, body.imagePrompt);
     // 按厂商标准化:无负面词通道的厂商(ComfyUI/阿里云部分变体)先剔除模板内嵌负面词行
+    // 动漫项目切平行段（写实"毛孔/原相机"硬约束在 2D 段换赛璐璐平涂、3D 段换卡通渲染要求）
     const basePrompt = this.stripInlineNegativeFromTemplate(
-      this.prompts['REGENERATE'].replace('{{variation}}', String(index + 1)),
+      this.pickTemplate('REGENERATE', kind).replace('{{variation}}', String(index + 1)),
       modelId,
     );
     // 重生成场景无头像可参:纯无脸+构图硬约束
@@ -289,10 +445,25 @@ export class CharactersService {
       this.modelMetadataService.getReferenceNoteStyle(modelId),
     );
     const userImagePrompt = sanitizeUserPrompt(body.imagePrompt, '重新生成提示词');
+    // 2026-10-22 起并入 globalPrompt（era.globalPrompt 画风词 + step1 子风格/画风 hint）：
+    // 历史决策"不拼全局词防污染纯背景"废止——现 globalPrompt 已是画风锚（含"人物动漫写实化"类词），
+    // 槽位 prompt（形象照契约）为纯服装描述，无风格词，缺此兜底则重生成出片脱离全片画风。
+    // 空串时与旧拼接逐字节等价（旧项目/instant 零影响）。
+    const globalPrompt = (body.globalPrompt || '').trim();
+    // 动漫项目(2D/3D)对拼接进 prompt 的两段都剥离存量写实锚点(检测信号在剥离前已判定完毕)
+    const safeGlobalPrompt = kind !== 'photo' ? this.stripPhotorealisticAnchors(globalPrompt) : globalPrompt;
+    const safeUserImagePrompt = kind !== 'photo'
+      ? this.stripPhotorealisticAnchors(userImagePrompt)
+      : userImagePrompt;
+    const prompt = safeUserImagePrompt
+      ? safeGlobalPrompt
+        ? `${basePrompt}，${safeGlobalPrompt}，${safeUserImagePrompt}${note}`
+        : `${basePrompt}，${safeUserImagePrompt}${note}`
+      : safeGlobalPrompt
+        ? `${basePrompt}，${safeGlobalPrompt}${note}`
+        : `${basePrompt}${note}`;
     return {
-      prompt: userImagePrompt
-        ? `${basePrompt}，${userImagePrompt}${note}`
-        : `${basePrompt}${note}`,
+      prompt,
       negativePrompt:
         loadNegativePrompts().regenerateView ||
         'blurry, low quality, deformed, ugly, extra limbs, dislocated, cropped, partial body, close-up, portrait, airbrushed skin, plastic skin, over-beautified, over-sharpened',
@@ -329,9 +500,12 @@ export class CharactersService {
 
     // 加载短剧角色形象图系统提示词
     // 按厂商标准化:无负面词通道的厂商(ComfyUI/阿里云部分变体)先剔除模板内嵌负面词行
+    // 动漫项目切平行模板（写实硬约束→2D 赛璐璐 / 3D 卡通渲染质感要求）
     const portraitModelId = body.model || this.getDefaultImageModelId();
+    // 渲染风格判定一次算好:模板文件选择与写实锚点剥离共用同一信号
+    const kind = this.detectRenderKind(body.globalPrompt, body.portraitPrompt);
     const systemPrompt = this.stripInlineNegativeFromTemplate(
-      this.loadPortraitPrompt('CHARACTER_PORTRAIT'),
+      this.pickPortraitPrompt('CHARACTER_PORTRAIT', kind),
       portraitModelId,
     );
     // 纯文生图厂商(ComfyUI qwen-image-t2i)消费不了参考图:同步裁剪参考图,
@@ -351,7 +525,14 @@ export class CharactersService {
       body.portraitPrompt,
       '形象图提示词',
     );
-    const prompt = `${systemPrompt}，${userPortraitPrompt}${note}`;
+    // 与多视图(buildViewsGenerationSpec)对齐：globalPrompt 仅作 detectRenderKind 画风
+    // 检测信号(L506 不变)，不拼入最终 prompt——2026-10-22 "画风锚拼入"决策废止：
+    // 跨时代变体角色（复制出的现代角色+古装项目 era）会被时代词污染
+    // （实测"黑西装"vs"长袍襦裙"冲突、出图混乱），用户输入词即唯一事实源
+    const safeUserPortraitPrompt = kind !== 'photo'
+      ? this.stripPhotorealisticAnchors(userPortraitPrompt)
+      : userPortraitPrompt;
+    const prompt = `${systemPrompt}，${safeUserPortraitPrompt}${note}`;
 
     return {
       prompt,
@@ -399,10 +580,22 @@ export class CharactersService {
     }
 
     try {
-      const systemPrompt = this.prompts['AVATAR'];
+      // 动漫项目切平行段(2D→AVATAR_ANIME / 3D→AVATAR_3D)。检测信号=avatarPrompt(解析
+      // 注入的画风尾缀)+globalPrompt(era+step1 hint,前端已传)——双信号防"角色提示词未
+      // 重解析、尾缀缺失"时误走写实段。globalPrompt 仅作检测信号,仍不拼入 prompt
+      // (2026-10-22 决策不变,纯面部特写不混装束/场景词)
+      const kind = this.detectRenderKind(avatarPrompt, body.globalPrompt);
+      const systemPrompt = this.pickTemplate('AVATAR', kind);
       // 用户输入优先：模板描述与用户的角色描述冲突时，以用户描述为准
-      const finalPrompt = `${systemPrompt}，${avatarPrompt}${IMAGE_USER_PRIORITY_NOTE}`;
-      console.log(`[CharactersService] 头像生成提示词: ${finalPrompt}`);
+      // 动漫项目(2D/3D)剥离存量写实锚点:旧解析写死的"写实摄影质感/真实皮肤纹理/自然毛孔"尾缀
+      // 与动漫模板的"严禁照片质感"直接冲突,不剥离则模板切了也会被拉回写实
+      const effectiveAvatarPrompt = kind !== 'photo'
+        ? this.stripPhotorealisticAnchors(avatarPrompt)
+        : avatarPrompt;
+      const finalPrompt = `${systemPrompt}，${effectiveAvatarPrompt}${IMAGE_USER_PRIORITY_NOTE}`;
+      console.log(
+        `[CharactersService] 头像生成提示词: 模板=${kind === 'anime3d' ? 'AVATAR_3D' : kind === 'anime2d' ? 'AVATAR_ANIME' : kind === 'painting' ? 'AVATAR_PAINTING' : 'AVATAR'} prompt=${finalPrompt}`,
+      );
 
       for (let i = 0; i < 1; i++) {
         const request: ImageProcessingRequest = {
@@ -643,8 +836,8 @@ export class CharactersService {
 
     const modelId = body.model || this.getDefaultImageModelId();
     const portraitPrompt = body.portraitPrompt;
-    // 不再拼接 globalPrompt：形象照要求纯色背景、人物清晰，
-    // 不应混入剧本解析出的"全局画面风格"（含场景/情绪/氛围词汇）。
+    // globalPrompt 不再并入最终提示词（与多视图对齐，见 buildPortraitGenerationSpec 注释）；
+    // 此处仅保留 avatarUrl 取值，spec 单点组装
     const avatarUrl = body.avatarUrl;
     const count = body.count || 1;
 

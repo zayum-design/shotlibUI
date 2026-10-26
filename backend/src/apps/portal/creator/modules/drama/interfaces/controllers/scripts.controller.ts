@@ -34,7 +34,11 @@ import {
 import { AIModelService } from '@/shared/ai/application/ai-model.service';
 import { ModelRouterService } from '@/shared/ai/application/model-router.service';
 import { sanitizeErrorMessage } from '@core/common/utils/sanitize-error.util';
-import { extractJsonString } from '@/shared/core/utils/json-repair.utils';
+import {
+  extractJsonString,
+  tryRepairIncompleteJson,
+  JsonRepairStats,
+} from '@/shared/core/utils/json-repair.utils';
 import { ModelConfigService } from '@/shared/providers/model-config.service';
 import { ModelMetadataService } from '@/shared/ai/application/model-metadata.service';
 import { PromptLoaderService } from '@/shared/ai/application/services/prompt-loader.service';
@@ -42,6 +46,7 @@ import { MODE_CRAFT_GUIDES } from '@/shared/ai/prompt-type.registry';
 import { CostPolicy } from '@/shared/billing/cost-policy';
 import { AiGenerationUtilsService } from '@/shared/application/services/ai-generation-utils.service';
 import { PresetService } from '@/shared/application/services/preset.service';
+import { StylePresetService } from '@/shared/application/services/style-preset.service';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -62,6 +67,7 @@ export class ScriptsController {
     private readonly utilsService: AiGenerationUtilsService,
     private readonly presetService: PresetService,
     private readonly promptLoaderService: PromptLoaderService,
+    private readonly stylePreset: StylePresetService,
     @Optional()
     @InjectQueue('creator-ai-generation')
     private readonly aiQueue?: Queue,
@@ -315,6 +321,14 @@ export class ScriptsController {
       genreHooks = this.resolveGenreHooks(genre, body.creationMode);
     }
 
+    // 视觉风格契约（step1 电影风格/子风格/画风 → styleGuide）：
+    // 剧本的「视觉风格」子项必须与该契约对齐，供下游片段分解/视频生成保持同一画面基调
+    const styleGuide = this.stylePreset.resolveStyleGuide(
+      body.agentType,
+      body.subStyle,
+      body.artStyle,
+    );
+
     // Preview 模式：返回请求预览信息
     if (body.preview) {
       const modelId = body.model || this.getDefaultTextModelId();
@@ -383,6 +397,7 @@ export class ScriptsController {
             genreGuide: genreGuide || undefined,
             genreHooks: genreHooks || undefined,
             creationMode: body.creationMode,
+            styleGuide: styleGuide || undefined,
           },
         );
         return {
@@ -410,6 +425,8 @@ export class ScriptsController {
           genreGuide: genreGuide || undefined,
           genreHooks: genreHooks || undefined,
           creationMode: body.creationMode,
+          // 风格契约必须随任务入队透传（processor 重建 options），否则异步生成丢失 styleGuide
+          styleGuide: styleGuide || undefined,
         },
         { jobId: randomUUID() },
       );
@@ -454,6 +471,7 @@ export class ScriptsController {
         genreGuide: genreGuide || undefined,
         genreHooks: genreHooks || undefined,
         creationMode: body.creationMode,
+        styleGuide: styleGuide || undefined,
       },
     );
 
@@ -746,6 +764,13 @@ export class ScriptsController {
       genreGuide: genreGuide || undefined,
       genreHooks: genreHooks || undefined,
       creationMode: body.creationMode,
+      // 视觉风格契约（电影风格/子风格/画风）：与同步/异步链路同源解析
+      styleGuide:
+        this.stylePreset.resolveStyleGuide(
+          body.agentType,
+          body.subStyle,
+          body.artStyle,
+        ) || undefined,
     };
   }
 
@@ -859,12 +884,19 @@ export class ScriptsController {
 
     // 异步模式
     if (body.async) {
+      // 视觉风格契约（step1 电影风格/子风格/画风 → styleGuide）：使解析产出的角色提示词与全片风格一致
+      const parseStyleGuide = this.stylePreset.resolveStyleGuide(
+        body.agentType,
+        body.subStyle,
+        body.artStyle,
+      );
       if (!this.aiQueue) {
         const result = await this.aiModelService.parseScript(
           body.model || 'deepseek',
           {
             script: body.script,
             previousCharacters: body.previousCharacters,
+            styleGuide: parseStyleGuide || undefined,
           },
         );
         return {
@@ -885,6 +917,10 @@ export class ScriptsController {
           modelId: body.model || 'deepseek',
           script: body.script,
           previousCharacters: body.previousCharacters,
+          // 风格三字段必须随任务入队透传（processor 重建 styleGuide），否则异步解析丢失视觉风格契约
+          agentType: body.agentType,
+          subStyle: body.subStyle,
+          artStyle: body.artStyle,
         },
         { jobId: randomUUID() },
       );
@@ -922,6 +958,13 @@ export class ScriptsController {
       {
         script: body.script,
         previousCharacters: body.previousCharacters,
+        // 视觉风格契约（step1 电影风格/子风格/画风 → styleGuide）
+        styleGuide:
+          this.stylePreset.resolveStyleGuide(
+            body.agentType,
+            body.subStyle,
+            body.artStyle,
+          ) || undefined,
       },
     );
 
@@ -977,7 +1020,17 @@ export class ScriptsController {
 
       const systemPrompt = this.aiModelService.buildScriptParsingPrompt(
         modelId,
-        { script: body.script, previousCharacters: body.previousCharacters },
+        {
+          script: body.script,
+          previousCharacters: body.previousCharacters,
+          // 视觉风格契约（step1 电影风格/子风格/画风 → styleGuide）
+          styleGuide:
+            this.stylePreset.resolveStyleGuide(
+              body.agentType,
+              body.subStyle,
+              body.artStyle,
+            ) || undefined,
+        },
       );
       const userText = `${body.script}\n${this.aiModelService.buildParseThinkingInstruction()}`;
 
@@ -1152,6 +1205,13 @@ export class ScriptsController {
 
     const data = await this.aiModelService.completeMissingCharacters(modelId, {
       script: body.script,
+      // 视觉风格契约（step1 电影风格/子风格/画风 → styleGuide）：补全角色提示词与全片风格一致
+      styleGuide:
+        this.stylePreset.resolveStyleGuide(
+          body.agentType,
+          body.subStyle,
+          body.artStyle,
+        ) || undefined,
       missing: body.missing,
     });
 
@@ -1559,12 +1619,38 @@ export class ScriptsController {
         );
         emit({ type: 'done', mode: 'review', report: content });
       } else {
+        // 截断 JSON 接入修复管线（与片段生成路径同源）：半截 changes 从
+        // 「解析失败零结果」变「部分结果 + truncated 标记」——消费方是勾选确认制
+        // UI（用户逐条核对后才 apply），部分结果天然安全
+        const stats: JsonRepairStats = { truncated: false, strategy: '' };
+        let parsed: any = null;
+        let repair: { truncated: boolean; strategy: string } | undefined;
         const jsonString = extractJsonString(content);
-        if (!jsonString) {
+        try {
+          parsed = jsonString ? JSON.parse(jsonString) : null;
+        } catch {
+          parsed = null;
+        }
+        if (!parsed) {
+          const repairedJson = tryRepairIncompleteJson(content, stats);
+          if (repairedJson) {
+            try {
+              parsed = JSON.parse(repairedJson);
+              if (stats.truncated) {
+                repair = { truncated: true, strategy: stats.strategy };
+                console.warn(
+                  `[script/review-episodes-stream] modify 输出截断经修复 strategy=${stats.strategy}`,
+                );
+              }
+            } catch {
+              parsed = null;
+            }
+          }
+        }
+        if (!parsed) {
           emit({ type: 'error', message: '模型未返回有效 JSON' });
           return;
         }
-        const parsed = JSON.parse(jsonString);
         await this.deductDramaCredits(
           memberId,
           modelId,
@@ -1577,6 +1663,7 @@ export class ScriptsController {
           changes: {
             episodes: Array.isArray(parsed.episodes) ? parsed.episodes : [],
           },
+          ...(repair ? { truncated: true, repairStrategy: repair.strategy } : {}),
         });
       }
     } catch (error: any) {

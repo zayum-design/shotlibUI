@@ -5,7 +5,21 @@ import {
   IsNumber,
   IsBoolean,
   IsArray,
+  ValidateNested,
 } from 'class-validator';
+import { Type } from 'class-transformer';
+
+/** 衍生尾帧后置拼接项(H3 Context-IR 新契约):尾帧图不进 IR 输入,由 ComfyUI 适配器
+ * 在 IR 返回后追加为参考数组最后一张并注入「首帧严格参考 <Picture N>」引导语 */
+export class DerivativeFirstFrameItem {
+  @ApiProperty({ example: 0, description: '0 基分镜序号(引导语注入到【分镜N+1|前)' })
+  @IsNumber()
+  shotIndex: number;
+
+  @ApiProperty({ example: 'https://example.com/tail-frame.jpg', description: '已截取的上一视频尾帧URL' })
+  @IsString()
+  imageUrl: string;
+}
 
 /**
  * 视频生成请求 DTO
@@ -603,6 +617,18 @@ export class GenerateVideoWithReferencesRequest {
   @IsOptional()
   @IsString()
   lastFrameUrl?: string;
+
+  @ApiProperty({
+    type: [DerivativeFirstFrameItem],
+    description:
+      '衍生尾帧后置拼接(H3 Context-IR 新契约):尾帧图不混入 referenceImageUrls、提示词不含首帧引导语(IR 只吃片段基础态);由 ComfyUI 适配器在 IR 返回后追加为参考数组最后一张并按分镜注入引导语',
+    required: false,
+  })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => DerivativeFirstFrameItem)
+  derivativeFirstFrames?: DerivativeFirstFrameItem[];
 
   @ApiProperty({
     example: false,
