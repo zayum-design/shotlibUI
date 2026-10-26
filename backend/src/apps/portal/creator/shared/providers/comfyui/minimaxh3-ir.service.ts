@@ -73,11 +73,32 @@ const IR_RETRY_DELAY_BASE_MS = (() => {
   const n = parseInt((process.env.MINIMAXH3_IR_RETRY_DELAY_MS || '').trim(), 10);
   return Number.isFinite(n) && n >= 0 ? n : 5000;
 })();
+// IR 云端并发上限(2026-10-25 429 治理):MiniMax 对「在途任务数」有账户级硬上限
+// (实测 31 个任务同时在途时报 rate_limit_error task concurrency (1045),≤10 从未触发)。
+// 提交 POST 与轮询查询都计入任务并发,因此信号量必须覆盖「提交+轮询」整个生命周期;
+// 超出的调用排队等待(进程内 FIFO),完成一个放行一个。预热(preprocess/warmUp)与提交
+// 兜底(adapter resolveForSubmit)以及重启续查(tryResumePending)全部经此闸门。
+// 可用 MINIMAXH3_IR_CLOUD_CONCURRENCY 覆盖(1~10)。
+const IR_CLOUD_CONCURRENCY = (() => {
+  const n = parseInt((process.env.MINIMAXH3_IR_CLOUD_CONCURRENCY || '').trim(), 10);
+  return Number.isFinite(n) && n >= 1 ? Math.min(n, 10) : 4;
+})();
 // Context-IR 支持的画幅(与适配器 H3_RATIOS 一致);空串=adaptive
 const H3_RATIOS = ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'];
 // Context-IR 参考图上限(实测超 9 张报 400: invalid params, reference 场景参考图最多 9 张 (2013));
 // 仅截 IR 输入,ComfyUI 生成仍用全量参考图
 const MAX_IR_REFERENCE_IMAGES = 9;
+
+/**
+ * IR 输入口径版本号:混入 imagesSig 哈希,参考媒体组装规则变化时 +1,全部旧缓存行
+ * 自动整体失效(下一次提交重跑一次后重写新口径),让「口径升级导致的整体失效」在日志里
+ * 可解释(失配即重跑,重跑即升级),且未来再改口径时无需手工清表。
+ * v3(2026-10-24):衍生尾帧不再进 IR 输入——前端按 model.supports.context_ir 门控,
+ * 尾帧走 derivativeFirstFrames 字段由适配器在 IR 返回后拼接;deriveIrView/repackIrResult
+ * 剥离机制整体移除(原剥离正则在提交路径因 <Picture 1> 格式静默失效,预热与提交口径
+ * 永远不一致,衍生片段 IR 被双跑)。v3 起 IR 输入=片段基础态,预热与提交天然同源。
+ */
+const IR_INPUT_SCHEMA_VERSION = 'v3';
 
 /**
  * 组装 IR 输入(单一来源):与 comfyui-video.adapter.ts submit() 的
@@ -126,6 +147,8 @@ export function assembleMinimaxH3IrInputs(opts: {
     : imageUrls.map(() => 'reference_image');
   const imagesSig = createHash('sha1')
     .update(
+      // 首行为口径版本号(IR_INPUT_SCHEMA_VERSION):口径升级时旧行整体失效(见该常量注释)
+      `${IR_INPUT_SCHEMA_VERSION}\n` +
       imageUrls
         .map((url, i) => `${url}${imageRoles[i] || ''}`)
         .join('\n'),
@@ -191,6 +214,43 @@ export class MinimaxH3IrService {
   /** 外部模块(如适配器)的 IR 相关日志也进镜像 */
   note(message: string): void {
     this.emit('log', message);
+  }
+
+  // ===== IR 云端并发信号量(2026-10-25 429 治理) =====
+  /** 当前在途任务数(提交 POST 到轮询结束的完整生命周期) */
+  private irCloudInflight = 0;
+  /** 等待槽位的唤醒队列(FIFO,先到先得——预热与提交兜底共享同一闸门) */
+  private readonly irCloudWaiters: Array<() => void> = [];
+
+  /** 申请一个云端在途槽位(阻塞直到有空位;唤醒后由调用方补中止检查) */
+  private acquireIrCloudSlot(): Promise<void> {
+    if (this.irCloudInflight < IR_CLOUD_CONCURRENCY) {
+      this.irCloudInflight++;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      this.irCloudWaiters.push(() => {
+        this.irCloudInflight++;
+        resolve();
+      });
+    });
+  }
+
+  /** 释放槽位并唤醒下一个等待者 */
+  private releaseIrCloudSlot(): void {
+    this.irCloudInflight--;
+    const next = this.irCloudWaiters.shift();
+    if (next) next();
+  }
+
+  /** 排队等待期间的统一中止检查(唤醒后立即校验,避免给已清空的队列发无用请求) */
+  private assertNotAborted(episodeId: string | undefined, epochAtStart: number): void {
+    if (MinimaxH3IrService.clearEpoch !== epochAtStart) {
+      throw new Error('IR 已中止(视频队列被一键清空)');
+    }
+    if (episodeId && this.abortedEpisodes.has(episodeId)) {
+      throw new Error('IR 已中止(片段任务被取消)');
+    }
   }
 
   // ===== 一键清空联动 =====
@@ -261,10 +321,13 @@ export class MinimaxH3IrService {
   ) {
     this.logger.log(
       `[MinimaxH3IrService] fixes-20261022-1 已加载: task_id续查(中止不丢结果,重启零重复IR,快照一致才续查,失效自动回落POST)/IR已中止穿透重试循环+processor discard守卫/衍生首帧片段排除启动预热(前端)` +
+      '\n' +
+      `[MinimaxH3IrService] fixes-20261023-2 已加载: IR输入口径版本号(IR_INPUT_SCHEMA_VERSION,混入imagesSig,口径升级旧缓存行自动整体失效)/前端续跑批量补齐IR预热(batchVideoQueue prewarmH3IrItems 新启动+续跑共用出口,根治续跑每片段串行重跑5分钟IR)\n` +
+      `[MinimaxH3IrService] fixes-20261024-1 已加载(v3口径): 衍生尾帧IR输入剥离改为契约式——前端按model.supports.context_ir门控,尾帧走derivativeFirstFrames字段,IR输入=片段基础态(预热与提交天然同源,缓存签名不含运行时尾帧);deriveIrView/repackIrResult剥离机制整体移除(原标记正则在提交路径因<Picture 1>格式静默失效致IR双跑);衍生尾帧由comfyui适配器在IR返回后追加为参考数组末位并按分镜注入引导语/批量预热过滤放开全部context_ir片段(前端)\n` +
         ` | fixes-20261021-1 基线: IR写死强制启用(MINIMAXH3_IR_ENABLED env 开关已移除)/失败自动重试3次(429/5xx/任务failed可重试,4xx直败,退避5s起)/重试进度attempts字段/全链路强日志+控制台镜像+一键清空&单片段中止(运行中任务尽力取消联动)/参考图>9截断/片段IR状态查询`,
     );
     this.logger.log(
-      `[MinimaxH3IrService] 当前状态: ✅强制启用(判定三要素: MINIMAX_API_KEY + comfyui provider + supports.context_ir;官方 minimaxi 渠道不受影响,始终自带 IR)`,
+      `[MinimaxH3IrService] 当前状态: ✅强制启用(判定三要素: MINIMAX_API_KEY + comfyui provider + supports.context_ir;官方 minimaxi 渠道不受影响,始终自带 IR) | 云端并发闸门=${IR_CLOUD_CONCURRENCY}${process.env.MINIMAXH3_IR_CLOUD_CONCURRENCY ? '(env覆盖)' : '(默认)'}(2026-10-25 429治理:31任务在途触发MiniMax账户并发上限,超闸门排队)`,
     );
   }
 
@@ -308,8 +371,9 @@ export class MinimaxH3IrService {
         `firstFrame=${raw.firstFrameUrl ? '有' : '无'} lastFrame=${raw.lastFrameUrl ? '有' : '无'} ` +
         `refImages=${raw.referenceImageUrls?.length ?? 0} imageUrl兜底=${raw.imageUrl ? '有' : '无'}`,
     );
-    this.dbg(`[resolveForSubmit] 原始提示词(全文 ${raw.videoPrompt.length}字):\n${raw.videoPrompt}`);
-
+    // fixes-20261024-1(v3 口径):前端已按 model.supports.context_ir 门控,衍生尾帧走
+    // derivativeFirstFrames 字段不进入本入参 → IR 输入即片段基础态(预热/提交天然同源,
+    // 缓存签名不含运行时尾帧)。原 deriveIrView/repackIrResult 剥离机制已移除。
     const { modelId, inputs } = this.buildInputs(raw);
     this.dbg(
       `[resolveForSubmit] 组装完成 prompt=${this.preview(inputs.prompt)} ratio=${inputs.ratio || '(adaptive)'} ` +
@@ -452,7 +516,14 @@ export class MinimaxH3IrService {
           'log',
           `[IR续查] episode=${episodeId} task_id=${taskId} 仍在处理中(status=${task.status || '(未知)'}),接续轮询`,
         );
-        return await this.pollIrTask(taskId, episodeId, MinimaxH3IrService.clearEpoch);
+        // 续查轮询同样计入 MiniMax 任务并发,经同一云端闸门(与 POST 路径同源,防绕过)
+        const epochAtStart = MinimaxH3IrService.clearEpoch;
+        await this.acquireIrCloudSlot();
+        try {
+          return await this.pollIrTask(taskId, episodeId, epochAtStart);
+        } finally {
+          this.releaseIrCloudSlot();
+        }
       }
     } catch (e) {
       this.emit(
@@ -514,6 +585,8 @@ export class MinimaxH3IrService {
       this.dbg(`[preprocessEpisode] → skipped(model=${raw.modelId} 非 H3 IR 模型或无 MINIMAX_API_KEY)`);
       return 'skipped';
     }
+    // fixes-20261024-1(v3 口径):预热 body 即片段基础态(前端门控,尾帧在 derivativeFirstFrames
+    // 字段中不进入本入参) → 无需剥离,与提交路径 buildInputs 现算天然同源
     const { modelId, inputs } = this.buildInputs(raw);
     if (raw.episodeId) {
       const row = await this.repo.findOne({
@@ -650,8 +723,29 @@ export class MinimaxH3IrService {
     const maxAttempts = IR_MAX_RETRY_TIMES;
     const epochAtStart = MinimaxH3IrService.clearEpoch;
     let lastError: Error | null = null;
+    // 云端并发闸门:覆盖「提交 POST + 轮询 + 重试」完整生命周期(查询同样计入 MiniMax
+    // 任务并发,只包 POST 拦不住 429)。排队者在唤醒后于循环首拍经中止检查放行或抛出。
+    await this.acquireIrCloudSlot();
+    try {
+      return await this.callContextIrApiLoop(inputs, modelId, episodeId, epochAtStart);
+    } finally {
+      this.releaseIrCloudSlot();
+    }
+  }
+
+  /** 原提交+轮询+重试循环(被 callContextIrApi 的闸门包裹) */
+  private async callContextIrApiLoop(
+    inputs: MinimaxH3IrInputs,
+    modelId?: string,
+    episodeId?: string,
+    epochAtStart: number = MinimaxH3IrService.clearEpoch,
+  ): Promise<string> {
+    const maxAttempts = IR_MAX_RETRY_TIMES;
+    let lastError: Error | null = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (episodeId) this.attemptsByEpisode.set(episodeId, attempt);
+      // 唤醒后首拍中止检查:排队期间一键清空/片段取消即不再提交(与轮询拍内检查同语义)
+      this.assertNotAborted(episodeId, epochAtStart);
       if (attempt > 1) {
         // 中止标记优先于重试:一键清空/片段取消后不再重新提交(与轮询拍内的检查同语义)
         if (MinimaxH3IrService.clearEpoch !== epochAtStart) {

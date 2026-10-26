@@ -8,12 +8,48 @@
  * 文档: https://docs.comfy.org/development/comfyui-server/comms_routes
  */
 import type { ComfyWorkflowTemplate } from './comfyui-workflow';
+import { ModelException } from '@/shared/ai/domain/exceptions/model.exception';
 
 /** fetch 封装类型(fetchWithTimeout 兼容) */
 export type Fetcher = (
   url: string,
   options?: RequestInit & { timeout?: number },
 ) => Promise<Response>;
+
+/**
+ * 把 ComfyUI node_errors 提取为可读摘要(一行一个「节点: 原因」)。
+ * 透出真实缺失清单,杜绝「系统繁忙」式笼统文案掩盖配置问题
+ * (2026-10-24 排障:换新实例缺 LoRA,真实原因被掩码,反复重试无意义)。
+ */
+export function summarizeNodeErrors(
+  nodeErrors: Record<string, unknown> | undefined,
+): string {
+  if (!nodeErrors || typeof nodeErrors !== 'object') return '';
+  const lines: string[] = [];
+  for (const [node, info] of Object.entries(nodeErrors)) {
+    const errors = (info as { errors?: unknown[] })?.errors;
+    if (!Array.isArray(errors)) continue;
+    for (const e of errors) {
+      const detail =
+        (e as { details?: unknown })?.details ||
+        (e as { message?: unknown })?.message ||
+        '';
+      const line = `${node}: ${String(detail)}`.slice(0, 200);
+      if (!lines.includes(line)) lines.push(line);
+    }
+  }
+  return lines.join('; ').slice(0, 600);
+}
+
+/** 从 /prompt 响应体(成功或失败)中提取 node_errors(兼容 200 与 4xx 两种结构) */
+function extractNodeErrors(bodyText: string): Record<string, unknown> | undefined {
+  try {
+    const parsed = JSON.parse(bodyText);
+    return parsed?.error?.node_errors || parsed?.node_errors;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * 在 baseUrl 后拼接请求路径。
@@ -79,12 +115,34 @@ export async function submitPrompt(
   });
   if (!resp.ok) {
     const text = await resp.text().catch(() => '');
+    // 4xx = 配置/请求类错误(缺模型文件、节点参数校验失败、api_key 无效等):
+    // 重试、换实例均无意义,必须结构化标记 unrecoverable 并透出真实原因——
+    // 裸 Error 会被路由层计入熔断,连续失败熔断器打开后统一抛「模型服务暂时过载」,
+    // 最终被掩码成「系统繁忙」,配置问题看起来像瞬态故障,排障被严重误导
+    // (2026-10-24 排障实录:换新 ComfyUI 实例缺 LoRA,HTTP 400 被吞成系统繁忙)
+    if (resp.status >= 400 && resp.status < 500) {
+      const nodeErrors = extractNodeErrors(text);
+      const summary = nodeErrors
+        ? summarizeNodeErrors(nodeErrors)
+        : text.slice(0, 300);
+      throw new ModelException(
+        `ComfyUI 拒绝提交(HTTP ${resp.status})${summary ? `: ${summary}` : ''}`,
+        'COMFYUI_SUBMIT_REJECTED',
+        resp.status,
+        false,
+        { status: resp.status, nodeErrors, body: text.slice(0, 1000) },
+      );
+    }
     throw new Error(`ComfyUI 提交失败 HTTP ${resp.status}: ${text.slice(0, 500)}`);
   }
   const data = (await resp.json()) as ComfyPromptResponse;
   if (data.node_errors && Object.keys(data.node_errors).length > 0) {
-    throw new Error(
-      `ComfyUI 工作流校验失败: ${JSON.stringify(data.node_errors).slice(0, 500)}`,
+    throw new ModelException(
+      `ComfyUI 工作流校验失败: ${summarizeNodeErrors(data.node_errors)}`,
+      'COMFYUI_WORKFLOW_VALIDATION',
+      400,
+      false,
+      { nodeErrors: data.node_errors },
     );
   }
   return data;

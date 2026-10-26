@@ -19,7 +19,8 @@
       "parameters": {
         "temperature": 1
       },
-      "maxOutputTokens": 64000
+      "maxOutputTokens": 131072,
+      "outputTokenParam": "max_completion_tokens"
     },
     {
       "id": "kimi-k2.6",
@@ -75,7 +76,8 @@
   ],
   "config": {
     "apiKeyEnv": "MOONSHOT_API_KEY",
-    "reasoningTokenBuffer": 16000
+    "reasoningTokenBuffer": 48000,
+    "nonStreamReasoningEffort": "high"
   },
   "balance": {
     "url": "https://api.moonshot.cn/v1/users/me/balance",

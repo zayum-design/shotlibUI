@@ -47,8 +47,14 @@ export class MoonshotAdapter extends BaseAdapter {
   private reasoningModelSet = new Set<string>();
   /** 各变体最大输出 token 上限（model.json variant.maxOutputTokens） */
   private variantMaxOutputTokensMap = new Map<string, number>();
+  /** 各变体输出预算字段名（model.json variant.outputTokenParam，如 kimi-k3 用官方 max_completion_tokens） */
+  private variantOutputTokenParamMap = new Map<string, string>();
   /** 推理模型追加的输出预算（model.json config.reasoningTokenBuffer） */
   private reasoningTokenBuffer = 0;
+  /** 非流式路径注入的推理强度（model.json config.nonStreamReasoningEffort，如 high）：
+   *  普通队列模式未开深度思考开关，默认 max 的穷尽式思考是纯时长成本
+   *  （实测思考 4 万 token≈7 分钟）；流式深度思考路径不注入，保持默认 max */
+  private nonStreamReasoningEffort = '';
 
   protected createErrorParser(): MoonshotErrorParser {
     return new MoonshotErrorParser();
@@ -81,8 +87,16 @@ export class MoonshotAdapter extends BaseAdapter {
             (variant as any).maxOutputTokens,
           );
         }
+        if (typeof (variant as any).outputTokenParam === 'string') {
+          this.variantOutputTokenParamMap.set(
+            variant.id,
+            (variant as any).outputTokenParam,
+          );
+        }
       }
       this.reasoningTokenBuffer = modelConfig.config?.reasoningTokenBuffer ?? 0;
+      this.nonStreamReasoningEffort =
+        modelConfig.config?.nonStreamReasoningEffort || '';
       this.config.apiKeyEnv =
         modelConfig.config?.apiKeyEnv || this.config.apiKeyEnv;
       const firstVariant = this.config.variants?.[0];
@@ -111,8 +125,22 @@ export class MoonshotAdapter extends BaseAdapter {
         this.config.baseUrl ||
         'https://api.moonshot.cn/v1';
 
+      // 推理模型(kimi-k3)非流式改流式聚合：大预算生成(思考+正文合计可达 8 万 token,
+      // 实测 >300s)远超中间层 ~300s 无数据静默掐断窗口,纯非流式必死(2026-10-25
+      // stable 实测 7/7 次 301s fetch failed)。SSE 持续下发 reasoning/content delta
+      // 保活,聚合结果按非流式结构组装,上游调用方无感。非推理模型(k2.6 等)零变化。
+      if (this.reasoningModelSet.has(modelId)) {
+        return await this.processWithStreamAggregate(
+          body,
+          baseUrl,
+          request,
+          startTime,
+          modelId,
+        );
+      }
+
       this.logger.log(
-        `[MoonshotAdapter] 请求开始 model=${body.model}, max_tokens=${body.max_tokens}, timeout=${request.options?.timeout || 180000}ms`,
+        `[MoonshotAdapter] 请求开始 model=${body.model}, 输出预算=${(body as any).max_completion_tokens ?? (body as any).max_tokens}, timeout=${request.options?.timeout || 180000}ms`,
       );
 
       const fetchStartTime = Date.now();
@@ -170,6 +198,111 @@ export class MoonshotAdapter extends BaseAdapter {
     }
   }
 
+  /**
+   * 非流式请求的流式聚合执行（仅推理模型）：
+   * SSE 持续传输规避中间层 ~300s 无数据静默掐断，聚合 delta 后组装为
+   * 非流式响应结构走 transformResponse（含推理链耗尽预算告警），上游无感。
+   */
+  private async processWithStreamAggregate(
+    body: Record<string, any>,
+    baseUrl: string,
+    request: UnifiedModelRequest,
+    startTime: number,
+    modelId: string,
+  ): Promise<UnifiedModelResponse> {
+    // stream_options.include_usage：末 chunk 携带 usage（实测 2026-10-25
+    // api.moonshot.cn 支持，含 completion_tokens_details.reasoning_tokens），
+    // 计费/usage 记录不缺失
+    const streamBody: Record<string, any> = {
+      ...body,
+      stream: true,
+      stream_options: { include_usage: true },
+    };
+
+    this.logger.log(
+      `[MoonshotAdapter] 请求开始(流式聚合) model=${streamBody.model}, 输出预算=${streamBody.max_completion_tokens ?? streamBody.max_tokens}, timeout=${request.options?.timeout || 180000}ms`,
+    );
+
+    // 总时长上限放宽至 40min（与流式端点同款）：非流式调用方传的 600s 是按「一次性
+    // 返回」设的总时长，流式下大预算满额生成（8 万 token @~100tok/s≈800s）会超；
+    // 真停滞由 parseSseChunks 的空闲掐流兜底，总上限只防无限挂死
+    const streamTimeout = Math.max(request.options?.timeout || 180000, 2400000);
+    const { response, done } = await this.fetchStream(
+      `${baseUrl}/chat/completions`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.apiKey}`,
+        },
+        body: JSON.stringify(streamBody),
+        timeout: streamTimeout,
+        abortSignal: request.options?.abortSignal,
+      },
+    );
+    try {
+      if (!response.ok) {
+        await this.handleHttpError(response);
+      }
+      let content = '';
+      let reasoningContent = '';
+      let finishReason: string | undefined;
+      let usage: any;
+      // 聚合进度日志：与 streamProcess 同节奏（60s 一条），区分「合法慢生成」与「真停滞」
+      let lastLogAt = Date.now();
+      for await (const chunk of this.parseSseChunks(response)) {
+        const choice = chunk?.choices?.[0];
+        const delta = choice?.delta;
+        const chunkFinish = choice?.finish_reason;
+        if (typeof chunkFinish === 'string' && chunkFinish) {
+          finishReason = chunkFinish;
+        }
+        if (delta?.reasoning_content) {
+          reasoningContent += String(delta.reasoning_content);
+        }
+        if (delta?.content) {
+          content += String(delta.content);
+        }
+        // 末 chunk（stream_options.include_usage）choices 为空数组、usage 在顶层
+        if (chunk?.usage) {
+          usage = chunk.usage;
+        }
+        if (Date.now() - lastLogAt >= 60_000) {
+          lastLogAt = Date.now();
+          this.logger.log(
+            `[MoonshotAdapter] 流式聚合进行中 model=${streamBody.model}, elapsed=${Math.round((Date.now() - startTime) / 1000)}s, reasoning=${reasoningContent.length}字符, content=${content.length}字符`,
+          );
+        }
+      }
+
+      const totalTime = Date.now() - startTime;
+      this.logger.log(
+        `[MoonshotAdapter] 请求完成(流式聚合) model=${streamBody.model}, total=${totalTime}ms, tokens=${usage?.total_tokens || 'unknown'}, finish_reason=${finishReason ?? '无'}, reasoning=${reasoningContent.length}字符, content=${content.length}字符`,
+      );
+
+      // 组装为非流式结构复用 transformResponse
+      const rawData = {
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content,
+              reasoning_content: reasoningContent,
+            },
+            finish_reason: finishReason,
+          },
+        ],
+        usage,
+      };
+      return this.transformResponse(rawData, {
+        modelId,
+        processingTime: totalTime,
+      });
+    } finally {
+      done();
+    }
+  }
+
   transformRequest(request: UnifiedModelRequest): any {
     const input = this.parseInput(request.input);
     const actualModel =
@@ -191,7 +324,7 @@ export class MoonshotAdapter extends BaseAdapter {
 
     const params = request.parameters || {};
 
-    // 推理模型的 reasoning_content 计入 max_tokens 输出预算：
+    // 推理模型的 reasoning_content 计入输出预算：
     // 调用方传的 maxTokens 是期望的正文长度，推理链额外占用预算，
     // 不足时正文被截断甚至 content 为空（生产事故：kimi-k3 三次 content=0）。
     // 推理预算（config.reasoningTokenBuffer）与输出上限（variant.maxOutputTokens）
@@ -203,20 +336,42 @@ export class MoonshotAdapter extends BaseAdapter {
     const maxOutputTokens = this.variantMaxOutputTokensMap.get(actualModel);
     if (maxOutputTokens !== undefined && maxTokens > maxOutputTokens) {
       this.logger.warn(
-        `[MoonshotAdapter] max_tokens ${maxTokens} exceeds limit ${maxOutputTokens} (model.json maxOutputTokens), capping`,
+        `[MoonshotAdapter] 输出预算 ${maxTokens} exceeds limit ${maxOutputTokens} (model.json maxOutputTokens), capping`,
       );
       maxTokens = maxOutputTokens;
     }
 
-    // 变体级强制参数必须放在 ...params 之后，确保覆盖调用方传入的同名参数
+    // 输出预算字段名由 variant 声明（model.json outputTokenParam）：
+    // kimi-k3 官方口径为 max_completion_tokens（reasoning+content 合计，默认 131072/最大 1048576），
+    // 实测 2026-10-25：截断按合计判定；老模型未声明时维持 max_tokens，零行为变化
+    const outputTokenParam =
+      this.variantOutputTokenParamMap.get(actualModel) || 'max_tokens';
+    // 剔除调用方原始预算字段（驼峰 maxTokens / max_tokens），统一由计算值下发，避免 body 双发预算字段
+    const restParams = { ...params };
+    delete (restParams as any).maxTokens;
+    delete (restParams as any).max_tokens;
+
+    // 变体级强制参数必须放在 ...restParams 之后，确保覆盖调用方传入的同名参数
     const variantParams = this.variantParametersMap.get(actualModel) || {};
+    // 非流式路径注入推理强度（流式 params.stream=true 不注入，保持默认 max——
+    // 深度思考端点是用户主动要看思考的场景）；非流式聚合路径的 stream:true 在
+    // processWithStreamAggregate 中后加，此时尚未标记，正常注入
+    const injectedReasoningEffort =
+      !params.stream &&
+      this.nonStreamReasoningEffort &&
+      this.reasoningModelSet.has(actualModel)
+        ? this.nonStreamReasoningEffort
+        : undefined;
     return {
       model: actualModel,
       messages,
       temperature: params.temperature ?? 0.7,
-      ...params,
-      // max_tokens 放在 ...params 之后：推理预算计算结果覆盖调用方原始 max_tokens
-      max_tokens: maxTokens,
+      ...restParams,
+      // 输出预算放在 ...restParams 之后：推理预算计算结果覆盖调用方原始值
+      [outputTokenParam]: maxTokens,
+      ...(injectedReasoningEffort
+        ? { reasoning_effort: injectedReasoningEffort }
+        : {}),
       ...variantParams,
     };
   }

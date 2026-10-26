@@ -10,7 +10,7 @@
  "variants": [
   {
    "id": "qwen-image-t2i",
-   "name": "[ComfyUI] Qwen-Image-2.1 文生图",
+   "name": "[ShotLib] Qwen-Image-2.1 文生图",
    "type": "image",
    "baseUrl": "",
    "workflow": "qwen-image-t2i",
@@ -32,7 +32,7 @@
   },
   {
    "id": "qwen-image-edit",
-   "name": "[ComfyUI] Qwen-Image-2.1 图生图编辑",
+   "name": "[ShotLib] Qwen-Image-2.1 图生图编辑",
    "type": "image",
    "baseUrl": "",
    "workflow": "qwen-image-edit",
@@ -54,7 +54,7 @@
   },
   {
    "id": "minimax-h3-t2v",
-   "name": "[ComfyUI] MiniMax H3 文生视频",
+   "name": "[ShotLib] MiniMax H3 文生视频",
    "type": "video",
    "baseUrl": "",
    "workflow": "h3-t2v",
@@ -85,7 +85,7 @@
   },
   {
    "id": "minimax-h3-fl2v",
-   "name": "[ComfyUI] MiniMax H3 首尾帧视频",
+   "name": "[ShotLib] MiniMax H3 首尾帧视频",
    "type": "video",
    "baseUrl": "",
    "workflow": "h3-fl2v",
@@ -115,7 +115,7 @@
   },
   {
    "id": "minimax-h3-r2v",
-   "name": "[ComfyUI] MiniMax H3 参考生视频",
+   "name": "[ShotLib] MiniMax H3 参考生视频",
    "type": "video",
    "baseUrl": "",
    "workflow": "h3-r2v",
@@ -147,7 +147,7 @@
   },
   {
    "id": "minimax-h3-r2v-turbo",
-   "name": "[ComfyUI] MiniMax H3 参考生视频 加速版",
+   "name": "[ShotLib] MiniMax H3 参考生视频 加速版",
    "type": "video",
    "baseUrl": "",
    "workflow": "h3-r2v-turbo",
@@ -179,7 +179,7 @@
   },
   {
    "id": "minimax-h3-r2v-turbo-fast",
-   "name": "[ComfyUI] MiniMax H3 极速测试(秒级)",
+   "name": "[ShotLib] MiniMax H3 极速测试(秒级)",
    "type": "video",
    "baseUrl": "",
    "workflow": "h3-r2v-turbo-fast",

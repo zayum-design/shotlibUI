@@ -238,6 +238,57 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
       }
     }
 
+    // 衍生尾帧后置拼接(fixes-20261024-1, H3 Context-IR 新契约):IR 只见过片段基础态
+    // (尾帧经 derivativeFirstFrames 字段传输,不进 IR 输入,IR 缓存签名稳定、预热有效),
+    // 此处把运行时尾帧追加为参考数组最后一张并在 IR 优化后的提示词中注入
+    // 「首帧严格参考 <Picture N>」引导语;<Picture N> 编号=追加后数组位置,
+    // 下方取料/槽位注入/失效重编号逻辑对全数组统一生效。字段缺省(旧前端/其他厂商)=整块跳过。
+    const derivFramesRaw = (
+      request.input.derivativeFirstFrames || []
+    ).filter((f) => f?.imageUrl);
+    // 衍生帧 picNum → 追加后数组 origIdx 映射,取料失败时按原编号精确移除其引导语
+    const derivFrameOrigIdxByPicNum = new Map<number, number>();
+    if (template['r2v'] && derivFramesRaw.length > 0) {
+      const baseUrls = (request.input.referenceImageUrls || []).filter((u) => !!u);
+      // 9 槽统一名单:基础图优先,放不下的衍生帧跳过(旧契约是尾帧置顶挤掉基础图,新契约更合理);
+      // effective 同时驱动引导语注入与数组追加,保证「注几张就传几张」无半截状态
+      const effective = derivFramesRaw.slice(0, Math.max(0, 9 - baseUrls.length));
+      if (effective.length < derivFramesRaw.length) {
+        logger.warn(
+          `[ComfyUI] 衍生尾帧后置拼接: ${derivFramesRaw.length - effective.length} 张超 9 槽上限跳过(base=${baseUrls.length})`,
+        );
+      }
+      const missedGuidances: string[] = [];
+      effective.forEach((f, i) => {
+        const picNum = baseUrls.length + i + 1;
+        derivFrameOrigIdxByPicNum.set(picNum, baseUrls.length + i);
+        const guidance = `首帧严格参考 <Picture ${picNum}>，`;
+        const anchor = new RegExp(`【分镜${f.shotIndex + 1}\\s*\\|`, 'i');
+        if (anchor.test(prompt)) {
+          prompt = prompt.replace(anchor, `${guidance}【分镜${f.shotIndex + 1} |`);
+          logger.log(
+            `[ComfyUI] 衍生尾帧后置拼接 shot=${f.shotIndex} → <Picture ${picNum}> 锚点命中`,
+          );
+        } else {
+          // IR 输出是 [Shot 1] 英文结构,【分镜k|锚点大概率不在——累积后单次前缀回注,保持分镜顺序
+          missedGuidances.push(guidance);
+          logger.log(
+            `[ComfyUI] 衍生尾帧后置拼接 shot=${f.shotIndex} → <Picture ${picNum}> 锚点miss,待前缀回注`,
+          );
+        }
+      });
+      if (missedGuidances.length > 0) {
+        prompt = missedGuidances.join('') + prompt;
+      }
+      request.input.referenceImageUrls = [
+        ...baseUrls,
+        ...effective.map((f) => f.imageUrl),
+      ];
+      logger.log(
+        `[ComfyUI] 衍生尾帧后置拼接完成 frames=${effective.length} base=${baseUrls.length} 总参考图=${request.input.referenceImageUrls.length}`,
+      );
+    }
+
     // 参考生视频(r2v):先取料参考图(单张失败不拖垮整单,见下方重编号),
     // 节点注入在 workflow 生成之后执行
     const needRefImages = !!template['r2v'];
@@ -265,6 +316,22 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
         }
       }
       if (fetchedRefImages.length < refUrls.length) {
+        // 衍生帧取料失败:先按追加后原编号移除其「首帧严格参考 <Picture N>」引导语(防悬空引用),
+        // 再走既有 <Picture N> 统一重编号(基础引用与剩余衍生引用一并降位)
+        const failedOrigIdx = new Set(
+          refUrls.map((_, i) => i).filter((i) => !fetchedRefImages.some((f) => f.origIdx === i)),
+        );
+        for (const [picNum, origIdx] of derivFrameOrigIdxByPicNum) {
+          if (failedOrigIdx.has(origIdx)) {
+            prompt = prompt.replace(
+              new RegExp(`首帧严格参考\\s*<Picture ${picNum}>\\s*[,，]?`),
+              '',
+            );
+            logger.warn(
+              `[ComfyUI] 衍生尾帧取料失败,已移除 <Picture ${picNum}> 引导语(原数组位${origIdx + 1})`,
+            );
+          }
+        }
         const okMap = new Map(
           fetchedRefImages.map((f, newIdx) => [f.origIdx, newIdx]),
         );
