@@ -16,6 +16,11 @@
 
 ## 开发要点
 
+- **铁律:厂商隔离(2026-10-23 起)**——涉及单独厂商的功能/行为变化,一律在该厂商文件夹
+  `backend/src/apps/portal/creator/shared/providers/<vendor>/` 内解决;公共层(controller /
+  dto / service / adapter 路由 / 前端 API 层 / 提交请求结构)与单厂商逻辑严格隔离,
+  **不得为单厂商特性修改公共层接口**。厂商行为自识别/收敛于厂商层(如 IR 靠提示词
+  引导语标记自识别衍生片段),公共层零改动。
 - 历史排障文档在 `updates/*.md`(2026-10-18 前的文档提到"商业版为唯一事实源",该语境已失效)
 - 修改建议先看 `updates/` 最新文档,避免重复踩坑
 - 生成链路:前端 `workflowStore.episode.video.ts` → `episodeApi.ts` → 后端 `episodes.controller.ts`

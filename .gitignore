@@ -33,3 +33,7 @@ test-vendor/data/
 
 # build 环境运行时产物(pid/日志)
 /.build/
+
+# 稳定版(build-stable.sh)运行时产物:独立 pid/日志与独立构建产物
+/.stable/
+dist-stable/
