@@ -17,13 +17,24 @@ function getShanghaiTimeString(): string {
     .replace(/\//g, '-');
 }
 
+/**
+ * 日志根目录:环境变量 LOG_DIR 可覆盖(绝对路径直接用,相对路径基于 cwd),默认 'logs'。
+ * dev.sh 注入 logs/dev、build.sh 注入 logs/build——两个后端同机并行时日志目录隔离,
+ * 排障不再混入另一环境的请求(2026-10-23 排障实锤:共用目录曾把 build 环境的
+ * "喜剧风格"契约误判为 dev 项目状态)。不设置时与历史行为逐字节一致。
+ */
+function getLogRootDir(): string {
+  const root = process.env.LOG_DIR || 'logs';
+  return path.isAbsolute(root) ? root : path.join(process.cwd(), root);
+}
+
 /** 获取当前日志目录(按日期分) */
 function getLogDir(baseDir: string): string {
   const now = new Date();
   const dateStr = now
     .toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai' })
     .replace(/\//g, '-');
-  const logDir = path.join(process.cwd(), 'logs', baseDir, dateStr);
+  const logDir = path.join(getLogRootDir(), baseDir, dateStr);
   if (!fs.existsSync(logDir)) {
     fs.mkdirSync(logDir, { recursive: true });
   }

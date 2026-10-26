@@ -31,9 +31,6 @@ export class ModelRegistryController {
   async getModels(): Promise<GetModelsResponse> {
     console.log('[API] GET /api/creator/models');
 
-    // 模拟延迟
-    await new Promise((resolve) => setTimeout(resolve, 500));
-
     // 场景图比例（由 env 控制，未配置/default 时为 null，前端回退到项目比例）
     const sceneImageAspectRatio = resolveSceneAspectRatio(
       this.configService.get<string>('CREATOR_SCENE_IMAGE_ASPECT_RATIO'),

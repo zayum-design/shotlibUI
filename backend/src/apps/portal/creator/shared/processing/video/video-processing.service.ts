@@ -48,6 +48,8 @@ export interface UnifiedVideoRequest extends ResumeHooks {
   referenceImageUrls?: string[];
   referenceVideoUrls?: string[];
   referenceAudioUrls?: string[];
+  /** 衍生尾帧后置拼接(H3 Context-IR 新契约):不进 IR 输入,由厂商适配器生成前拼接;缺省=旧格式 */
+  derivativeFirstFrames?: Array<{ shotIndex: number; imageUrl: string }>;
   duration?: number;
   ratio?: string;
   resolution?: string;
@@ -111,6 +113,8 @@ export interface VideoWithReferencesRequest extends ResumeHooks {
   referenceAudios?: string[];
   firstFrameUrl?: string;
   lastFrameUrl?: string;
+  /** 衍生尾帧后置拼接(H3 Context-IR 新契约):不进 IR 输入,由适配器生成前拼接;缺省=旧格式 */
+  derivativeFirstFrames?: Array<{ shotIndex: number; imageUrl: string }>;
   parameters?: Record<string, any>;
   /** 片段ID:ComfyUI 适配器据此读写 minimaxh3_prompt_cache 专用表(H3 Context-IR) */
   episodeId?: string;
@@ -254,6 +258,8 @@ export class VideoProcessingService {
             referenceAudioUrls: request.referenceAudioUrls,
             firstFrameUrl: request.firstFrameUrl,
             lastFrameUrl: request.lastFrameUrl,
+            // 衍生尾帧后置拼接(H3 Context-IR 新契约):不进 IR 输入,由厂商适配器生成前拼接
+            derivativeFirstFrames: request.derivativeFirstFrames,
           },
           parameters: {
             duration: request.duration,
@@ -466,6 +472,7 @@ export class VideoProcessingService {
       referenceAudioUrls: request.referenceAudios,
       firstFrameUrl: request.firstFrameUrl,
       lastFrameUrl: request.lastFrameUrl,
+      derivativeFirstFrames: request.derivativeFirstFrames,
       ratio: request.ratio,
       duration: request.duration,
       resolution: request.resolution,

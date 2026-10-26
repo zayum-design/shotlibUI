@@ -68,7 +68,40 @@ function removeTrailingCommas(jsonString: string): string {
   return jsonString.replace(/,\s*([}\]])/g, '$1');
 }
 
-export function tryRepairIncompleteJson(jsonText: string): string | null {
+/**
+ * 修复管线的丢弃性截断统计（可选出参）：仅当修复**实际丢弃了尾部内容**
+ * （平衡截断 / 截到最后一个完整元素 / 裁 episodes 数组）时置位，
+ * 供上游对「部分结构」打截断标记，让静默残缺对用户可见。
+ * 直接补括号/引号、移尾逗号、修引号等无损修复绝不置位。
+ */
+export interface JsonRepairStats {
+  truncated: boolean;
+  strategy: string;
+}
+
+export function tryRepairIncompleteJson(
+  jsonText: string,
+  stats?: JsonRepairStats,
+): string | null {
+  // stats 出参仅在传入时置位；不传则修复行为逐字节不变（存量调用方零回归）
+  const mark = (strategy: string) => {
+    if (stats) {
+      stats.truncated = true;
+      stats.strategy = strategy;
+    }
+  };
+  // 统一出口判别：specific(截断函数真的裁了) > balanceCut > tailDropped
+  const markDrop = (specific?: boolean, specificStrategy?: string) => {
+    if (specific) mark(specificStrategy!);
+    else if (balanceCut) mark('balance-cut');
+    else if (tailDropped) mark('json-tail-drop');
+  };
+  // 平衡截断是「赋值」而非 return：截断后 jsonString 被重赋值，后续多分支
+  // 都可能以它为基底成功返回——用标志在统一成功出口携带，避免逐出口遗漏
+  let balanceCut = false;
+  // 贪婪正则 \{[\s\S]*\} 匹配到「最后一个 }」：'}' 之后的残缺结构片段（如
+  // },{\"title\": —— length 截断的典型形态）在提取阶段即被丢弃，计入截断统计
+  let tailDropped = false;
   try {
     // 提取可能的 JSON 部分
     const jsonMatch = jsonText.match(/\{[\s\S]*\}/);
@@ -77,6 +110,10 @@ export function tryRepairIncompleteJson(jsonText: string): string | null {
     }
 
     let jsonString = jsonMatch[0];
+    // 残尾剔除结构括号/空白/逗号后仍有内容才算真丢弃——「缺外层闭合」形态
+    // （残尾只是 ] 或 }]）补全即还原，不算丢弃，避免对正常输出误标
+    const matchTail = jsonText.slice(jsonMatch.index! + jsonMatch[0].length);
+    tailDropped = matchTail.trim().replace(/[}\]\s,]/g, '').length > 0;
 
     // 首先移除尾随逗号（AI 模型常见错误）
     jsonString = removeTrailingCommas(jsonString);
@@ -150,6 +187,8 @@ export function tryRepairIncompleteJson(jsonText: string): string | null {
         console.log(
           `[JSONRepair] 直接补全括号成功，长度: ${directFixed.length}`,
         );
+        // 补全本身无损，但正则提取阶段的裁尾（tailDropped）已发生，仍需计入
+        markDrop();
         return directFixed;
       } catch {
         console.log(`[JSONRepair] 直接补全括号失败，尝试截断修复`);
@@ -176,6 +215,7 @@ export function tryRepairIncompleteJson(jsonText: string): string | null {
 
       if (cutIndex < jsonString.length) {
         jsonString = jsonString.substring(0, cutIndex);
+        balanceCut = true;
         console.log(
           `[JSONRepair] 已截断 JSON 到平衡位置，长度: ${jsonString.length}`,
         );
@@ -185,6 +225,7 @@ export function tryRepairIncompleteJson(jsonText: string): string | null {
     // 尝试解析修复后的 JSON
     try {
       JSON.parse(jsonString);
+      markDrop();
       return jsonString;
     } catch {
       // 解析失败，尝试进一步修复
@@ -194,6 +235,7 @@ export function tryRepairIncompleteJson(jsonText: string): string | null {
     const fixedQuotes = fixUnescapedQuotes(jsonString);
     try {
       JSON.parse(fixedQuotes);
+      markDrop();
       return fixedQuotes;
     } catch {
       // 仍失败
@@ -202,10 +244,11 @@ export function tryRepairIncompleteJson(jsonText: string): string | null {
     // 处理数组元素被截断的情况
     const truncated = truncateToLastCompleteElement(jsonString);
     // 防止过度截断：如果截断后长度小于原始长度的 10%，不使用截断结果
-    if (truncated && truncated.length >= jsonString.length * 0.1) {
+    if (truncated && truncated.text.length >= jsonString.length * 0.1) {
       try {
-        JSON.parse(truncated);
-        return truncated;
+        JSON.parse(truncated.text);
+        markDrop(truncated.cut, 'last-complete-element');
+        return truncated.text;
       } catch {
         // 仍失败
       }
@@ -215,14 +258,16 @@ export function tryRepairIncompleteJson(jsonText: string): string | null {
     const episodesFixed = repairEpisodesArrayJson(jsonString);
     if (episodesFixed) {
       try {
-        JSON.parse(episodesFixed);
-        return episodesFixed;
+        JSON.parse(episodesFixed.text);
+        markDrop(episodesFixed.cut, 'episodes-array');
+        return episodesFixed.text;
       } catch {
         // 仍失败
       }
     }
 
     // 所有修复都失败，返回原始提取的字符串
+    markDrop();
     return jsonString;
   } catch (error) {
     console.error('[JSONRepair] 修复不完整 JSON 失败:', error);
@@ -322,7 +367,9 @@ export function fixUnescapedQuotes(jsonString: string): string {
  * 专门修复 episodes 数组被截断的情况
  * 找到 "episodes": [ 后最后一个完整的 episode 对象，补全 ]
  */
-function repairEpisodesArrayJson(jsonString: string): string | null {
+function repairEpisodesArrayJson(
+  jsonString: string,
+): { text: string; cut: boolean } | null {
   const episodesMatch = jsonString.match(/"episodes"\s*:\s*\[/);
   if (!episodesMatch) return null;
 
@@ -357,17 +404,21 @@ function repairEpisodesArrayJson(jsonString: string): string | null {
     }
   }
 
+  // cut=真的裁掉了 lastValidIndex 之后的内容；=== length 表示只是补 ']}' 尾括号（无损）
+  const cut = lastValidIndex < jsonString.length;
   const fixed = jsonString.substring(0, lastValidIndex).trimEnd();
   if (fixed.endsWith(',')) {
-    return fixed.slice(0, -1) + ']}';
+    return { text: fixed.slice(0, -1) + ']}', cut };
   }
-  return fixed + ']}';
+  return { text: fixed + ']}', cut };
 }
 
 /**
  * 截断到倒数第二个完整元素后补全（处理数组/对象被截断的情况）
  */
-function truncateToLastCompleteElement(jsonString: string): string {
+function truncateToLastCompleteElement(
+  jsonString: string,
+): { text: string; cut: boolean } {
   // 先尝试简单补全：如果末尾在数组/对象中间，补全右括号
   let trimmed = jsonString.trimEnd();
 
@@ -467,7 +518,8 @@ function truncateToLastCompleteElement(jsonString: string): string {
     braceBalance--;
   }
 
-  return trimmed;
+  // cut=真的执行了回溯截断（bestCutIndex>0）；-1 只补括号/引号（无损修复不置位）
+  return { text: trimmed, cut: bestCutIndex > 0 };
 }
 
 export function fixMissingKeys(jsonString: string): string {
