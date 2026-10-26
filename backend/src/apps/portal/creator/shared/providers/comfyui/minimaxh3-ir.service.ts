@@ -4,8 +4,14 @@ import { Repository } from 'typeorm';
 import { createHash } from 'crypto';
 import { MinimaxH3PromptCacheEntity } from './entities/minimaxh3-prompt-cache.entity';
 import { ModelConfigService } from '../model-config.service';
+import { ModelSDKService } from '@/shared/ai/application/model-sdk.service';
 import { VideoProcessingService } from '@/shared/processing/video/video-processing.service';
 import { loadWorkflowTemplate } from './comfyui-shared';
+import {
+  buildH3SkillSystemPrompt,
+  validateH3SkillOutput,
+  H3SkillMode,
+} from './h3-skill/prompt-builder';
 
 /**
  * MiniMax H3 Context-IR 提示词优化(后端本地化处理,厂商隔离)
@@ -13,14 +19,23 @@ import { loadWorkflowTemplate } from './comfyui-shared';
  * 把 ComfyUI 自定义节点 MiniMaxH3ContextIR(comfyui-nodes/shotlib-h3-context-ir)的功能
  * 搬进厂商层:comfyui-video.adapter submit() 提交前调用 resolveForSubmit() 在本地完成优化,
  * 结果存 minimaxh3_prompt_cache 专用表(一行一片段,ir_processed 标志 + 提示词快照):
- * - 命中(已优化且快照/变体/时长/画幅一致) → 直接复用,不占用 ComfyUI 工作流与 GPU 排队
- * - 未命中 → 调 MiniMax API → 写表;片段提示词修改(reset 端点或快照不一致)→ 重新优化
+ * - 命中(已优化且快照/变体/时长/画幅/后端一致) → 直接复用,不占用 ComfyUI 工作流与 GPU 排队
+ * - 未命中 → 按 IR_BACKEND 路由到对应后端优化 → 写表;片段提示词修改(reset 端点或快照
+ *   不一致)→ 重新优化
  *
- * API 协议与 Python 节点一致(comfyui-test/shotlib-h3-context-ir/__init__.py):
- *   POST {MINIMAX_API_BASE||https://api.minimax.cn}/v2/h3_context_ir  → { task_id }
- *   GET  {base}/v2/query/video_generation/{task_id}  3s × 200 轮询
- *   succeeded → task.content.prompt;failed/cancelled/超时 → 自动重试(默认 3 次,
- *   退避 5s/15s,429/5xx/任务 failed 可重试,其余 4xx 直接失败),仍失败为硬失败不回退原文。
+ * 双后端(2026-10-26,env MINIMAXH3_IR_BACKEND 切换,默认 official):
+ * - official: 调 MiniMax 云端 API(协议与 Python 节点一致):
+ *     POST {MINIMAX_API_BASE||https://api.minimax.cn}/v2/h3_context_ir  → { task_id }
+ *     GET  {base}/v2/query/video_generation/{task_id}  3s × 200 轮询
+ *     succeeded → task.content.prompt;failed/cancelled/超时 → 自动重试(默认 3 次,
+ *     退避 5s/15s,429/5xx/任务 failed 可重试,其余 4xx 直接失败),仍失败为硬失败不回退原文。
+ * - skill: 不调 MiniMax 云端,用本地文本大模型(env MINIMAXH3_IR_SKILL_MODEL,如 kimi-k3)
+ *   按 MiniMax 官方开源 h3-prompt-writing skill(本地化于 h3-skill/)把提示词改写为
+ *   H3 推荐结构(三核心字段 / FL2V 对齐指令行 / Ref2VA 六段)。改写输出经必备字段校验,
+ *   校验失败按可重试错误进重试循环;终态失败同为硬失败不回退原文。
+ * 两种后端共用:IR 任务流程(预热/专用表/单飞/重试/中止联动/状态查询)、缓存口径与
+ * 失效语义。official 专属:云端并发闸门(429 治理)、task_id 续查(pending_task_id)。
+ * 表行带 ir_backend 列,切换后端后旧行自动整体失效一次(防跨后端脏复用)。
  *
  * 启用策略(2026-10-21 写死):ComfyUI 的 minimax H3 **必须 IR**,不再设 env 总开关——
  * 判定只看 isH3IrModel 的三要素(MINIMAX_API_KEY 已配置 + comfyui provider 变体 +
@@ -83,6 +98,22 @@ const IR_CLOUD_CONCURRENCY = (() => {
   const n = parseInt((process.env.MINIMAXH3_IR_CLOUD_CONCURRENCY || '').trim(), 10);
   return Number.isFinite(n) && n >= 1 ? Math.min(n, 10) : 4;
 })();
+/**
+ * IR 后端选择(2026-10-26 双后端):
+ * - official(默认):调 MiniMax 云端 /v2/h3_context_ir(现有行为,零变化);
+ * - skill:不依赖 MiniMax 云端 IR,改用本地文本大模型按 MiniMax 官方开源的
+ *   h3-prompt-writing skill(MiniMax-AI/MiniMax-H3,已本地化到 h3-skill/)把片段
+ *   提示词改写为 H3 推荐结构。改写模型 id 由 MINIMAXH3_IR_SKILL_MODEL 配置
+ *   (须为 model.json 中已注册的 text 模型,如 kimi-k3)。
+ * IR 任务流程(预热/专用表/单飞/重试/中止/状态查询)两种后端完全一致,
+ * 仅在 callContextIrApi 内按本常量路由。云端并发闸门/task_id 续查仅 official 使用。
+ */
+const IR_BACKEND: 'official' | 'skill' =
+  (process.env.MINIMAXH3_IR_BACKEND || '').trim().toLowerCase() === 'skill'
+    ? 'skill'
+    : 'official';
+/** skill 后端改写用文本模型 id(env 配置,无默认值——skill 模式必填,缺失时 isH3IrModel 返回 false) */
+const IR_SKILL_MODEL = (process.env.MINIMAXH3_IR_SKILL_MODEL || '').trim();
 // Context-IR 支持的画幅(与适配器 H3_RATIOS 一致);空串=adaptive
 const H3_RATIOS = ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'];
 // Context-IR 参考图上限(实测超 9 张报 400: invalid params, reference 场景参考图最多 9 张 (2013));
@@ -318,6 +349,7 @@ export class MinimaxH3IrService {
     private readonly repo: Repository<MinimaxH3PromptCacheEntity>,
     private readonly modelConfig: ModelConfigService,
     private readonly videoProcessing: VideoProcessingService,
+    private readonly modelSDK: ModelSDKService,
   ) {
     this.logger.log(
       `[MinimaxH3IrService] fixes-20261022-1 已加载: task_id续查(中止不丢结果,重启零重复IR,快照一致才续查,失效自动回落POST)/IR已中止穿透重试循环+processor discard守卫/衍生首帧片段排除启动预热(前端)` +
@@ -327,8 +359,13 @@ export class MinimaxH3IrService {
         ` | fixes-20261021-1 基线: IR写死强制启用(MINIMAXH3_IR_ENABLED env 开关已移除)/失败自动重试3次(429/5xx/任务failed可重试,4xx直败,退避5s起)/重试进度attempts字段/全链路强日志+控制台镜像+一键清空&单片段中止(运行中任务尽力取消联动)/参考图>9截断/片段IR状态查询`,
     );
     this.logger.log(
-      `[MinimaxH3IrService] 当前状态: ✅强制启用(判定三要素: MINIMAX_API_KEY + comfyui provider + supports.context_ir;官方 minimaxi 渠道不受影响,始终自带 IR) | 云端并发闸门=${IR_CLOUD_CONCURRENCY}${process.env.MINIMAXH3_IR_CLOUD_CONCURRENCY ? '(env覆盖)' : '(默认)'}(2026-10-25 429治理:31任务在途触发MiniMax账户并发上限,超闸门排队)`,
+      `[MinimaxH3IrService] 当前状态: ✅强制启用(判定三要素: ${IR_BACKEND === 'official' ? 'MINIMAX_API_KEY + comfyui provider + supports.context_ir' : `MINIMAXH3_IR_SKILL_MODEL=${IR_SKILL_MODEL}(已注册text模型) + comfyui provider + supports.context_ir,不依赖MINIMAX_API_KEY`};官方 minimaxi 渠道不受影响,始终自带 IR) | IR后端=${IR_BACKEND}${process.env.MINIMAXH3_IR_BACKEND ? '(env覆盖)' : '(默认)'}${IR_BACKEND === 'skill' ? ` 改写模型=${IR_SKILL_MODEL || '(未配置!)'}` : ''} | 云端并发闸门=${IR_CLOUD_CONCURRENCY}${process.env.MINIMAXH3_IR_CLOUD_CONCURRENCY ? '(env覆盖)' : '(默认)'}(2026-10-25 429治理:31任务在途触发MiniMax账户并发上限,超闸门排队;仅约束official后端)`,
     );
+    if (IR_BACKEND === 'skill' && !IR_SKILL_MODEL) {
+      this.logger.warn(
+        '[MinimaxH3IrService] MINIMAXH3_IR_BACKEND=skill 但未配置 MINIMAXH3_IR_SKILL_MODEL,H3 片段将跳过 IR 用原始提示词直出',
+      );
+    }
   }
 
   /** 调试日志(带统一前缀;debug 关闭时跳过细节输出) */
@@ -343,14 +380,22 @@ export class MinimaxH3IrService {
   }
 
   /**
-   * 是否适用于本地 IR 处理(2026-10-21 写死强制):
-   * comfyui provider 的变体 + supports.context_ir === true + 已配置 MINIMAX_API_KEY。
+   * 是否适用于本地 IR 处理(2026-10-21 写死强制;2026-10-26 按后端区分前置条件):
+   * comfyui provider 的变体 + supports.context_ir === true,且当前后端凭证齐备——
+   * official 后端要求 MINIMAX_API_KEY;skill 后端要求 MINIMAXH3_IR_SKILL_MODEL
+   * 已配置且为已注册变体(不再要求 MiniMax key)。
    * 任一不满足都不处理(适配器侧直接用原始提示词)。不设 env 总开关——
    * ComfyUI 的 minimax H3 必须 IR,开关只会制造 dev/prod 漂移型静默故障。
    */
   isH3IrModel(modelId: string): boolean {
-    const keyConfigured = !!(process.env.MINIMAX_API_KEY || '').trim();
-    if (!keyConfigured) return false;
+    if (IR_BACKEND === 'official') {
+      const keyConfigured = !!(process.env.MINIMAX_API_KEY || '').trim();
+      if (!keyConfigured) return false;
+    } else {
+      // skill 后端:改写模型必须已配置且在 model.json 注册(类型由 model.json 约束为 text)
+      if (!IR_SKILL_MODEL) return false;
+      if (!this.modelConfig.findVariant(IR_SKILL_MODEL)) return false;
+    }
     if (this.modelConfig.findProviderByVariantId(modelId) !== 'comfyui') {
       return false;
     }
@@ -395,12 +440,13 @@ export class MinimaxH3IrService {
     });
     if (row) {
       this.dbg(
-        `[resolveForSubmit] 表行存在 id=${row.id} ir_processed=${row.ir_processed} ` +
+        `[resolveForSubmit] 表行存在 id=${row.id} ir_processed=${row.ir_processed} backend=${row.ir_backend || 'official'} ` +
           `model=${row.model_variant} duration=${row.duration} ratio=${row.ratio || '(空)'} sig=${row.images_sig.slice(0, 12)} ` +
           `updated_at=${row.updated_at}`,
       );
       const missReasons: string[] = [];
       if (!row.ir_processed) missReasons.push('ir_processed=false(提示词/帧被修改后未重新优化)');
+      if ((row.ir_backend || 'official') !== IR_BACKEND) missReasons.push(`IR 后端不同(表=${row.ir_backend || 'official'} 现=${IR_BACKEND},切换后全量重跑一次)`);
       if (row.prompt_snapshot !== inputs.prompt) missReasons.push('prompt_snapshot 与现算不一致');
       if (row.model_variant !== modelId) missReasons.push(`变体不同(表=${row.model_variant} 现=${modelId})`);
       if (row.duration !== inputs.duration) missReasons.push(`时长不同(表=${row.duration} 现=${inputs.duration})`);
@@ -427,7 +473,15 @@ export class MinimaxH3IrService {
       // 任务还在跑且结果已付费,续查旧任务而非重新提交;失效(过期/失败/查询失败)
       // 自动回落正常 POST 路径。
       let resumeTaskId: string | null = null;
-      if (row && !row.ir_processed && row.pending_task_id) {
+      if (
+        row &&
+        !row.ir_processed &&
+        row.pending_task_id &&
+        // task_id 续查仅 official 后端有意义(skill 后端不落 pending_task_id;
+        // 且切换到 skill 后旧 official 在途任务的结果不应被 skill 模式复用)
+        IR_BACKEND === 'official' &&
+        (row.ir_backend || 'official') === 'official'
+      ) {
         const snapshotMatch =
           row.prompt_snapshot === inputs.prompt &&
           row.model_variant === modelId &&
@@ -559,6 +613,7 @@ export class MinimaxH3IrService {
       const existing = await this.repo.findOne({ where: { episode_id: episodeId } });
       const row = existing || this.repo.create({ episode_id: episodeId });
       row.model_variant = modelId;
+      row.ir_backend = 'official';
       row.prompt_snapshot = inputs.prompt;
       row.duration = inputs.duration;
       row.ratio = inputs.ratio || '';
@@ -633,7 +688,7 @@ export class MinimaxH3IrService {
     this.emit('log', `[IR重置] episode=${episodeId} ir_processed: true→false,下次生成将重新优化`);
   }
 
-  /** 行可用条件:已优化标志 + 快照/变体/时长/画幅/参考媒体签名全部一致 */
+  /** 行可用条件:已优化标志 + IR 后端一致 + 快照/变体/时长/画幅/参考媒体签名全部一致 */
   private isRowUsable(
     row: MinimaxH3PromptCacheEntity | null | undefined,
     modelId: string,
@@ -642,6 +697,7 @@ export class MinimaxH3IrService {
     return (
       !!row &&
       row.ir_processed &&
+      (row.ir_backend || 'official') === IR_BACKEND &&
       row.prompt_snapshot === inputs.prompt &&
       row.model_variant === modelId &&
       row.duration === inputs.duration &&
@@ -695,6 +751,7 @@ export class MinimaxH3IrService {
     const existing = await this.repo.findOne({ where: { episode_id: episodeId } });
     const row = existing || this.repo.create({ episode_id: episodeId });
     row.model_variant = modelId;
+    row.ir_backend = IR_BACKEND;
     row.prompt_snapshot = inputs.prompt;
     row.processed_prompt = optimized;
     row.ir_processed = true;
@@ -705,7 +762,7 @@ export class MinimaxH3IrService {
     row.pending_task_id = null;
     await this.repo.save(row);
     this.dbg(
-      `[upsertRow] episode=${episodeId} 已写入 id=${row.id} ir_processed=true ` +
+      `[upsertRow] episode=${episodeId} 已写入 id=${row.id} ir_processed=true backend=${IR_BACKEND} ` +
         `snapshot=${this.preview(inputs.prompt, 60)} duration=${inputs.duration} ratio=${inputs.ratio || '(空)'} sig=${inputs.imagesSig.slice(0, 12)}`,
     );
   }
@@ -720,17 +777,19 @@ export class MinimaxH3IrService {
     modelId?: string,
     episodeId?: string,
   ): Promise<string> {
-    const maxAttempts = IR_MAX_RETRY_TIMES;
     const epochAtStart = MinimaxH3IrService.clearEpoch;
-    let lastError: Error | null = null;
-    // 云端并发闸门:覆盖「提交 POST + 轮询 + 重试」完整生命周期(查询同样计入 MiniMax
-    // 任务并发,只包 POST 拦不住 429)。排队者在唤醒后于循环首拍经中止检查放行或抛出。
-    await this.acquireIrCloudSlot();
-    try {
-      return await this.callContextIrApiLoop(inputs, modelId, episodeId, epochAtStart);
-    } finally {
-      this.releaseIrCloudSlot();
+    // 云端并发闸门(429 治理):提交 POST 与轮询查询都计入 MiniMax 任务并发,
+    // 因此信号量必须覆盖「提交+轮询」整个生命周期;skill 后端不调 MiniMax 云端,
+    // 不占该闸门(走改写模型自身的限流/重试)。
+    if (IR_BACKEND === 'official') {
+      await this.acquireIrCloudSlot();
+      try {
+        return await this.callContextIrApiLoop(inputs, modelId, episodeId, epochAtStart);
+      } finally {
+        this.releaseIrCloudSlot();
+      }
     }
+    return this.callContextIrApiLoop(inputs, modelId, episodeId, epochAtStart);
   }
 
   /** 原提交+轮询+重试循环(被 callContextIrApi 的闸门包裹) */
@@ -763,7 +822,9 @@ export class MinimaxH3IrService {
         await new Promise((r) => setTimeout(r, delayMs));
       }
       try {
-        return await this.callContextIrApiOnce(inputs, modelId, episodeId);
+        return IR_BACKEND === 'skill'
+          ? await this.callSkillRewriteOnce(inputs, modelId, episodeId)
+          : await this.callContextIrApiOnce(inputs, modelId, episodeId);
       } catch (e) {
         lastError = e as Error;
         const retryable = this.isIrRetryable(lastError);
@@ -864,6 +925,97 @@ export class MinimaxH3IrService {
       await this.savePendingTaskId(episodeId, modelId, inputs, taskId);
     }
     return this.pollIrTask(taskId, episodeId, MinimaxH3IrService.clearEpoch);
+  }
+
+  /**
+   * skill 后端单次改写(MINIMAXH3_IR_BACKEND=skill):不调 MiniMax 云端 IR,
+   * 改用本地文本大模型(MINIMAXH3_IR_SKILL_MODEL)按官方开源 h3-prompt-writing
+   * skill 把提示词改写为 H3 推荐结构。重试/中止语义与 official 路径共用
+   * callContextIrApiLoop(本方法抛错即触发重试)。改写 LLM 不看参考图(输入即文本),
+   * 参考清单只用于固定 <Picture N> 编号与角色语义。
+   */
+  private async callSkillRewriteOnce(
+    inputs: MinimaxH3IrInputs,
+    modelId?: string,
+    episodeId?: string,
+  ): Promise<string> {
+    const mode = this.deriveSkillMode(inputs);
+    const refList = inputs.imageUrls
+      .map((_, i) => {
+        const role = inputs.imageRoles[i] || 'reference_image';
+        const roleDesc =
+          role === 'first_frame'
+            ? '首帧(0.00秒锚点)'
+            : role === 'last_frame'
+              ? '尾帧(时长结束锚点)'
+              : '参考图';
+        return `<Picture ${i + 1}> role=${role}(${roleDesc})`;
+      })
+      .join('\n');
+    const systemPrompt = buildH3SkillSystemPrompt(
+      mode,
+      inputs.duration,
+      inputs.ratio || '',
+      refList,
+    );
+    const userMsg =
+      `请把下面这段 MiniMax H3 视频片段提示词改写为符合系统提示词规范与所选模式(${mode})的最终提示词。` +
+      `只输出改写结果全文,不要任何解释。\n\n【原始提示词】\n${inputs.prompt}`;
+    this.dbg(
+      `[IR提交](skill) 模式=${mode} model=${IR_SKILL_MODEL} duration=${inputs.duration} ratio=${inputs.ratio || '(adaptive)'} ` +
+        `参考=${inputs.imageUrls.length}张 systemPrompt=${systemPrompt.length}字 userMsg=${userMsg.length}字` +
+        (refList ? `\n[IR提交](skill) 参考清单:\n${refList}` : ''),
+    );
+    this.emit(
+      'log',
+      `[IR提交](skill) episode=${episodeId || '(无)'} mode=${mode} model=${IR_SKILL_MODEL} ` +
+        `ratio=${inputs.ratio || '(adaptive)'} duration=${inputs.duration} 参考=${inputs.imageUrls.length}张 提示词=${inputs.prompt.length}字`,
+    );
+    const response = await this.modelSDK.process({
+      modelId: IR_SKILL_MODEL,
+      taskType: 'text',
+      operation: 'chat',
+      input: { text: userMsg },
+      systemPrompt,
+      options: {
+        // 适配器默认 180s 超时,实测 deepseek-v4-pro(reasoning)处理 4 万字符
+        // 系统提示词需 3 分钟以上(2026-10-26 赌桌梭哈片段 180s 被掐→降级 flash),
+        // 放宽到 10 分钟(与剧本生成等长文本调用同档)
+        timeout: 600_000,
+      },
+      parameters: {
+        // maxTokens=正文期望长度:适配器对推理模型自动追加 reasoningTokenBuffer
+        // (deepseek model.json=24000),远低于变体 maxOutputTokens 上限;
+        // 不传时厂商按服务端默认值截断,REF2V 六段长输出有被截断风险
+        maxTokens: 8192,
+        temperature: 0.4,
+      },
+    });
+    if (!response.success) {
+      throw new Error(
+        `Skill 改写模型(${IR_SKILL_MODEL})调用失败: ${response.error?.message || '未知错误'}`,
+      );
+    }
+    let text = (response.data?.content || '').toString().trim();
+    // 部分模型会包 markdown 代码围栏,剥掉再校验
+    text = text.replace(/^```[a-zA-Z]*\s*\n/, '').replace(/\n```\s*$/, '').trim();
+    const invalid = validateH3SkillOutput(mode, text);
+    if (invalid) {
+      throw new Error(`Skill 改写输出校验失败(mode=${mode}): ${invalid}`);
+    }
+    this.emit(
+      'log',
+      `[IR完成](skill) episode=${episodeId || '(无)'} mode=${mode} 实际模型=${response.metadata.modelId} 输出长度=${text.length}`,
+    );
+    this.dbg(`[IR完成](skill) 改写结果全文:\n${text}`);
+    return text;
+  }
+
+  /** 由 IR 输入的参考媒体角色推导 skill 改写模式(与 assemble 的角色语义一致) */
+  private deriveSkillMode(inputs: MinimaxH3IrInputs): H3SkillMode {
+    if (inputs.imageRoles.includes('first_frame')) return 'FL2V';
+    if (inputs.imageUrls.length > 0) return 'REF2V';
+    return 'T2V';
   }
 
   /**

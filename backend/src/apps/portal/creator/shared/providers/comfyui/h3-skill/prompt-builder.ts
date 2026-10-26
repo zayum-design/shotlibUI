@@ -53,7 +53,6 @@ export function buildH3SkillSystemPrompt(
     .replaceAll('{{REFERENCE_LIST}}', referenceList || '(无参考媒体)')
     .replaceAll('{{BASE_GUIDE}}', baseGuide)
     .replaceAll('{{REF_GUIDE}}', refGuide);
-  systemPromptCache.set(mode, prompt);
   return prompt;
 }
 

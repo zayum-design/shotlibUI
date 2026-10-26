@@ -199,18 +199,22 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     }
 
     // MiniMax H3 提示词优化:后端本地化完成(minimaxh3-ir.service)——提交前查
-    // minimaxh3_prompt_cache 专用表(一行一片段),命中直接复用,未命中调 MiniMax Context-IR
-    // 并入表;提示词修改(ir_processed=false 或快照不一致)自动重新优化。不再向工作流注入
+    // minimaxh3_prompt_cache 专用表(一行一片段),命中直接复用,未命中按 IR_BACKEND
+    // (env MINIMAXH3_IR_BACKEND)路由:official=调 MiniMax 云端 Context-IR 并入表;
+    // skill=本地文本大模型按官方开源 h3-prompt-writing skill 改写并入表;
+    // 提示词修改(ir_processed=false 或快照不一致)自动重新优化。不再向工作流注入
     // MiniMaxH3ContextIR 自定义节点,优化不占 ComfyUI 队列/GPU。失败为硬失败,不回退原文。
     // 2026-10-21 起 IR 写死强制(ComfyUI H3 必经 IR):不再读 MINIMAXH3_IR_ENABLED env 开关,
-    // 判定只剩 MINIMAX_API_KEY + service 注入两项;dev/prod env 漂移曾静默关 IR,已根除。
+    // 启用判定收敛到 service.isH3IrModel(official: MINIMAX_API_KEY;skill: MINIMAXH3_IR_SKILL_MODEL)。
     if (supports?.context_ir) {
-      const irKeyConfigured = !!(process.env.MINIMAX_API_KEY || '').trim();
-      const irDecision = `[IR判定] model=${request.modelId} 策略=写死强制(IR不再读env开关) service=${this.minimaxH3Ir ? '已接入' : '未接入'} MINIMAX_API_KEY=${irKeyConfigured ? '已配置' : '未配置'} → ${this.minimaxH3Ir && irKeyConfigured ? '本地IR处理' : '跳过优化用原始提示词'}`;
+      const irReady = this.minimaxH3Ir
+        ? this.minimaxH3Ir.isH3IrModel(request.modelId)
+        : false;
+      const irDecision = `[IR判定] model=${request.modelId} 策略=写死强制(IR不再读env开关) service=${this.minimaxH3Ir ? '已接入' : '未接入'} 启用条件=${irReady ? '满足' : '不满足(official需MINIMAX_API_KEY,skill需MINIMAXH3_IR_SKILL_MODEL为已注册text模型)'} → ${irReady ? '本地IR处理' : '跳过优化用原始提示词'}`;
       // note():后端日志 + 镜像缓冲(前端 console 实时可见)双写
       if (this.minimaxH3Ir) this.minimaxH3Ir.note(irDecision);
       else logger.log(irDecision);
-      if (this.minimaxH3Ir && irKeyConfigured) {
+      if (this.minimaxH3Ir && irReady) {
         const p = (request.parameters || {}) as Record<string, unknown>;
         const episodeId =
           typeof p.episodeId === 'string' && p.episodeId ? p.episodeId : undefined;

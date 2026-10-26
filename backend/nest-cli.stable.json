@@ -41,6 +41,11 @@
         "watchAssets": true
       },
       {
+        "include": "apps/portal/creator/shared/providers/comfyui/h3-skill/*.md",
+        "outDir": "dist-stable/src",
+        "watchAssets": true
+      },
+      {
         "include": "apps/portal/creator/shared/providers/**/voices.json",
         "outDir": "dist-stable/src",
         "watchAssets": true
