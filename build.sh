@@ -153,12 +153,15 @@ start_backend() {
     # 可用 DB_DATABASE 环境变量改名)。
     # REDIS_DB 必须注入:逻辑库 db=2,与 dev.sh(db=1)的队列/缓存/票据 keyspace 隔离,
     # 防止 dev 后端捞走 build 残留的排队任务(反之亦然)。
+    # LOG_DIR 必须注入:业务日志写 logs/build,与 dev.sh(logs/dev)目录隔离,
+    # 双后端同机并行时日志不混写,排障按环境直接找目录。
     # 进程环境变量优先级高于 .env 文件,仅影响 build.sh 启动的实例。
     NODE_ENV=production \
       PORT="$BACKEND_PORT" \
       CORS_ALLOWED_ORIGINS="http://localhost:$FRONTEND_PORT,http://localhost:5175,http://localhost:5174,http://localhost:5173" \
       DB_DATABASE="$DB_NAME" \
       REDIS_DB="$REDIS_DB_INDEX" \
+      LOG_DIR="${LOG_DIR:-logs/build}" \
       nohup node dist/src/main.js > "$BACKEND_LOG" 2>&1 &
     echo $! > "$BACKEND_PID_FILE"
   )
@@ -172,9 +175,12 @@ start_frontend() {
     # 关键:代理指向开源版 build 版后端 3002,而非商业版默认 3000 / dev 版 3001。
     # VITE_PREVIEW_PORT 必须注入: vite.config.ts 的 preview.port 支持环境变量覆盖
     # (默认 5175 与 dev.sh 冲突),不注入则 preview 仍会占 5175 与 dev 前端互杀。
+    # --strictPort 固定 5176:被占时直接报错退出,绝不静默顺延到 5177 撞 stable 前端
+    # (vite preview 默认 strictPort=false 会顺延;先经 force_free_port 强杀占用者,
+    # 若仍有残留占用则让 vite 明确失败,避免"起在别的端口、5176 无服务"的假就绪)
     VITE_API_PROXY_TARGET="http://localhost:$BACKEND_PORT" \
       VITE_PREVIEW_PORT="$FRONTEND_PORT" \
-      nohup npm run preview > "$FRONTEND_LOG" 2>&1 &
+      nohup npm run preview -- --strictPort > "$FRONTEND_LOG" 2>&1 &
     echo $! > "$FRONTEND_PID_FILE"
   )
 }

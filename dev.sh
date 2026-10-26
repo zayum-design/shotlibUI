@@ -126,6 +126,8 @@ start_backend() {
     export PORT="$BACKEND_PORT"
     # Redis 逻辑库 db=1:与 build.sh(db=2)的队列/缓存/票据 keyspace 完全隔离
     export REDIS_DB="$REDIS_DB_INDEX"
+    # 业务日志目录 logs/dev:与 build.sh(logs/build)隔离,排障不再混两环境请求
+    export LOG_DIR="${LOG_DIR:-logs/dev}"
     nohup npm run start:dev > "$BACKEND_LOG" 2>&1 &
     echo $! > "$BACKEND_PID_FILE"
   )
@@ -136,9 +138,11 @@ start_frontend() {
   log "启动前端  → http://localhost:$FRONTEND_PORT (日志: $FRONTEND_LOG)"
   (
     cd "$FRONTEND_DIR"
-    # 关键:代理指向开源版后端 3001,而非商业版默认 3000
+    # 关键:代理指向开源版后端 3001,而非商业版默认 3000。
+    # --strictPort 固定 5175:被占时直接报错退出,绝不静默顺延到 5176/5177
+    # 撞 build/stable 前端(vite 默认 strictPort=false 会顺延,排查过端口漂移)
     VITE_API_PROXY_TARGET="http://localhost:$BACKEND_PORT" \
-      nohup npm run dev > "$FRONTEND_LOG" 2>&1 &
+      nohup npm run dev -- --strictPort > "$FRONTEND_LOG" 2>&1 &
     echo $! > "$FRONTEND_PID_FILE"
   )
 }
