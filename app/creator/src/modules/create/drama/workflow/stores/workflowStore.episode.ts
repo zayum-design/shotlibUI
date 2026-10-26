@@ -62,51 +62,48 @@ function processGeneratedEpisode(
   // 依据：视频生成 formatter 的角色装束/场景约束为全局前缀自动拼接、参考图按角色/场景
   // 全局收集一次——后续 shot 的标记重复纯属冗余；首末帧/referencePrompt 是独立图片生成
   // 任务（标记必须完整取参考图），不参与去重；rawPrompt 保留 LLM 原样作存档与首末帧回退。
-  // 片段内替换标记去重（HTML 层硬保证）：convertPromptToHtml 会把每个 shot 的显式标记与
-  // 裸名都包装成 data-role-tag/data-portrait-tag/data-scene-tag 带图 span——文本层去重挡不住
-  // 裸名被重新包装，必须在 convert 之后对 HTML 按"片段内首次出现保留"判重：
-  // 重复的 角色/场景 tag 降级为内部纯名字，重复的形象照 tag 整个剥除。
+  // 片段内替换标记去重（convert 产物层硬保证）：convertPromptToHtml 的最终输出是
+  // @<role character-id="x">名</role> / @<portrait ...> / #<scene ...> 文本标签（data-role-tag
+  // 带图 span 是展示组件渲染时才生成的），每个 shot 的显式标记与裸名都会被包装——必须在
+  // convert 之后按"片段内首次出现"判重：重复的 角色/场景 标签降级为纯名字，形象照标签剥除。
   // 依据：视频生成 formatter 的角色装束/场景约束为全局前缀自动拼接、参考图按角色/场景全局
   // 收集一次——后续 shot 的标记重复纯属冗余；首末帧/referencePrompt 是独立图片生成任务
   // （标记必须完整取参考图），不走本去重；rawPrompt 保留原样作存档与首末帧回退。
   const htmlSeen = new Set<string>();
-  const dedupeHtmlMarkers = (html: string): string => {
-    if (!html) return html;
-    let r = html;
-    // 形象照 tag：重复（按 character-id，无 id 按名）→ 整个剥除
+  const dedupeHtmlMarkers = (text: string): string => {
+    if (!text) return text;
+    let r = text;
+    // 形象照标签：重复（按 character-id）→ 整个剥除
     r = r.replace(
-      /<span\b(?=[^>]*\bdata-portrait-tag="true")[^>]*>[\s\S]*?<span class="font-medium">([^<]*)<\/span><\/span>/g,
-      (m, name: string) => {
-        const id = /data-character-id="([^"]*)"/.exec(m)?.[1] || '';
-        const key = `hp:${id || name.trim()}`;
+      /@<portrait\s[^>]*character-id="([^"]+)"[^>]*>([^<]*)<\/portrait>/g,
+      (m, charId: string) => {
+        const key = `hp:${charId}`;
         if (htmlSeen.has(key)) return '';
         htmlSeen.add(key);
         return m;
       },
     );
-    // 角色 tag：重复 → 降级为内部纯名字
+    // 角色标签：重复 → 降级为纯名字
     r = r.replace(
-      /<span\b(?=[^>]*\bdata-role-tag="true")[^>]*>[\s\S]*?<span class="font-medium">([^<]*)<\/span><\/span>/g,
-      (m, name: string) => {
-        const id = /data-character-id="([^"]*)"/.exec(m)?.[1] || '';
-        const key = `hc:${id || name.trim()}`;
+      /@<role\s[^>]*character-id="([^"]+)"[^>]*>([^<]*)<\/role>/g,
+      (m, charId: string, name: string) => {
+        const key = `hc:${charId}`;
         if (htmlSeen.has(key)) return name;
         htmlSeen.add(key);
         return m;
       },
     );
-    // 场景 tag：重复 → 降级为内部纯名字
+    // 场景标签：重复 → 降级为纯名字
     r = r.replace(
-      /<span\b(?=[^>]*\bdata-scene-tag="true")[^>]*>[\s\S]*?<span class="font-medium">([^<]*)<\/span><\/span>/g,
-      (m, name: string) => {
-        const id = /data-scene-id="([^"]*)"/.exec(m)?.[1] || '';
-        const key = `hs:${id || name.trim()}`;
+      /#<scene\s[^>]*scene-id="([^"]+)"[^>]*>([^<]*)<\/scene>/g,
+      (m, sceneId: string, name: string) => {
+        const key = `hs:${sceneId}`;
         if (htmlSeen.has(key)) return name;
         htmlSeen.add(key);
         return m;
       },
     );
-    // 形象照 tag 剥除后的空括号/残尾逗号清理："（28岁，）"→""，"（28岁，"→"（28岁）"
+    // 形象照标签剥除后的空括号/残尾逗号清理："（28岁，）"→""，"（28岁，"→"（28岁）"
     r = r.replace(/（(\d+岁)?[,，、]）/g, '').replace(/([,，、])）/g, '）');
     return r;
   };
