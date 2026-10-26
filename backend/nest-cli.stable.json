@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json.schemastore.org/nest-cli",
+  "collection": "@nestjs/schematics",
+  "sourceRoot": "src",
+  "compilerOptions": {
+    "deleteOutDir": true,
+    "assets": [
+      {
+        "include": "apps/system/admin/modules/code-generator/templates/**/*",
+        "outDir": "dist-stable/src",
+        "watchAssets": true
+      },
+      {
+        "include": "infrastructure/ai/providers/**/model.json",
+        "outDir": "dist-stable/src",
+        "watchAssets": true
+      },
+      {
+        "include": "infrastructure/sms/providers/**/config.json",
+        "outDir": "dist-stable/src",
+        "watchAssets": true
+      },
+      {
+        "include": "apps/portal/creator/shared/providers/**/model.json",
+        "outDir": "dist-stable/src",
+        "watchAssets": true
+      },
+      {
+        "include": "apps/portal/creator/modules/**/model.json",
+        "outDir": "dist-stable/src",
+        "watchAssets": true
+      },
+      {
+        "include": "apps/portal/creator/shared/providers/**/workflows/*.json",
+        "outDir": "dist-stable/src",
+        "watchAssets": true
+      },
+      {
+        "include": "apps/portal/creator/shared/providers/**/voices.json",
+        "outDir": "dist-stable/src",
+        "watchAssets": true
+      },
+      {
+        "include": "core/database/*.sql",
+        "outDir": "dist-stable/src",
+        "watchAssets": true
+      },
+      {
+        "include": "assets/**/*",
+        "outDir": "dist-stable",
+        "watchAssets": true
+      }
+    ]
+  }
+}
