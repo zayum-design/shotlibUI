@@ -308,9 +308,18 @@ export function convertPromptToHtml(prompt: string, characters: Character[], sce
     }
   }
 
+  // 3b. 多视图托底照可解析的角色集合（有可用多视图图集）：清单「可用形象照: 多视图(多视图托底)」
+  //     的契约名「多视图」不在 portraitMap（其只收 fullBodyImages 名），需单独回退解析
+  const multiViewCharIds = new Set<string>();
+  for (const char of characters) {
+    if ((char.multiViewImages || []).some((img: any) => !!img?.imageUrl)) {
+      multiViewCharIds.add(char.id);
+    }
+  }
+
   // 4. 先替换显式标记 `【角色:姓名】` / `【场景:名称】` / `【形象照:名称】` / `【道具:名称】`，
   //    并用占位符保护已生成的标签，防止后续普通文本替换时再次命中标签内部的名字
-  const { text: afterExplicitTags, placeholders } = replaceExplicitTags(htmlPrompt, charMap, sceneMap, portraitMap, portraitByChar, propMap);
+  const { text: afterExplicitTags, placeholders } = replaceExplicitTags(htmlPrompt, charMap, sceneMap, portraitMap, portraitByChar, propMap, multiViewCharIds, protectedTags);
   htmlPrompt = afterExplicitTags;
 
   // 5. 替换普通文本中的场景名（从长到短，避免子串误替换；只在标签外部替换）
@@ -410,6 +419,9 @@ function replaceExplicitTags(
   portraitMap: Map<string, { charId: string; portraitIndex: number }>,
   portraitByChar?: Map<string, Map<string, number>>,
   propMap?: Map<string, string>,
+  multiViewCharIds?: Set<string>,
+  /** 第 1 步 protect 的占位符 → 原标签映射：混合形态【角色:@<role …>名</role>】的归属反查用 */
+  protectedTags?: Map<string, string>,
 ): { text: string; placeholders: Map<string, string> } {
   const result: string[] = [];
   const placeholders = new Map<string, string>();
@@ -431,6 +443,16 @@ function replaceExplicitTags(
           placeholders.set(placeholder, tag);
           result.push(placeholder);
         } else {
+          // 混合形态【角色:@<role …>名</role>】（后端 enrich 注入 character-id 的产物）：
+          // 内嵌标签在第 1 步已被 protect 换成占位符，按整体名查 charMap 必然失败。
+          // 从占位符反查原标签提取 character-id，仅更新 lastCharId 归属语境——原文照旧
+          // 保留（第 7 步还原的内嵌 @<role> 才是生效主体）。不反查则紧随其后的
+          // 【形象照:多视图】托底照会因归属语境缺失而解析失败（多角色项目实测）。
+          // 占位符按前缀提取：name 可能是纯占位符，也可能是「占位符（28岁）」等带尾缀形态。
+          const prot = (name.match(/__PROT_\d+__/) || [])[0];
+          const embedded = name.match(/character-id="([^"]+)"/)
+            || (prot ? protectedTags?.get(prot)?.match(/character-id="([^"]+)"/) : null);
+          if (embedded) lastCharId = embedded[1];
           result.push(prompt.slice(i, end + 1));
         }
         i = end + 1;
@@ -492,6 +514,25 @@ function replaceExplicitTags(
           const tag = `@<portrait character-id="${portrait.charId}" portrait-index="${portrait.portraitIndex}">${name}</portrait>`;
           placeholders.set(placeholder, tag);
           result.push(placeholder);
+        } else if (multiViewCharIds && (name === '多视图' || name.startsWith('多视图(') || name.startsWith('多视图（'))) {
+          // 多视图托底照回退：清单「可用形象照: 多视图(多视图托底)」的契约名。规范名是「多视图」，
+          // 但 LLM 常把括号后缀逐字复制进标记（日志实证【形象照:多视图(多视图托底)】），此处统一
+          // 按前缀容错；归属优先取上文最近的【角色:】，无语境且候选唯一时才全局兜底，否则保留原文。
+          // 产物带 multi-view="1"：视频提交端（buildUniversalReferenceRequest）据此从 multiViewImages
+          // 取装束参考图并输出「装束严格遵守 [图N]」绑定语；portrait-index 恒 0（提交端 multi-view
+          // 分支按 multiViewImages[portraitIdx] || multiViewImages[0] 取图）。真实形象照名精确匹配
+          // 优先（上方 portrait 分支），名为「多视图…」的普通形象照不受影响。
+          const mvCharId = lastCharId && multiViewCharIds.has(lastCharId)
+            ? lastCharId
+            : multiViewCharIds.size === 1 ? [...multiViewCharIds][0] : null;
+          if (mvCharId) {
+            const placeholder = `__TAG_${placeholderIndex++}__`;
+            const tag = `@<portrait character-id="${mvCharId}" portrait-index="0" multi-view="1">多视图</portrait>`;
+            placeholders.set(placeholder, tag);
+            result.push(placeholder);
+          } else {
+            result.push(prompt.slice(i, end + 1));
+          }
         } else {
           result.push(prompt.slice(i, end + 1));
         }
