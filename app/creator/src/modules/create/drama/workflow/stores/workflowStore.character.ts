@@ -823,57 +823,86 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           if (c.id !== characterId) return c;
           const existingImages = c.fullBodyImages || [];
           const currentEpisodeNumber = get().currentEpisodeNumber ?? 1;
-          // 关键修复：先按"已存在空槽位"填充顺序确定每个新图的实际索引，
-          // 然后用 actualIndex 自动生成"形象照 1/2/3..."的兜底名，
-          // 避免出现多张图片同名（如全部为"形象照"或全部为"真人形象照"）导致无法区分。
-          // 已有 name 时优先保留 caller 传入的（如"贵妇套装照"）。
-          const targetIndices: number[] = [];
-          {
-            const emptySlots: number[] = [];
-            for (let idx = 0; idx < MAX_PORTRAITS_PER_CHARACTER; idx++) {
-              if (!existingImages[idx]?.imageUrl) emptySlots.push(idx);
-            }
-            for (let n = 0; n < images.length; n++) {
-              if (!images[n]?.imageUrl) continue;
-              if (emptySlots[n] !== undefined) {
-                targetIndices.push(emptySlots[n]);
-              } else {
-                // 容量已满时追加到末尾（下面会做 9 张上限裁剪）
-                targetIndices.push(existingImages.length + n);
-              }
+
+          // [PortraitUpload-fix-20261027-2] 槽位/上限口径与 UI(CharacterPortraitGrid
+          // 的 canAddPortrait)统一为【当前分集】口径,修复两处静默丢图:
+          // ① 旧空槽填充把其他分集的无图占位当空槽,新图覆盖他集槽位元数据;
+          // ② 旧全量 slice(0,9) 把跨分集累计满 9 后追加的新图直接裁掉,
+          //    caller 仍提示"已添加"——表现为"确认添加成功但列表无新增"
+          const isCurrentEpisodePortrait = (img: { isPortrait?: boolean; episodeNumber?: number }) =>
+            img.isPortrait !== false &&
+            (img.episodeNumber === undefined || img.episodeNumber === currentEpisodeNumber);
+          const currentEpisodeCount = existingImages.filter(isCurrentEpisodePortrait).length;
+
+          // 本集可填充空槽:无图且属于本集(或未标记分集的旧数据占位);
+          // 他集的无图占位(他集"未生成"槽)不可侵占,防止覆盖他集槽位元数据
+          const emptySlots: number[] = [];
+          for (let idx = 0; idx < MAX_PORTRAITS_PER_CHARACTER; idx++) {
+            const slot = existingImages[idx];
+            if (
+              !slot?.imageUrl &&
+              (!slot || slot.episodeNumber === undefined || slot.episodeNumber === currentEpisodeNumber)
+            ) {
+              emptySlots.push(idx);
             }
           }
-          const newImages = images
-            .map((img, n) => {
-              if (!img.imageUrl) return null;
-              const actualIndex = targetIndices[n];
-              return {
-                assetId: img.assetId || '',
-                imageUrl: img.imageUrl,
-                isGenerating: false,
-                prompt: img.prompt,
-                // 关键修复：caller 没传 name 时，按 actualIndex 生成"形象照 1"等唯一名
-                name: img.name && img.name.trim() ? img.name : `形象照 ${actualIndex + 1}`,
-                isPortrait: true, // 标记为形象照
-                // 形象照标记所属分集；若 caller 已指定则优先使用
-                episodeNumber: img.episodeNumber ?? currentEpisodeNumber,
-              };
-            })
-            .filter(Boolean) as Array<{ assetId: string; imageUrl: string; isGenerating: false; prompt?: string; name: string; isPortrait: true; episodeNumber: number }>;
-          let combinedImages = [...existingImages];
-          for (const newImg of newImages) {
-            if (!newImg.imageUrl) continue; // 跳过空图片
-            const emptyIndex = combinedImages.findIndex((img) => !img.imageUrl);
-            if (emptyIndex >= 0) {
-              combinedImages[emptyIndex] = newImg;
+
+          console.log('[PortraitUpload] addPortraitImages 决策:', {
+            incoming: images.length,
+            totalFullBodyImages: existingImages.length,
+            currentEpisodeNumber,
+            currentEpisodeCount,
+            emptySlots: [...emptySlots],
+          });
+
+          // 本集配额 = 上限 - 本集现有数。caller(handleFileSelect)已按同口径前置
+          // 限制可选文件数,这里防御性截断并显性告警,不再静默丢图
+          const quota = Math.max(0, MAX_PORTRAITS_PER_CHARACTER - currentEpisodeCount);
+          const validIncoming = images.filter((img) => !!img.imageUrl);
+          if (validIncoming.length > quota) {
+            console.warn('[PortraitUpload] 本集配额不足,截断新增:', {
+              quota,
+              incoming: validIncoming.length,
+              dropped: validIncoming.slice(quota).map((i) => i.name || i.imageUrl?.slice(0, 40)),
+            });
+          }
+          const adopted = validIncoming.slice(0, quota);
+
+          // 关键修复(保留):先按空槽填充顺序确定每个新图的实际索引,
+          // 用 actualIndex 自动生成"形象照 1/2/3..."的兜底名,
+          // 避免多张同名(如全部为"形象照")无法区分;已有 name 优先保留 caller 传入的
+          const newImages: CharacterImage[] = adopted.map((img, n) => {
+            const actualIndex = emptySlots[n] ?? existingImages.length + n;
+            return {
+              assetId: img.assetId || '',
+              imageUrl: img.imageUrl,
+              isGenerating: false,
+              prompt: img.prompt,
+              name: img.name && img.name.trim() ? img.name : `形象照 ${actualIndex + 1}`,
+              isPortrait: true, // 标记为形象照
+              // 形象照标记所属分集；若 caller 已指定则优先使用
+              episodeNumber: img.episodeNumber ?? currentEpisodeNumber,
+            };
+          });
+
+          // 填充:预计算的本集空槽原位替换,无空槽(或槽位越界)追加到末尾
+          const combinedImages = [...existingImages];
+          newImages.forEach((newImg, n) => {
+            const targetIdx = emptySlots[n];
+            if (targetIdx !== undefined && targetIdx < combinedImages.length) {
+              combinedImages[targetIdx] = newImg;
             } else {
               combinedImages.push(newImg);
             }
-          }
-          // 限制形象照总数为上限（MAX_PORTRAITS_PER_CHARACTER=9）
-          if (combinedImages.length > MAX_PORTRAITS_PER_CHARACTER) {
-            combinedImages = combinedImages.slice(0, MAX_PORTRAITS_PER_CHARACTER);
-          }
+          });
+
+          console.log('[PortraitUpload] addPortraitImages 写入:', {
+            adopted: newImages.map((i) => i.name),
+            targetSlots: newImages.map((_, n) => (emptySlots[n] !== undefined ? emptySlots[n] : 'append')),
+            combinedTotal: combinedImages.length,
+            combinedCurrentEpisode: combinedImages.filter(isCurrentEpisodePortrait).length,
+          });
+
           return {
             ...c,
             fullBodyImages: combinedImages,

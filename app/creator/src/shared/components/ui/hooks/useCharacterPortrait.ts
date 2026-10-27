@@ -125,10 +125,21 @@ export function useCharacterPortrait({
     setIsConfirming(true);
     try {
       if (selectedFiles.length > 0) {
+        console.log('[PortraitUpload] 确认添加:本地上传文件提交:', {
+          fileCount: selectedFiles.length,
+          fileNames: selectedFiles.map((f) => f.name),
+          projectId,
+          episodeNumber,
+          editingPortraitIndex,
+        });
         const results = await Promise.all(
           // 形象照按当前分集隔离上传
           selectedFiles.map((file) => uploadFile(file, 'drama', 'portrait', { projectId, assetType: 'character_image', episodeNumber })),
         );
+        console.log('[PortraitUpload] 上传接口返回:', {
+          count: results.length,
+          urls: results.map((r) => r.url?.slice(0, 60)),
+        });
         if (editingPortraitIndex !== null && results.length === 1) {
           updateCharacterFullBody(character.id, editingPortraitIndex, {
             assetId: results[0].assetId,
@@ -215,17 +226,64 @@ export function useCharacterPortrait({
 
   const handleFileSelect = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
+      // [PortraitUpload-fix-20261027-1] onChange 触发即留痕:此前所有静默 return
+      // (无文件/槽位算尽)均无日志无提示,build 环境"选完图无任何反应"无从定位
       const files = e.target.files;
-      if (!files || files.length === 0) return;
+      console.log('[PortraitUpload] onChange 触发:', {
+        fileCount: files?.length || 0,
+        fileNames: files ? Array.from(files).map((f) => f.name) : [],
+        editingPortraitIndex,
+      });
+      if (!files || files.length === 0) {
+        console.warn('[PortraitUpload] 未选择任何文件,返回');
+        return;
+      }
 
-      const remainingSlots = editingPortraitIndex !== null ? 1 : 9 - (character.fullBodyImages?.filter((img) => img.imageUrl).length || 0);
+      // 槽位口径修复:与 CharacterPortraitGrid 的 canAddPortrait 同口径——
+      // 按【当前分集】的形象照计数(episodeNumber 未标记的旧数据计入当前集,
+      // isPortrait===false 的多视图残留不计入),而非全量 fullBodyImages。
+      // 旧口径把所有分集的形象照累计到 9 就静默吞掉新选文件(slice(0,0)=[]),
+      // 表现为"选完图无任何反应"(跨分集堆满 9 张的角色必现,UI 的"+"仍显示)
+      const currentEpisodePortraits = (character.fullBodyImages || []).filter(
+        (img) =>
+          img.isPortrait !== false &&
+          (img.episodeNumber === undefined || img.episodeNumber === episodeNumber),
+      );
+      const remainingSlots =
+        editingPortraitIndex !== null ? 1 : 9 - currentEpisodePortraits.length;
+
+      if (remainingSlots <= 0) {
+        console.warn('[PortraitUpload] 槽位已满(当前分集口径),静默吞文件 → 改为显性提示:', {
+          currentEpisode: episodeNumber,
+          currentEpisodePortraits: currentEpisodePortraits.length,
+          totalFullBodyImages: (character.fullBodyImages || []).length,
+        });
+        message.warning(`本集形象照已达 9 张上限，请先删除后再上传`);
+        e.target.value = ''; // 清空以允许重选同一文件
+        return;
+      }
+
       const validFiles = Array.from(files).slice(0, remainingSlots);
+      if (validFiles.length < files.length) {
+        console.log('[PortraitUpload] 超出剩余槽位,截断:', {
+          selected: files.length,
+          remainingSlots,
+          adopted: validFiles.length,
+        });
+        message.info(`剩余槽位 ${remainingSlots} 张，已选取前 ${validFiles.length} 张`);
+      }
 
       const previewUrls = validFiles.map((f) => URL.createObjectURL(f));
       setUploadPreviewUrls(previewUrls);
       setSelectedFiles(validFiles);
+      console.log('[PortraitUpload] 已选文件进入预览:', {
+        adopted: validFiles.map((f) => f.name),
+        remainingSlots,
+      });
+      // 清空 input.value:否则同一文件第二次选择不触发 onChange(表现为"没反应")
+      e.target.value = '';
     },
-    [character.fullBodyImages, editingPortraitIndex],
+    [character.fullBodyImages, editingPortraitIndex, episodeNumber],
   );
 
   return {

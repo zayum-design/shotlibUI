@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Modal, Button, Input, Select, Tooltip } from 'antd';
 import { Plus, Sparkles } from 'lucide-react';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
@@ -72,6 +72,26 @@ export const CharacterPortraitDialog: React.FC<CharacterPortraitDialogProps> = (
   // 图片预览状态
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewIndex, setPreviewIndex] = useState(0);
+
+  // [PortraitUpload-fix-20261027-1] 弹窗打开后校验 file input 是否真实挂载:
+  // 此前 ref 为 null 时按钮 onClick 的 ?.click() 静默失败("点了没反应"无从定位)
+  useEffect(() => {
+    if (open) {
+      const t = setTimeout(() => {
+        const mounted = !!fileInputRef.current;
+        console.log('[PortraitUpload] 弹窗打开, fileInput 挂载检查:', {
+          mounted,
+          editingPortraitIndex,
+        });
+        if (!mounted) {
+          console.error('[PortraitUpload] fileInputRef.current 为 null —— input 未挂载,本地上传按钮将无效');
+        }
+      }, 0);
+      return () => clearTimeout(t);
+    }
+    // 仅在开窗时机检查;预览数变化不重复打点,避免日志噪音误导排障
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
 
   // AI 生成形象提示词（与即时创作一致：根据形象标题调用文本模型）
   const textModels = useWorkflowStore((s) => s.textModels);
@@ -228,7 +248,16 @@ export const CharacterPortraitDialog: React.FC<CharacterPortraitDialogProps> = (
           <Button
             block
             size="small"
-            onClick={() => fileInputRef.current?.click()}
+            onClick={() => {
+              // [PortraitUpload-fix-20261027-1] 点击留痕 + ref 空值显性化(不再静默失败)
+              if (!fileInputRef.current) {
+                console.error('[PortraitUpload] 本地上传按钮点击,但 fileInputRef.current 为 null,无法触发文件选择');
+                message.error('上传控件未就绪，请关闭弹窗重试');
+                return;
+              }
+              console.log('[PortraitUpload] 本地上传按钮点击,触发文件选择器');
+              fileInputRef.current.click();
+            }}
             className="border-border"
           >
             {uploadPreviewUrls.length > 0 ? '重新上传' : '本地上传'}
