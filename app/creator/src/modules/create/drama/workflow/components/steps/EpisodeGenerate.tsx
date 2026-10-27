@@ -1,9 +1,10 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Button, Empty, Progress, Tabs, Radio, Select, Tooltip, Checkbox } from 'antd';
 import { Clapperboard, Download, Play, Copy, Film, Square, Plus, ArrowRight } from 'lucide-react';
 import { buildUrl, getMemberTokenFromCookie } from '@/shared/config/api';
 import { motion } from 'framer-motion';
 import { useWorkflowStore, shouldPreview, triggerPreview } from '../../stores/workflowStore';
+import { getVisibleEpisodes } from '../../stores/workflowStore.episode';
 import { useProjectStore } from '@/shared/stores/projectStore';
 import { useLoadingStore } from '@/shared/stores/useLoadingStore';
 import { EpisodeCard } from '@/shared/components/ui/EpisodeCard';
@@ -85,16 +86,9 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
     return allVideoModels.filter((m) => (m.duration?.max ?? 15) >= maxTotal);
   }, [allVideoModels, episodeMaxDuration]);
 
-  // 防御：按 id 去重 + 过滤软删除（deleted）片段，避免重复 id 导致 tab 异常，且已删除片段不显示/不导出/不参与批量
-  const episodes = useMemo(() => {
-    const seen = new Set<string>();
-    return (rawEpisodes || []).filter((ep) => {
-      if (ep.deleted) return false;
-      if (!ep.id || seen.has(ep.id)) return false;
-      seen.add(ep.id);
-      return true;
-    });
-  }, [rawEpisodes]);
+  // 可见片段列表：过滤软删除+去重，与 store 重排(reorderEpisodes)共用同一份定义
+  // （workflowStore.episode.ts 头部共享函数）——两端顺序口径唯一，下标永不跨数组传递
+  const episodes = useMemo(() => getVisibleEpisodes(rawEpisodes), [rawEpisodes]);
 
   // 按当前分集活跃ID过滤（兼容旧数据）
   const displayedCharacters = activeCharacterIds?.length
@@ -119,10 +113,19 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
   // 当前会话新增的片段 id（用于显示 new 角标，仅内存态、不持久化）
   const [newEpisodeIds, setNewEpisodeIds] = useState<Set<string>>(new Set());
 
+  // 片段数变化时强制 antd ink-bar 重测量(替代 Tabs key 重挂载:
+  // key 会让整个 Tabs 重建,新增片段后 dnd-kit sortable 节点注册态错乱,拖拽失效)
+  const tabsNavRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!tabsNavRef.current) return;
+    // 触发 resize 让 rc-tabs 重新计算 ink-bar 位置
+    const evt = new Event('resize');
+    window.dispatchEvent(evt);
+  }, [episodes.length]);
+
   // 片段 tab 拖拽排序（@dnd-kit）：PointerSensor 移动 5px 才触发拖动，避免误触发点击切换
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
   const [activeDragId, setActiveDragId] = useState<string | null>(null);
-  const episodeIds = useMemo(() => episodes.map((e) => e.id), [episodes]);
 
   const handleDragStart = useCallback((event: DragStartEvent) => {
     setActiveDragId(String(event.active.id));
@@ -131,13 +134,13 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
     (event: DragEndEvent) => {
       setActiveDragId(null);
       const { active, over } = event;
+      // 按 id 交给 store 重排（store 内部与展示同源定位）——绝不传下标，
+      // 可见列表与原始数组(含 deleted)的下标错位是历史 bug 的根源
       if (over && active.id !== over.id) {
-        const from = episodeIds.indexOf(String(active.id));
-        const to = episodeIds.indexOf(String(over.id));
-        if (from !== -1 && to !== -1) reorderEpisodes(from, to);
+        reorderEpisodes(String(active.id), String(over.id));
       }
     },
-    [episodeIds, reorderEpisodes]
+    [reorderEpisodes]
   );
   const handleDragCancel = useCallback(() => setActiveDragId(null), []);
 
@@ -693,9 +696,9 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
             onDragEnd={handleDragEnd}
             onDragCancel={handleDragCancel}
           >
-          <SortableContext items={episodeIds} strategy={horizontalListSortingStrategy}>
+          <SortableContext items={episodes.map((e) => e.id)} strategy={horizontalListSortingStrategy}>
+          <div ref={tabsNavRef}>
           <Tabs
-            key={episodes.map((e) => e.id).join(',')}
             activeKey={activeEpisodeTab}
             onChange={handleTabChange}
             className="episode-tabs"
@@ -746,6 +749,7 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
               ),
             }))}
           />
+          </div>
           </SortableContext>
           <DragOverlay>
             {activeDragId ? (

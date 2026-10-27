@@ -27,7 +27,7 @@ export const WorkflowEpisodeTabs: React.FC<WorkflowEpisodeTabsProps> = ({
     <div className="border-b border-border bg-bg-secondary/50">
       <div className="w-full px-6 max-md:px-3">
         <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1 max-md:overflow-x-auto max-md:flex-1 max-md:whitespace-nowrap [&::-webkit-scrollbar]:hidden">
+          <div className="flex items-center gap-1 overflow-x-auto flex-1 min-w-0 whitespace-nowrap">
             {episodeList.map((ep) => (
               <div
                 key={ep}
@@ -69,7 +69,7 @@ export const WorkflowEpisodeTabs: React.FC<WorkflowEpisodeTabsProps> = ({
           <button
             onClick={onCreateNewEpisode}
             disabled={isSwitchingEpisode || episodesCount === 0}
-            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-accent-primary text-white border border-accent-primary/30 hover:bg-accent-primary/30 transition-colors disabled:opacity-50 disabled:cursor-not-allowed text-sm font-medium max-md:flex-shrink-0 max-md:px-2 max-md:py-1.5"
+            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-accent-primary text-white border border-accent-primary/30 hover:bg-accent-primary/30 transition-colors disabled:opacity-50 disabled:cursor-not-allowed text-sm font-medium flex-shrink-0 max-md:px-2 max-md:py-1.5"
           >
             <Plus size={16} />
             <span className="max-md:hidden">新建分集</span>

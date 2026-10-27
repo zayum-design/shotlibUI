@@ -251,8 +251,9 @@ export interface EpisodeSliceActions {
   syncVideoSettingsToAllEpisodes: (computeUpdates: (ep: Episode) => Partial<Episode>) => void;
   // 追加一个空白片段，返回新片段 id（自动持久化）
   addEpisode: () => string;
-  // 按 fromIndex -> toIndex 重排片段（自动持久化）
-  reorderEpisodes: (fromIndex: number, toIndex: number) => void;
+  // 按 id 重排片段（activeId 移到 overId 位置，自动持久化）。
+  // 不用下标：可见列表(过滤deleted+去重)与原始数组下标在 deleted 之后错位，历史bug源头
+  reorderEpisodes: (activeId: string, overId: string) => void;
   // 在指定片段后面插入新片段，返回新片段 id（自动持久化）
   insertEpisodeAfter: (afterEpisodeId: string, episode: Episode) => string;
   // 软删除片段（标记 deleted=true，前端不显示但数据保留可恢复）
@@ -272,6 +273,23 @@ export interface EpisodeSliceActions {
   batchGenerateReferenceImages: (model?: string) => Promise<void>;
   batchGenerateEpisodeShotReferences: (episodeId: string, model?: string) => Promise<void>;
   batchGenerateEpisodeFrames: (episodeId: string, model?: string) => Promise<void>;
+}
+
+// ============ 片段可见列表（组件渲染与 store 重排共用同一份定义） ============
+// 历史事故(2026-10-26)：拖拽重排时组件按「过滤 deleted+去重后的可见下标」传参，
+// store 却对「含 deleted 的原始数组」splice，两套下标在 deleted 片段之后错位 N 位，
+// 表现为"拖15到14、实际交换13和14"。修复原则：下标一律不跨数组传递，重排按 id 定位；
+// 展示顺序就是（每次变更后同步维护的）原始数组顺序，不引入独立排序字段。
+
+/** 可见片段列表：过滤软删除 + 按 id 去重（与 EpisodeGenerate 渲染口径完全一致） */
+export function getVisibleEpisodes(raw: Episode[] | null | undefined): Episode[] {
+  if (!raw?.length) return [];
+  const seen = new Set<string>();
+  return raw.filter((ep) => {
+    if (!ep || ep.deleted || !ep.id || seen.has(ep.id)) return false;
+    seen.add(ep.id);
+    return true;
+  });
 }
 
 export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions {
@@ -662,11 +680,9 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
       }
 
       const episodeNumber = state.currentEpisodeNumber ?? 1;
-      // 片段在整集中的真实下标：按 index 升序、过滤 deleted（与后端 enrichSingleEpisode 的
-      // index 语义一致，衍生判定"第 1 个片段恒 false"依赖真实位置）
-      const sortedEpisodes = state.episodes
-        .filter((ep) => !ep.deleted)
-        .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+      // 片段在整集中的真实下标：与 UI 展示同源（过滤 deleted+去重），
+      // 衍生判定"第 1 个片段恒 false"/相邻锚点(prev/next)依赖真实展示位置
+      const sortedEpisodes = getVisibleEpisodes(state.episodes);
       const episodeIndex = sortedEpisodes.findIndex((ep) => ep.id === episodeId);
       if (episodeIndex < 0) {
         message.error('片段不在有效列表中');
@@ -925,22 +941,51 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
       return newEpisode.id;
     },
 
-    // 按 fromIndex -> toIndex 重排片段，复用与 updateEpisode 相同的持久化路径
-    reorderEpisodes: (fromIndex: number, toIndex: number) => {
-      if (fromIndex === toIndex) return;
+    // 按 id 重排片段（activeId 移到 overId 的位置），复用与 updateEpisode 相同的持久化路径。
+    // 按 id 而非下标：组件可见列表(过滤 deleted+去重)与原始数组的下标在 deleted 片段
+    // 之后错位 N 位，历史上按可见下标 splice 原始数组导致"拖15换的是13/14"，结构性杜绝
+    reorderEpisodes: (activeId: string, overId: string) => {
+      if (!activeId || !overId || activeId === overId) return;
       set((state) => {
-        const next = [...state.episodes];
-        const [moved] = next.splice(fromIndex, 1);
-        next.splice(toIndex, 0, moved);
-        // index 与数组位置对齐（0 基，后端 scene 落库键）：重排后旧 index 失序，
-        // 不重写会让后端按位置落库、scene_data 内保存的键不一致
-        const reindexed = next.map((ep, idx) => ({ ...ep, index: idx }));
+        // 与组件渲染同源：同一份过滤+去重定义（见文件头共享函数）
+        const visible = getVisibleEpisodes(state.episodes);
+        const from = visible.findIndex((e) => e.id === activeId);
+        const to = visible.findIndex((e) => e.id === overId);
+        if (from === -1 || to === -1 || from === to) return state;
+
+        const next = [...visible];
+        const [moved] = next.splice(from, 1);
+        next.splice(to, 0, moved);
+        const orderById = new Map(next.map((e, i) => [e.id, i]));
+
+        // 写回原始数组：可见项按新顺序依次填入原可见槽位（deleted/无效项原地锚定不动，
+        // 重复 id 只消费一次与去重口径一致）——原始数组可见序 == 新展示序
+        const consumed = new Set<string>();
+        const iter = next.values();
+        const rebuilt = state.episodes.map((ep) => {
+          if (ep && !ep.deleted && ep.id && orderById.has(ep.id) && !consumed.has(ep.id)) {
+            consumed.add(ep.id);
+            const nv = iter.next();
+            return nv.done ? ep : nv.value;
+          }
+          return ep;
+        });
+        // index 保持"原始数组位"重写（与旧实现语义一致，
+        // 后端 syncScenesFromEpisodeData 按 index 匹配 scene 行）
+        const reindexed = rebuilt.map((ep, idx) => ({ ...ep, index: idx }));
+        console.log(
+          `[reorderEpisodes] by-id ${activeId.slice(0, 8)}(${moved?.title}) ${from}->${to}(` +
+          `${visible[to]?.title}); deleted锚定数=${state.episodes.length - next.length}`,
+        );
         return { episodes: reindexed };
       });
 
       const projectId = get().currentProjectId;
       const episodeNumber = get().currentEpisodeNumber ?? 1;
       if (projectId && projectId !== 'default') {
+        // 显式保存前取消防抖旧快照(同 insertEpisodeAfter 先例):reorder 的 set 已触发订阅,
+        // 1s 后的防抖保存会与本次显式保存撞版本号(409 冲突重试风暴)
+        cancelDebouncedSave();
         saveToServer(get(), episodeNumber).catch((e: any) => {
           console.error('[reorderEpisodes] 同步到后端失败:', e);
         });

@@ -224,11 +224,42 @@ html {
   border-color: var(--accent-primary) !important;
 }
 
-/* 滚动容器固定滚动条，防止出现/消失时导致布局抖动 */
-.ant-tabs-nav-wrap{width: 500px;}
+/* 滚动容器宽度自适应：tab 少时按内容自然展开（等同原固定宽防抖动效果），
+   tab 多时收缩到可用空间——antd 靠 wrap 宽度 < nav-list 宽度判定溢出并出现滚动按钮。
+   原写死 500px 在片段数量多(15+)时无法收缩，溢出检测失效，tab 挤压且永不出现滚动 */
+.ant-tabs-nav-wrap{ flex: 0 1 auto; min-width: 0; max-width: 100%; }
 
-/* 剧本分解 Tabs：5 个类别需一行完整展示，解除上面的 500px 宽度限制 */
-.script-split-tabs .ant-tabs-nav-wrap{width: auto; flex: 1 1 auto;}
+/* 剧本分解 Tabs：5 个类别需一行完整展示，解除收缩限制 */
+.script-split-tabs .ant-tabs-nav-wrap{ flex: 1 1 auto; }
+
+/* 片段 tab 栏(EpisodeGenerate,class=episode-tabs)：滚动保持 antd rc-tabs 原生模型
+   (nav-list transform 平移 + ··· 折叠下拉)。曾尝试原生滚动条(overflow-x:auto + transform:none),
+   实测与 dnd-kit 拖拽在真实指针交互下坐标系冲突(跟手位置含 scrollLeft 补偿,短距离落点判定
+   失效:隔1-2个位置拖不动,隔3个才行;且 macOS 悬浮滚动条几乎不可见)。回退后:
+   折叠下拉可切换全部片段,拖拽排序稳定(dev 同源行为) */
+.episode-tabs > .ant-tabs-nav .ant-tabs-nav-wrap {
+  min-width: 0;
+}
+
+/* 自研片段 tab 栏(EpisodeGenerate renderTabBar 替代 antd DefaultTabBar 后的滚动容器):
+   原生横向滚动条(细条,悬停加深) */
+.episode-tab-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+.episode-tab-scroll::-webkit-scrollbar {
+  height: 6px;
+}
+.episode-tab-scroll::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 3px;
+}
+.episode-tab-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+.episode-tab-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
 
 /* 输入框样式 */
 .ant-input,

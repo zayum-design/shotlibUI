@@ -312,7 +312,7 @@ export interface WorkflowState {
   // 把一个片段选定的视频设置（分辨率/模型等）同步到本集所有未删除片段并一次性持久化
   syncVideoSettingsToAllEpisodes: (computeUpdates: (ep: Episode) => Partial<Episode>) => void;
   addEpisode: () => string;
-  reorderEpisodes: (fromIndex: number, toIndex: number) => void;
+  reorderEpisodes: (activeId: string, overId: string) => void;
   insertEpisodeAfter: (afterEpisodeId: string, episode: Episode) => string;
   removeEpisode: (episodeId: string) => void;
   deriveEpisodeFromVideo: (episodeId: string) => Promise<{ newEpisodeId: string } | null>;
