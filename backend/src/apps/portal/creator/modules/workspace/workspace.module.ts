@@ -10,6 +10,7 @@ import { AssetIoService } from './services/asset-io.service';
 import { InstantAssetProcessorService } from './services/asset-processors/instant-asset-processor.service';
 import { DramaAssetProcessorService } from './services/asset-processors/drama-asset-processor.service';
 import { WorkflowExportService } from './services/workflow-export.service';
+import { ExportTaskRegistry } from './services/export-task.registry';
 import { CreatorDramaAssetEntity } from './project-sync/entities/creator-drama-asset.entity';
 
 /**
@@ -31,6 +32,7 @@ import { CreatorDramaAssetEntity } from './project-sync/entities/creator-drama-a
     DramaAssetProcessorService,
     AssetProcessorService,
     WorkflowExportService,
+    ExportTaskRegistry,
   ],
   exports: [
     WorkspaceService,
@@ -38,6 +40,7 @@ import { CreatorDramaAssetEntity } from './project-sync/entities/creator-drama-a
     CloudUrlReplacerService,
     AssetProcessorService,
     WorkflowExportService,
+    ExportTaskRegistry,
   ],
 })
 export class WorkspaceModule {}

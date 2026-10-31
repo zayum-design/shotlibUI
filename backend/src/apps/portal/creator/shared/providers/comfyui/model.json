@@ -178,6 +178,38 @@
    "concurrent_limit": 1
   },
   {
+   "id": "minimax-h3-r2v-optimized",
+   "name": "[ShotLib] MiniMax H3 参考生视频 优化版",
+   "type": "video",
+   "baseUrl": "",
+   "workflow": "h3-r2v-optimized",
+   "description": "LightX2V 8步蒸馏 v1.1 优化版（参考生视频），速度较标准版约 5-8 倍，质量明显好于 4 步加速版，与标准/加速/极速测试三档并行可用",
+   "enabled": true,
+   "async": true,
+   "duration": {
+    "min": 4,
+    "max": 15,
+    "default": 5,
+    "allowAuto": false
+   },
+   "supports": {
+    "text_to_video": true,
+    "reference_image": true,
+    "reference_image_max_count": 9,
+    "reference_video": true,
+    "reference_video_max_count": 3,
+    "seed": true,
+    "size_preset": false,
+    "size_custom": true,
+    "max_resolution": "1920x1088",
+    "context_ir": true,
+    "resolutions": ["480p", "720p"],
+    "requires_compliance": false
+   },
+   "priceType": "free",
+   "concurrent_limit": 1
+  },
+  {
    "id": "minimax-h3-r2v-turbo-fast",
    "name": "[ShotLib] MiniMax H3 极速测试(秒级)",
    "type": "video",

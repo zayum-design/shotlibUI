@@ -48,6 +48,8 @@ fs.mkdirSync(path.join(DATA_DIR, 'video'), { recursive: true });
 const tasks = new Map();
 /** MiniMax Context-IR 模拟任务(task_id → {prompt, fail, finishAt}) */
 const irTasks = new Map();
+/** OpenH3-IR sidecar 资产库(sha → 字节数;内容寻址,模拟幂等去重语义) */
+const h3irAssets = new Map();
 let queueCounter = 0;
 
 /** 任务持久化:与真实 ComfyUI 一致,重启后 history 产物仍可下载
@@ -331,6 +333,59 @@ const server = http.createServer(async (req, res) => {
       });
       console.log(`[mock] IR 任务 ${taskId} ratio=${body.ratio || '(adaptive)'} dur=${body.duration} imgs=${images.length} prompt=${(text?.text || '').slice(0, 40)}`);
       return sendJson(res, 200, { task_id: taskId });
+    }
+    // ===== OpenH3-IR sidecar 模拟(openh3 后端,2026-10-28) =====
+    // 配合 MINIMAXH3_IR_OPENH3_URL 指向本 mock,无 5090 冒烟 openh3 链路
+    // (资产上传去重/brief 编译/能力探测)。MOCK_H3IR_FAIL=1 时 brief 编译返回 500(验证失败路径)。
+    if (method === 'PUT' && url.pathname.startsWith('/v1/assets/')) {
+      const sha = decodeURIComponent(url.pathname.slice('/v1/assets/'.length));
+      const buf = await readBody(req);
+      const real = crypto.createHash('sha256').update(buf).digest('hex');
+      h3irAssets.set(sha, buf.length);
+      console.log(`[mock] h3ir 资产 ${sha.slice(0, 12)}… bytes=${buf.length} sha校验=${real === sha ? '一致' : '不一致(仍收下)'}`);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'POST' && url.pathname === '/v1/briefs') {
+      const body = JSON.parse((await readBody(req)).toString('utf-8') || '{}');
+      const intent = (body.intent || '').toString();
+      // 字段口径与 h3ir contract v2 对齐(2026-10-28 实测):assets/kind/role/dialogue
+      const assets = body.assets || body.attachments || [];
+      const roles = assets.map((a) => a.role || 'subject');
+      const isFl2v = roles.includes('frame_anchor_first');
+      const mode = assets.length === 0 ? 't2va' : isFl2v ? 'fl2va' : 'ref2va';
+      const dialogue = body.dialogue || [];
+      // 台词按锁定语义回填(后端提取 <d> 后从 intent 剥离,mock 负责还原到产物里,
+      // 验证「dialogue 字段逐字保留」链路)
+      const dialogueText = dialogue
+        .map((d) => `<d>[${d.language}] ${d.text}</d>`)
+        .join(' ');
+      console.log(`[mock] h3ir brief mode=${mode} seconds=${body.seconds} 附件=${assets.length} dialogue=${dialogue.length} intent=${intent.slice(0, 40)}`);
+      if (process.env.MOCK_H3IR_FAIL === '1') {
+        return sendJson(res, 500, { error: { type: 'mock_failure', message: 'MOCK_H3IR_FAIL=1 模拟编译失败' } });
+      }
+      // 按模式拼一份能过后端 validateH3SkillOutput 的合法骨架(原提示词塞进 summary 段);
+      // ir 层为对象形态(实测 5090:文档文本在 ir.prompt)
+      let prompt;
+      if (mode === 'ref2va') {
+        prompt = `subject_definitions: <Subject 1> is the character in <Picture 1>.\nsummary: [openh3-mock] ${intent}\nretention_analysis: <Picture 1> face and wardrobe must be preserved.\ndetailed_description: [Shot 1] [openh3-mock] ${intent} ${dialogueText}\noverall_soundscape: ambient sound.\nnon_diegetic_music: N/A`;
+      } else if (mode === 'fl2va') {
+        prompt = `How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; Picture 2 (from Shot N) aligns with the ${Number(body.seconds) || 10}.00-second mark of the target video.\n\nintegrated_multimodal_description: [Shot 1] [openh3-mock] ${intent} ${dialogueText}\noverall_soundscape: ambient sound.\nnon_diegetic_music: N/A`;
+      } else {
+        prompt = `integrated_multimodal_description: [Shot 1] [openh3-mock] ${intent} ${dialogueText}\noverall_soundscape: ambient sound.\nnon_diegetic_music: N/A`;
+      }
+      return sendJson(res, 200, {
+        presentation: `[openh3-mock] mode=${mode}`,
+        plan: { mode, seconds: body.seconds },
+        ir: { ir_version: '1', mode, prompt },
+      });
+    }
+    if (method === 'GET' && (url.pathname === '/v1/capabilities' || url.pathname === '/v1/contract')) {
+      return sendJson(res, 200, {
+        mock: true,
+        endpoint: url.pathname,
+        durations: [5.167, 8.0, 10.125, 15.083],
+        attachments: { image: 9 },
+      });
     }
     // MiniMax Context-IR 轮询(processing → succeeded/failed)
     if (method === 'GET' && url.pathname.startsWith('/v2/query/video_generation/')) {

@@ -1,9 +1,12 @@
 import React, { useState } from 'react';
 import { Button, Spin, Tabs, Checkbox, Popconfirm } from 'antd';
-import { Edit3, Plus, Trash2, Film, Image as ImageIcon, ZoomIn } from 'lucide-react';
+import { Edit3, Plus, Trash2, Film, Image as ImageIcon, ZoomIn, Wand2 } from 'lucide-react';
 import type { Episode, Shot, Character, Scene } from '../../types';
-import { generateShotPrompt, renderVisualPrompt } from '@/modules/create/drama/workflow/utils/workflowUtils';
+import { generateShotPrompt, renderVisualPrompt, filterCharacterPortraitsByEpisode } from '@/modules/create/drama/workflow/utils/workflowUtils';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
+import { buildUniversalReferenceRequest } from '@/modules/create/drama/workflow/stores/workflowStore.episode.utils';
+import { getVideoPromptFormatter } from '@/modules/create/drama/workflow/providers/video-prompt-factory';
+import { IrDetailDialog } from '@/modules/create/drama/workflow/components/IrDetailDialog';
 import { HoverImagePreview } from './HoverImagePreview';
 import type { HoverPreviewState } from './HoverImagePreview';
 
@@ -50,6 +53,41 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
   const [activeTabKey, setActiveTabKey] = useState('shot');
   // 分镜参考图 hover 悬浮预览态
   const [hoverPreview, setHoverPreview] = useState<HoverPreviewState | null>(null);
+  // IR 优化详情弹窗(2026-10-30 入口移至「增加分镜」左侧按钮):参考图列表打开时按提交口径现算
+  const [irDetailOpen, setIrDetailOpen] = useState(false);
+  const [irReferenceImages, setIrReferenceImages] = useState<string[]>([]);
+
+  /** 打开 IR 详情弹窗;现算 [图片N] 对照用的参考图列表(与提交侧 buildUniversalReferenceRequest 同口径) */
+  const handleOpenIrDetail = () => {
+    setIrReferenceImages([]);
+    setIrDetailOpen(true);
+    try {
+      const state = useWorkflowStore.getState();
+      const cnum = state.currentEpisodeNumber ?? 1;
+      const episodeCharacters = filterCharacterPortraitsByEpisode(characters, cnum);
+      const refData = buildUniversalReferenceRequest(
+        episode,
+        episodeCharacters,
+        scenes,
+        state.videoModels || [],
+        getVideoPromptFormatter,
+        undefined,
+        characters,
+        state.episodeMaxDuration || 15,
+        state.props,
+        '',
+        cnum,
+        [state.subStyleHint || undefined, state.artStylePromptHint || undefined],
+      );
+      // referenceImages 顺序即提交提示词 [图片N] 编号顺序(下标 N-1 = 图片N)
+      setIrReferenceImages(refData.referenceImages || []);
+    } catch (e) {
+      console.warn('[EpisodeShotListSection] IR 详情参考图现算失败(仅影响图片对照,不阻塞弹窗):', e);
+    }
+  };
+
+  /** 弹窗「重新 IR 优化」:返回任务条目ID,由弹窗订阅真实终态 */
+  const handleIrReoptimize = () => useWorkflowStore.getState().retryIrTask(episode.id);
 
   // 计算分镜起始时间
   const getShotStartTime = (index: number) =>
@@ -131,16 +169,30 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
         className="episode-shot-tabs"
         tabBarExtraContent={
           activeTabKey === 'shot' ? (
-            <Button
-              size="small"
-              type="text"
-              onClick={() => openShotModal()}
-              icon={<Plus size={12} />}
-              disabled={remainingDuration <= 0}
-              className="border-0"
-            >
-              增加分镜
-            </Button>
+            <div className="flex items-center gap-1">
+              {/* IR 优化详情入口:仅 MiniMax H3 模型片段有 IR 缓存(后端 isH3IrModel 同口径) */}
+              {episode.model?.includes('minimax-h3') && (
+                <Button
+                  size="small"
+                  type="text"
+                  onClick={handleOpenIrDetail}
+                  icon={<Wand2 size={12} />}
+                  className="border-0"
+                >
+                  IR 优化详情
+                </Button>
+              )}
+              <Button
+                size="small"
+                type="text"
+                onClick={() => openShotModal()}
+                icon={<Plus size={12} />}
+                disabled={remainingDuration <= 0}
+                className="border-0"
+              >
+                增加分镜
+              </Button>
+            </div>
           ) : null
         }
         items={[
@@ -306,6 +358,17 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
       />
       {/* 分镜参考图 hover 悬浮大图预览 */}
       {hoverPreview && <HoverImagePreview preview={hoverPreview} placement="top" size="lg" />}
+      {/* IR 优化详情弹窗(入口:「增加分镜」左侧「IR 优化详情」按钮) */}
+      <IrDetailDialog
+        open={irDetailOpen}
+        episodeId={episode.id}
+        onClose={() => setIrDetailOpen(false)}
+        onReoptimize={handleIrReoptimize}
+        characters={characters}
+        scenes={scenes}
+        currentEpisodeNumber={currentEpisodeNumber}
+        referenceImages={irReferenceImages}
+      />
     </div>
   );
 };

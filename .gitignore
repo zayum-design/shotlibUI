@@ -37,3 +37,6 @@ test-vendor/data/
 # 稳定版(build-stable.sh)运行时产物:独立 pid/日志与独立构建产物
 /.stable/
 dist-stable/
+
+logs
+backup

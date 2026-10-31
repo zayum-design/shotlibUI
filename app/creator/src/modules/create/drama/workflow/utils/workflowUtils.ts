@@ -4,7 +4,7 @@ import { userStorage } from '@/shared/utils/userScopedStorage';
 import { idbStorage } from '@/shared/utils/indexedDbStorage';
 import { useProjectStore } from '@/shared/stores/projectStore';
 import { parseVisualPromptToText } from '@/shared/components/ui/visualPromptEditorUtils';
-import { stripVideoPromptSuffix } from '../stores/workflowStore.episode.utils';
+import { stripVideoPromptSuffix, normalizePortraitLookupName } from '../stores/workflowStore.episode.utils';
 
 // 统一获取角色头像（兼容 Character 和 InstantCharacter）
 const getCharImage = (char: any): string => {
@@ -274,14 +274,28 @@ export const renderVisualPrompt = function renderVisualPromptImpl(prompt: string
         name = nameMatch ? nameMatch[1].trim() : inner.replace(/<[^>]+>/g, '').trim();
       }
 
-      // 关键策略：按名称在所有角色中查找匹配的形象照（按 portrait.name 精确匹配）
+      // 关键策略：按名称在所有角色中查找匹配的形象照（按 portrait.name 精确匹配；
+      // 精确落空后做规范化二次匹配——LLM 把音色括注融合进标记名时剥离括号再查，
+      // 命中后展示规范名，见 normalizePortraitLookupName）
       for (const c of filteredCharacters) {
         const portraits = c.fullBodyImages || [];
-        const idx = portraits.findIndex((p: any) => p?.name === name);
+        let idx = portraits.findIndex((p: any) => p?.name === name);
+        let matchedName = name;
+        if (idx < 0) {
+          const normalized = normalizePortraitLookupName(name);
+          if (normalized && normalized !== name) {
+            const nIdx = portraits.findIndex((p: any) => p?.name === normalized);
+            if (nIdx >= 0) {
+              idx = nIdx;
+              matchedName = normalized;
+            }
+          }
+        }
         if (idx >= 0) {
           entityId = c.id;
           portraitIndex = String(idx);
           imageUrl = getPortraitImage(portraits[idx]);
+          name = matchedName;
           break;
         }
       }

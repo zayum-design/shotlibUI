@@ -569,6 +569,51 @@ export class RegenerateEpisodeShotsRequest {
   anchorNext?: string;
 }
 
+/** 一句话故事描述 → 片段简介（Step4 片段卡片「生成简介」按钮，同步轻量任务） */
+export class GenerateEpisodeSynopsisRequest {
+  @ApiProperty({ example: 'deepseek', description: '文本模型', required: false })
+  @IsOptional()
+  @IsString()
+  model?: string;
+
+  @ApiProperty({
+    example: '林宸在赌场用灌铅骰子反杀王管事，赢回苏家老宅',
+    description: '一句话故事描述（唯一剧情来源）',
+  })
+  @IsString()
+  @IsNotEmpty()
+  idea: string;
+
+  @ApiProperty({
+    description: '角色清单（前端已按当前分集 activeCharacterIds 过滤，仅名称+年龄+描述）',
+    required: false,
+    type: () => CharacterInfoDto,
+    isArray: true,
+  })
+  @IsOptional()
+  @IsArray()
+  characters?: CharacterInfoDto[];
+
+  @ApiProperty({
+    description: '场景清单（前端已按当前分集 activeSceneIds 过滤，仅名称+描述）',
+    required: false,
+    type: () => SceneInfoDto,
+    isArray: true,
+  })
+  @IsOptional()
+  @IsArray()
+  scenes?: SceneInfoDto[];
+
+  @ApiProperty({
+    example: 'a1b2c3d4',
+    description: '项目ID（用于AI资产目录隔离）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  projectId?: string;
+}
+
 export class GenerateEpisodeResponse {
   @ApiProperty({ example: true, description: '请求是否成功' })
   @IsBoolean()

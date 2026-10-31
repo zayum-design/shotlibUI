@@ -1,0 +1,313 @@
+/**
+ * IR 提示词优化详情弹窗(任务历史 minimaxh3-ir 条目点标题打开,2026-10-30)
+ *
+ * 上半:原始提示词——与片段分镜提示词同一渲染管线(renderVisualPrompt + 同款样式),
+ *   角色/场景/道具引用渲染为高亮标签,观感与分镜列表一致。
+ * 下半:IR 优化后提示词(Input.TextArea,只读),下方鲜明展示提示词中 [图片N] 标记
+ *   对应的参考图(编号一一对照,由面板按提交口径现算传入)。
+ * 「重新 IR 优化」:由面板传入 handler(复用 retryIrTask 的现算完整入参+强制重跑),
+ * 受理后订阅同一历史任务条目的真实终态;完成时刷新详情,关闭弹窗不影响后台结算与通知。
+ */
+import React, { useEffect, useRef, useState } from 'react';
+import { Modal, Input, Button, Spin, Image, message, Alert } from 'antd';
+import { RefreshCw } from 'lucide-react';
+import { fetchEpisodeIrDetailApi, type EpisodeIrDetail } from '@/modules/create/drama/workflow/api/episodeApi';
+import { renderVisualPrompt } from '@/modules/create/drama/workflow/utils/workflowUtils';
+import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
+import type { Character, Scene } from '@/shared/types/index';
+
+interface IrDetailDialogProps {
+  open: boolean;
+  episodeId: string;
+  /** 关闭弹窗:X/遮罩/取消时触发,由父组件置 open=false(此前漏传导致弹窗关不掉) */
+  onClose: () => void;
+  /** 「重新 IR 优化」动作:受理成功返回任务条目ID,弹窗据此跟踪真实终态 */
+  onReoptimize?: () => Promise<string | null>;
+  characters?: Character[];
+  scenes?: Scene[];
+  currentEpisodeNumber?: number;
+  /** 与提示词 [图片N] 编号对应的参考图列表(下标 N-1 = 图片N),按提交口径现算传入 */
+  referenceImages?: string[];
+}
+
+/** 提取提示词中出现的图片编号(按首次出现顺序去重),用于对照展示参考图。
+ *  三形态依据生产实测(2026-10-30):openh3 产物用 <Picture N>;官方/skill 产物用 [图片N];
+ *  部分路径写短形态 [图N] */
+const extractImageIndices = (text: string): number[] => {
+  const seen = new Set<number>();
+  const re = /\[图片?(\d+)\]|<Picture\s+(\d+)>/gi;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const n = parseInt(m[1] || m[2], 10);
+    if (n > 0 && !seen.has(n)) seen.add(n);
+  }
+  return [...seen];
+};
+
+/** ISO 时间 → 本地可读格式(非法/空值原样降级) */
+const formatTime = (iso?: string): string => {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? iso : d.toLocaleString('zh-CN', { hour12: false });
+};
+
+/** 净化 HTML(与 EpisodeCard 同款:剥脚本/内联样式/事件处理器,保留高亮标签) */
+const sanitizeHtml = (html: string): string => {
+  if (!html) return '';
+  return html
+    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
+    .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '')
+    .replace(/on\w+\s*=/gi, 'data-blocked=')
+    .replace(/javascript:/gi, 'blocked:');
+};
+
+/** 只读展示块:与分镜提示词同款样式(空态/加载态提示文本) */
+function ReadonlyPromptBlock({ text }: { text: string }) {
+  return (
+    <div className="text-sm text-text-secondary whitespace-pre-wrap break-words rounded-lg bg-bg-secondary p-2 min-h-[60px] max-h-52 overflow-y-auto html-content">
+      {text}
+    </div>
+  );
+}
+
+export const IrDetailDialog: React.FC<IrDetailDialogProps> = ({
+  open,
+  episodeId,
+  onClose,
+  onReoptimize,
+  characters = [],
+  scenes = [],
+  currentEpisodeNumber,
+  referenceImages = [],
+}) => {
+  const [detail, setDetail] = useState<EpisodeIrDetail | null | undefined>(undefined);
+  const [submitting, setSubmitting] = useState(false);
+  const [activeEntryId, setActiveEntryId] = useState<string | null>(null);
+  const detailRequestSeq = useRef(0);
+  const activeTask = useTaskQueueStore((s) =>
+    s.tasks.find((t) => t.id === activeEntryId),
+  );
+  const reprocessing =
+    submitting ||
+    activeTask?.status === 'pending' ||
+    activeTask?.status === 'running' ||
+    activeTask?.status === 'polling';
+
+  const load = async () => {
+    if (!episodeId) return null;
+    const seq = ++detailRequestSeq.current;
+    try {
+      const res = (await fetchEpisodeIrDetailApi(episodeId)) as any;
+      const d = (res?.data ?? res?.data?.data ?? null) as EpisodeIrDetail | null;
+      // 旧请求晚返回不得覆盖重优化完成后的新详情
+      if (seq === detailRequestSeq.current) setDetail(d);
+      return d;
+    } catch (e) {
+      if (seq === detailRequestSeq.current) {
+        message.error('加载 IR 详情失败');
+        setDetail(null);
+      }
+      return null;
+    }
+  };
+
+  useEffect(() => {
+    if (open) {
+      setDetail(undefined);
+      setSubmitting(false);
+      // 重开弹窗时找回同片段在途条目,继续展示真实状态而非重新提交
+      const active = useTaskQueueStore.getState().tasks.find(
+        (t) =>
+          t.type === 'minimaxh3-ir' &&
+          t.metadata?.episodeId === episodeId &&
+          ['pending', 'running', 'polling'].includes(t.status),
+      );
+      setActiveEntryId(active?.id || null);
+      void load();
+    } else {
+      // 关闭只停止详情观察,不触碰共享后台任务与终态通知
+      detailRequestSeq.current++;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, episodeId]);
+
+  // 任务终态是唯一成功口径:即使新旧提示词文本相同,也必须刷新并结束等待
+  useEffect(() => {
+    if (open && activeEntryId && activeTask?.status === 'completed') {
+      void load();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, activeEntryId, activeTask?.status]);
+
+  /** 「重新 IR 优化」:先等受理结果,再订阅同一历史条目的真实状态 */
+  const handleReoptimize = async () => {
+    if (!onReoptimize) {
+      message.warning('当前不在短剧上下文,无法重新优化');
+      return;
+    }
+    if (reprocessing) return;
+    setSubmitting(true);
+    try {
+      const entryId = await onReoptimize();
+      if (entryId) setActiveEntryId(entryId);
+    } catch (e: any) {
+      message.error(e?.message || 'IR 优化提交失败');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const renderOriginal = (raw: string | null) => {
+    if (!raw) return <ReadonlyPromptBlock text="(暂无原始提示词缓存)" />;
+    const html = sanitizeHtml(
+      renderVisualPrompt(raw, characters, scenes, currentEpisodeNumber),
+    );
+    // 样式与 EpisodeShotListSection 分镜提示词块逐字对齐(仅去掉只读场景不需要的点击态)
+    return (
+      <div
+        className="text-sm text-text-secondary html-content whitespace-pre-wrap break-words rounded-lg bg-bg-secondary p-2 min-h-[60px] max-h-40 overflow-y-auto"
+        dangerouslySetInnerHTML={{ __html: html }}
+      />
+    );
+  };
+
+  return (
+    <Modal
+      open={open}
+      // 在途也允许关闭:共享后台轮询与历史任务独立运行,关闭不会中断优化
+      maskClosable={false}
+      onCancel={() => {
+        if (reprocessing) {
+          message.info('已转后台运行，可在历史任务查看进度，完成后会通知');
+        }
+        onClose();
+      }}
+      title="IR 提示词优化详情"
+      width={860}
+      footer={
+        <div className="flex items-center">
+          <span className="text-xs text-text-muted">
+            {detail
+              ? `状态:${detail.irProcessed ? '已优化' : '待优化'} · 类型 ${detail.modelVariant} · 后端 ${detail.backend} · ${detail.duration}s${detail.ratio ? ` · ${detail.ratio}` : ''} · 添加 ${formatTime(detail.createdAt)} · 更新 ${formatTime(detail.updatedAt)}`
+              : ''}
+          </span>
+        </div>
+      }
+    >
+      <>
+        {activeTask &&
+          (activeTask.status === 'failed' || activeTask.status === 'cancelled') && (
+            <Alert
+              type={activeTask.status === 'failed' ? 'error' : 'warning'}
+              showIcon
+              className="mb-3"
+              message={activeTask.status === 'failed' ? 'IR 优化失败' : '本次未执行 IR 优化'}
+              description={activeTask.error || '可在历史任务查看详情后重试'}
+            />
+          )}
+        {detail === undefined ? (
+        <div className="flex justify-center py-12">
+          <Spin tip="加载中…" />
+        </div>
+      ) : detail === null ? (
+        // 无优化记录:同样给出优化入口(按钮从记录块剥离,无记录时也能发起首次优化)
+        <div className="flex flex-col gap-4">
+          <ReadonlyPromptBlock text="该片段暂无 IR 优化记录" />
+          {onReoptimize && (
+            <div className="flex justify-end">
+              <Button
+                type="primary"
+                size="small"
+                icon={<RefreshCw size={14} />}
+                loading={reprocessing}
+                onClick={handleReoptimize}
+                className="bg-accent-primary border-0"
+              >
+                重新 IR 优化
+              </Button>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="flex flex-col gap-4">
+          {/* 上半:原始提示词(与分镜提示词同渲染样式);标题旁标注片段 id 便于对照 */}
+          <div>
+            <div className="text-xs text-text-muted mb-1 flex items-center gap-2">
+              <span>原始提示词</span>
+              <span className="text-text-muted/70 font-mono" title={`片段 ID: ${episodeId}`}>
+                {episodeId.slice(0, 8)}
+              </span>
+            </div>
+            {renderOriginal(detail.originalPrompt)}
+          </div>
+          {/* 下半:IR 优化后提示词;重新优化按钮放在返回提示词输入框上方(用户 2026-10-31 指定位置) */}
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <span className="text-xs text-text-muted">
+                IR 优化后提示词{reprocessing ? '(重新优化中…)' : ''}
+              </span>
+              {onReoptimize && (
+                <Button
+                  type="primary"
+                  size="small"
+                  icon={<RefreshCw size={14} />}
+                  loading={reprocessing}
+                  onClick={handleReoptimize}
+                  className="bg-accent-primary border-0"
+                >
+                  重新 IR 优化
+                </Button>
+              )}
+            </div>
+            <Input.TextArea
+              value={detail.processedPrompt || ''}
+              readOnly
+              autoSize={{ minRows: 8, maxRows: 20 }}
+              className="bg-bg-tertiary border-border font-mono text-xs"
+              placeholder="尚未优化"
+            />
+            {/* 提示词中 [图片N] 标记对应的参考图(编号一一对照,琥珀色高亮与上下普通区块区分) */}
+            {(() => {
+              const indices = extractImageIndices(detail.processedPrompt || '');
+              if (indices.length === 0) return null;
+              return (
+                <div className="mt-2 rounded-lg border border-amber-500/50 bg-amber-500/5 p-2">
+                  <div className="text-xs font-medium text-amber-600 mb-2">
+                    提示词中的参考图片(图片N 与上方提示词中的 [图片N] 一一对应)
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {indices.map((n) => {
+                      const url = referenceImages[n - 1];
+                      // asset:// 为厂商资产库引用(仅 volcengine 合规模型出现,H3 不会命中),img 无法加载,降级占位
+                      const displayable = !!url && !url.startsWith('asset://');
+                      return (
+                        <div key={n} className="flex flex-col items-center gap-1">
+                          {displayable ? (
+                            <Image
+                              src={url}
+                              width={96}
+                              height={96}
+                              className="object-cover rounded-md"
+                            />
+                          ) : (
+                            <div className="w-24 h-24 rounded-md bg-bg-secondary flex items-center justify-center text-xs text-text-muted text-center px-1">
+                              图片{n}
+                              <br />
+                              ({url ? '资产引用,无法预览' : '未找到'})
+                            </div>
+                          )}
+                          <span className="text-[10px] font-medium text-amber-600">图片{n}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
+        </div>
+      )}
+      </>
+    </Modal>
+  );
+};

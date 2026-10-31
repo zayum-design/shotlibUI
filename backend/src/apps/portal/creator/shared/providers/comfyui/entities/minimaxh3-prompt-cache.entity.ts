@@ -54,6 +54,8 @@ export class MinimaxH3PromptCacheEntity {
    * 生成该行的 IR 后端:official(MiniMax 云端 /v2/h3_context_ir) | skill(本地 LLM
    * 按官方开源 h3-prompt-writing skill 改写)。切换 MINIMAXH3_IR_BACKEND 后旧行
    * 自动整体失效一次(行可用比较含 backend 相等校验),避免跨后端脏复用。
+   * 过渡期例外(2026-10-29 修订,v2):official 产物无条件直接复用——不再做任何对比、
+   * 不重跑 IR(校验已暂时注释)。
    */
   @Column({ type: 'varchar', length: 16, name: 'ir_backend', default: 'official' })
   ir_backend: string;

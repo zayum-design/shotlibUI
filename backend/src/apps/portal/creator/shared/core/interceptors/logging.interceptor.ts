@@ -188,12 +188,60 @@ export class LoggingInterceptor implements NestInterceptor {
   }
 
   /**
+   * stdout 单条日志的最大字符数(约 4KB)。
+   * 背景:export-zip / sync 等端点的请求体携带全量 workflowData(数 MB),
+   * 全量 stringify 打进 stdout 会把 nohup 单文件日志(.build/backend.log)
+   * 撑到数百 MB。stdout 只保留摘要;完整 body 仍写入按分钟分片的 api 日志文件
+   * (writeToLogFile,排障事实源)。
+   */
+  private readonly MAX_CONSOLE_LOG_CHARS = 4000;
+
+  /**
+   * 生成 stdout 版日志:超限时截断大字段(body/data/systemPrompt),保留定位信息与内容预览
+   */
+  private stringifyForConsole(entry: RequestLogEntry | ResponseLogEntry): string {
+    // 第一次用无缩进快速测长(带缩进序列化更慢且更占内存,大 body 时差距明显)
+    const rawLength = JSON.stringify(entry).length;
+    if (rawLength <= this.MAX_CONSOLE_LOG_CHARS) {
+      return JSON.stringify(entry, null, 2);
+    }
+    const truncated: Record<string, any> = { ...entry };
+    const preview = (value: any): any => {
+      const s = JSON.stringify(value);
+      return `[截断:全量 ${s.length} 字符] ${s.substring(0, 200)}...`;
+    };
+    if ('body' in truncated && truncated.body !== undefined) {
+      truncated.body = preview(truncated.body);
+    }
+    if ('data' in truncated && truncated.data !== undefined) {
+      truncated.data = preview(truncated.data);
+    }
+    if ('error' in truncated && typeof truncated.error === 'string') {
+      truncated.error = preview(truncated.error);
+    }
+    // LLM 请求的 systemPrompt 是全量提示词(可达数万字符),同样截断
+    if (
+      'systemPrompt' in truncated &&
+      typeof truncated.systemPrompt === 'string' &&
+      truncated.systemPrompt.length > 200
+    ) {
+      truncated.systemPrompt = preview(truncated.systemPrompt);
+    }
+    let text = JSON.stringify(truncated, null, 2);
+    // 极端情况(单字段 preview 后仍超限,如 headers 异常大)兜底硬截断
+    if (text.length > this.MAX_CONSOLE_LOG_CHARS) {
+      text = text.substring(0, this.MAX_CONSOLE_LOG_CHARS) + '...[硬截断]';
+    }
+    return text;
+  }
+
+  /**
    * 记录请求日志
    */
   private logRequest(logEntry: RequestLogEntry, isLLMRequest: boolean): void {
-    // 控制台输出
+    // 控制台输出(stdout 版:大 body 截断,全量在 api 分片日志文件)
     this.requestLogger.debug(
-      `[${logEntry.requestId}] Request: ${JSON.stringify(logEntry, null, 2)}`,
+      `[${logEntry.requestId}] Request: ${this.stringifyForConsole(logEntry)}`,
     );
 
     // 所有请求都写入日志文件（不只是 LLM 请求）
@@ -208,9 +256,9 @@ export class LoggingInterceptor implements NestInterceptor {
    * 记录响应日志
    */
   private logResponse(logEntry: ResponseLogEntry, isLLMRequest: boolean): void {
-    // 控制台输出
+    // 控制台输出(stdout 版:大 data 截断,全量在 api 分片日志文件)
     this.responseLogger.debug(
-      `[${logEntry.requestId}] Response: ${JSON.stringify(logEntry, null, 2)}`,
+      `[${logEntry.requestId}] Response: ${this.stringifyForConsole(logEntry)}`,
     );
 
     // 所有响应都写入日志文件（不只是 LLM 请求）

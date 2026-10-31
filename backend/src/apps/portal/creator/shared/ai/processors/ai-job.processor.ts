@@ -17,6 +17,7 @@ import {
 } from '@/shared/processing/dto/music-processing.dto';
 import { CostPolicy } from '@/shared/billing/cost-policy';
 import { VariantConcurrencyGuard } from '../application/variant-concurrency.guard';
+import { PollingMode } from '../domain/types/task-status.enum';
 
 interface GenerateScriptJobData {
   modelId: string;
@@ -326,6 +327,14 @@ interface GenerateLyricsJobData {
     taskType: string;
   };
 }
+
+/**
+ * 视频延迟自轮询唤醒上限：与旧 SERVER_SIDE 轮询预算(VIDEO_POLLING_CONFIG:
+ * 720 次×10s=2 小时)对齐——真实 GPU 服务器/参考图多的任务常超 10 分钟,
+ * 2026-10-30 stable 实测 9:16/10s/7 参考图任务 11 分钟才完成。
+ * 入队 attempts 须 ≥ 本值 + 提交重试预算(见 episodes.controller)。
+ */
+export const VIDEO_JOB_MAX_POLL_WAKES = 720;
 
 @Processor('creator-ai-generation')
 export class AiJobProcessor {
@@ -1190,94 +1199,59 @@ export class AiJobProcessor {
       memberId,
       projectId,
     } = job.data;
-    const release = await this.concurrencyGuard.acquire(
-      model || 'default-video',
-      'video',
-      { jobId: job.id as string, memberId: job.data.memberId },
-    );
-    // 取消检查点：job 在守卫排队期间被用户取消时，立即释放并中止（不提交模型、不计费）
-    if (this.concurrencyGuard.consumeCancellation(job.id as string)) {
-      release();
-      // discard() 标记 job 不再重试：全局 defaultJobOptions.attempts=3 会把
-      // 「任务已被用户取消」判定为失败并重试——已取消的任务会复活、重新提交模型、
-      // 重新占用并发许可（实测根因：取消成功 30s 后任务又跑起来，队列被僵尸任务堵死）
-      await job.discard();
-      throw new Error('任务已被用户取消');
-    }
     this.logger.log(
       `[Job ${job.id}] Starting generate-video-with-frames for ${episodeId}`,
     );
-    const startTime = Date.now();
-    // 重启恢复钩子提到 try 外:catch 需据 resumeTaskId 判定「恢复失败」并 discard 终止重试
-    const videoResumeHooks = await this.buildVideoResumeHooks(job);
     try {
-      const result = await this.episodesService.generateVideoWithFrames(
-        episodeId,
-        {
-          videoPrompt,
-          firstFrameUrl,
-          lastFrameUrl,
-          model,
-          generateAudio,
-          ratio,
-          duration,
-          resolution,
-        },
+      const outcome = await this.runRemoteVideoJob(
+        job,
+        model || 'default-video',
         memberId,
-        projectId,
-        undefined,
-        videoResumeHooks,
+        ({ onTaskId }) =>
+          this.episodesService.generateVideoWithFrames(
+            episodeId,
+            {
+              videoPrompt,
+              firstFrameUrl,
+              lastFrameUrl,
+              model,
+              generateAudio,
+              ratio,
+              duration,
+              resolution,
+            } as any,
+            memberId,
+            projectId,
+            // CLIENT_SIDE：提交后立即返回 taskId，不在 handler 里阻塞轮询——
+            // 轮询由哨兵错误驱动 Bull 转 delayed 自唤醒，不占 worker 槽位
+            PollingMode.CLIENT_SIDE,
+            { onTaskId },
+          ),
       );
-
-      if (!result.success) {
-        throw new Error(result.message || '视频生成服务调用失败');
-      }
-
-      // 视频服务是异步的，如果返回了 taskId 但 videoUrl 为空，需要轮询等待视频完成
-      if (result.data?.taskId && !result.data?.videoUrl) {
-        const videoUrl = await this.pollVideoTask(
-          job.id as string,
-          result.data.taskId,
-          model,
-          memberId,
-          job.data.projectType,
-          job.data.projectId,
-        );
-        const durationMs = Date.now() - startTime;
-        this.logger.log(
-          `[Job ${job.id}] generate-video-with-frames completed after polling in ${durationMs}ms`,
-        );
-        return {
-          success: true,
-          data: { videoUrl, taskId: result.data.taskId },
-          duration: durationMs,
-        };
-      }
-
-      // SERVER_SIDE 轮询已完成，直接记录 tokens
-      if (result.data?.videoUrl) {
-        await this.recordTokenUsage(
-          job.id as string,
-          model,
-          result.data.tokens,
-        );
-      }
-
-      const durationMs = Date.now() - startTime;
       this.logger.log(
-        `[Job ${job.id}] generate-video-with-frames completed in ${durationMs}ms`,
+        `[Job ${job.id}] generate-video-with-frames completed in ${outcome.duration}ms`,
       );
-      return { success: true, data: result.data, duration: durationMs };
+      return outcome;
     } catch (error: any) {
+      if (this.isVideoPendingError(error)) {
+        // 哨兵：远端任务在途，Bull 已转 delayed 等待下一拍，不是失败
+        throw error;
+      }
       this.logger.error(
         `[Job ${job.id}] generate-video-with-frames failed: ${error.message}`,
       );
-      await this.refundOnJobFailure(job);
-      // IR 优化失败(service 层已自动重试满次):同 generate-video,Bull 不再重试,
+      // __userCancelled(守卫排队期间被用户取消)沿用旧行为:不退款
+      if (!error?.__userCancelled) {
+        await this.refundOnJobFailure(job);
+      }
+      // IR 优化失败(service 层已自动重试满次):Bull 不再重试,
       // 避免 3×3 放大;重试交给前端任务条目的重试按钮
       // fixes-20261022-1: 「IR 已中止」同列——永久性错误,Bull 重试只会空转,直接 discard。
       if (/Context-IR|IR 已中止/i.test(error?.message || '')) {
-        // fixes-20261020-12: 同 generate-video,Bull discard() 同步返回 undefined,不能 .catch
+        // discard 前必须释放并发租约:Bull 不再重跑 handler,租约不释放会
+        // 永久占用名额、同 variant 全队列假死(2026-10-31 实测)
+        this.concurrencyGuard.releaseByJobId(String(job.id));
+        // fixes-20261020-12: Bull discard() 同步返回 undefined,不能 .catch
         try {
           await job.discard();
         } catch {
@@ -1287,20 +1261,7 @@ export class AiJobProcessor {
           `[Job ${job.id}] IR 优化已重试满次仍失败, discard 终止 Bull 重试(重试交给前端重试按钮)`,
         );
       }
-      // 恢复路径失败(resumeTaskId 指向的远端任务已不存在):discard 终止 Bull 重试
-      if (videoResumeHooks?.resumeTaskId) {
-        try {
-          await job.discard();
-        } catch {
-          /* discard 失败不遮蔽原始错误 */
-        }
-        this.logger.warn(
-          `[Job ${job.id}] 恢复失败(resumeTaskId=${videoResumeHooks.resumeTaskId.slice(0, 8)}…远端任务不存在),已 discard 终止重试`,
-        );
-      }
       throw error;
-    } finally {
-      release();
     }
   }
 
@@ -1325,20 +1286,6 @@ export class AiJobProcessor {
       memberId,
       projectId,
     } = job.data;
-    const release = await this.concurrencyGuard.acquire(
-      model || 'default-video',
-      'video',
-      { jobId: job.id as string, memberId: job.data.memberId },
-    );
-    // 取消检查点：job 在守卫排队期间被用户取消时，立即释放并中止（不提交模型、不计费）
-    if (this.concurrencyGuard.consumeCancellation(job.id as string)) {
-      release();
-      // discard() 标记 job 不再重试：全局 defaultJobOptions.attempts=3 会把
-      // 「任务已被用户取消」判定为失败并重试——已取消的任务会复活、重新提交模型、
-      // 重新占用并发许可（实测根因：取消成功 30s 后任务又跑起来，队列被僵尸任务堵死）
-      await job.discard();
-      throw new Error('任务已被用户取消');
-    }
     console.log(
       `[AiJobProcessor] generate-video-with-references START jobId=${job.id} episodeId=${episodeId} model=${model} ratio=${ratio} duration=${duration} refImages=${referenceImageUrls?.length ?? 0} refAudios=${referenceAudios?.length ?? 0}`,
     );
@@ -1352,75 +1299,45 @@ export class AiJobProcessor {
         referenceImageUrls,
       );
     }
-    this.logger.log(
-      `[Job ${job.id}] Starting generate-video-with-references for ${episodeId}`,
-    );
-    const startTime = Date.now();
-    // 重启恢复钩子提到 try 外:catch 需据 resumeTaskId 判定「恢复失败」并 discard 终止重试
-    const videoResumeHooks = await this.buildVideoResumeHooks(job);
     try {
-      const result = await this.episodesService.generateVideoWithReferences(
-        episodeId,
-        {
-          videoPrompt,
-          referenceImageUrls,
-          referenceVideos,
-          referenceAudios,
-          referenceAudioMap,
-          firstFrameUrl,
-          lastFrameUrl,
-          derivativeFirstFrames,
-          model,
-          ratio,
-          duration,
-          resolution,
-        },
+      const outcome = await this.runRemoteVideoJob(
+        job,
+        model || 'default-video',
         memberId,
-        projectId,
-        undefined,
-        videoResumeHooks,
+        ({ onTaskId }) =>
+          this.episodesService.generateVideoWithReferences(
+            episodeId,
+            {
+              videoPrompt,
+              referenceImageUrls,
+              referenceVideos,
+              referenceAudios,
+              referenceAudioMap,
+              firstFrameUrl,
+              lastFrameUrl,
+              derivativeFirstFrames,
+              model,
+              ratio,
+              duration,
+              resolution,
+            },
+            memberId,
+            projectId,
+            // CLIENT_SIDE：提交后立即返回 taskId，不在 handler 里阻塞轮询——
+            // 轮询由哨兵错误驱动 Bull 转 delayed 自唤醒，不占 worker 槽位
+            PollingMode.CLIENT_SIDE,
+            { onTaskId },
+          ),
       );
-
-      if (!result.success) {
-        throw new Error(result.message || '视频生成服务调用失败');
-      }
-
-      // 视频服务是异步的，如果返回了 taskId 但 videoUrl 为空，需要轮询等待视频完成
-      if (result.data?.taskId && !result.data?.videoUrl) {
-        const videoUrl = await this.pollVideoTask(
-          job.id as string,
-          result.data.taskId,
-          model,
-          memberId,
-          job.data.projectType,
-          job.data.projectId,
-        );
-        const durationMs = Date.now() - startTime;
-        this.logger.log(
-          `[Job ${job.id}] generate-video-with-references completed after polling in ${durationMs}ms`,
-        );
-        return {
-          success: true,
-          data: { videoUrl, taskId: result.data.taskId },
-          duration: durationMs,
-        };
-      }
-
-      // SERVER_SIDE 轮询已完成，直接记录 tokens
-      if (result.data?.videoUrl) {
-        await this.recordTokenUsage(
-          job.id as string,
-          model,
-          result.data.tokens,
-        );
-      }
-
-      const durationMs = Date.now() - startTime;
       this.logger.log(
-        `[Job ${job.id}] generate-video-with-references completed in ${durationMs}ms`,
+        `[Job ${job.id}] generate-video-with-references completed in ${outcome.duration}ms`,
       );
-      return { success: true, data: result.data, duration: durationMs };
+      return outcome;
     } catch (error: any) {
+      if (this.isVideoPendingError(error)) {
+        // 哨兵：远端任务在途，Bull 已转 delayed 等待下一拍，不是失败
+        throw error;
+      }
       console.error(
         `[AiJobProcessor] generate-video-with-references FAILED jobId=${job.id} episodeId=${episodeId} model=${model}`,
       );
@@ -1433,11 +1350,16 @@ export class AiJobProcessor {
       this.logger.error(
         `[Job ${job.id}] generate-video-with-references failed: ${error.message}`,
       );
-      await this.refundOnJobFailure(job);
+      // __userCancelled(守卫排队期间被用户取消)沿用旧行为:不退款
+      if (!error?.__userCancelled) {
+        await this.refundOnJobFailure(job);
+      }
       // IR 优化失败(service 层已自动重试满次):同 generate-video,Bull 不再重试,
       // 避免 3×3 放大;重试交给前端任务条目的重试按钮
       // fixes-20261022-1: 「IR 已中止」同列——永久性错误,Bull 重试只会空转,直接 discard。
       if (/Context-IR|IR 已中止/i.test(error?.message || '')) {
+        // discard 前必须释放并发租约:同 with-frames,防名额永久泄漏
+        this.concurrencyGuard.releaseByJobId(String(job.id));
         // fixes-20261020-12: 同 generate-video,Bull discard() 同步返回 undefined,不能 .catch
         try {
           await job.discard();
@@ -1448,21 +1370,7 @@ export class AiJobProcessor {
           `[Job ${job.id}] IR 优化已重试满次仍失败, discard 终止 Bull 重试(重试交给前端重试按钮)`,
         );
       }
-      // 恢复路径失败(resumeTaskId 指向的远端任务已不存在,如 ComfyUI history 被清/
-      // mock 重启):Bull 重试只会反复恢复同一死 taskId,白占并发槽——discard 终止
-      if (videoResumeHooks?.resumeTaskId) {
-        try {
-          await job.discard();
-        } catch {
-          /* discard 失败不遮蔽原始错误 */
-        }
-        this.logger.warn(
-          `[Job ${job.id}] 恢复失败(resumeTaskId=${videoResumeHooks.resumeTaskId.slice(0, 8)}…远端任务不存在),已 discard 终止重试`,
-        );
-      }
       throw error;
-    } finally {
-      release();
     }
   }
 
@@ -1500,57 +1408,253 @@ export class AiJobProcessor {
   }
 
   /**
-   * 轮询视频生成任务状态，直到视频完成或失败
+   * 远端视频任务统一执行器（frames/references 两个 handler 共用）：
+   * - 提交拍：acquireKeyed 占并发守卫（跨唤醒幂等），CLIENT_SIDE 提交拿到 taskId
+   *   后立即同步落盘 job.progress 并抛哨兵错误——Bull 按 per-job fixed backoff 转
+   *   delayed 自动重试，worker 槽位随即释放；
+   * - 轮询拍：凭落盘的 taskId 单拍查询远端，完成/失败/超时才终结。
+   * 全程只有提交拍（含 adapter 内 IR 优化）占 Bull worker 槽位，
+   * 轮询窗口（最长 120 拍×5s=10 分钟）任务处于 delayed 态，不持 Redis 锁。
+   *
+   * 重启恢复：delayed 任务跨重启天然存活；重启后唤醒拍读到 taskId 只续查、绝不重复提交
+   * （取代旧 buildVideoResumeHooks 钩子，语义更强且无需 service 层 resumeTaskId 特判）。
    */
-  private async pollVideoTask(
-    jobId: string,
-    taskId: string,
-    modelId?: string,
-    memberId?: number,
-    projectType?: string,
-    projectId?: string,
-  ): Promise<string> {
-    const maxAttempts = 120; // 最多轮询 120 次（10 分钟，每 5 秒一次）
-    const interval = 5000;
+  private async runRemoteVideoJob(
+    job: Job<any>,
+    model: string,
+    memberId: number | undefined,
+    submitFn: (hooks: { onTaskId: (taskId: string) => void }) => Promise<{
+      success: boolean;
+      message?: string;
+      data?: any;
+    }>,
+  ): Promise<{ success: true; data: any; duration: number }> {
+    const jobId = String(job.id);
+    const startTime = Date.now();
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, interval));
+    // 1) 轮询拍：taskId 已落盘（job.progress），单拍查询，绝不重复提交
+    let persistedTaskId: string | undefined;
+    try {
+      // bull v4 的 progress() 无参为同步取值（非 Promise），不可 .catch
+      const prev = job.progress() as { taskId?: string } | null;
+      if (prev && typeof prev === 'object') persistedTaskId = prev.taskId;
+    } catch {
+      persistedTaskId = undefined;
+    }
 
+    if (persistedTaskId) {
+      const wakes = (job.data?._pollWakes ?? 0) as number;
+      this.logger.log(
+        `[Job ${jobId}] 视频延迟自轮询 第${wakes + 1}/${VIDEO_JOB_MAX_POLL_WAKES} 拍 taskId=${persistedTaskId.slice(0, 8)}…`,
+      );
       let status;
       try {
-        status = await this.videoProcessingService.queryTaskStatus(
-          taskId,
-          modelId,
-          memberId,
-          projectType,
-          projectId,
+        // 硬超时兜底:fetchWithTimeout 只覆盖到响应头,响应体流中途停滞
+        // (ComfyUI/中间盒静默断流)会让 resp.json() 永久挂起——实测 handler 卡死
+        // 50+ 分钟、并发租约泄漏、同 variant 全队列排队假死(2026-10-31 build)。
+        // 超时不终结,按瞬态失败下一拍重试。
+        status = await this.withTimeout(
+          this.videoProcessingService.queryTaskStatus(
+            persistedTaskId,
+            model,
+            memberId,
+            job.data?.projectType,
+            job.data?.projectId,
+          ),
+          40_000,
+          `queryTaskStatus 40s 硬超时 taskId=${persistedTaskId.slice(0, 8)}…`,
         );
-      } catch (error: any) {
+      } catch (queryError: any) {
+        // 查询瞬态失败（网络抖动/厂商 5xx）：不终结，下一拍重试
         this.logger.warn(
-          `[Job ${jobId}] pollVideoTask attempt ${attempt} query error: ${error.message}`,
+          `[Job ${jobId}] 轮询拍查询失败(下拍重试): ${queryError?.message}`,
         );
-        continue;
+        throw this.createVideoPendingError();
       }
-
-      this.logger.log(
-        `[Job ${jobId}] pollVideoTask attempt ${attempt}/${maxAttempts}: status=${status.status}`,
-      );
-
       if (status.videoUrl) {
-        await this.recordTokenUsage(jobId, modelId, status.tokens);
-        return status.videoUrl;
+        await this.recordTokenUsage(jobId, model, status.tokens);
+        this.concurrencyGuard.releaseByJobId(jobId);
+        const totalMs = Date.now() - startTime;
+        this.logger.log(
+          `[Job ${jobId}] 远端视频完成(第${wakes + 1}拍),本轮单拍查询,总耗时 ${totalMs}ms`,
+        );
+        return {
+          success: true,
+          data: { videoUrl: status.videoUrl, taskId: persistedTaskId },
+          duration: totalMs,
+        };
       }
-
       if (status.status === 'failed' || status.error) {
+        this.concurrencyGuard.releaseByJobId(jobId);
+        // 终态失败必须 discard:Bull 全局/入队 attempts 预算(730)会把同一终态错误
+        // 重放 730 次——实测「任务已在 ComfyUI 侧被取消或删除」每 10s 重试一轮,
+        // 前端永远看到「排队中」(fixes-20261030-1)
+        try {
+          await job.discard();
+        } catch {
+          /* discard 失败不遮蔽原始错误 */
+        }
         const errorMessage =
           typeof status.error === 'string'
             ? status.error
             : status.error?.message;
         throw new Error(errorMessage || '视频生成失败');
       }
+      if (wakes + 1 >= VIDEO_JOB_MAX_POLL_WAKES) {
+        this.concurrencyGuard.releaseByJobId(jobId);
+        try {
+          await job.discard();
+        } catch {
+          /* discard 失败不遮蔽原始错误 */
+        }
+        throw new Error('视频生成轮询超时');
+      }
+      // 未完成：计拍后抛哨兵，Bull 转 delayed 等下一拍
+      await job.update({ ...job.data, _pollWakes: wakes + 1 });
+      throw this.createVideoPendingError();
     }
 
-    throw new Error('视频生成轮询超时');
+    // 2) 提交拍
+    await this.concurrencyGuard.acquireKeyed(jobId, model, 'video', memberId);
+    // 取消检查点：job 在守卫排队期间被用户取消时，立即释放并中止（不提交模型、不计费）
+    if (this.concurrencyGuard.consumeCancellation(jobId)) {
+      this.concurrencyGuard.releaseByJobId(jobId);
+      // discard() 标记 job 不再重试——已取消的任务若重试会复活、重新提交模型、
+      // 重新占用并发许可（实测根因：取消成功 30s 后任务又跑起来，队列被僵尸任务堵死）
+      await job.discard();
+      // __userCancelled 标记：沿用旧行为——检查点在 try 之外时不退款；
+      // 现在检查点移入 runRemoteVideoJob 内部，靠该标记让 handler catch 跳过退款
+      const cancelledErr: any = new Error('任务已被用户取消');
+      cancelledErr.__userCancelled = true;
+      throw cancelledErr;
+    }
+    const submitAttempts = (job.data?._submitAttempts ?? 0) as number;
+    let capturedTaskId: string | undefined;
+    try {
+      // 硬超时兜底(同轮询拍 rationale):提交链路含 IR 优化(20~95s)+prompt 提交,
+      // 响应体流中途停滞会让 submit 永久挂起——按提交失败计数,_submitAttempts
+      // 兜死重复提交,5 分钟预算给足 IR 峰值
+      const result = await this.withTimeout(
+        submitFn({
+          onTaskId: (taskId: string) => {
+            capturedTaskId = taskId;
+          },
+        }),
+        300_000,
+        '视频提交 5 分钟硬超时',
+      );
+      if (!result.success) {
+        throw new Error(result.message || '视频生成服务调用失败');
+      }
+      if (!capturedTaskId && result.data?.taskId) {
+        capturedTaskId = result.data.taskId;
+      }
+      if (capturedTaskId && !result.data?.videoUrl) {
+        // taskId 同步落盘：不等 onTaskId 异步回调（重启窗口内回调可能未写入），
+        // 消「提交成功但 taskId 未持久化→重试重复提交」竞态
+        try {
+          await job.progress({ taskId: capturedTaskId });
+        } catch {
+          /* 落盘失败由 onTaskId 回调兜底 */
+        }
+        await job.update({
+          ...job.data,
+          _submitAttempts: submitAttempts + 1,
+          _pollWakes: 0,
+        });
+        this.logger.log(
+          `[Job ${jobId}] 已提交远端 taskId=${capturedTaskId.slice(0, 8)}…,转延迟自轮询(释放 worker 槽位)`,
+        );
+        throw this.createVideoPendingError();
+      }
+      // 个别厂商 SERVER_SIDE 即完成（videoUrl 已带）：直接终结
+      if (result.data?.videoUrl) {
+        await this.recordTokenUsage(jobId, model, result.data.tokens);
+      }
+      this.concurrencyGuard.releaseByJobId(jobId);
+      return {
+        success: true,
+        data: result.data,
+        duration: Date.now() - startTime,
+      };
+    } catch (error: any) {
+      if (this.isVideoPendingError(error)) {
+        throw error;
+      }
+      // 提交响应体停滞但远端可能已受理(onTaskId 先于响应拿到 taskId):落盘转
+      // 轮询拍,下轮凭 taskId 续查——绝不重复提交模型(防重复计费/双任务)
+      if (capturedTaskId) {
+        try {
+          await job.progress({ taskId: capturedTaskId });
+        } catch {
+          /* 落盘失败由 onTaskId 回调兜底 */
+        }
+        this.logger.warn(
+          `[Job ${jobId}] 提交响应异常但已拿到 taskId=${capturedTaskId.slice(0, 8)}…,转轮询拍续查(不重复提交)`,
+        );
+        throw this.createVideoPendingError();
+      }
+      // 提交期失败：Bull 会按 attempts 重试，但每次都重复提交模型有实际代价
+      // （重复计费/远端僵尸任务）——提交最多 3 次，超出即 discard 终止
+      const nextAttempts = submitAttempts + 1;
+      try {
+        await job.update({ ...job.data, _submitAttempts: nextAttempts });
+      } catch {
+        /* 计数失败不遮蔽原始错误 */
+      }
+      if (nextAttempts >= 3) {
+        // discard 前必须释放并发租约:Bull 不再重跑 handler,finally 兜底不到,
+        // 否则名额永久泄漏、同 variant 全队列假死(2026-10-31 实测)
+        this.concurrencyGuard.releaseByJobId(jobId);
+        try {
+          await job.discard();
+        } catch {
+          /* discard 失败不遮蔽原始错误 */
+        }
+        this.logger.warn(
+          `[Job ${jobId}] 视频提交失败已达 3 次, discard 终止 Bull 重试(防重复提交放大)`,
+        );
+      }
+      throw error;
+    }
+  }
+
+  /** 哨兵错误标记：远端视频在途， Bull 转 delayed 等下一拍——不是失败 */
+  private static readonly VIDEO_POLLING_PENDING =
+    '__VIDEO_POLLING_PENDING__';
+
+  private createVideoPendingError(): Error {
+    const err: any = new Error(AiJobProcessor.VIDEO_POLLING_PENDING);
+    err.__videoPending = true;
+    return err;
+  }
+
+  private isVideoPendingError(err: any): boolean {
+    return (
+      !!err?.__videoPending ||
+      err?.message === AiJobProcessor.VIDEO_POLLING_PENDING
+    );
+  }
+
+  /** Promise 硬超时封装:超时以 Error 拒绝(调用方按瞬态失败处理) */
+  private withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(label));
+        // race 已拒绝,迟到(超时后)的原始拒绝需被消费,防 unhandledRejection
+        promise.catch(() => {});
+      }, ms);
+      promise.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
   }
 
   /**

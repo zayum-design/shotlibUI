@@ -311,6 +311,13 @@ export interface WorkflowState {
   ) => Promise<boolean>;
   // 把一个片段选定的视频设置（分辨率/模型等）同步到本集所有未删除片段并一次性持久化
   syncVideoSettingsToAllEpisodes: (computeUpdates: (ep: Episode) => Partial<Episode>) => void;
+  /**
+   * 统一视频模型变更入口(批量档/PC单卡/移动端单卡三端共用):
+   * 写全局 videoModel + 把 model/时长校正/生成方式回退同步到全部片段。
+   * 批量提交逐片段读 episode.model,只写全局不同步片段会导致批量档位静默失效
+   * (2026-10-29 实证:build 库 69 条任务全部落 minimax-h3-r2v,与用户所选档位无关)。
+   */
+  applyVideoModelToAllEpisodes: (model: string) => void;
   addEpisode: () => string;
   reorderEpisodes: (activeId: string, overId: string) => void;
   insertEpisodeAfter: (afterEpisodeId: string, episode: Episode) => string;
@@ -336,7 +343,7 @@ export interface WorkflowState {
   cancelBatchVideoItem: (episodeId: string) => void;
   resumeBatchVideoQueueIfNeeded: () => void;
   /** 手动重试某片段的 H3 Context-IR 提示词优化（任务抽屉 IR 失败条目「重试」按钮） */
-  retryIrTask: (episodeId: string) => Promise<boolean>;
+  retryIrTask: (episodeId: string) => Promise<string | null>;
   /** [Step5] 合并当前分集已生成的片段视频为完整短片 */
   composeEpisodeVideos: () => Promise<void>;
   checkPendingVideoTasks: () => void;

@@ -162,7 +162,9 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     if (template['r2v']) {
       prompt = prompt
         .replace(/\[视频(\d+)\]/g, '<Video $1>')
-        .replace(/\[图(\d+)\]/g, '<Picture $1>');
+        // [图N] 与 [图片N] 都是生产形态(道具引用多为后者;2026-10-30 实测黑石赌场片段
+        // [图片2] 未转换导致道具图锚点全丢),两种都转
+        .replace(/\[图片?(\d+)\]/g, '<Picture $1>');
     } else if (referenceVideoUrls.length > 0) {
       prompt = prompt.replace(/\[视频(\d+)\]/g, '<Video $1>');
     }
@@ -267,14 +269,24 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
         const picNum = baseUrls.length + i + 1;
         derivFrameOrigIdxByPicNum.set(picNum, baseUrls.length + i);
         const guidance = `首帧严格参考 <Picture ${picNum}>，`;
-        const anchor = new RegExp(`【分镜${f.shotIndex + 1}\\s*\\|`, 'i');
-        if (anchor.test(prompt)) {
-          prompt = prompt.replace(anchor, `${guidance}【分镜${f.shotIndex + 1} |`);
+        const shotNo = f.shotIndex + 1;
+        const zhAnchor = new RegExp(`【分镜${shotNo}\\s*\\|`, 'i');
+        // direct IR 产物用英文 [Shot N] 结构(2026-10-31 实测:中文锚点永远 miss,
+        // 前缀回注把引导语堆到 subject_definitions 之前,模型不与 Shot 关联,首帧失效)。
+        // 英文锚点命中时注入到该分镜描述内部,保持首帧引导与镜头的绑定关系。
+        const shotAnchor = new RegExp(`\\[Shot ${shotNo}\\]`, 'i');
+        if (zhAnchor.test(prompt)) {
+          prompt = prompt.replace(zhAnchor, `${guidance}【分镜${shotNo} |`);
           logger.log(
-            `[ComfyUI] 衍生尾帧后置拼接 shot=${f.shotIndex} → <Picture ${picNum}> 锚点命中`,
+            `[ComfyUI] 衍生尾帧后置拼接 shot=${f.shotIndex} → <Picture ${picNum}> 中文锚点命中`,
+          );
+        } else if (shotAnchor.test(prompt)) {
+          prompt = prompt.replace(shotAnchor, `[Shot ${shotNo}] ${guidance}`);
+          logger.log(
+            `[ComfyUI] 衍生尾帧后置拼接 shot=${f.shotIndex} → <Picture ${picNum}> [Shot]锚点命中(注入分镜内)`,
           );
         } else {
-          // IR 输出是 [Shot 1] 英文结构,【分镜k|锚点大概率不在——累积后单次前缀回注,保持分镜顺序
+          // 两种锚点都不在(异常产物)——累积后单次前缀回注兜底
           missedGuidances.push(guidance);
           logger.log(
             `[ComfyUI] 衍生尾帧后置拼接 shot=${f.shotIndex} → <Picture ${picNum}> 锚点miss,待前缀回注`,

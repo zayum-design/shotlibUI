@@ -57,6 +57,35 @@ export class QueueStatusController {
     }
   }
 
+  /**
+   * 尽力召回 ComfyUI 远端任务：/interrupt(中断 running) + 删 history + 删 /queue 条目。
+   * 删 /queue 不可缺：interrupt 只对正在执行的任务生效，queue_pending 里排队的任务
+   * 删不掉——多轮停止后僵尸任务在远端越积越多，新任务全排在后面
+   * (build 版实测:排队第 19 位,视频迟迟不返回的另一半根因,2026-10-20)。
+   * 失败不抛：任务将自然结束(轮询侧查询到已删除即失败)。
+   */
+  private async recallComfyuiRemoteTask(taskId: string): Promise<boolean> {
+    const base = getComfyBaseUrl().replace(/\/$/, '');
+    try {
+      await comfyFetcher(`${base}/interrupt`, { method: 'POST', timeout: 10000 });
+      await comfyFetcher(`${base}/history/${encodeURIComponent(taskId)}`, {
+        method: 'DELETE',
+        timeout: 10000,
+      });
+      // 清除远端队列条目(running + pending 一并):ComfyUI 协议 POST /queue
+      // body {delete:[prompt_id]}。comfyFetcher 不支持 body,用原生 fetch
+      await fetch(`${base}/queue`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ delete: [taskId] }),
+        signal: AbortSignal.timeout(10000),
+      }).catch(() => null);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   @Get('job/:id')
   async getJobStatus(
     @Param('id') jobId: string,
@@ -256,8 +285,37 @@ export class QueueStatusController {
     const state = await job.getState();
 
     if (state === 'waiting' || state === 'delayed') {
+      // 延迟自轮询中的视频任务(progress 已持久化 taskId):先尽力召回远端,
+      // 再移除 job 并释放并发守卫租约——改造后轮询期(delayed)取消从
+      // 「无法取消」升级为真正可召回;job 移除后处理器不会再醒来,
+      // finally 兜底不到,租约必须在这里释放,否则并发名额泄漏
+      let taskId: string | undefined;
+      if (
+        typeof job.name === 'string' &&
+        job.name.startsWith('generate-video')
+      ) {
+        // bull v4 job.progress() 为同步取值(非 Promise),不可 .catch
+        try {
+          taskId = ((job.progress() as unknown as { taskId?: string }) || {})
+            .taskId;
+        } catch {
+          taskId = undefined;
+        }
+      }
+      let recalled = false;
+      if (taskId) {
+        recalled = await this.recallComfyuiRemoteTask(taskId);
+      }
       await job.remove();
-      return { success: true, message: '排队任务已取消' };
+      this.concurrencyGuard.releaseByJobId(String(job.id));
+      return {
+        success: true,
+        message: taskId
+          ? recalled
+            ? '排队任务已取消，远端任务已请求召回'
+            : '排队任务已取消（远端任务无法召回时将自然结束）'
+          : '排队任务已取消',
+      };
     }
 
     if (state === 'active') {
@@ -268,11 +326,8 @@ export class QueueStatusController {
       // 运行中任务尽力取消(不再直接 400 拒绝):
       // 1. 预置守卫取消标记——Bull 若因后续失败重试,acquire 检查点消费后 discard 不复活
       // 2. 中止该片段在途 IR(下一轮询拍生效,省 20~95s)
-      // 3. 凭 job.progress 持久化的 taskId 通知 ComfyUI 中断远端任务:
-      //    /interrupt(中断 running)+ 删 history + **删 queue 条目**(/queue {delete})
-      //    第三步不可缺:interrupt 只对正在执行的任务生效,queue_pending 里排队的
-      //    任务删不掉——多轮停止后僵尸任务在远端越积越多,新任务全排在后面
-      //    (build 版实测:排队第 19 位,视频迟迟不返回的另一半根因,2026-10-20)
+      // 3. 凭 job.progress 持久化的 taskId 召回 ComfyUI 远端任务(提取为公共方法,
+      //    delayed 分支轮询期取消同样复用;尽力而为,失败时任务自然结束)
       this.concurrencyGuard.markCancelled(String(job.id));
       const episodeId = job.data?.episodeId as string | undefined;
       if (episodeId) this.minimaxH3Ir.abortEpisode(episodeId);
@@ -286,26 +341,7 @@ export class QueueStatusController {
       }
       let remoteInterrupted = false;
       if (progress?.taskId) {
-        try {
-          const base = getComfyBaseUrl().replace(/\/$/, '');
-          await comfyFetcher(`${base}/interrupt`, { method: 'POST', timeout: 10000 });
-          await comfyFetcher(`${base}/history/${encodeURIComponent(progress.taskId)}`, {
-            method: 'DELETE',
-            timeout: 10000,
-          });
-          // 清除远端队列条目(running + pending 一并):ComfyUI 协议 POST /queue
-          // body {delete:[prompt_id]}。comfyFetcher 不支持 body,用原生 fetch;
-          // 失败不阻断——轮询侧凭 history/queue 双查兜底
-          await fetch(`${base}/queue`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ delete: [progress?.taskId] }),
-            signal: AbortSignal.timeout(10000),
-          }).catch(() => null);
-          remoteInterrupted = true;
-        } catch {
-          // 远端中断尽力而为:失败时任务将自然结束(轮询侧查询到已删除即失败)
-        }
+        remoteInterrupted = await this.recallComfyuiRemoteTask(progress.taskId);
       }
       console.log(
         `[cancelJob] 运行中任务尽力取消 job=${job.id} episode=${episodeId || '-'} taskId=${progress?.taskId || '-'} 远端中断=${remoteInterrupted}`,
@@ -361,6 +397,9 @@ export class QueueStatusController {
       try {
         await job.remove();
         removedBull++;
+        // job 移除后处理器不会再醒来,finally 兜底不到——必须在这里释放
+        // 并发守卫租约,否则并发名额泄漏占死(视频延迟自轮询任务的持锁跨唤醒)
+        this.concurrencyGuard.releaseByJobId(String(job.id));
       } catch {
         // 已被处理器领取:守卫的取消标记兜底(acquire 检查点中止)
       }
@@ -370,7 +409,6 @@ export class QueueStatusController {
     // 一直滞留执行——多轮停止后僵尸堆积、新任务排长队(2026-10-20 build 版实测)
     let recalledRemote = 0;
     try {
-      const base = getComfyBaseUrl().replace(/\/$/, '');
       const activeJobs = await this.queue.getJobs(['active']);
       for (const job of activeJobs) {
         if (!job) continue;
@@ -384,21 +422,9 @@ export class QueueStatusController {
           taskId = undefined;
         }
         if (!taskId) continue;
-        try {
-          await fetch(`${base}/queue`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ delete: [taskId] }),
-            signal: AbortSignal.timeout(10000),
-          }).catch(() => null);
-          await comfyFetcher(`${base}/interrupt`, { method: 'POST', timeout: 10000 }).catch(() => null);
-          await comfyFetcher(`${base}/history/${encodeURIComponent(taskId)}`, {
-            method: 'DELETE',
-            timeout: 10000,
-          }).catch(() => null);
+        // 尽力召回远端(单个失败不阻断其余)
+        if (await this.recallComfyuiRemoteTask(taskId)) {
           recalledRemote++;
-        } catch {
-          // 单个任务召回失败不阻断其余
         }
       }
     } catch (e) {

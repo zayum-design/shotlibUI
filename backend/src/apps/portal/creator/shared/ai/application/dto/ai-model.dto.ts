@@ -117,6 +117,19 @@ export interface EpisodeShotsRegenerationOptions {
   styleGuide?: string;
 }
 
+/**
+ * 一句话故事描述 → 片段简介（Step4 片段卡片「生成简介」按钮）。
+ * 场景/角色清单仅提供名称与描述（简介不引用形象照，无需形象照字段）。
+ */
+export interface EpisodeSynopsisOptions {
+  /** 用户的一句话故事描述（唯一剧情来源，扩写不得改变其事实） */
+  idea: string;
+  /** 场景清单（名称+描述，简介中的场景名逐字取自此处） */
+  scenes?: any[];
+  /** 角色清单（名称+年龄+描述，简介中的角色名逐字取自此处） */
+  characters?: any[];
+}
+
 export interface LyricsGenerationOptions {
   prompt: string;
   style?: string;

@@ -42,6 +42,8 @@ export const MobileEpisodeCard: React.FC<MobileEpisodeCardProps> = ({ episode, e
   const prepareDerivativeFirstFrame = useWorkflowStore((s) => s.prepareDerivativeFirstFrame);
   // 分辨率/模型一处选定处处同步（并持久化）：同步 action 作用于本集所有未删除片段
   const syncVideoSettingsToAllEpisodes = useWorkflowStore((s) => s.syncVideoSettingsToAllEpisodes);
+  // 模型变更走统一入口(与 PC 单卡/批量档同源),不再本地复刻 patch 逻辑
+  const applyVideoModelToAllEpisodes = useWorkflowStore((s) => s.applyVideoModelToAllEpisodes);
   const episodeMaxDuration = useWorkflowStore((s) => s.episodeMaxDuration) || 15;
 
   const totalDuration = useMemo(
@@ -76,26 +78,9 @@ export const MobileEpisodeCard: React.FC<MobileEpisodeCardProps> = ({ episode, e
   );
 
   // 模型变化：同步到本集所有片段，并按新模型时长范围逐片段校正（复刻 PC handleVideoModelChange）
+  // 模型变化：统一入口——全局 videoModel + 全部片段 model/时长校正/生成方式回退
   const handleVideoModelChange = (model: string) => {
-    const newModel = videoModels.find((m) => m.id === model);
-    syncVideoSettingsToAllEpisodes((ep) => {
-      const newDurationConfig = newModel?.duration;
-      let newVideoDuration = ep.videoDuration ?? newDurationConfig?.default ?? 5;
-      if (newDurationConfig) {
-        if (newVideoDuration === -1 && !newDurationConfig.allowAuto) {
-          newVideoDuration = newDurationConfig.default;
-        } else if (newVideoDuration !== -1 && (newVideoDuration < newDurationConfig.min || newVideoDuration > newDurationConfig.max)) {
-          newVideoDuration = newDurationConfig.default;
-        }
-      }
-      // 新模型不支持全能参考时，重置生成方式为首尾帧
-      const supportsReferenceImage = !!newModel?.supports?.reference_image;
-      const updates: Partial<Episode> = { model, videoDuration: newVideoDuration };
-      if (!supportsReferenceImage) {
-        updates.videoGenerationMode = 'first_last_frame';
-      }
-      return updates;
-    });
+    applyVideoModelToAllEpisodes(model);
   };
 
 

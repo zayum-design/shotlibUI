@@ -131,6 +131,11 @@ export class MinimaxH3IrPreprocessRequest {
   @IsString()
   model?: string;
 
+  @ApiProperty({ description: '手动重新优化:跳过已有缓存并强制重跑(保留 inflight 单飞)', required: false })
+  @IsOptional()
+  @IsBoolean()
+  reprocess?: boolean;
+
   @ApiProperty({ description: '视频时长（秒）', required: false })
   @IsOptional()
   @IsNumber()

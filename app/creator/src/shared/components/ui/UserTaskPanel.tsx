@@ -212,11 +212,15 @@ interface TaskCardProps {
 }
 
 const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
-  const { removeTask, retryVideoTaskHandler, retryIrTaskHandler, retryImageTaskHandler, skipVideoTaskHandler, cancelTask, completeTask } = useTaskQueueStore();
+  const { removeTask, retryVideoTaskHandler, retryIrTaskHandler, retryImageTaskHandler, skipVideoTaskHandler, cancelTask, completeTask, modelNameMap } = useTaskQueueStore();
+  // 模型标签:优先显示注册短名(如「参考生视频 优化版」)，未注册回退原始 id
+  const modelLabel = task.modelVariant ? (modelNameMap[task.modelVariant] ?? task.modelVariant) : null;
   const [isRetrying, setIsRetrying] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
   const isActive = task.status === 'pending' || task.status === 'running' || task.status === 'polling';
   const resultContent = task.status === 'completed' ? extractResultContent(task.result) : { kind: 'none' as const };
+
+  /** IR 优化条目:详情入口已移至分镜设定页「增加分镜」左侧「IR 优化详情」按钮(2026-10-30) */
 
   // 并发队列信息（来自后端 VariantConcurrencyGuard，仅在排队/生成阶段存在）
   const q = task.metadata?.queue as {
@@ -520,16 +524,20 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
             <div className="flex-1 min-w-0">
               {/* 名称 + 标签 */}
               <div className="flex items-center gap-2 mb-1 flex-wrap">
-                <span className="text-sm font-medium text-text-primary truncate">{task.name}</span>
+                <span
+                  className="text-sm font-medium text-text-primary truncate"
+                >
+                  {task.name}
+                </span>
                 <Tag color={queueColor ?? taskStatusColors[task.status]} className="text-xs px-1.5 py-0">
                   {queueLabel ?? taskStatusLabels[task.status]}
                 </Tag>
                 <Tag color="purple" className="text-xs px-1.5 py-0">
                   {taskTypeLabels[task.type] || task.type}
                 </Tag>
-                {task.modelVariant && (
+                {modelLabel && (
                   <Tag color="blue" className="text-xs px-1.5 py-0" title={`使用模型: ${task.modelVariant}`}>
-                    {task.modelVariant}
+                    {modelLabel}
                   </Tag>
                 )}
               </div>
@@ -544,8 +552,8 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
                   <Clock size={11} />
                   {formatTime(task.createdAt)}
                 </span>
-                {/* 视频生成任务：轮询进行中显示已查询次数（结果到达后由下方结果区展示） */}
-                {task.type === 'episode-video' &&
+                {/* 视频/IR 优化：轮询进行中显示已查询次数（结果到达后由下方结果区展示） */}
+                {(task.type === 'episode-video' || task.type === 'minimaxh3-ir') &&
                   (task.status === 'polling' || task.status === 'running') &&
                   task.pollCount > 0 && (
                     <span className="flex items-center gap-1 text-accent-primary">
@@ -691,8 +699,9 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
         )}
 
         {/* 生成结果 */}
-        {task.status === 'failed' && task.error && (
+        {(task.status === 'failed' || task.status === 'cancelled') && task.error && (
           <div className="mt-2 text-xs text-accent-error bg-accent-error/10 p-2 rounded-lg">
+            <span className="font-medium mr-1">错误:</span>
             {task.error}
             {/* 厂商原始返回 JSON 全量展示走弹窗，错误区只留短状态（fixes-20261021-06） */}
             <ErrorDetailLink detail={task.metadata?.errorDetail} />

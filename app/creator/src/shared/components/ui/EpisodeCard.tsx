@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { Card, Button, Input, Spin, Tooltip, Modal, Slider, Checkbox, Popconfirm, Divider, Select, Tabs, Radio, Switch } from 'antd';
+import { Card, Button, Input, Spin, Tooltip, Modal, Slider, Checkbox, Popconfirm, Divider, Select, Tabs, Radio, Switch, Tag } from 'antd';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
-import { Edit3, Play, Video, Plus, Trash2, RefreshCw, Film, Image as ImageIcon, ZoomIn, CheckCircle2, ChevronLeft, ChevronRight, AlertTriangle, GitBranch } from 'lucide-react';
+import { Edit3, Play, Video, Plus, Trash2, RefreshCw, Film, Image as ImageIcon, ZoomIn, CheckCircle2, ChevronLeft, ChevronRight, AlertTriangle, GitBranch, Sparkles } from 'lucide-react';
 import type { Episode, CameraMovement, ShotType, CameraAngle, LightingType, MoodType } from '../../types';
 import { CAMERA_MOVEMENTS, SHOT_TYPES, CAMERA_ANGLES, LIGHTING_TYPES, MOOD_TYPES } from '../../types';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
@@ -24,6 +24,7 @@ import { VideoFramePickerModal } from './VideoFramePickerModal';
 import { generateShotPrompt, renderVisualPrompt, filterCharacterPortraitsByEpisode } from '@/modules/create/drama/workflow/utils/workflowUtils';
 import { checkEpisodeVideoCompliance } from '@/modules/create/drama/workflow/utils/videoComplianceCheck';
 import { stripPromptToText } from '@/modules/create/drama/workflow/stores/workflowStore.episode.utils';
+import { generateEpisodeSynopsisApi } from '@/modules/create/drama/workflow/api/episodeApi';
 import { hasDerivativeFirstFrameRef, getPrevVisibleEpisode, isDerivativeVideoRefMode } from '@/modules/create/drama/workflow/stores/workflowStore.episode.video';
 import { captureDerivativeFrameAsset } from '@/modules/create/drama/workflow/stores/workflowStore.episode.derive';
 import { getComplianceHelpers, readAnyCompliance } from '@/modules/create/drama/workflow/providers/compliance-factory';
@@ -87,14 +88,98 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
     imageModels,
     videoModels,
     currentEpisodeNumber,
+    activeCharacterIds,
+    activeSceneIds,
     removeEpisode,
     episodes,
     prepareDerivativeFirstFrame,
-    syncVideoSettingsToAllEpisodes,
+    applyVideoModelToAllEpisodes,
   } = useWorkflowStore();
 
   // 分镜重生成的模型选择（本地 state，初值当前文本模型；声明须在 store 解构之后）
   const [shotsModel, setShotsModel] = useState(textModel);
+
+  // ===== 「生成简介」弹窗（标题右侧按钮）：一句话故事 + 点选场景/角色 → LLM 生成片段简介 =====
+  const [synopsisOpen, setSynopsisOpen] = useState(false);
+  const [synopsisModel, setSynopsisModel] = useState(textModel);
+  const [synopsisIdea, setSynopsisIdea] = useState('');
+  const [synopsisResult, setSynopsisResult] = useState('');
+  const [isGeneratingSynopsis, setIsGeneratingSynopsis] = useState(false);
+
+  // 模型列表异步加载后校正 synopsisModel（与 shotsModel 同款初值竞态修复）
+  useEffect(() => {
+    if (!textModels.length) return;
+    if (textModels.some((m) => m.id === synopsisModel && !m.disabled)) return;
+    setSynopsisModel(textModel);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [textModels]);
+
+  // 简介生成清单：按当前分集 activeIds 过滤（空则全量兜底），id+名称+描述——
+  // 简介不引用形象照/道具，命名契约由模板保证逐字一致（下游分镜重生成按名引用）；
+  // id 必传：后端 CharacterInfoDto/SceneInfoDto 的 id 为必填字段（全局严格 ValidationPipe）
+  const synopsisSceneOptions = useMemo(
+    () =>
+      (activeSceneIds?.length ? scenes.filter((s) => activeSceneIds.includes(s.id)) : scenes)
+        .filter((s) => !!s?.id && !!s?.name)
+        .map((s) => ({ id: s.id, name: s.name, description: s.description })),
+    [scenes, activeSceneIds],
+  );
+  const synopsisCharacterOptions = useMemo(
+    () =>
+      (activeCharacterIds?.length ? characters.filter((c) => activeCharacterIds.includes(c.id)) : characters)
+        .filter((c) => !!c?.id && !!c?.name)
+        .map((c) => ({ id: c.id, name: c.name, description: c.description, age: c.age != null ? String(c.age) : undefined })),
+    [characters, activeCharacterIds],
+  );
+
+  // 点选场景/角色名：追加到输入框末尾（空格分词，按词精确去重——
+  // 不能用 includes 子串判定：「林宸」是「林宸王」的子串，会误判已存在而跳过）
+  const appendSynopsisName = (name: string) => {
+    setSynopsisIdea((prev) => {
+      const words = prev.trim().split(/\s+/).filter(Boolean);
+      if (words.includes(name)) return prev;
+      return [...words, name].join(' ');
+    });
+  };
+
+  const handleGenerateSynopsis = async () => {
+    const idea = synopsisIdea.trim();
+    if (!idea) {
+      message.warning('请先输入一句话故事描述');
+      return;
+    }
+    setIsGeneratingSynopsis(true);
+    try {
+      const response = await generateEpisodeSynopsisApi({
+        model: synopsisModel,
+        idea,
+        scenes: synopsisSceneOptions,
+        characters: synopsisCharacterOptions,
+      });
+      if (!response.success || !response.data?.synopsis) {
+        throw new Error(response.message || '生成片段简介失败');
+      }
+      setSynopsisResult(response.data.synopsis);
+      console.log(`[EpisodeCard] 生成简介完成 episode=${episode.id} ${response.data.synopsis.length}字`);
+    } catch (err: any) {
+      console.error('[EpisodeCard] 生成简介失败:', err);
+      message.error(err?.message || '生成片段简介失败');
+    } finally {
+      setIsGeneratingSynopsis(false);
+    }
+  };
+
+  // 应用简介：回填片段简介（updateEpisode 自带持久化；分镜重生成按钮以简介为唯一剧情来源）
+  const handleApplySynopsis = () => {
+    const result = synopsisResult.trim();
+    if (!result) {
+      message.warning('暂无可用的简介，请先生成');
+      return;
+    }
+    updateEpisode(episode.id, { description: result });
+    setSynopsisOpen(false);
+    message.success('片段简介已更新');
+  };
 
   // 模型列表异步加载后校正 shotsModel（同 ScriptSplit batchModel 的初值竞态修复）：
   // 之前选中的仍在列表则保留，否则回退当前 textModel
@@ -757,29 +842,11 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
     setCurrentVideoIndex((prev) => (prev === allVideos.length - 1 ? 0 : prev + 1));
   };
 
-  // 处理视频模型变化：同步到本集所有片段（用户要求一处选定处处同步，且刷新后持久化），
-  // 时长仍按各片段现有值对照新模型支持范围逐片段校正
+  // 处理视频模型变化：走统一入口 applyVideoModelToAllEpisodes——
+  // 全局 videoModel + 全部片段 model/时长校正/生成方式回退一次到位(与批量档/移动端同源,
+  // 批量提交逐片段读 episode.model,不同步片段会让档位选择静默失效)
   const handleVideoModelChange = (model: string) => {
-    const newModel = videoModels.find(m => m.id === model);
-    syncVideoSettingsToAllEpisodes((ep) => {
-      const newDurationConfig = newModel?.duration;
-      let newVideoDuration = ep.videoDuration ?? newDurationConfig?.default ?? 5;
-      if (newDurationConfig) {
-        // 如果当前时长不在新模型支持范围内，调整为默认值
-        if (newVideoDuration === -1 && !newDurationConfig.allowAuto) {
-          newVideoDuration = newDurationConfig.default;
-        } else if (newVideoDuration !== -1 && (newVideoDuration < newDurationConfig.min || newVideoDuration > newDurationConfig.max)) {
-          newVideoDuration = newDurationConfig.default;
-        }
-      }
-      // 如果新模型不支持全能参考，重置生成方式为首尾帧
-      const supportsReferenceImage = !!newModel?.supports?.reference_image;
-      const updates: Partial<Episode> = { model, videoDuration: newVideoDuration };
-      if (!supportsReferenceImage) {
-        updates.videoGenerationMode = 'first_last_frame';
-      }
-      return updates;
-    });
+    applyVideoModelToAllEpisodes(model);
   };
 
   // 按当前生成模式过滤模型列表（依据模型配置 json 的 supports 字段，禁止硬编码）；
@@ -962,24 +1029,41 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
                 </h4>
               )}
 
-              {/* 删除片段（常驻显示在标题/修改按钮后，二次确认后软删除） */}
-              <Popconfirm
-                title="确定删除此片段？"
-                description="删除后片段不再显示（数据保留，可恢复）"
-                onConfirm={() => removeEpisode(episode.id)}
-                okText="删除"
-                cancelText="取消"
-                okButtonProps={{ danger: true }}
-              >
-                <Tooltip title="删除片段">
+              <div className="flex items-center gap-1">
+                {/* 生成简介（标题右侧）：一句话故事+点选场景/角色 → LLM 生成片段简介 */}
+                <Tooltip title="AI 生成片段简介：输入一句话故事，点选场景/角色名辅助">
                   <Button
                     type="text"
                     size="small"
-                    icon={<Trash2 size={14} />}
-                    className="text-text-muted hover:text-red-500"
+                    icon={<Sparkles size={14} />}
+                    className="text-text-muted hover:text-accent-primary"
+                    onClick={() => {
+                      setSynopsisIdea('');
+                      setSynopsisResult('');
+                      setSynopsisOpen(true);
+                    }}
                   />
                 </Tooltip>
-              </Popconfirm>
+
+                {/* 删除片段（常驻显示在标题/修改按钮后，二次确认后软删除） */}
+                <Popconfirm
+                  title="确定删除此片段？"
+                  description="删除后片段不再显示（数据保留，可恢复）"
+                  onConfirm={() => removeEpisode(episode.id)}
+                  okText="删除"
+                  cancelText="取消"
+                  okButtonProps={{ danger: true }}
+                >
+                  <Tooltip title="删除片段">
+                    <Button
+                      type="text"
+                      size="small"
+                      icon={<Trash2 size={14} />}
+                      className="text-text-muted hover:text-red-500"
+                    />
+                  </Tooltip>
+                </Popconfirm>
+              </div>
             </div>
 
             {isEditingDescription ? (
@@ -1293,6 +1377,136 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
         }}
         sanitizeHtml={sanitizeHtml}
       />
+
+      {/* AI 生成片段简介弹窗：一句话故事+点选场景/角色名 → LLM 生成 80-150 字简介，预览可编辑后应用 */}
+      <Modal
+        open={synopsisOpen}
+        title={
+          <span className="flex items-center gap-2">
+            <Sparkles size={16} className="text-accent-primary" />
+            AI 生成片段简介
+          </span>
+        }
+        onCancel={() => setSynopsisOpen(false)}
+        width={640}
+        footer={
+          <div className="flex justify-between items-center">
+            <span className="text-xs text-text-muted">
+              {synopsisResult ? '生成结果可编辑，确认后回填片段简介' : '生成后可编辑再应用'}
+            </span>
+            <div className="flex gap-2">
+              <Button onClick={() => setSynopsisOpen(false)}>取消</Button>
+              <Button
+                type="primary"
+                icon={<Sparkles size={13} />}
+                loading={isGeneratingSynopsis}
+                onClick={handleGenerateSynopsis}
+              >
+                生成简介
+              </Button>
+              <Button
+                type="primary"
+                disabled={!synopsisResult.trim() || isGeneratingSynopsis}
+                onClick={handleApplySynopsis}
+              >
+                应用到片段简介
+              </Button>
+            </div>
+          </div>
+        }
+      >
+        <div className="flex flex-col gap-4">
+          {/* 文本模型选择（与分镜重生成同款下拉） */}
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-text-muted whitespace-nowrap">文本模型:</span>
+            <Select
+              value={synopsisModel}
+              onChange={setSynopsisModel}
+              disabled={isGeneratingSynopsis}
+              options={(textModels || []).map((m) => ({
+                value: m.id,
+                label: (
+                  <Tooltip title={m.description}>
+                    <span>{m.name}</span>
+                  </Tooltip>
+                ),
+                disabled: m.disabled,
+              }))}
+              size="small"
+              popupMatchSelectWidth={false}
+              className="min-w-40"
+            />
+          </div>
+
+          {/* 场景清单（点击名称追加到输入框） */}
+          <div>
+            <div className="text-xs text-text-muted mb-1">场景（点击名称填入描述）:</div>
+            <div className="flex flex-wrap gap-1">
+              {synopsisSceneOptions.length > 0 ? (
+                synopsisSceneOptions.map((s) => (
+                  <Tag
+                    key={s.id}
+                    className="cursor-pointer"
+                    onClick={() => appendSynopsisName(s.name)}
+                  >
+                    {s.name}
+                  </Tag>
+                ))
+              ) : (
+                <span className="text-xs text-text-muted">暂无场景</span>
+              )}
+            </div>
+          </div>
+
+          {/* 角色清单（点击名称追加到输入框） */}
+          <div>
+            <div className="text-xs text-text-muted mb-1">角色（点击名称填入描述）:</div>
+            <div className="flex flex-wrap gap-1">
+              {synopsisCharacterOptions.length > 0 ? (
+                synopsisCharacterOptions.map((c) => (
+                  <Tag
+                    key={c.id}
+                    className="cursor-pointer"
+                    onClick={() => appendSynopsisName(c.name)}
+                  >
+                    {c.name}
+                  </Tag>
+                ))
+              ) : (
+                <span className="text-xs text-text-muted">暂无角色</span>
+              )}
+            </div>
+          </div>
+
+          {/* 一句话故事描述 */}
+          <div>
+            <div className="text-xs text-text-muted mb-1">一句话故事描述:</div>
+            <Input.TextArea
+              value={synopsisIdea}
+              onChange={(e) => setSynopsisIdea(e.target.value)}
+              autoSize={{ minRows: 2, maxRows: 4 }}
+              className="bg-bg-tertiary border-border"
+              placeholder="例：林宸在赌场用灌铅骰子反杀王管事，赢回苏家老宅（可点击上方场景/角色名辅助）"
+              disabled={isGeneratingSynopsis}
+            />
+          </div>
+
+          {/* 生成结果（可编辑） */}
+          {synopsisResult && (
+            <div>
+              <div className="text-xs text-text-muted mb-1">
+                生成结果（可编辑，{synopsisResult.length} 字）:
+              </div>
+              <Input.TextArea
+                value={synopsisResult}
+                onChange={(e) => setSynopsisResult(e.target.value)}
+                autoSize={{ minRows: 3, maxRows: 8 }}
+                className="bg-bg-tertiary border-border"
+              />
+            </div>
+          )}
+        </div>
+      </Modal>
     </Card>
 
     {/* 角色/场景/形象照 hover 预览 */}

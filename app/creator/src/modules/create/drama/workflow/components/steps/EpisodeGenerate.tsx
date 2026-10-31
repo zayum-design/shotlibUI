@@ -77,6 +77,7 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
     currentEpisodeNumber,
     videoModel: selectedVideoModel,
     setVideoModel,
+    applyVideoModelToAllEpisodes,
   } = useWorkflowStore();
 
   // 按片段总时长过滤视频模型：30s 仅保留 model.json 中 duration.max >= 30 的长片段模型
@@ -242,9 +243,10 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
   // 批量合规审核 dialog（批量生成前统一审核所有角色的头像/多视图/形象照）
   const [batchComplianceOpen, setBatchComplianceOpen] = useState(false);
   // 批量生成统一使用的视频模型(fixes-20261022-2):直接读写 store 级 videoModel——
-  // 单卡模型选择器经 syncVideoSettingsToAllEpisodes 也会写它,两端天然同步;
-  // 且 videoModel 在 PROJECT_DATA_FIELDS 持久化(creator_project_data),刷新后恢复,
-  // 不再「刷新就变回第一个」。onChange 调 setVideoModel(此前全仓无人调用的现成 setter)。
+  // videoModel 在 PROJECT_DATA_FIELDS 持久化(creator_project_data),刷新后恢复,
+  // 不再「刷新就变回第一个」。onChange 必须走 applyVideoModelToAllEpisodes(统一入口):
+  // 批量提交逐片段读 episode.model,只写全局不同步片段会让档位选择静默失效——
+  // 2026-10-29 build 库实证 69 条任务全部落 minimax-h3-r2v,与用户所选档位无关。
   // 兜底改为派生值:store 值在 30s 时长过滤后的列表中不可用时,仅展示/本次执行回退
   // 第一个可用模型,不写回 store——episodeMaxDuration 过滤是暂时性条件,不该污染持久化值。
   const batchVideoModel =
@@ -644,7 +646,7 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
                 <Select
                   size="small"
                   value={batchVideoModel}
-                  onChange={setVideoModel}
+                  onChange={applyVideoModelToAllEpisodes}
                   popupMatchSelectWidth={false}
                   className="w-40 max-md:w-full"
                   options={videoModels.map((m) => ({

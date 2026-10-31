@@ -21,6 +21,11 @@ import ffmpeg from 'fluent-ffmpeg';
 import ffmpegInstaller from '@ffmpeg-installer/ffmpeg';
 import { WorkspaceService } from './workspace.service';
 import { CloudUrlReplacerService } from './cloud-url-replacer.service';
+import {
+  ExportTaskRegistry,
+  ExportTaskNotFoundError,
+  type ExportTaskState,
+} from './services/export-task.registry';
 
 // 配置 ffmpeg 路径
 ffmpeg.setFfmpegPath(ffmpegInstaller.path);
@@ -87,6 +92,7 @@ export class WorkspaceController {
   constructor(
     private readonly workspaceService: WorkspaceService,
     private readonly urlReplacer: CloudUrlReplacerService,
+    private readonly exportTaskRegistry: ExportTaskRegistry,
   ) {}
 
   @Post('sync/:projectId')
@@ -135,6 +141,10 @@ export class WorkspaceController {
 
   /**
    * 导出工作流为 zip 打包文件
+   *
+   * @deprecated 同步模式:打包(大项目 120s+)期间零字节输出,浏览器约 120s 断开连接,
+   * 导出必然失败。前端已改走异步三段式(下方 start/status/download);保留本端点仅为
+   * 兼容潜在外部调用,不再由前端使用。
    */
   @Post('export-zip/:projectId')
   @ApiOperation({
@@ -195,6 +205,215 @@ export class WorkspaceController {
         {
           success: false,
           message: `导出失败: ${error instanceof Error ? error.message : '未知错误'}`,
+        },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  // ============ 导出工作流 zip(异步三段式) ============
+  // 根因:旧同步端点在单个请求内完成 122s+ 打包,零首字节触发浏览器 ~120s 超时断连
+  // (ERR_STREAM_PREMATURE_CLOSE)。改为:start 立即返回 taskId(首字节 <1s)→
+  // 后台打包 → 前端轮询 status → completed 后 GET download 流式下载(首字节即时)。
+  // 每段连接都有即时字节,彻底消除 120s 零首字节窗口。
+
+  /**
+   * 发起异步导出:立即返回 taskId,打包在后台执行
+   */
+  @Post('export-zip/:projectId/start')
+  @ApiOperation({
+    summary: '发起异步导出 zip',
+    description:
+      '立即返回导出任务ID,打包在后台执行;用 GET export-task/:taskId/status 轮询,完成后用 GET export-task/:taskId/download 下载',
+  })
+  @ApiParam({ name: 'projectId', description: '项目ID', type: String })
+  @ApiResponse({ status: 201, description: '任务已创建(或复用进行中任务)', type: Object })
+  @ApiResponse({ status: 500, description: '发起失败', type: Object })
+  async startExportZip(
+    @Param('projectId') projectId: string,
+    @Body() body: SyncRequest,
+    @CurrentUser('id') memberId: number,
+  ): Promise<{
+    success: boolean;
+    message: string;
+    data: { taskId: string; status: string };
+  }> {
+    const startTime = Date.now();
+    const category = body.category || 'drama';
+    console.log(
+      `[exportZipTask] >>> 发起异步导出 projectId=${projectId} category=${category} memberId=${memberId}`,
+    );
+    try {
+      const { workflowData } = body;
+      const task = await this.exportTaskRegistry.createOrReuse(
+        memberId,
+        projectId,
+        category,
+        async () =>
+          this.workspaceService.exportWorkflowZip(
+            projectId,
+            workflowData,
+            category,
+            memberId,
+          ),
+      );
+      console.log(
+        `[exportZipTask] 发起完成 taskId=${task.taskId} status=${task.status} 耗时=${Date.now() - startTime}ms`,
+      );
+      return {
+        success: true,
+        message: '导出任务已开始,请轮询任务状态',
+        data: { taskId: task.taskId, status: task.status },
+      };
+    } catch (error) {
+      console.error('[exportZipTask] 发起失败:', error);
+      throw new HttpException(
+        {
+          success: false,
+          message: `发起导出失败: ${error instanceof Error ? error.message : '未知错误'}`,
+        },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  /**
+   * 查询导出任务状态
+   */
+  @Get('export-task/:taskId/status')
+  @ApiOperation({
+    summary: '查询导出任务状态',
+    description: '返回 processing / completed / failed;completed 含文件大小与资产数',
+  })
+  @ApiParam({ name: 'taskId', description: '导出任务ID', type: String })
+  @ApiResponse({ status: 200, description: '任务状态', type: Object })
+  @ApiResponse({ status: 404, description: '任务不存在/已过期/非属主', type: Object })
+  getExportTaskStatus(
+    @Param('taskId') taskId: string,
+    @CurrentUser('id') memberId: number,
+  ): {
+    success: boolean;
+    data: {
+      taskId: string;
+      status: 'processing' | 'completed' | 'failed';
+      error?: string;
+      fileSize?: number;
+      savedImagesCount?: number;
+    };
+  } {
+    try {
+      const task = this.exportTaskRegistry.get(taskId, memberId);
+      return {
+        success: true,
+        data: {
+          taskId: task.taskId,
+          status: task.status,
+          error: task.error,
+          fileSize: task.fileSize,
+          savedImagesCount: task.savedImagesCount,
+        },
+      };
+    } catch (error) {
+      // 任务不存在/过期/非属主统一 404,与 registry 的语义对齐
+      const notFound =
+        error instanceof ExportTaskNotFoundError ? error : null;
+      if (notFound) {
+        throw new HttpException(
+          { success: false, message: notFound.message },
+          HttpStatus.NOT_FOUND,
+        );
+      }
+      console.error('[exportZipTask] 查询状态失败:', error);
+      throw new HttpException(
+        {
+          success: false,
+          message: `查询导出任务失败: ${error instanceof Error ? error.message : '未知错误'}`,
+        },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  /**
+   * 下载已完成的导出 zip(流式传输,首字节即时)
+   */
+  @Get('export-task/:taskId/download')
+  @ApiOperation({
+    summary: '下载导出 zip',
+    description: '流式返回打包完成的 zip 文件;完成后 30 分钟内可重复下载',
+  })
+  @ApiParam({ name: 'taskId', description: '导出任务ID', type: String })
+  @ApiResponse({ status: 200, description: 'zip 文件流' })
+  @ApiResponse({ status: 404, description: '任务不存在/未完成/已过期', type: Object })
+  @ApiResponse({ status: 500, description: '下载失败', type: Object })
+  async downloadExportZip(
+    @Param('taskId') taskId: string,
+    @Res() res: Response,
+    @CurrentUser('id') memberId: number,
+  ): Promise<void> {
+    console.log(
+      `[exportZipTask] >>> 下载请求 taskId=${taskId} memberId=${memberId}`,
+    );
+    let task: ExportTaskState;
+    try {
+      task = this.exportTaskRegistry.get(taskId, memberId);
+    } catch (error) {
+      const notFound = error instanceof ExportTaskNotFoundError ? error : null;
+      if (notFound) {
+        throw new HttpException(
+          { success: false, message: notFound.message },
+          HttpStatus.NOT_FOUND,
+        );
+      }
+      throw error;
+    }
+    if (task.status !== 'completed' || !task.zipPath) {
+      throw new HttpException(
+        {
+          success: false,
+          message:
+            task.status === 'processing'
+              ? '打包尚未完成,请先轮询状态至 completed'
+              : `导出任务不可下载(status=${task.status}${task.error ? `, ${task.error}` : ''})`,
+        },
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    try {
+      const stat = await fs.stat(task.zipPath);
+      // 下载用项目名命名(去掉 zipPath 的 memberId/category/时间戳成分,用户体验更友好)
+      const downloadName = `${task.projectId}.zip`;
+      res.status(200);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${downloadName}"`,
+      );
+      res.setHeader('Content-Length', stat.size);
+      console.log(
+        `[exportZipTask] 开始流式下载 taskId=${taskId} size=${stat.size} bytes`,
+      );
+      // zip 生命周期由注册表 TTL 管理(完成后保留 30 分钟),此处传输完不删,
+      // 支持用户重复下载/下载中断重试
+      await pipeline(createReadStream(task.zipPath), res);
+      console.log(`[exportZipTask] 下载传输完成 taskId=${taskId}`);
+    } catch (error) {
+      // 浏览器取消下载/断开属正常场景(Premature close),warn 不走 500;
+      // 头未发时(文件 stat 失败等)才回 500
+      if (res.headersSent) {
+        console.warn(
+          `[exportZipTask] 下载传输中断(多为客户端取消) taskId=${taskId}:`,
+          error instanceof Error ? error.message : error,
+        );
+        res.destroy();
+        return;
+      }
+      console.error('[exportZipTask] 下载失败:', error);
+      throw new HttpException(
+        {
+          success: false,
+          message: `下载失败: ${error instanceof Error ? error.message : '未知错误'}`,
         },
         HttpStatus.INTERNAL_SERVER_ERROR,
       );

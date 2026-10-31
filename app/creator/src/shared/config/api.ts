@@ -37,6 +37,7 @@ export const API_ENDPOINTS = {
 
   // 片段相关
   EPISODE_GENERATE: "/api/creator/episode/generate",
+  EPISODE_GENERATE_SYNOPSIS: "/api/creator/episode/generate-synopsis",
   EPISODE_REGENERATE_SHOTS: "/api/creator/episode/regenerate-shots",
   EPISODE_REGENERATE_SHOTS_STREAM: "/api/creator/episode/regenerate-shots-stream",
   EPISODE_VIDEO: "/api/creator/episode/{id}/video",
@@ -45,6 +46,7 @@ export const API_ENDPOINTS = {
     "/api/creator/episode/{id}/video-with-references",
   EPISODE_VIDEO_TASK: "/api/creator/episode/{id}/video-task/{taskId}",
   EPISODE_MINIMAXH3_IR_RESET: "/api/creator/episode/{id}/minimaxh3-ir-reset",
+  EPISODE_MINIMAXH3_IR_DETAIL: "/api/creator/episode/{id}/minimaxh3-ir-detail",
   EPISODE_MINIMAXH3_IR_PREPROCESS: "/api/creator/episode/{id}/minimaxh3-ir-preprocess",
   MINIMAXH3_IR_LOGS: "/api/creator/episode/minimaxh3-ir/logs",
   MINIMAXH3_IR_STATUS: "/api/creator/episode/minimaxh3-ir/status",

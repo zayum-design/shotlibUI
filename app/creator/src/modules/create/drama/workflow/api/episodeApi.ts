@@ -255,6 +255,33 @@ export async function regenerateEpisodeShotsApi(
   });
 }
 
+/** 一句话故事描述生成片段简介的请求体(Step4 片段卡片「生成简介」弹窗组装) */
+export interface GenerateEpisodeSynopsisApiBody {
+  model?: string;
+  /** 一句话故事描述(唯一剧情来源) */
+  idea: string;
+  /** 角色清单(按当前分集 activeCharacterIds 过滤;id/name 必填——后端 DTO id 为必填字段) */
+  characters?: Array<{ id: string; name: string; description?: string; age?: string }>;
+  /** 场景清单(按当前分集 activeSceneIds 过滤;id/name 必填——后端 DTO id 为必填字段) */
+  scenes?: Array<{ id: string; name: string; description?: string }>;
+}
+
+/**
+ * POST /api/creator/episode/generate-synopsis
+ * 一句话故事描述 → 80-150字片段简介(同步轻量纯文本任务,结果预览后回填简介)
+ */
+export async function generateEpisodeSynopsisApi(
+  body: GenerateEpisodeSynopsisApiBody,
+): Promise<ApiResponse<{ synopsis: string }>> {
+  const url = buildUrl(API_ENDPOINTS.EPISODE_GENERATE_SYNOPSIS);
+  return apiRequest<ApiResponse<{ synopsis: string }>>(url, {
+    method: 'POST',
+    // 与 regenerate-shots 同量级兜底(推理模型的思考过程也计入输出预算,可能拖长)
+    timeout: 10 * 60 * 1000,
+    body: { ...body, projectId: getProjectId() },
+  });
+}
+
 /**
  * POST /api/creator/episode/generate
  * 根据剧本和角色生成片段
@@ -541,6 +568,8 @@ export async function preprocessMinimaxH3IrApi(
     firstFrameUrl?: string;
     lastFrameUrl?: string;
     referenceImageUrls?: string[];
+    /** 手动重新优化:跳过已有缓存,按当前完整参数强制重跑 */
+    reprocess?: boolean;
   },
 ): Promise<ApiResponse<{ status: 'cached' | 'processing' | 'skipped' }>> {
   const url = buildUrl(API_ENDPOINTS.EPISODE_MINIMAXH3_IR_PREPROCESS, { id: episodeId });
@@ -567,17 +596,46 @@ export async function fetchMinimaxH3IrStatusApi(
 
 /**
  * POST /api/creator/episode/{id}/minimaxh3-ir-reset
- * 片段提示词修改后重置 H3 Context-IR 优化状态(下次生成重新优化)。幂等
+ * 片段提示词修改后重置 H3 Context-IR 优化状态(下次生成重新优化)。幂等。
+ * reprocess=true 时(任务历史「重新IR优化」):重置后立即后台重新优化并落库。
  */
 export async function resetMinimaxH3IrApi(
   episodeId: string,
+  reprocess?: { model?: string },
 ): Promise<ApiResponse<{ success: boolean }>> {
   const url = buildUrl(API_ENDPOINTS.EPISODE_MINIMAXH3_IR_RESET, { id: episodeId });
 
   return apiRequest<ApiResponse<{ success: boolean }>>(url, {
     method: 'POST',
-    body: { projectId: getProjectId() },
+    body: { reprocess: !!reprocess, model: reprocess?.model, projectId: getProjectId() },
   });
+}
+
+/** 片段 IR 详情(任务历史「IR优化」条目弹窗):原始/IR 后提示词与状态 */
+export interface EpisodeIrDetail {
+  originalPrompt: string | null;
+  processedPrompt: string | null;
+  irProcessed: boolean;
+  backend: string;
+  modelVariant: string;
+  duration: number;
+  ratio: string;
+  /** 缓存行创建/更新时间(ISO 字符串,后端透传表行时间戳) */
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * GET /api/creator/episode/{id}/minimaxh3-ir-detail
+ * 查询片段 IR 优化详情(任务历史弹窗)
+ */
+export async function fetchEpisodeIrDetailApi(
+  episodeId: string,
+): Promise<ApiResponse<EpisodeIrDetail | null>> {
+  return apiRequest<ApiResponse<EpisodeIrDetail | null>>(
+    buildUrl(API_ENDPOINTS.EPISODE_MINIMAXH3_IR_DETAIL, { id: episodeId }),
+    { method: 'GET' },
+  );
 }
 
 export interface QueryVideoTaskResponse {

@@ -18,6 +18,7 @@ import {
   buildEpisodeVideoSubmitRequest,
   prewarmH3IrItems,
   clearCancelledGenerationFlags,
+  type EpisodeVideoSubmitPlan,
 } from './workflowStore.episode.video';
 // fixes-20261024-1: IR 任务条目生命周期已提取到 workflowStore.irEntry.ts(模块级共享,
 // 供批量预热/单片段生成/面板重试三条路径共用),本文件闭包内原定义已删除。
@@ -25,7 +26,7 @@ import { clearVideoQueueApi } from '../api/aiJobApi';
 import type { WorkflowState } from './workflowStore';
 import { message } from '../../../../../shared/utils/message';
 import { workerSleep } from '../../../../../shared/utils/workerTimer';
-import { launchIrEntry, irPrewarmedThisSession } from './workflowStore.irEntry';
+import { launchIrEntry, irPrewarmedThisSession, isIrEntryAccepted } from './workflowStore.irEntry';
 
 type SetFn = (partial: Partial<WorkflowState> | ((state: WorkflowState) => Partial<WorkflowState>)) => void;
 type GetFn = () => WorkflowState;
@@ -121,7 +122,7 @@ export interface BatchVideoQueueSliceActions {
    * 复用/新建 IR 任务条目 → 按当前片段状态重建预热 body → 重新提交优化。
    * 返回是否已受理（在途/无片段等返回 false 并提示）。
    */
-  retryIrTask: (episodeId: string) => Promise<boolean>;
+  retryIrTask: (episodeId: string) => Promise<string | null>;
 }
 
 export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQueueSliceState & BatchVideoQueueSliceActions {
@@ -685,7 +686,7 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       const ep = get().episodes.find((e) => e.id === episodeId);
       if (!ep || ep.deleted) {
         message.warning('片段不存在（可能已删除），无法重试 IR 优化');
-        return false;
+        return null;
       }
       // 在途 IR（本轮批量预热/正在重试中）：不重复提交，避免双任务条目
       // （后端 inflight 单飞兜底，这里只是前置提示，让按钮点击有明确反馈）
@@ -696,23 +697,41 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
           ['pending', 'running', 'polling'].includes(t.status),
       );
       if (activeIr) {
-        message.info('该片段正在优化中，请稍候…');
-        return false;
+        if (!isIrEntryAccepted(episodeId)) {
+          // running 也可能只是前端并发槽排队/提交中,原请求仍是普通预热,不能冒充强制重跑
+          message.info('该片段的普通预热正在排队或提交，请待受理后再点击重新优化');
+          return null;
+        }
+        // 后端已受理:附着到当前在途条目,不重复提交,但补开终态通知供弹窗跟踪
+        useTaskQueueStore.getState().updateTask(activeIr.id, {
+          metadata: { ...activeIr.metadata, notifyOnSettle: true },
+        });
+        message.info('该片段正在优化中，将沿用当前任务并通知结果');
+        return activeIr.id;
       }
       const deps = prepareVideoSubmitDeps(get, episodeId);
       if (!deps) {
         message.warning('构造 IR 优化参数失败，请检查片段配置');
-        return false;
+        return null;
       }
-      const plan = buildEpisodeVideoSubmitRequest(deps, episodeId);
+      let plan: EpisodeVideoSubmitPlan;
+      try {
+        plan = buildEpisodeVideoSubmitRequest(deps, episodeId);
+      } catch (buildErr: any) {
+        // 参考装配校验拦截(如角色数据未加载):提示用户刷新,不把残缺请求发出去
+        message.warning(buildErr?.message || '构造 IR 优化参数失败，请检查片段配置');
+        return null;
+      }
       if (!plan.prewarm.videoPrompt?.trim()) {
         message.warning('片段提示词为空，无法重试 IR 优化');
-        return false;
+        return null;
       }
       const rawDur = Number(plan.prewarm.duration);
       const body = {
         ...plan.prewarm,
         duration: Number.isFinite(rawDur) && rawDur > 0 ? rawDur : undefined,
+        // 手动「重新 IR 优化」必须绕过旧缓存,按当前完整参数真正重跑
+        reprocess: true,
       };
       // 复用最近的失败 IR 条目（backendId/落库记录延续），没有则新建
       const failedIr = useTaskQueueStore
@@ -727,7 +746,7 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       const projectId = get().currentProjectId;
       if (!projectId) {
         message.warning('项目未加载，无法重试');
-        return false;
+        return null;
       }
       console.log(`[batchVideoQueue] retryIrTask 手动重试 IR episode=${episodeId.slice(0, 8)} title=${ep.title} 复用条目=${failedIr?.id || '(新建)'}`);
       const entryId = await launchIrEntry(
@@ -736,8 +755,9 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
         body,
         projectId,
         failedIr?.id,
+        { notifyOnSettle: true },
       );
-      return !!entryId;
+      return entryId;
     },
   };
 }

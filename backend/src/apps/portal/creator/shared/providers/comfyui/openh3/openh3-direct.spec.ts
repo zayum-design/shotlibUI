@@ -1,0 +1,119 @@
+/**
+ * openh3-direct 单元测试(2026-10-29)
+ * 覆盖:多模态消息组装(图+note+原始提示词)/ 输出校验(台词逐字/幻觉媒体/图片越界)。
+ */
+import {
+  buildOpenH3DirectMessages,
+  toOpenAIMessages,
+  validateOpenH3DirectOutput,
+} from './openh3-direct';
+
+describe('buildOpenH3DirectMessages(多模态消息组装)', () => {
+  const OPTS = {
+    mode: 'REF2V' as const,
+    duration: 15,
+    ratio: '9:16',
+    prompt: '原始提示词全文{台词。}',
+    imageUrls: ['http://oss/a.png', 'http://oss/b.png'],
+    imageRoles: ['reference_image', 'reference_image'],
+    notes: ['与 <Picture 2> 同属角色「甲」的同一人物', undefined] as Array<
+      string | undefined
+    >,
+  };
+
+  it('system 含参考清单与 note,user 为图文交错 content', () => {
+    const { system, user } = buildOpenH3DirectMessages(OPTS);
+    expect(system).toContain('<Picture 1>');
+    expect(system).toContain('绑定说明:与 <Picture 2> 同属角色');
+    expect(Array.isArray(user)).toBe(true);
+    const parts = user as Array<{ type: string; text?: string; image_url?: { url: string } }>;
+    // 头部说明 + (图1 文本+图1 本体)+(图2 文本+图2 本体)+ 任务文本
+    const images = parts.filter((p) => p.type === 'image_url');
+    expect(images).toHaveLength(2);
+    expect(images[0].image_url!.url).toBe('http://oss/a.png');
+    const taskPart = parts[parts.length - 1] as { type: string; text: string };
+    expect(taskPart.text).toContain('原始提示词全文{台词。}');
+    expect(taskPart.text).toContain('不要任何解释');
+  });
+
+  it('无参考图:无 image_url 部分,清单为占位', () => {
+    const { system, user } = buildOpenH3DirectMessages({
+      ...OPTS,
+      imageUrls: [],
+      imageRoles: [],
+      notes: [],
+    });
+    const parts = user as Array<{ type: string }>;
+    expect(parts.some((p) => p.type === 'image_url')).toBe(false);
+    expect(system).toContain('(无参考媒体)');
+  });
+
+  it('toOpenAIMessages:system 在前 user 在后', () => {
+    const msgs = toOpenAIMessages('SYS', [{ type: 'text', text: 'U' }]) as Array<{
+      role: string;
+    }>;
+    expect(msgs[0]).toEqual({ role: 'system', content: 'SYS' });
+    expect(msgs[1].role).toBe('user');
+  });
+});
+
+describe('validateOpenH3DirectOutput(输出校验)', () => {
+  const DIALOGUE = [
+    { text: '最后一张，红桃K。', language: 'Chinese' },
+    { text: '梭哈，敢跟吗？', language: 'Chinese' },
+  ];
+  const BASE_OK = [
+    'subject_definitions:',
+    '<Subject 1> is the person in <Picture 1>, with white shirt.',
+    'summary:',
+    '[reference generation] The target video shows <Subject 1>.',
+    'retention_analysis:',
+    '<Subject 1> (appears in [Shot 1]): fully_preserved.',
+    'detailed_description:',
+    '[Shot 1] <Subject 1> says <d>[Chinese] 最后一张，红桃K。</d> and <d>[Chinese] 梭哈，敢跟吗？</d>',
+    'overall_soundscape:',
+    'Room tone.',
+    'non_diegetic_music:',
+    'N/A',
+  ].join('\n');
+
+  it('合法输出通过', () => {
+    expect(validateOpenH3DirectOutput('REF2V', BASE_OK, DIALOGUE, 2)).toBeNull();
+  });
+
+  it('台词外加引号装饰容忍( verbatim 口径不含引号)', () => {
+    const quoted = BASE_OK.replace(
+      '<d>[Chinese] 梭哈，敢跟吗？</d>',
+      '<d>[Chinese] "梭哈，敢跟吗？"</d>',
+    );
+    expect(validateOpenH3DirectOutput('REF2V', quoted, DIALOGUE, 2)).toBeNull();
+  });
+
+  it('台词缺失 → 失败', () => {
+    const missing = BASE_OK.replace(' and <d>[Chinese] 梭哈，敢跟吗？</d>', '');
+    expect(validateOpenH3DirectOutput('REF2V', missing, DIALOGUE, 2)).toContain(
+      '锁定台词未逐字出现',
+    );
+  });
+
+  it('<Video N> 幻觉引用 → 失败', () => {
+    const phantom = BASE_OK.replace('<Subject 1>.', '<Video 1>.');
+    expect(validateOpenH3DirectOutput('REF2V', phantom, DIALOGUE, 2)).toContain(
+      '幻觉引用',
+    );
+  });
+
+  it('越界 <Picture N> → 失败', () => {
+    const out = BASE_OK + '\n<Subject 9> is the person in <Picture 9>.';
+    expect(validateOpenH3DirectOutput('REF2V', out, DIALOGUE, 2)).toContain(
+      '越界 <Picture 9>',
+    );
+  });
+
+  it('缺必备段 → 失败(与 skill 同级校验)', () => {
+    const noSummary = BASE_OK.replace('summary:', 'sum_hidden:');
+    expect(
+      validateOpenH3DirectOutput('REF2V', noSummary, DIALOGUE, 2),
+    ).toContain('缺少必备字段');
+  });
+});

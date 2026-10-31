@@ -15,9 +15,21 @@ import { userStorage } from '../utils/userScopedStorage';
 const STORAGE_KEY = 'shotlib_task_queue';
 const MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 小时后清理已完成/失败任务
 
+/**
+ * 模型显示短名:去掉厂商/品牌前缀,让任务历史标签可区分同族变体。
+ * 例:「[ShotLib] MiniMax H3 参考生视频 优化版」→「参考生视频 优化版」。
+ * 仅做前缀剥离,不维护映射表——名称仍以 model.json 为唯一事实源,避免词表漂移。
+ */
+export function shortModelLabel(name: string): string {
+  const stripped = name
+    .replace(/^\[[^\]]*\]\s*/, '') // [ShotLib] 之类方括号前缀
+    .replace(/^(MiniMax H3|Qwen[- ]?Image)\s*/i, '') // 品牌名前缀
+    .trim();
+  return stripped || name;
+}
+
 /** 将后端 LlmTask 转换为前端 TaskEntry */
-function backendTaskToEntry(task: LlmTask): TaskEntry {
-  const createdAt = new Date(task.created_at).getTime();
+function backendTaskToEntry(task: LlmTask): TaskEntry {  const createdAt = new Date(task.created_at).getTime();
   const updatedAt = new Date(task.updated_at).getTime();
 
   // 从 response_data 和 resource_urls 构造 result
@@ -63,6 +75,8 @@ function backendTaskToEntry(task: LlmTask): TaskEntry {
     prompt: task.prompt || undefined,
     result: Object.keys(result).length > 0 ? result : undefined,
     error,
+    // 后端落库的 model_id 映射回 modelVariant——否则刷新恢复的历史条目丢失模型标签
+    modelVariant: task.model_id || undefined,
     metadata: {
       backendId: task.id,
       projectId: task.project_id || undefined,
@@ -257,6 +271,8 @@ interface TaskQueueState {
   retryImageTaskHandler?: (task: TaskEntry) => void | Promise<void>;
   /** 批量生成队列「跳过」回调（由短剧工作流注册）：运行中视频条目跳过并继续下一任务 */
   skipVideoTaskHandler?: (task: TaskEntry) => void | Promise<void>;
+  /** 模型 id → 显示短名 的注册表（各模块 loadModels 时注册；未命中回退原始 id） */
+  modelNameMap: Record<string, string>;
 
   // Actions
   addTask: (task: Omit<TaskEntry, 'id' | 'createdAt' | 'updatedAt' | 'pollCount'>) => string;
@@ -276,6 +292,8 @@ interface TaskQueueState {
   setRetryIrTaskHandler: (handler?: (task: TaskEntry) => void | Promise<void>) => void;
   setRetryImageTaskHandler: (handler?: (task: TaskEntry) => void | Promise<void>) => void;
   setSkipVideoTaskHandler: (handler?: (task: TaskEntry) => void | Promise<void>) => void;
+  /** 注册模型显示名（合并式，多模块可先后注册；同名 id 后注册覆盖） */
+  registerModelNames: (entries: Array<{ id: string; name?: string }>) => void;
 }
 
 /** 根据任务类型推断项目类型 */
@@ -298,6 +316,7 @@ function inferProjectType(type: TaskType): string {
 
 export const useTaskQueueStore = create<TaskQueueState>((set, get) => ({
   tasks: loadPersistedTasks(),
+  modelNameMap: {},
   isTaskPanelOpen: false,
   isUserTaskPanelOpen: false,
   historyLoading: false,
@@ -360,6 +379,30 @@ export const useTaskQueueStore = create<TaskQueueState>((set, get) => ({
                   : t
               ),
             }));
+            // IR cached/skipped 可能在建单返回前已结算:补写快速终态,防后端历史残留 running。
+            // 仅限 IR,其他任务类型的建单/恢复行为不变;若用户已重新发起,最新 running 不回写旧终态。
+            const latest = get().tasks.find((t) => t.id === id);
+            if (
+              newTask.type === 'minimaxh3-ir' &&
+              latest &&
+              ['completed', 'failed', 'cancelled'].includes(latest.status)
+            ) {
+              const status = latest.status as 'completed' | 'failed' | 'cancelled';
+              updateLlmTask(backendTask.id, {
+                status,
+                response_data:
+                  status === 'completed' && typeof latest.result === 'object' && latest.result !== null
+                    ? (latest.result as Record<string, unknown>)
+                    : undefined,
+                error_message: latest.error,
+              })
+                .then(() => {
+                  console.log(`[addTask] IR快速终态补写完成 taskId=${id} backendId=${backendTask.id} status=${status}`);
+                })
+                .catch((e) => {
+                  console.warn(`[addTask] IR快速终态补写失败 backendId=${backendTask.id}: ${e?.message}`);
+                });
+            }
           }
         })
         .catch(() => {
@@ -587,6 +630,16 @@ export const useTaskQueueStore = create<TaskQueueState>((set, get) => ({
 
   setSkipVideoTaskHandler: (handler) => {
     set({ skipVideoTaskHandler: handler });
+  },
+
+  registerModelNames: (entries) => {
+    if (!Array.isArray(entries) || entries.length === 0) return;
+    const additions: Record<string, string> = {};
+    for (const m of entries) {
+      if (m?.id && m?.name) additions[m.id] = shortModelLabel(m.name);
+    }
+    if (Object.keys(additions).length === 0) return;
+    set({ modelNameMap: { ...get().modelNameMap, ...additions } });
   },
 }));
 

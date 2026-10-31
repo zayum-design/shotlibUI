@@ -46,13 +46,19 @@ export function buildH3SkillSystemPrompt(
   const baseGuide = loadFile('references-base-en.txt');
   // REF2V 才需要六段改写格式指南;T2V/FL2V 置空避免无谓占用上下文
   const refGuide = mode === 'REF2V' ? loadFile('references-ref-en.txt') : '(本模式不适用)';
-  const prompt = tpl
-    .replaceAll('{{MODE}}', mode)
-    .replaceAll('{{DURATION}}', String(duration))
-    .replaceAll('{{RATIO}}', ratio || 'adaptive')
-    .replaceAll('{{REFERENCE_LIST}}', referenceList || '(无参考媒体)')
-    .replaceAll('{{BASE_GUIDE}}', baseGuide)
-    .replaceAll('{{REF_GUIDE}}', refGuide);
+  // 画外音护栏(本项目补充规则,不改动官方 skill 原文):追加在系统提示词末尾,
+  // 利用近因效应让护栏优先级高于官方指南示例
+  const voiceoverGuard = loadFile('overlay-voiceover-guard.md');
+  const prompt =
+    tpl
+      .replaceAll('{{MODE}}', mode)
+      .replaceAll('{{DURATION}}', String(duration))
+      .replaceAll('{{RATIO}}', ratio || 'adaptive')
+      .replaceAll('{{REFERENCE_LIST}}', referenceList || '(无参考媒体)')
+      .replaceAll('{{BASE_GUIDE}}', baseGuide)
+      .replaceAll('{{REF_GUIDE}}', refGuide) +
+    '\n\n---\n\n' +
+    voiceoverGuard;
   return prompt;
 }
 

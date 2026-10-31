@@ -12,6 +12,29 @@ import {
   validateH3SkillOutput,
   H3SkillMode,
 } from './h3-skill/prompt-builder';
+import {
+  fetchImageAsset,
+  putOpenH3Asset,
+  postOpenH3Brief,
+  extractOpenH3IrText,
+  extractOpenH3Dialogue,
+  extractOpenH3AssetNotes,
+  extractOpenH3BriefMeta,
+  extractOpenH3ShotCount,
+  extractOpenH3CharacterPictures,
+  enrichOpenH3DialogueSpeakers,
+  rescueOpenH3RejectedWritten,
+  resolveOpenH3AssetRole,
+  fetchOpenH3Capabilities,
+  renumberPictureTags,
+  findUnreferencedPictures,
+} from './openh3/openh3-client';
+import {
+  buildOpenH3DirectMessages,
+  toOpenAIMessages,
+  validateOpenH3DirectOutput,
+  postOpenH3DirectWrite,
+} from './openh3/openh3-direct';
 
 /**
  * MiniMax H3 Context-IR 提示词优化(后端本地化处理,厂商隔离)
@@ -36,6 +59,19 @@ import {
  * 两种后端共用:IR 任务流程(预热/专用表/单飞/重试/中止联动/状态查询)、缓存口径与
  * 失效语义。official 专属:云端并发闸门(429 治理)、task_id 续查(pending_task_id)。
  * 表行带 ir_backend 列,切换后端后旧行自动整体失效一次(防跨后端脏复用)。
+ * 过渡期例外(2026-10-29 修订,v2):official 产物(ir_processed=true)无条件直接复用——
+ * 跳过全部快照/变体/时长/画幅/参考签名对比,直接用 official 提示词生成视频、不回跑
+ * IR、不覆盖表行;两处「后端一致」校验已暂时注释。
+ *
+ * 第三后端 openh3(2026-10-28,env MINIMAXH3_IR_BACKEND=openh3 + MINIMAXH3_IR_OPENH3_URL):
+ * 调自有 5090 上的 OpenH3-IR sidecar(ruashots/open-h3-ir,Apache 2.0,协议封装于
+ * openh3/openh3-client.ts,部署手册 openh3/README.md)。官方云端 IR 按输入素材计费
+ * (账单实测一条 r2v 片段 ¥5-7,批量不可承受),openh3 用本地 VL 模型真读参考图并产出
+ * 经 100+ 条命名规则校验的 Context-IR brief(帧网格对齐/台词逐字锁定),每条边际成本
+ * ≈¥0.02-0.05。参考图经 PUT /v1/assets/{sha256} 内容寻址上传(进程内去重),r2v 单张
+ * 上传失败跳过并重编号 <Picture N>(与适配器取料失败同语义),fl2v 首尾帧失败即重试。
+ * 重试/中止/预热/缓存与 official/skill 完全共用;不占云端闸门、无 pending_task_id
+ * (同 skill)。official/skill 行为零变化。
  *
  * 启用策略(2026-10-21 写死):ComfyUI 的 minimax H3 **必须 IR**,不再设 env 总开关——
  * 判定只看 isH3IrModel 的三要素(MINIMAX_API_KEY 已配置 + comfyui provider 变体 +
@@ -61,6 +97,8 @@ export interface MinimaxH3IrRawInput {
   referenceImageUrls?: string[];
   /** fl2v 首帧兜底(对应 adapter 的 input.imageUrl) */
   imageUrl?: string;
+  /** 手动重新优化:跳过缓存/旧任务续查强制重跑;仍保留同片段 inflight 单飞 */
+  forceReprocess?: boolean;
 }
 
 /** 组装后的 IR 输入与失效比对所需的快照 */
@@ -99,21 +137,48 @@ const IR_CLOUD_CONCURRENCY = (() => {
   return Number.isFinite(n) && n >= 1 ? Math.min(n, 10) : 4;
 })();
 /**
- * IR 后端选择(2026-10-26 双后端):
+ * IR 后端选择(2026-10-26 双后端;2026-10-28 加第三后端 openh3):
  * - official(默认):调 MiniMax 云端 /v2/h3_context_ir(现有行为,零变化);
  * - skill:不依赖 MiniMax 云端 IR,改用本地文本大模型按 MiniMax 官方开源的
  *   h3-prompt-writing skill(MiniMax-AI/MiniMax-H3,已本地化到 h3-skill/)把片段
  *   提示词改写为 H3 推荐结构。改写模型 id 由 MINIMAXH3_IR_SKILL_MODEL 配置
  *   (须为 model.json 中已注册的 text 模型,如 kimi-k3)。
- * IR 任务流程(预热/专用表/单飞/重试/中止/状态查询)两种后端完全一致,
- * 仅在 callContextIrApi 内按本常量路由。云端并发闸门/task_id 续查仅 official 使用。
+ * - openh3:调自有 GPU 机上的 OpenH3-IR sidecar(见 openh3/openh3-client.ts),
+ *   VL 模型真读参考图 + 编译校验,替代按素材计费的官方云端 IR(实测 ¥5-7/条)。
+ * IR 任务流程(预热/专用表/单飞/重试/中止/状态查询)各后端完全一致,
+ * 仅在 callContextIrApiLoop 内按本常量路由。云端并发闸门/task_id 续查仅 official 使用。
  */
-const IR_BACKEND: 'official' | 'skill' =
-  (process.env.MINIMAXH3_IR_BACKEND || '').trim().toLowerCase() === 'skill'
+const IR_BACKEND_ENV = (process.env.MINIMAXH3_IR_BACKEND || '')
+  .trim()
+  .toLowerCase();
+const IR_BACKEND: 'official' | 'skill' | 'openh3' =
+  IR_BACKEND_ENV === 'skill'
     ? 'skill'
-    : 'official';
+    : IR_BACKEND_ENV === 'openh3'
+      ? 'openh3'
+      : 'official';
 /** skill 后端改写用文本模型 id(env 配置,无默认值——skill 模式必填,缺失时 isH3IrModel 返回 false) */
 const IR_SKILL_MODEL = (process.env.MINIMAXH3_IR_SKILL_MODEL || '').trim();
+/**
+ * openh3 写作管线模式(env MINIMAXH3_IR_OPENH3_MODE:briefs|direct,默认 briefs)——
+ * briefs=h3ir 官方编译(compose+fix,实测修正轮退化击穿率 3/4);
+ * direct=自研 sidecar 薄代理直喂 h3-skill 提示词(2026-10-29,提示词完全自控无修正轮)。
+ */
+const IR_OPENH3_MODE: 'briefs' | 'direct' =
+  (process.env.MINIMAXH3_IR_OPENH3_MODE || '').trim() === 'direct'
+    ? 'direct'
+    : 'briefs';
+/** openh3 后端 sidecar 地址(env 配置,无默认值——openh3 模式必填,缺失时 isH3IrModel 返回 false) */
+const IR_OPENH3_URL = (process.env.MINIMAXH3_IR_OPENH3_URL || '').trim();
+/**
+ * openh3 写作投入档位(env MINIMAXH3_IR_OPENH3_EFFORT:fast/standard/max,默认 max)——
+ * IR 质量优先(2026-10-28 用户定向"最佳方案"):max 给 h3ir 更多写作与修正轮次,
+ * 慢约一档但 degraded 概率最低;吞吐敏感可 env 降 standard
+ */
+const IR_OPENH3_EFFORT: 'fast' | 'standard' | 'max' = (() => {
+  const v = (process.env.MINIMAXH3_IR_OPENH3_EFFORT || '').trim().toLowerCase();
+  return v === 'fast' || v === 'standard' ? v : 'max';
+})();
 // Context-IR 支持的画幅(与适配器 H3_RATIOS 一致);空串=adaptive
 const H3_RATIOS = ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'];
 // Context-IR 参考图上限(实测超 9 张报 400: invalid params, reference 场景参考图最多 9 张 (2013));
@@ -149,11 +214,11 @@ export function assembleMinimaxH3IrInputs(opts: {
   // 1) prompt 由调用方先经 appendVideoPromptDirectives(反AI后缀,指纹防重幂等)处理;
   //    本纯函数只做确定性转换,便于单测与双端复用。
   let prompt = (opts.prompt || '').trim();
-  // 2) 标签转换(与适配器一致;<Video N>/<Picture N> 幂等)
+  // 2) 标签转换(与适配器一致;<Video N>/<Picture N> 幂等;[图N] 与 [图片N] 都是生产形态)
   if (opts.isR2v) {
     prompt = prompt
       .replace(/\[视频(\d+)\]/g, '<Video $1>')
-      .replace(/\[图(\d+)\]/g, '<Picture $1>');
+      .replace(/\[图片?(\d+)\]/g, '<Picture $1>');
   }
   // 3) ratio 决策:fl2v/r2v 恒 adaptive 不传;t2v 非法值回退 16:9
   const ratioParam = (opts.ratio || '').trim();
@@ -358,13 +423,40 @@ export class MinimaxH3IrService {
       `[MinimaxH3IrService] fixes-20261024-1 已加载(v3口径): 衍生尾帧IR输入剥离改为契约式——前端按model.supports.context_ir门控,尾帧走derivativeFirstFrames字段,IR输入=片段基础态(预热与提交天然同源,缓存签名不含运行时尾帧);deriveIrView/repackIrResult剥离机制整体移除(原标记正则在提交路径因<Picture 1>格式静默失效致IR双跑);衍生尾帧由comfyui适配器在IR返回后追加为参考数组末位并按分镜注入引导语/批量预热过滤放开全部context_ir片段(前端)\n` +
         ` | fixes-20261021-1 基线: IR写死强制启用(MINIMAXH3_IR_ENABLED env 开关已移除)/失败自动重试3次(429/5xx/任务failed可重试,4xx直败,退避5s起)/重试进度attempts字段/全链路强日志+控制台镜像+一键清空&单片段中止(运行中任务尽力取消联动)/参考图>9截断/片段IR状态查询`,
     );
+    const backendPrereq =
+      IR_BACKEND === 'official'
+        ? 'MINIMAX_API_KEY + comfyui provider + supports.context_ir'
+        : IR_BACKEND === 'openh3'
+          ? `MINIMAXH3_IR_OPENH3_URL=${IR_OPENH3_URL || '(未配置!)'} + comfyui provider + supports.context_ir,不依赖MINIMAX_API_KEY`
+          : `MINIMAXH3_IR_SKILL_MODEL=${IR_SKILL_MODEL}(已注册text模型) + comfyui provider + supports.context_ir,不依赖MINIMAX_API_KEY`;
     this.logger.log(
-      `[MinimaxH3IrService] 当前状态: ✅强制启用(判定三要素: ${IR_BACKEND === 'official' ? 'MINIMAX_API_KEY + comfyui provider + supports.context_ir' : `MINIMAXH3_IR_SKILL_MODEL=${IR_SKILL_MODEL}(已注册text模型) + comfyui provider + supports.context_ir,不依赖MINIMAX_API_KEY`};官方 minimaxi 渠道不受影响,始终自带 IR) | IR后端=${IR_BACKEND}${process.env.MINIMAXH3_IR_BACKEND ? '(env覆盖)' : '(默认)'}${IR_BACKEND === 'skill' ? ` 改写模型=${IR_SKILL_MODEL || '(未配置!)'}` : ''} | 云端并发闸门=${IR_CLOUD_CONCURRENCY}${process.env.MINIMAXH3_IR_CLOUD_CONCURRENCY ? '(env覆盖)' : '(默认)'}(2026-10-25 429治理:31任务在途触发MiniMax账户并发上限,超闸门排队;仅约束official后端)`,
+      `[MinimaxH3IrService] 当前状态: ✅强制启用(判定三要素: ${backendPrereq};官方 minimaxi 渠道不受影响,始终自带 IR) | IR后端=${IR_BACKEND}${process.env.MINIMAXH3_IR_BACKEND ? '(env覆盖)' : '(默认)'}${IR_BACKEND === 'skill' ? ` 改写模型=${IR_SKILL_MODEL || '(未配置!)'}` : IR_BACKEND === 'openh3' ? ` sidecar=${IR_OPENH3_URL || '(未配置!)'} mode=${IR_OPENH3_MODE}${process.env.MINIMAXH3_IR_OPENH3_MODE ? '(env)' : ''}` : ''} | 云端并发闸门=${IR_CLOUD_CONCURRENCY}${process.env.MINIMAXH3_IR_CLOUD_CONCURRENCY ? '(env覆盖)' : '(默认)'}(2026-10-25 429治理:31任务在途触发MiniMax账户并发上限,超闸门排队;仅约束official后端)`,
     );
     if (IR_BACKEND === 'skill' && !IR_SKILL_MODEL) {
       this.logger.warn(
         '[MinimaxH3IrService] MINIMAXH3_IR_BACKEND=skill 但未配置 MINIMAXH3_IR_SKILL_MODEL,H3 片段将跳过 IR 用原始提示词直出',
       );
+    }
+    if (IR_BACKEND === 'openh3') {
+      if (!IR_OPENH3_URL) {
+        this.logger.warn(
+          '[MinimaxH3IrService] MINIMAXH3_IR_BACKEND=openh3 但未配置 MINIMAXH3_IR_OPENH3_URL,H3 片段将跳过 IR 用原始提示词直出',
+        );
+      } else {
+        // 启动探测(不阻塞,不作为启用门槛):sidecar 可能晚于本后端拉起,
+        // 不可达仅记 warn——真正提交时按可重试错误进既有重试循环
+        void fetchOpenH3Capabilities(IR_OPENH3_URL, 10_000).then((caps) => {
+          if (caps) {
+            this.logger.log(
+              `[MinimaxH3IrService] openh3 sidecar 探测成功 url=${IR_OPENH3_URL} capabilities=${JSON.stringify(caps).slice(0, 300)}`,
+            );
+          } else {
+            this.logger.warn(
+              `[MinimaxH3IrService] openh3 sidecar 探测失败 url=${IR_OPENH3_URL}(不可达或非200;请检查 5090 侧 h3ir serve,部署手册 providers/comfyui/openh3/README.md)`,
+            );
+          }
+        });
+      }
     }
   }
 
@@ -380,10 +472,11 @@ export class MinimaxH3IrService {
   }
 
   /**
-   * 是否适用于本地 IR 处理(2026-10-21 写死强制;2026-10-26 按后端区分前置条件):
+   * 是否适用于本地 IR 处理(2026-10-21 写死强制;2026-10-26 起按后端区分前置条件):
    * comfyui provider 的变体 + supports.context_ir === true,且当前后端凭证齐备——
    * official 后端要求 MINIMAX_API_KEY;skill 后端要求 MINIMAXH3_IR_SKILL_MODEL
-   * 已配置且为已注册变体(不再要求 MiniMax key)。
+   * 已配置且为已注册变体;openh3 后端要求 MINIMAXH3_IR_OPENH3_URL 已配置
+   * (2026-10-28,均不要求 MiniMax key)。
    * 任一不满足都不处理(适配器侧直接用原始提示词)。不设 env 总开关——
    * ComfyUI 的 minimax H3 必须 IR,开关只会制造 dev/prod 漂移型静默故障。
    */
@@ -391,6 +484,9 @@ export class MinimaxH3IrService {
     if (IR_BACKEND === 'official') {
       const keyConfigured = !!(process.env.MINIMAX_API_KEY || '').trim();
       if (!keyConfigured) return false;
+    } else if (IR_BACKEND === 'openh3') {
+      // openh3 后端:sidecar 地址必须已配置(不依赖 MINIMAX_API_KEY,同 skill 先例)
+      if (!IR_OPENH3_URL) return false;
     } else {
       // skill 后端:改写模型必须已配置且在 model.json 注册(类型由 model.json 约束为 text)
       if (!IR_SKILL_MODEL) return false;
@@ -409,6 +505,36 @@ export class MinimaxH3IrService {
    * IR 失败抛错(硬失败,不回退原始提示词,与节点语义一致)。
    */
   async resolveForSubmit(raw: MinimaxH3IrRawInput): Promise<string> {
+    const optimized = await this.resolveForSubmitCore(raw);
+    return this.spliceSupplementaryBlocks(optimized, raw.videoPrompt);
+  }
+
+  /**
+   * 2026-10-29 IR 产物补挂(过渡期):实测 Context-IR 产物系统性丢失输入中的通用表演
+   * 质量块(【表演指令…】,official/skill 字面保留率均为 0)与反 AI 禁令块(无字幕/水印/
+   * 分身/人眼发光/普通话——official 387 行近乎全丢,skill 约半数保留)。在 IR 出口把两块
+   * 补挂回**返回值尾部**(不影响 brief 头部结构):
+   * - 表演质量块:从原始提示词按标记提取(与剧本分解模板同源,单一事实源,不新建资产);
+   * - 禁令块:复用 videoProcessing.appendVideoPromptDirectives(ANTI_AI_SUFFIX +
+   *   VIDEO_NEGATIVES,指纹幂等——skill 已保留的行不会双份)。
+   * 不写库:专用表仍存纯 IR 产物,缓存签名/复用语义不变;只影响 H3 IR 路径,非 IR 路径零改动。
+   */
+  private spliceSupplementaryBlocks(irOutput: string, rawPrompt: string): string {
+    let result = irOutput;
+    const perfMatch = rawPrompt.match(/【表演指令[^\n]*\n[\s\S]*?(?=\n[ \t]*\n)/);
+    const perfBlock = perfMatch?.[0]?.trim();
+    if (perfBlock && !result.includes(perfBlock.slice(0, 20))) {
+      result = `${result}\n\n${perfBlock}`;
+    }
+    result = this.videoProcessing.appendVideoPromptDirectives(result);
+    this.dbg(
+      `[spliceSupplementaryBlocks] 补挂完成 表演质量块=${perfBlock ? '有' : '无(原始提示词无该块)'} ` +
+        `最终长度=${result.length}(IR产物=${irOutput.length})`,
+    );
+    return result;
+  }
+
+  private async resolveForSubmitCore(raw: MinimaxH3IrRawInput): Promise<string> {
     const startedAt = Date.now();
     this.dbg(
       `[resolveForSubmit] 入参 episode=${raw.episodeId || '(无)'} model=${raw.modelId} ` +
@@ -438,15 +564,33 @@ export class MinimaxH3IrService {
     const row = await this.repo.findOne({
       where: { episode_id: raw.episodeId },
     });
-    if (row) {
+    if (row && !raw.forceReprocess) {
       this.dbg(
         `[resolveForSubmit] 表行存在 id=${row.id} ir_processed=${row.ir_processed} backend=${row.ir_backend || 'official'} ` +
           `model=${row.model_variant} duration=${row.duration} ratio=${row.ratio || '(空)'} sig=${row.images_sig.slice(0, 12)} ` +
           `updated_at=${row.updated_at}`,
       );
+      // 过渡期(2026-10-29 修订,v2):表行是 official 产物(ir_processed=true)即**直接
+      // 复用**——按需求不再做任何对比(快照/变体/时长/画幅/参考签名全部跳过),直接用
+      // official 提示词生成视频。注意:即使片段换了模型变体/改了提示词,也复用旧
+      // official 产物,不回跑 IR、不覆盖表行。恢复严格口径:删除本段 + 下方注释行。
+      if (row.ir_processed && (row.ir_backend || 'official') === 'official') {
+        this.emit(
+          'log',
+          `[IR复用] episode=${raw.episodeId} 过渡期v2:命中 official 缓存(跳过全部对比),直接用 official 提示词生成视频`,
+        );
+        return row.processed_prompt!;
+      }
       const missReasons: string[] = [];
       if (!row.ir_processed) missReasons.push('ir_processed=false(提示词/帧被修改后未重新优化)');
-      if ((row.ir_backend || 'official') !== IR_BACKEND) missReasons.push(`IR 后端不同(表=${row.ir_backend || 'official'} 现=${IR_BACKEND},切换后全量重跑一次)`);
+      // 过渡期(2026-10-29):MINIMAXH3_IR_BACKEND=skill 时,缓存中已有 official 产物直接
+      // 复用、不再重跑 IR 对比,直接用 official 提示词生成视频。原「后端一致」严格校验
+      // 暂时注释(下方),过渡期结束取消注释恢复;过渡期内仅非 official 行保留后端校验。
+      const rowBackend = row.ir_backend || 'official';
+      if (rowBackend !== IR_BACKEND && rowBackend !== 'official') {
+        missReasons.push(`IR 后端不同(表=${rowBackend} 现=${IR_BACKEND},切换后全量重跑一次)`);
+      }
+      // if ((row.ir_backend || 'official') !== IR_BACKEND) missReasons.push(`IR 后端不同(表=${row.ir_backend || 'official'} 现=${IR_BACKEND},切换后全量重跑一次)`);
       if (row.prompt_snapshot !== inputs.prompt) missReasons.push('prompt_snapshot 与现算不一致');
       if (row.model_variant !== modelId) missReasons.push(`变体不同(表=${row.model_variant} 现=${modelId})`);
       if (row.duration !== inputs.duration) missReasons.push(`时长不同(表=${row.duration} 现=${inputs.duration})`);
@@ -457,6 +601,11 @@ export class MinimaxH3IrService {
         return row.processed_prompt!;
       }
       this.dbg(`[resolveForSubmit] 表行不可用,重新优化: ${missReasons.join('; ')}`);
+    } else if (row) {
+      this.emit(
+        'log',
+        `[IR强制重优化] episode=${raw.episodeId} 执行层跳过旧缓存(backend=${row.ir_backend || 'official'}),不复用旧产物`,
+      );
     } else {
       this.dbg(`[resolveForSubmit] 表无 episode=${raw.episodeId} 记录,首次优化`);
     }
@@ -466,6 +615,12 @@ export class MinimaxH3IrService {
     let pending = this.inflight.get(key);
     if (pending) {
       this.dbg(`[resolveForSubmit] inflight 命中 episode=${key},并发共享同一 Promise`);
+      if (raw.forceReprocess) {
+        this.emit(
+          'log',
+          `[IR强制重优化] episode=${key} 命中在途单飞,复用当前执行,不重复提交`,
+        );
+      }
     }
     if (!pending) {
       // fixes-20261022-1 task_id 续查:行存在但 ir_processed=false 且快照与本次输入一致、
@@ -474,6 +629,7 @@ export class MinimaxH3IrService {
       // 自动回落正常 POST 路径。
       let resumeTaskId: string | null = null;
       if (
+        !raw.forceReprocess &&
         row &&
         !row.ir_processed &&
         row.pending_task_id &&
@@ -643,7 +799,7 @@ export class MinimaxH3IrService {
     // fixes-20261024-1(v3 口径):预热 body 即片段基础态(前端门控,尾帧在 derivativeFirstFrames
     // 字段中不进入本入参) → 无需剥离,与提交路径 buildInputs 现算天然同源
     const { modelId, inputs } = this.buildInputs(raw);
-    if (raw.episodeId) {
+    if (raw.episodeId && !raw.forceReprocess) {
       const row = await this.repo.findOne({
         where: { episode_id: raw.episodeId },
       });
@@ -653,6 +809,18 @@ export class MinimaxH3IrService {
         return 'cached';
       }
       this.dbg(`[preprocessEpisode] 表行不可用或不存在(ir_processed=${rowProcessed}),后台优化`);
+    } else if (raw.episodeId) {
+      // 强制重跑先把旧成功标记失效:若受理后后端重启,status 不得把旧 ir_processed=true
+      // 误报成本轮成功。旧 processed_prompt 保留供详情对照,但不再作为可复用缓存。
+      const row = await this.repo.findOne({ where: { episode_id: raw.episodeId } });
+      if (row?.ir_processed) {
+        row.ir_processed = false;
+        await this.repo.save(row);
+      }
+      this.emit(
+        'log',
+        `[IR强制重优化] episode=${raw.episodeId} preprocess 跳过 cached 判定,旧成功标记已失效,按当前完整参数重新执行`,
+      );
     }
     this.warmUp(raw);
     this.dbg(`[preprocessEpisode] → processing(后台优化中,不阻塞响应)`);
@@ -672,32 +840,85 @@ export class MinimaxH3IrService {
   /**
    * 片段提示词修改时重置:ir_processed=false,下次生成重新走 IR。
    * 行不存在时静默返回(首次生成时自然建表)。
+   * reprocess=true 时(任务历史「重新IR优化」)重置后立即触发重新优化:
+   * 走 preprocessEpisode(内部 buildInputs 自算入参,与批量预热同语义,结果写表)。
    */
-  async resetByEpisode(episodeId: string): Promise<void> {
+  async resetByEpisode(episodeId: string, reprocessModelId?: string): Promise<void> {
     const row = await this.repo.findOne({ where: { episode_id: episodeId } });
-    if (!row) {
+    if (row && row.ir_processed) {
+      row.ir_processed = false;
+      await this.repo.save(row);
+      this.emit('log', `[IR重置] episode=${episodeId} ir_processed: true→false,下次生成将重新优化`);
+    } else if (!row) {
       this.dbg(`[resetByEpisode] episode=${episodeId} 无表行(首次生成尚未优化),无需重置`);
-      return;
     }
-    if (!row.ir_processed) {
-      this.dbg(`[resetByEpisode] episode=${episodeId} 已是 ir_processed=false,幂等跳过`);
-      return;
+    if (reprocessModelId) {
+      this.emit('log', `[IR重置] episode=${episodeId} 收到重优化请求,后台执行`);
+      // 复用预热路径:内部按当前片段状态 buildInputs(快照/参考图/时长画幅自算),
+      // 重置后行已不可用 → 触发实际重优化,结果落表
+      void this.preprocessEpisode({
+        episodeId,
+        modelId: reprocessModelId,
+        videoPrompt: row?.prompt_snapshot || '',
+      }).catch((e) =>
+        this.emit('warn', `[IR重置] episode=${episodeId} 重优化触发失败: ${e?.message || e}`),
+      );
     }
-    row.ir_processed = false;
-    await this.repo.save(row);
-    this.emit('log', `[IR重置] episode=${episodeId} ir_processed: true→false,下次生成将重新优化`);
   }
 
-  /** 行可用条件:已优化标志 + IR 后端一致 + 快照/变体/时长/画幅/参考媒体签名全部一致 */
+  /**
+   * 查询片段 IR 缓存行(任务历史「IR优化详情」弹窗):
+   * 返回原始提示词快照 / IR 优化后提示词 / 状态 / 后端 / 时长画幅,供对比展示。
+   */
+  async getIrDetail(episodeId: string): Promise<{
+    originalPrompt: string | null;
+    processedPrompt: string | null;
+    irProcessed: boolean;
+    backend: string;
+    modelVariant: string;
+    duration: number;
+    ratio: string;
+    createdAt: string;
+    updatedAt: string;
+  } | null> {
+    const row = await this.repo.findOne({ where: { episode_id: episodeId } });
+    if (!row) return null;
+    return {
+      originalPrompt: row.prompt_snapshot,
+      processedPrompt: row.processed_prompt,
+      irProcessed: row.ir_processed,
+      backend: row.ir_backend,
+      modelVariant: row.model_variant,
+      duration: row.duration,
+      ratio: row.ratio,
+      createdAt: (row as any).created_at?.toISOString?.() || '',
+      updatedAt: (row as any).updated_at?.toISOString?.() || '',
+    };
+  }
+
+  /**
+   * 行可用条件:已优化标志 + IR 后端一致 + 快照/变体/时长/画幅/参考媒体签名全部一致
+   *
+   * 过渡期(2026-10-29 修订,v2):official 产物(ir_processed=true)无条件可用——
+   * MINIMAXH3_IR_BACKEND=skill 时直接命中,不做任何对比、不重跑 IR。原后端一致校验
+   * 暂时注释,过渡期结束恢复。
+   */
   private isRowUsable(
     row: MinimaxH3PromptCacheEntity | null | undefined,
     modelId: string,
     inputs: MinimaxH3IrInputs,
   ): row is MinimaxH3PromptCacheEntity {
+    // 过渡期v2:official 行直接判可用(与 resolveForSubmit 的提前复用同口径)
+    if (!!row && row.ir_processed && (row.ir_backend || 'official') === 'official') {
+      return true;
+    }
+    const rowBackend = row?.ir_backend || 'official';
+    const backendOk = rowBackend === IR_BACKEND || rowBackend === 'official';
     return (
       !!row &&
       row.ir_processed &&
-      (row.ir_backend || 'official') === IR_BACKEND &&
+      backendOk &&
+      // (row.ir_backend || 'official') === IR_BACKEND &&
       row.prompt_snapshot === inputs.prompt &&
       row.model_variant === modelId &&
       row.duration === inputs.duration &&
@@ -822,9 +1043,13 @@ export class MinimaxH3IrService {
         await new Promise((r) => setTimeout(r, delayMs));
       }
       try {
-        return IR_BACKEND === 'skill'
-          ? await this.callSkillRewriteOnce(inputs, modelId, episodeId)
-          : await this.callContextIrApiOnce(inputs, modelId, episodeId);
+        if (IR_BACKEND === 'skill') {
+          return await this.callSkillRewriteOnce(inputs, modelId, episodeId);
+        }
+        if (IR_BACKEND === 'openh3') {
+          return await this.callOpenH3Once(inputs, modelId, episodeId);
+        }
+        return await this.callContextIrApiOnce(inputs, modelId, episodeId);
       } catch (e) {
         lastError = e as Error;
         const retryable = this.isIrRetryable(lastError);
@@ -1008,6 +1233,340 @@ export class MinimaxH3IrService {
       `[IR完成](skill) episode=${episodeId || '(无)'} mode=${mode} 实际模型=${response.metadata.modelId} 输出长度=${text.length}`,
     );
     this.dbg(`[IR完成](skill) 改写结果全文:\n${text}`);
+    return text;
+  }
+
+  /**
+   * openh3 后端单次编译(MINIMAXH3_IR_BACKEND=openh3,2026-10-28):调自有 GPU 机上的
+   * OpenH3-IR sidecar(VL 真读参考图 + 100+ 条命名规则校验,协议见 openh3/openh3-client.ts)。
+   * 重试/中止语义与 official/skill 路径共用 callContextIrApiLoop(本方法抛错即触发重试)。
+   * 参考图内容寻址上传(sha256,进程内去重,同图跨片段不重传):
+   * - r2v 参考图单张失败 → 跳过并重编号 <Picture N>(与适配器取料失败同语义);
+   * - fl2v 首尾帧任一失败 → 直接抛错(首尾帧锚点语义不可降级);
+   * - r2v 全部失败 → 抛错(不降级为纯文本编译,防语义漂移)。
+   * 产物与 official/skill 同为官方 Context-IR 格式,必备字段校验复用
+   * validateH3SkillOutput(mode 按原输入推导,与 h3ir 按附件自动推导一致)。
+   */
+  private async callOpenH3Once(
+    inputs: MinimaxH3IrInputs,
+    modelId?: string,
+    episodeId?: string,
+  ): Promise<string> {
+    void modelId; // 签位与 callSkillRewriteOnce 对齐(sidecar 编译不区分变体)
+    if (!IR_OPENH3_URL) {
+      throw new Error('openh3 后端未配置 MINIMAXH3_IR_OPENH3_URL');
+    }
+    if (IR_OPENH3_MODE === 'direct') {
+      return this.callOpenH3DirectOnce(inputs, episodeId);
+    }
+    // 新一轮尝试清除该片段取消标记(与 official/skill 同语义)
+    if (episodeId) this.abortedEpisodes.delete(episodeId);
+    const startedAt = Date.now();
+    const isFl2v = inputs.imageRoles.includes('first_frame');
+
+    // 1) 参考图逐张「下载 + 上传」(串行:图量≤9、单张秒级;失败语义按模式区分;
+    //    role 映射为 h3ir 词汇表:first_frame→frame_anchor_first / last_frame→
+    //    frame_anchor_last / reference_image→subject,contract v2 实测口径)。
+    //    note 携带提示词中该图的绑定语句(角色「面部图+服装图=同一人」/场景图「仅风格
+    //    参考」等)——不传时 analyzer 会把每张图当独立主体(6 图变 6 人的角色分裂根因)
+    const assetNotes = extractOpenH3AssetNotes(
+      inputs.prompt,
+      inputs.imageUrls.length,
+    );
+    const okAttachments: Array<{ sha256: string; role: string; note?: string }> = [];
+    const failedIdx: number[] = [];
+    let transferredCount = 0; // 实际网络传输张数(去重跳过的不计)
+    for (let i = 0; i < inputs.imageUrls.length; i++) {
+      const role = inputs.imageRoles[i] || 'reference_image';
+      try {
+        const asset = await fetchImageAsset(inputs.imageUrls[i], HTTP_TIMEOUT_MS);
+        const transferred = await putOpenH3Asset(
+          IR_OPENH3_URL,
+          asset,
+          HTTP_TIMEOUT_MS,
+        );
+        if (transferred) transferredCount++;
+        okAttachments.push({
+          sha256: asset.sha256,
+          role: resolveOpenH3AssetRole(role, assetNotes[i]),
+          note: assetNotes[i],
+        });
+      } catch (e) {
+        const msg = (e as Error)?.message || String(e);
+        if (isFl2v) {
+          throw new Error(`openh3 首尾帧上传失败(role=${role}): ${msg}`);
+        }
+        failedIdx.push(i);
+        this.emit(
+          'warn',
+          `[IR提交](openh3) 参考图[${i + 1}] 上传失败跳过(标签将重编号): ${msg}`,
+        );
+      }
+    }
+    if (inputs.imageUrls.length > 0 && okAttachments.length === 0) {
+      throw new Error(
+        `openh3 参考图全部上传失败(共${inputs.imageUrls.length}张),不降级为纯文本编译`,
+      );
+    }
+    // 2) <d> 台词提取为 h3ir 顶层 dialogue(锁定入口,实测 2026-10-28 三轮归因:
+    //    嵌 intent 不被识别,改写后被 D4 拒或被 Q2 丢弃;先提取再重编号,互不影响)。
+    //    槽位标记(2026-10-29 round-11 实测:剥离后在原位留 [DIALOGUE-N] 锚点,
+    //    32B 首过 ready+0 修正轮+台词全部落位——不放锚点时 0/4 全 degraded;
+    //    env MINIMAXH3_IR_OPENH3_SLOTS=0 可关)
+    const slotMarkers = (process.env.MINIMAXH3_IR_OPENH3_SLOTS || '1').trim() !== '0';
+    const { intent: dialogueStripped, dialogue, skipped: skippedLang } =
+      extractOpenH3Dialogue(inputs.prompt, { slotMarkers });
+    if (skippedLang > 0) {
+      this.emit(
+        'warn',
+        `[IR提交](openh3) ${skippedLang} 段 <d> 台词语言不在 h3ir 词汇表,保留在 intent 由写作模型处理`,
+      );
+    }
+    // 3) 失败标签重编号(<Picture N> 按存活序重排,失败标记删除)
+    const intent =
+      failedIdx.length > 0
+        ? renumberPictureTags(
+            dialogueStripped,
+            failedIdx,
+            inputs.imageUrls.length,
+          )
+        : dialogueStripped;
+    // 3.5) 台词 speaker 富化(round-09 实测:裸中文名会被 32B 张冠李戴;
+    //     补参考图锚点钉到正确主体。须在重编号后做,编号口径才与附件序一致)
+    const enrichedDialogue = enrichOpenH3DialogueSpeakers(
+      dialogue,
+      extractOpenH3CharacterPictures(intent, okAttachments.length),
+    );
+
+    // 3.6) 结构契约钉入 intent(2026-10-31 e80ce5f7 三连败根因:32B 写作模型在复杂
+    //     输入下产出非结构化散文,subject_definitions/summary 等六段全缺,S1-missing-
+    //     section 拒光,修正轮也补不回)。h3ir 系统提示词不强制结构时,由我方在 intent
+    //     尾部显式声明必备段与形态,把「写结构」从模型自觉变成硬约束。
+    //     只加结构要求,不改剧情语义;图片覆盖一并声明(附件每张都是必要主体/参照,
+    //     防 analyzer 主动剪枝——2026-10-30/31 两次 ready/degraded 均丢 4 图实录)。
+    const intentWithContract =
+      intent +
+      '\n\n【输出结构契约(必须严格遵守,缺一即废稿)】\n' +
+      '产物必须依次包含以下六个段落标题(英文原名、行首、冒号结尾,每段有实质内容):\n' +
+      'subject_definitions: 逐个为出场人物建立 <Subject N> 并绑定其参考图 <Picture N>(脸照与装束照属同一人的合并为一个 Subject);\n' +
+      'summary: 一段剧情与风格概述;\n' +
+      'retention_analysis: 每个 Subject/场景参考图在各镜头的保留方式;\n' +
+      'detailed_description: 按 [Shot 1]/[Shot 2]… 逐镜头详写;台词逐字放在 <d>[Chinese] …</d> 内,填入对应 [DIALOGUE-N] 锚点位置,不得增删改;\n' +
+      'overall_soundscape: 环境音与动作音效;\n' +
+      'non_diegetic_music: 无配乐写 N/A。\n' +
+      `本次共 ${okAttachments.length} 张参考图,每张都是必要的主体或场景参照——` +
+      '出场人物的参考图必须在 subject_definitions 中被引用,不得遗漏、不得只给部分人物建 Subject。';
+
+    this.emit(
+      'log',
+      `[IR提交](openh3) episode=${episodeId || '(无)'} url=${IR_OPENH3_URL} ` +
+        `参考图=${okAttachments.length}/${inputs.imageUrls.length}张(新上传${transferredCount}张) ` +
+        `dialogue=${dialogue.length}句 duration=${inputs.duration}s 提示词=${intent.length}字` +
+        ` shots=${extractOpenH3ShotCount(inputs.prompt) ?? '自动'}`,
+    );
+    this.dbg(
+      `[IR提交](openh3) 完整请求 intent:\n${intent}\n附件: ${okAttachments
+        .map(
+          (a, i) =>
+            `#${i + 1} ${a.sha256.slice(0, 12)}… role=${a.role}` +
+            (a.note ? ` note=${a.note.slice(0, 60)}` : ' note=(无)'),
+        )
+        .join(' | ') || '(无)'}\ndialogue: ${JSON.stringify(enrichedDialogue)}`,
+    );
+
+    // 4) 提交编译(同步等待:5090 实测约 15~20s,超时 10 分钟档防 VL 排队)。
+    //    shots 预声明镜头数(取自提示词【分镜N】标记;round-02 实测可消除 P5 相机词汇失败)
+    const shotCount = extractOpenH3ShotCount(inputs.prompt);
+    const resp = await postOpenH3Brief(
+      IR_OPENH3_URL,
+      {
+        intent: intentWithContract,
+        seconds: inputs.duration,
+        aspect: inputs.ratio || undefined,
+        assets: okAttachments.map((a) => ({
+          sha256: a.sha256,
+          kind: 'image' as const,
+          role: a.role,
+          ...(a.note ? { note: a.note } : {}),
+        })),
+        dialogue: enrichedDialogue.length ? enrichedDialogue : undefined,
+        effort: IR_OPENH3_EFFORT,
+        ...(shotCount ? { shots: shotCount } : {}),
+      },
+      600_000,
+    );
+    // 4.5) 质量门:信封 status/source/fallback_reason/rejected_rules 全量入日志
+    // (2026-10-28 观测黑洞根治——此前只取 ir.prompt,degraded 发生却日志无迹)。
+    // degraded=写作模型产物被校验规则拒光、h3ir 回退确定性草稿(不消费剧情,
+    // 与 draft.py 模板逐字一致,实测「白背景+四镜头轮转+台词全堆 S1」)——
+    // 用户决策(2026-10-28):草稿兜底等于出烂片,抛错中止进既有重试,不出片。
+    const meta = extractOpenH3BriefMeta(resp);
+    this.emit(
+      'log',
+      `[IR响应](openh3) episode=${episodeId || '(无)'} status=${meta.status || '?'} source=${meta.source || '?'} ` +
+        `analyzer=${meta.analyzerModel || '?'} prose=${meta.proseModel || '(无)'} fix轮次=${meta.fixRounds ?? '?'} ` +
+        `编译用时=${Date.now() - startedAt}ms${meta.fallbackReason ? ` fallback=${meta.fallbackReason}` : ''}`,
+    );
+    if (meta.status === 'degraded' || (meta.source === 'draft' && meta.fallbackReason)) {
+      // 先试机械自愈(2026-10-28 round-07/08:32B 内容已达生产级,失败全是
+      // markdown 装饰/台词包装/幻觉前缀等形态问题,h3ir 修正轮越改越坏)——
+      // 自愈只做不改语义的形态归一,成功后照常走 validateH3SkillOutput 双保险;
+      // 失败(含锁定台词缺失这类内容问题)才抛错中止。
+      const rescued = rescueOpenH3RejectedWritten(meta.rejectedWritten || '', dialogue);
+      if (rescued) {
+        this.emit(
+          'warn',
+          `[IR自愈](openh3) episode=${episodeId || '(无)'} degraded 但被拒稿自愈成功,` +
+            `采用自愈文本: ${rescued.fixes.join(' / ')}`,
+        );
+        const mode0 = this.deriveSkillMode(inputs);
+        const invalid0 = validateH3SkillOutput(mode0, rescued.text);
+        if (invalid0) {
+          throw new Error(
+            `openh3 brief 自愈文本未过字段校验(mode=${mode0}): ${invalid0}`,
+          );
+        }
+        // 图片覆盖门同样适用自愈文本(2026-10-31 e80ce5f7 实录):degraded 被自愈救回
+        // 的稿子也可能只有部分附件被引用(苏福 2 图 + 场景,林宸/苏清鸢 4 图零引用),
+        // 此前门只挂 ready 路径,自愈稿带着缺口落库——与 ready 同阈值拦截,进重试。
+        const unref0 = findUnreferencedPictures(rescued.text, okAttachments.length);
+        if (unref0.length >= 2) {
+          throw new Error(
+            `openh3 自愈文本图片覆盖不全: 附件 ${okAttachments.length} 张,零引用 ${unref0.length} 张` +
+            `(未引用=${unref0.map((n) => `<Picture ${n}>`).join('、')})——按劣稿拒绝,进重试`,
+          );
+        }
+        if (unref0.length === 1) {
+          this.emit(
+            'warn',
+            `[IR覆盖](openh3) episode=${episodeId || '(无)'} 自愈文本有 1 张附件零引用(<Picture ${unref0[0]}>),未达拒收阈值,放行`,
+          );
+        }
+        this.emit(
+          'log',
+          `[IR完成](openh3) episode=${episodeId || '(无)'} mode=${mode0} 编译用时=${Date.now() - startedAt}ms 输出长度=${rescued.text.length}(自愈)`,
+        );
+        this.dbg(`[IR完成](openh3) 自愈后 brief 全文:\n${rescued.text}`);
+        return rescued.text;
+      }
+      throw new Error(
+        `openh3 brief degraded(写作产物被拒,回退确定性草稿;被拒稿自愈也不可用): ${meta.fallbackReason || '(无原因)'}` +
+          (meta.rejectedRules.length
+            ? ` | rejected_rules: ${meta.rejectedRules.slice(0, 6).join(' ; ')}`
+            : '') +
+          ` | analyzer=${meta.analyzerModel || '?'}`,
+      );
+    }
+    if (meta.status === 'needs_input') {
+      this.emit(
+        'warn',
+        `[IR响应](openh3) h3ir 请求澄清(needs_input),按 default_if_unanswered 继续;建议检查提示词语义`,
+      );
+    }
+    const text = extractOpenH3IrText(resp);
+
+    // 5) 产物必备字段校验(h3ir 校验门在前,这里是双保险,与 skill 同构)
+    const mode = this.deriveSkillMode(inputs);
+    const invalid = validateH3SkillOutput(mode, text);
+    if (invalid) {
+      throw new Error(`openh3 brief 校验失败(mode=${mode}): ${invalid}`);
+    }
+    // 6) 图片覆盖门(2026-10-30 e80ce5f7 生产实录):status=ready 但产物只给部分附件
+    // 建 Subject/引用,其余零引用(7 张丢 4 张)——装配与配对 note 均正确,丢图发生在
+    // h3ir 服务端 analyzer/写作主动剪枝。ready ≠ 全覆盖:缺口 ≥2 判劣稿,抛错进
+    // 既有重试循环(每次重新采样,analyzer 不稳定,重跑可恢复;单张缺口容忍防误杀)。
+    const unref = findUnreferencedPictures(text, okAttachments.length);
+    if (unref.length >= 2) {
+      throw new Error(
+        `openh3 brief 图片覆盖不全: 附件 ${okAttachments.length} 张,产物零引用 ${unref.length} 张` +
+        `(未引用=${unref.map((n) => `<Picture ${n}>`).join('、')})——按劣稿拒绝,进重试`,
+      );
+    }
+    if (unref.length === 1) {
+      this.emit(
+        'warn',
+        `[IR覆盖](openh3) episode=${episodeId || '(无)'} 产物有 1 张附件零引用(<Picture ${unref[0]}>),未达拒收阈值,放行——留意出片效果`,
+      );
+    }
+    this.emit(
+      'log',
+      `[IR完成](openh3) episode=${episodeId || '(无)'} mode=${mode} 编译用时=${Date.now() - startedAt}ms 输出长度=${text.length}`,
+    );
+    this.dbg(`[IR完成](openh3) brief 全文:\n${text}`);
+    return text;
+  }
+
+  /**
+   * openh3 direct 模式单次写作(MINIMAXH3_IR_OPENH3_MODE=direct,2026-10-29):
+   * h3-skill 提示词(skill 后端同一套)+ 参考图 URL 直接进多模态消息,经自研
+   * sidecar(openh3/sidecar/ir-sidecar.py)转发 32B vLLM——提示词完全自控,
+   * 无 h3ir 修正轮(round-07~14 实测修正轮丢台词/抄规则例句,击穿率 3/4)。
+   * 与 briefs 路径的差异:参考图免上传(服务器内网拉 OSS)、台词不剥离
+   * (与 skill 一致原文进消息,剥离仅用于输出逐字校验)。
+   * 校验失败抛错进既有重试循环(每次重新采样,无修正轮污染)。
+   */
+  private async callOpenH3DirectOnce(
+    inputs: MinimaxH3IrInputs,
+    episodeId?: string,
+  ): Promise<string> {
+    if (episodeId) this.abortedEpisodes.delete(episodeId);
+    const startedAt = Date.now();
+    const mode = this.deriveSkillMode(inputs);
+    const notes = extractOpenH3AssetNotes(inputs.prompt, inputs.imageUrls.length);
+    const { system, user } = buildOpenH3DirectMessages({
+      mode,
+      duration: inputs.duration,
+      ratio: inputs.ratio || '',
+      prompt: inputs.prompt,
+      imageUrls: inputs.imageUrls,
+      imageRoles: inputs.imageRoles,
+      notes,
+    });
+    // 台词剥离仅用于输出校验(原文保留 {…} 标记进消息,与 skill 路径一致)
+    const { dialogue } = extractOpenH3Dialogue(inputs.prompt);
+    this.emit(
+      'log',
+      `[IR提交](openh3-direct) episode=${episodeId || '(无)'} url=${IR_OPENH3_URL} mode=${mode} ` +
+        `参考图=${inputs.imageUrls.length}张 dialogue校验=${dialogue.length}句 ` +
+        `duration=${inputs.duration}s 提示词=${inputs.prompt.length}字 system=${system.length}字`,
+    );
+    this.dbg(
+      `[IR提交](openh3-direct) 参考清单: ${inputs.imageUrls
+        .map((u, i) => `#${i + 1} ${u.slice(0, 80)}${notes[i] ? ` note=${notes[i]!.slice(0, 60)}` : ''}`)
+        .join(' | ') || '(无)'}`,
+    );
+    const resp = await postOpenH3DirectWrite(
+      IR_OPENH3_URL,
+      {
+        messages: toOpenAIMessages(system, user),
+        maxTokens: 8192,
+        temperature: 0.3,
+      },
+      600_000,
+    );
+    // 部分模型会包 markdown 代码围栏,剥掉再校验(与 skill 路径同款处理)
+    const text = resp.text
+      .replace(/^```[a-zA-Z]*\s*\n/, '')
+      .replace(/\n```\s*$/, '')
+      .trim();
+    const invalid = validateOpenH3DirectOutput(
+      mode,
+      text,
+      dialogue,
+      inputs.imageUrls.length,
+    );
+    if (invalid) {
+      // 校验失败也留全文底(2026-10-31 台词逐字校验失败:看不到模型实际把台词
+      // 写成什么样就无法定位是改写/漏句/格式问题)——含台词段原文便于对照
+      this.dbg(`[IR失败](openh3-direct) 校验失败=${invalid}\n实际产出全文:\n${text}`);
+      throw new Error(`openh3 direct 输出校验失败(mode=${mode}): ${invalid}`);
+    }
+    this.emit(
+      'log',
+      `[IR完成](openh3-direct) episode=${episodeId || '(无)'} mode=${mode} model=${resp.model || '?'} ` +
+        `用时=${Date.now() - startedAt}ms(vLLM ${resp.wallS ?? '?'}s) 输出长度=${text.length}`,
+    );
+    this.dbg(`[IR完成](openh3-direct) 改写结果全文:\n${text}`);
     return text;
   }
 

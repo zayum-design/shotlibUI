@@ -841,7 +841,7 @@ export class ScriptsController {
       const systemPrompt = `你是一位专业的剧本分析助手。请分析以下剧本，提取以下信息并以JSON格式返回：
 1. characters: 角色列表（包含id, name, description, personality, age, appearance等）
 2. scenes: 场景列表（包含id, name, description, location, atmosphere等）
-3. props: 道具列表（包含id, name, description, imagePrompt等）
+3. props: 道具列表（包含id, name, description, imagePrompt等；仅提取同一道具在剧本中出现2次及以上的道具，仅出现1次的不要输出）
 4. era: 故事背景（包含id, name, description, timePeriod, location, culturalContext等）
 5. relationshipNetwork: 人物关系网（包含id, name, description, relationships等）
 

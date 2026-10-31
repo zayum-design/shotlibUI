@@ -207,7 +207,9 @@ interface TaskItemProps {
 }
 
 const TaskItem: React.FC<TaskItemProps> = ({ task }) => {
-  const { removeTask } = useTaskQueueStore();
+  const { removeTask, modelNameMap } = useTaskQueueStore();
+  // 模型标签:优先显示注册短名(如「参考生视频 优化版」)，未注册回退原始 id
+  const modelLabel = task.modelVariant ? (modelNameMap[task.modelVariant] ?? task.modelVariant) : null;
   const isActive = task.status === 'pending' || task.status === 'running' || task.status === 'polling';
   const duration = task.updatedAt - task.createdAt;
   // 远程任务标识：与生成任务历史(UserTaskPanel)同款读取，保证两个面板信息一致
@@ -239,9 +241,9 @@ const TaskItem: React.FC<TaskItemProps> = ({ task }) => {
                 <span className="text-sm font-medium text-text-primary truncate">{task.name}</span>
                 <Tag color={taskStatusColors[task.status]} className="text-xs px-1.5 py-0.5">{statusLabel}</Tag>
                 <Tag color="purple" className="text-xs px-1.5 py-0.5">{taskTypeLabels[task.type] || task.type}</Tag>
-                {task.modelVariant && (
+                {modelLabel && (
                   <Tag color="blue" className="text-xs px-1.5 py-0.5" title={`使用模型: ${task.modelVariant}`}>
-                    {task.modelVariant}
+                    {modelLabel}
                   </Tag>
                 )}
               </div>
@@ -263,6 +265,7 @@ const TaskItem: React.FC<TaskItemProps> = ({ task }) => {
               )}
               {task.error && (
                 <div className="mt-2 text-xs text-accent-error bg-accent-error/10 p-2 rounded">
+                  <span className="font-medium mr-1">错误:</span>
                   {task.error}
                   {/* 厂商原始返回 JSON 全量展示走弹窗，错误区只留短状态（fixes-20261021-06） */}
                   <ErrorDetailLink detail={task.metadata?.errorDetail} />

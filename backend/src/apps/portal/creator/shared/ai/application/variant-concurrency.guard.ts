@@ -42,6 +42,15 @@ export class VariantConcurrencyGuard {
   private readonly cancelledJobs = new Set<string>();
   /** variantId -> 最近完成时长环形缓冲（ms），用于预估等待 */
   private readonly durations = new Map<string, number[]>();
+  /**
+   * jobId -> 已持有的并发租约（视频延迟自轮询任务跨唤醒幂等持锁）。
+   * 视频任务提交拍 acquireKeyed 后,后续轮询拍(Bull 重试重新进入处理器)不再重复
+   * 抢名额;任务终态/被外部移除时由 releaseByJobId 释放,防租约泄漏占死并发名额。
+   */
+  private readonly keyedLeases = new Map<
+    string,
+    { variantId: string; release: () => void }
+  >();
 
   /** 模型类型默认并发数 */
   private static readonly DEFAULT_LIMITS: Record<string, number> = {
@@ -146,6 +155,48 @@ export class VariantConcurrencyGuard {
   /** 获取当前运行计数（供监控/日志用） */
   getRunningCount(variantId: string): number {
     return this.runningCounts.get(variantId) ?? 0;
+  }
+
+  /**
+   * 按 jobId 幂等获取并发许可（视频延迟自轮询任务专用）：
+   * 同一 jobId 首次调用真正 acquire 并按 jobId 记录租约；后续唤醒拍（Bull 重试
+   * 重新进入处理器）返回已持租约的 no-op release，不重复占名额、不重复排队。
+   * 任务到达终态或被外部移除（cancel/clear-video 的 job.remove）时，
+   * 必须调用 releaseByJobId 释放真实租约，否则并发名额泄漏。
+   */
+  async acquireKeyed(
+    jobId: string,
+    variantId: string,
+    modelType?: string,
+    memberId?: number,
+  ): Promise<() => void> {
+    const existing = this.keyedLeases.get(jobId);
+    if (existing) {
+      this.logger.log(
+        `[acquireKeyed] job=${jobId} 已持有租约(variant=${existing.variantId}),幂等返回`,
+      );
+      return () => {};
+    }
+    const release = await this.acquire(variantId, modelType, {
+      jobId,
+      memberId,
+    });
+    this.keyedLeases.set(jobId, { variantId, release });
+    return release;
+  }
+
+  /**
+   * 按 jobId 释放并发租约（任务终态/被移除时调用；无租约时静默返回）。
+   * 内部调用真实 release：减计数 + 记录时长 + 唤醒等待队列下一个。
+   */
+  releaseByJobId(jobId: string): void {
+    const lease = this.keyedLeases.get(jobId);
+    if (!lease) return;
+    this.keyedLeases.delete(jobId);
+    lease.release();
+    this.logger.log(
+      `[releaseByJobId] job=${jobId} 租约已释放(variant=${lease.variantId})`,
+    );
   }
 
   /**

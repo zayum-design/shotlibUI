@@ -13,6 +13,7 @@ import {
   GenerateVideoWithReferencesRequest,
   GenerateVideoWithReferencesResponse,
   RegenerateEpisodeShotsRequest,
+  GenerateEpisodeSynopsisRequest,
 } from '../dto/episode.dto';
 import { VideoProcessingService } from '@/shared/processing/video/video-processing.service';
 import {
@@ -324,6 +325,28 @@ export class EpisodesService {
       `[API] 按简介重新生成分镜完成: shots=${episode.shots?.length ?? 0}, truncated=${truncated ?? false}`,
     );
     return { success: true, data: { episode, truncated, repairStrategy } };
+  }
+
+  /**
+   * 一句话故事描述 → 片段简介（Step4 片段卡片「生成简介」按钮）：
+   * 同步轻量纯文本任务，清单由前端按当前分集 activeIds 过滤传入（仅名称+描述，
+   * 简介不引用形象照）。产物由前端展示预览，用户确认后回填片段简介。
+   */
+  async generateEpisodeSynopsis(
+    body: GenerateEpisodeSynopsisRequest,
+  ): Promise<{ success: true; data: { synopsis: string } }> {
+    console.log(
+      `[API] POST /api/creator/episode/generate-synopsis - 模型: ${body.model || '(默认)'}, 描述: ${(body.idea || '').slice(0, 50)}…`,
+    );
+    const { synopsis } = await this.aiModelService.generateEpisodeSynopsis(
+      body.model || 'deepseek',
+      {
+        idea: body.idea,
+        characters: body.characters as any,
+        scenes: body.scenes as any,
+      },
+    );
+    return { success: true, data: { synopsis } };
   }
 
   async generateVideo(

@@ -324,7 +324,14 @@ export function prewarmH3IrItems(
         console.warn(`[episode.video] ${tag}预热跳过 ${it.episodeId}: deps 构造失败(不占预热登记位)`);
         return;
       }
-      const plan = buildEpisodeVideoSubmitRequest(deps, it.episodeId);
+      let plan: EpisodeVideoSubmitPlan;
+      try {
+        plan = buildEpisodeVideoSubmitRequest(deps, it.episodeId);
+      } catch (buildErr: any) {
+        // 参考装配校验拦截(如角色数据未加载):不打断整批,跳过该片段并留强日志
+        console.warn(`[episode.video] ${tag}预热跳过 ${it.title}: 装配校验拦截 ${buildErr?.message || buildErr}`);
+        return;
+      }
       // 防御:空提示词不预热(后端会 400);NaN/Infinity 时长省略(后端按默认处理)
       if (!plan.prewarm.videoPrompt?.trim()) {
         console.warn(`[episode.video] ${tag}预热跳过 ${it.title}: 提示词为空`);
@@ -420,6 +427,30 @@ export function buildEpisodeVideoSubmitRequest(
     const refData = buildUniversalReferenceRequestLocal(assetIdMap);
     console.log(`[buildEpisodeVideoSubmitRequest] buildUniversalReferenceRequest done, referenceModel=${refData.referenceModel}, originalModel=${refData.originalModel}, refImages=${refData.referenceImages.length}, refAudios=${refData.referenceAudios.length}, totalDuration=${refData.totalDuration}`);
     console.log(`[buildEpisodeVideoSubmitRequest] processedPrompt(first 200):`, (refData.processedPrompt || '').substring(0, 200));
+
+    // 参考装配出口校验(2026-10-30 生产事故防线):任务历史「重新IR优化」实测 store characters
+    // 为空 → 角色标记未转换、零人物图,两张同图道具凑数仍提交 IR(白跑还污染缓存表)。
+    // 1) 强日志:processedPrompt 中残留的【角色:X】标记 = 提示词引用了但角色列表里找不到的角色;
+    // 2) 拦截:角色列表为空但提示词有角色引用 = 角色数据未加载的坏状态,拒绝提交(刷新可恢复)。
+    // 注意:角色列表非空但有残留标记(如 LLM 幻觉出的列表外配角)只告警不拦截,避免误杀。
+    const residualRoleMarkers = refData.processedPrompt.match(/【角色:[^】]*】/g) || [];
+    const residualSceneMarkers = refData.processedPrompt.match(/【场景:[^】]*】/g) || [];
+    console.log(
+      `[buildEpisodeVideoSubmitRequest] 参考装配校验 episode=${episodeId} ` +
+      `chars=${characters.length} scenes=${scenes.length} refImages=${refData.referenceImages.length} ` +
+      `残留角色标记=${residualRoleMarkers.length}${residualRoleMarkers.length > 0 ? `(${residualRoleMarkers.slice(0, 5).join(',')}${residualRoleMarkers.length > 5 ? '…' : ''})` : ''} ` +
+      `残留场景标记=${residualSceneMarkers.length}${residualSceneMarkers.length > 0 ? `(${residualSceneMarkers.slice(0, 3).join(',')}${residualSceneMarkers.length > 3 ? '…' : ''})` : ''}`,
+    );
+    if (characters.length === 0 && residualRoleMarkers.length > 0) {
+      throw new Error(
+        `角色数据未加载(提示词含 ${residualRoleMarkers.length} 个角色引用但角色列表为空),已拦截本次提交——请刷新页面后重试`,
+      );
+    }
+    if (scenes.length === 0 && residualSceneMarkers.length > 0) {
+      throw new Error(
+        `场景数据未加载(提示词含 ${residualSceneMarkers.length} 个场景引用但场景列表为空),已拦截本次提交——请刷新页面后重试`,
+      );
+    }
     const ratio = getCurrentProjectAspectRatio();
 
     if (refData.referenceImages.length === 0 && refData.referenceAudios.length === 0 && refData.referenceVideos.length === 0) {
@@ -862,7 +893,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
       // 面板出现「IR优化」条目 + 共享结算轮询(3s 一拍)在途/终态落条目。
       // 防双发:irPrewarmedThisSession 登记——同片段若本轮批量已预热,此处自动跳过,
       // 提交时 adapter 复用缓存/preprocess 单飞,不会重复调 MiniMax。后台 tab 不受
-      // Chrome 节流影响(请求 await 由微任务驱动,轮询在 irEntry 模块独立 setInterval)。
+      // Chrome 节流影响(请求 await 由微任务驱动,轮询在 irEntry 模块独立 workerSleep 循环)。
       const projectIdForPrewarm = get().currentProjectId;
       if (projectIdForPrewarm) {
         prewarmH3IrItems([{ episodeId, title: episode.title || '未命名片段' }], projectIdForPrewarm, '单片段');

@@ -172,6 +172,10 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
       'episodeModeGuide',
     ],
   },
+  'drama/episode-synopsis-generation': {
+    description: '一句话故事描述 → 片段简介（80-150字自含概述，场景/角色名逐字取自清单，输出纯文本）',
+    requiredVars: ['scenes', 'characters'],
+  },
   'drama/episode-prompt-review': {
     description: '片段提示词校验审阅（含连续性/AI 味维度）',
     requiredVars: ['characters', 'episodes'],

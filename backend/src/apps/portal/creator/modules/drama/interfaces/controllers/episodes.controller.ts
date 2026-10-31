@@ -33,6 +33,7 @@ import {
   MinimaxH3IrPreprocessRequest,
   ComposeEpisodeVideosRequest,
   RegenerateEpisodeShotsRequest,
+  GenerateEpisodeSynopsisRequest,
 } from '../../application/dto/episode.dto';
 import { EpisodesService } from '../../application/services/episodes.service';
 import { VideoComposeService } from '@/shared/video-compose/video-compose.service';
@@ -43,6 +44,7 @@ import { ModelMetadataService } from '@/shared/ai/application/model-metadata.ser
 import { ModelConfigService } from '@/shared/providers/model-config.service';
 import { PollingMode } from '@/shared/ai/domain/types/task-status.enum';
 import { CostPolicy } from '@/shared/billing/cost-policy';
+import { VIDEO_JOB_MAX_POLL_WAKES } from '@/shared/ai/processors/ai-job.processor';
 import { AiGenerationUtilsService } from '@/shared/application/services/ai-generation-utils.service';
 import { CreatorLlmTaskService } from '@/shared/task-history/creator-llm-task.service';
 import { MinimaxH3IrService } from '@/shared/providers/comfyui/minimaxh3-ir.service';
@@ -351,6 +353,36 @@ export class EpisodesController {
       'drama-episode',
     );
 
+    return result;
+  }
+
+  @Post('generate-synopsis')
+  @ApiOperation({
+    summary: '一句话故事描述生成片段简介（单片段）',
+    description:
+      'Step4 片段卡片「生成简介」按钮：用户输入一句话故事描述，可选点选场景/角色名' +
+      '辅助，生成 80-150 字自含概述（场景人物/动作冲突/对白要点/状态变化/结尾定格）。' +
+      '同步轻量纯文本任务；场景/角色清单由前端按当前分集 activeIds 过滤传入（id+名称+描述），' +
+      '产物由前端展示预览，用户确认后回填片段简介。',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '成功生成片段简介',
+    type: Object,
+  })
+  async generateEpisodeSynopsis(
+    @Body() body: GenerateEpisodeSynopsisRequest,
+    @CurrentUser('id') memberId: number,
+  ): Promise<any> {
+    const result = await this.episodesService.generateEpisodeSynopsis(body);
+    // 同步模式：业务成功后扣减积分（与 regenerate-shots 同语义）
+    const modelId = body.model || this.getDefaultTextModelId();
+    await this.deductDramaCredits(
+      memberId,
+      modelId,
+      `drama-episode-synopsis-${Date.now()}`,
+      'drama-episode',
+    );
     return result;
   }
 
@@ -1208,7 +1240,14 @@ export class EpisodesController {
           duration: body.duration,
           resolution: body.resolution,
         },
-        { jobId: randomUUID() },
+        // 视频延迟自轮询预算：轮询唤醒(VIDEO_JOB_MAX_POLL_WAKES=720,×10s=2h,与旧
+        // SERVER_SIDE 轮询 VIDEO_POLLING_CONFIG 对齐) + 提交重试(≤3,_submitAttempts 兜死)
+        // + 超时后瞬态重试余量；覆盖全局默认 attempts=3
+        {
+          jobId: randomUUID(),
+          attempts: VIDEO_JOB_MAX_POLL_WAKES + 10,
+          backoff: { type: 'fixed', delay: 10000 },
+        },
       );
 
       // 异步模式：job 创建后立即扣减积分
@@ -1366,7 +1405,14 @@ export class EpisodesController {
           duration: body.duration,
           resolution: body.resolution,
         },
-        { jobId: randomUUID() },
+        // 视频延迟自轮询预算：轮询唤醒(VIDEO_JOB_MAX_POLL_WAKES=720,×10s=2h,与旧
+        // SERVER_SIDE 轮询 VIDEO_POLLING_CONFIG 对齐) + 提交重试(≤3,_submitAttempts 兜死)
+        // + 超时后瞬态重试余量；覆盖全局默认 attempts=3
+        {
+          jobId: randomUUID(),
+          attempts: VIDEO_JOB_MAX_POLL_WAKES + 10,
+          backoff: { type: 'fixed', delay: 10000 },
+        },
       );
 
       // 异步模式：job 创建后立即扣减积分
@@ -1455,12 +1501,34 @@ export class EpisodesController {
   @ApiOperation({
     summary: '重置片段的 H3 Context-IR 优化状态',
     description:
-      '片段提示词被修改时调用:minimaxh3_prompt_cache 行 ir_processed 置 false,下次生成视频重新优化。幂等,无副作用',
+      '片段提示词被修改时调用:minimaxh3_prompt_cache 行 ir_processed 置 false。' +
+      'body.reprocess=true 时(任务历史「重新IR优化」):重置后立即后台重新优化并落库;幂等',
   })
-  async resetMinimaxH3Ir(@Param('id') id: string): Promise<any> {
-    console.log(`[API] POST /api/creator/episode/${id}/minimaxh3-ir-reset`);
-    await this.minimaxH3Ir.resetByEpisode(id);
-    return { success: true };
+  async resetMinimaxH3Ir(
+    @Param('id') id: string,
+    @Body() body?: { reprocess?: boolean; model?: string },
+  ): Promise<any> {
+    const reprocess = body?.reprocess === true;
+    console.log(
+      `[API] POST /api/creator/episode/${id}/minimaxh3-ir-reset reprocess=${reprocess}`,
+    );
+    // 重优化走 preprocessEpisode(内部 buildInputs 自算入参),只需给模型 id
+    await this.minimaxH3Ir.resetByEpisode(
+      id,
+      reprocess ? body?.model || this.getDefaultVideoModelId() : undefined,
+    );
+    return { success: true, data: { reprocessing: reprocess } };
+  }
+
+  @Get(':id/minimaxh3-ir-detail')
+  @ApiOperation({
+    summary: '查询片段 IR 优化详情(任务历史弹窗)',
+    description:
+      '返回 minimaxh3_prompt_cache 行:原始提示词快照/IR 优化后提示词/状态/后端/时长画幅',
+  })
+  async getMinimaxH3IrDetail(@Param('id') id: string): Promise<any> {
+    const detail = await this.minimaxH3Ir.getIrDetail(id);
+    return { success: true, data: detail };
   }
 
   @Post(':id/minimaxh3-ir-preprocess')
@@ -1478,7 +1546,7 @@ export class EpisodesController {
     }
     const modelId = body.model || this.getDefaultVideoModelId();
     console.log(
-      `[API] POST /api/creator/episode/${id}/minimaxh3-ir-preprocess model=${modelId} duration=${body.duration} ratio=${body.ratio || '(未传)'} promptLen=${body.videoPrompt.length}`,
+      `[API] POST /api/creator/episode/${id}/minimaxh3-ir-preprocess model=${modelId} duration=${body.duration} ratio=${body.ratio || '(未传)'} promptLen=${body.videoPrompt.length} reprocess=${body.reprocess === true}`,
     );
     const status = await this.minimaxH3Ir.preprocessEpisode({
       episodeId: id,
@@ -1489,6 +1557,7 @@ export class EpisodesController {
       firstFrameUrl: body.firstFrameUrl,
       lastFrameUrl: body.lastFrameUrl,
       referenceImageUrls: body.referenceImageUrls,
+      forceReprocess: body.reprocess === true,
     });
     return { success: true, data: { status } };
   }

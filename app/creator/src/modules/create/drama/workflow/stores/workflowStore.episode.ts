@@ -249,6 +249,13 @@ export interface EpisodeSliceActions {
   // （computeUpdates 按片段计算补丁，支持时长范围等逐片段差异；同时更新 store 级 videoModel 默认值，
   //  之后新增的片段沿用本次选择）
   syncVideoSettingsToAllEpisodes: (computeUpdates: (ep: Episode) => Partial<Episode>) => void;
+  /**
+   * 统一视频模型变更入口(批量档/PC单卡/移动端单卡三端共用的逻辑唯一来源):
+   * 写全局 videoModel + 同步全部片段 model/时长校正/生成方式回退。
+   * 批量提交逐片段读 episode.model,只写全局不同步片段会让档位选择静默失效
+   * (2026-10-29 实证:build 库 69 条任务全部落 minimax-h3-r2v,与用户所选档位无关)。
+   */
+  applyVideoModelToAllEpisodes: (model: string) => void;
   // 追加一个空白片段，返回新片段 id（自动持久化）
   addEpisode: () => string;
   // 按 id 重排片段（activeId 移到 overId 位置，自动持久化）。
@@ -641,8 +648,35 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
                 f === 'firstFrameImageAssetId' ||
                 f === 'firstFrameSourceVideoUrl',
             );
+          // fixes-20261030-2 r2v 首末帧豁免:模型不支持 first_frame(走 with-references)时,
+          // 首/尾帧与 AssetId 不进 IR 输入——后端 assembleMinimaxH3IrInputs 对 r2v 只吃
+          // referenceImageUrls,衍生尾帧走 derivativeFirstFrames 后置拼接(prompt_cache 行
+          // 的 images_sig 实测重跑前后一致)。前序视频重出→capture-last-frame 重截首帧
+          // 会写 firstFrameImageUrl/AssetId,若照旧 reset,该片段白跑一遍 IR(stable
+          // 2026-10-30 13:07 实测:输入零变化,IR 纯重复 1 分钟)。fl2v 模型(输入含首末帧)
+          // 与 videoPrompt/shots 等提示词字段变化不在此列,照旧 reset。
+          const R2V_FRAME_ONLY_FIELDS = [
+            'firstFrameImageUrl',
+            'firstFrameImageAssetId',
+            'firstFrameSourceVideoUrl',
+            'lastFrameImageUrl',
+            'lastFrameImageAssetId',
+          ];
+          const isR2vContextIr =
+            model?.supports?.context_ir === true &&
+            !model?.supports?.first_frame;
+          const r2vFrameFieldsOnly =
+            isR2vContextIr &&
+            PROMPT_INVALIDATE_FIELDS.every(
+              (f) =>
+                !(f in updates) ||
+                JSON.stringify((updates as any)[f]) === JSON.stringify((prevEpisode as any)[f]) ||
+                R2V_FRAME_ONLY_FIELDS.includes(f),
+            );
           if (derivativeTailFieldsOnly) {
             console.log(`[updateEpisode] 衍生尾帧字段变化(已IR剥离,不重置IR缓存) episode=${id} 变更字段=${PROMPT_INVALIDATE_FIELDS.filter((f) => f in updates)}`);
+          } else if (r2vFrameFieldsOnly) {
+            console.log(`[updateEpisode] r2v 首末帧字段变化(不进IR输入,不重置IR缓存) episode=${id} 变更字段=${PROMPT_INVALIDATE_FIELDS.filter((f) => f in updates)}`);
           } else {
             console.log(`[updateEpisode] H3 片段提示词/首末帧变更,重置 IR 状态 episode=${id} 变更字段=${PROMPT_INVALIDATE_FIELDS.filter((f) => f in updates)}`);
             // fire-and-forget:即使失败,adapter 侧快照比对也会自动识别并重处理(双保险)
@@ -906,6 +940,37 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
           console.error('[syncVideoSettingsToAllEpisodes] 同步到后端失败:', e);
         });
       }
+    },
+
+    /**
+     * 统一视频模型变更入口(批量档/PC单卡/移动端单卡三端共用,逻辑唯一来源):
+     * 先写全局 videoModel(空项目也持久化选择),再同步全部片段的 model/时长校正/生成方式回退。
+     * 批量提交逐片段读 episode.model——缺了片段同步这一步,批量档位就是摆设。
+     */
+    applyVideoModelToAllEpisodes: (model) => {
+      const { videoModels } = get();
+      const newModel = videoModels.find((m) => m.id === model);
+      // 全局默认先落:即使当前 0 片段,选择也要持久化供后续新增片段沿用
+      set({ videoModel: model });
+      get().syncVideoSettingsToAllEpisodes((ep) => {
+        const newDurationConfig = newModel?.duration;
+        let newVideoDuration = ep.videoDuration ?? newDurationConfig?.default ?? 5;
+        if (newDurationConfig) {
+          // 如果当前时长不在新模型支持范围内，调整为默认值
+          if (newVideoDuration === -1 && !newDurationConfig.allowAuto) {
+            newVideoDuration = newDurationConfig.default;
+          } else if (newVideoDuration !== -1 && (newVideoDuration < newDurationConfig.min || newVideoDuration > newDurationConfig.max)) {
+            newVideoDuration = newDurationConfig.default;
+          }
+        }
+        // 如果新模型不支持全能参考，重置生成方式为首尾帧
+        const supportsReferenceImage = !!newModel?.supports?.reference_image;
+        const updates: Partial<Episode> = { model, videoDuration: newVideoDuration };
+        if (!supportsReferenceImage) {
+          updates.videoGenerationMode = 'first_last_frame';
+        }
+        return updates;
+      });
     },
 
     // 追加空白片段（返回新片段 id），复用与 updateEpisode 相同的持久化路径

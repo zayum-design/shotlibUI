@@ -45,7 +45,10 @@ export class WorkflowExportService {
     const data = JSON.parse(JSON.stringify(workflowData));
     // 保留一份原始数据，用于生成 workflow-cloud.json（原始 URL，便于重新导入）
     const originalData = JSON.parse(JSON.stringify(workflowData));
-    console.log(`[exportWorkflowZip:service] 数据已深拷贝，原始键:`);
+    console.log(
+      `[exportWorkflowZip:service] 数据已深拷贝，原始键:`,
+      Object.keys(data || {}),
+    );
 
     if (
       category === 'instant' ||
@@ -198,7 +201,10 @@ export class WorkflowExportService {
     );
 
     // 打包为 zip
-    const zipPath = path.join(basePath, `${projectId}.zip`);
+    // 文件名带时间戳:固定名 `${projectId}.zip` 在同项目二次导出时会 truncate
+    // 同路径旧文件——若旧 zip 正被下载流读取,下载内容会被截断损坏。
+    // 时间戳后缀让每次导出独立成文件,旧下载流继续读旧 inode,互不干扰。
+    const zipPath = path.join(basePath, `${projectId}_${Date.now()}.zip`);
     console.log(`[exportWorkflowZip:service] 开始打包 zip: ${zipPath}`);
     await this.createZipFromDirectory(tempPath, zipPath);
     console.log(`[exportWorkflowZip:service] 打包完成`);

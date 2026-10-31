@@ -227,6 +227,18 @@ export function stripPromptToText(prompt: string): string {
 }
 
 /**
+ * 形象照标记名规范化:剥离全/半角括号注释段,用于精确匹配失败后的二次匹配。
+ * LLM 常把角色设定行里的括注(音色/说明)融合进形象照标记名,产出
+ * 「林宸(低沉稳重的青年男声…)-旧袍照」这类混杂名——对 fullBodyImages 规范名
+ * 「林宸-旧袍照」精确匹配必然落空,解析层/渲染层双双解析不出(character-id 空)。
+ * 剥离括号后与规范名对齐。调用方必须先做精确匹配再做规范化匹配,真实带括号的
+ * 形象照名(精确命中)不受影响(2026-10-30 黑石赌场片段实测)。
+ */
+export function normalizePortraitLookupName(name: string): string {
+  return (name || '').replace(/[（(][^（）()]*[)）]/g, '').trim();
+}
+
+/**
  * 将角色名、场景名、形象照名、道具名替换为 HTML 格式的标记
  *
  * 设计原则：
@@ -506,12 +518,32 @@ function replaceExplicitTags(
         // 优先归属到前文最近的【角色:X】：该角色拥有此名的形象照时直接使用，
         // 避免不同角色同名形象照（如"形象照 1"）被全局解析成同一个角色
         const scopedIndex = lastCharId ? portraitByChar?.get(lastCharId)?.get(name) : undefined;
-        const portrait = scopedIndex !== undefined && lastCharId
+        let portrait = scopedIndex !== undefined && lastCharId
           ? { charId: lastCharId, portraitIndex: scopedIndex }
           : portraitMap.get(name);
+        // 规范化二次匹配：LLM 把音色括注融合进标记名（「林宸(音色…)-旧袍照」）时
+        // 精确匹配落空，剥离括号注释后按规范名再查一次；命中后以规范名产出标签，
+        // 下游展示/装配不再携带混杂名
+        let resolvedName = name;
+        if (!portrait) {
+          const normalized = normalizePortraitLookupName(name);
+          if (normalized && normalized !== name) {
+            const nScoped = lastCharId ? portraitByChar?.get(lastCharId)?.get(normalized) : undefined;
+            if (nScoped !== undefined && lastCharId) {
+              portrait = { charId: lastCharId, portraitIndex: nScoped };
+              resolvedName = normalized;
+            } else {
+              const nGlobal = portraitMap.get(normalized);
+              if (nGlobal) {
+                portrait = nGlobal;
+                resolvedName = normalized;
+              }
+            }
+          }
+        }
         if (portrait) {
           const placeholder = `__TAG_${placeholderIndex++}__`;
-          const tag = `@<portrait character-id="${portrait.charId}" portrait-index="${portrait.portraitIndex}">${name}</portrait>`;
+          const tag = `@<portrait character-id="${portrait.charId}" portrait-index="${portrait.portraitIndex}">${resolvedName}</portrait>`;
           placeholders.set(placeholder, tag);
           result.push(placeholder);
         } else if (multiViewCharIds && (name === '多视图' || name.startsWith('多视图(') || name.startsWith('多视图（'))) {
@@ -935,10 +967,16 @@ export function buildUniversalReferenceRequest(
       const ageVariant = extractAgeVariant(portraits[0].name);
       if (ageVariant !== undefined) charIdToAgeVariant.set(charId, ageVariant);
     } else if (portraits.length === 0 && !hasExplicitPortrait) {
-      const multiView = char.multiViewImages?.[0];
-      const rightImg = multiView?.viewType === 'right' || multiView?.viewType === 'back' ? multiView : undefined;
-      if (rightImg?.imageUrl) {
-        const costumeImageUrl = resolveCharImageUrl(char, rightImg.imageUrl);
+      // 多视图托底作装束参照。优先 right/back 单视图;无 viewType 的复合三视图 sheet
+      // (正/侧/背整图,DB 记录形态:{"name":"人物多视图", assetId} 无 viewType 字段)同样是
+      // 合法装束参照——旧判断只认 right/back,复合 sheet 永远落空,多视图托底角色
+      // (如仅有 multiViewImages 的角色)装束参照静默缺失(2026-10-30 黑石赌场荷官实测)
+      const mvImages = char.multiViewImages || [];
+      const costumeMv =
+        mvImages.find((i: any) => !!i?.imageUrl && (i.viewType === 'right' || i.viewType === 'back')) ||
+        mvImages.find((i: any) => !!i?.imageUrl && !i?.viewType);
+      if (costumeMv?.imageUrl) {
+        const costumeImageUrl = resolveCharImageUrl(char, costumeMv.imageUrl);
         const imgNum = addImageUrl(costumeImageUrl); charIdToCostumeImageNum.set(charId, imgNum);
       }
     }

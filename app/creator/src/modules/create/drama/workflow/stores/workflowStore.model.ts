@@ -5,6 +5,7 @@
  */
 import type { ModelConfig } from '@/shared/types/index';
 import { TEXT_MODELS, IMAGE_MODELS, VIDEO_MODELS } from '@/shared/types/index';
+import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import * as workflowApi from '../api/workflowApi';
 import type { WorkflowState } from './workflowStore';
 
@@ -98,6 +99,15 @@ export function createModelSlice(set: SetFn, get: GetFn): ModelSliceActions {
             // 场景图比例（后端 env 控制，null 表示回退到项目比例）
             sceneImageAspectRatio: response.data.sceneImageAspectRatio ?? null,
           });
+
+          // 注册模型显示名到任务队列共享 store——任务历史标签据此显示可区分变体的短名
+          // （如「参考生视频 优化版」），未注册的 id 回退原始 id，行为与旧版一致
+          useTaskQueueStore.getState().registerModelNames([
+            ...finalTextModels,
+            ...finalImageModels,
+            ...finalVideoModels,
+            ...finalVoiceModels,
+          ]);
         }
       } catch (error) {
         console.error('Failed to load models:', error);

@@ -15,6 +15,7 @@ import type {
   ScriptParsingOptions,
   EpisodeGenerationOptions,
   EpisodeShotsRegenerationOptions,
+  EpisodeSynopsisOptions,
   LyricsGenerationOptions,
   CreativeIdeaOptions,
   CharacterInfo,
@@ -470,7 +471,7 @@ export class AIModelService {
       '你是一次性产出终稿的剧本分析助手。在正式输出 JSON 分解结果之前，先在思考过程中逐项自检，发现任何一项不达标必须先修正再输出：',
       '1. 角色完整性：主角、关键配角、功能性角色是否全部提取；每个角色是否有清晰的身份、性格、外貌/穿着描述；同名角色是否合并。',
       '2. 场景完整性：所有有视觉意义的场景是否提取；场景名称是否简洁、不重复；时间/地点/氛围描述是否充分。',
-      '3. 道具完整性：信物、武器、关键物品等是否有视觉意义的道具是否提取；描述是否足够生成图片。',
+      '3. 道具频次与完整性：仅提取同一道具在剧本中出现 2 次及以上且具有视觉意义的道具，跨场景/动作/对白的出现均计入，同义称呼合并统计并去重；仅出现 1 次的道具严禁输出，无符合条件的道具时 props 为空数组；保留道具的描述是否足够生成图片。',
       '4. 故事背景一致性：时代、地点、社会环境、文化特征是否与剧本整体一致，无穿越或矛盾细节。',
       '5. 人物关系合理性：关系网是否覆盖主要角色之间的核心关系；关系描述是否与剧本情节一致。',
       '自检完成后，输出且仅输出一段合法 JSON（不要 markdown 代码块），结构与上述要求一致。',
@@ -1701,6 +1702,85 @@ export class AIModelService {
       truncated: parsedResult.repair?.truncated,
       repairStrategy: parsedResult.repair?.strategy,
     };
+  }
+
+  /**
+   * 一句话故事描述 → 片段简介（Step4 片段卡片「生成简介」按钮）。
+   * 轻量纯文本任务：渲染 drama/episode-synopsis-generation 模板（场景/角色清单），
+   * 用户消息携带一句话描述；输出为纯文本简介（非 JSON），此处做保守清洗——
+   * 剥代码块围栏/包裹引号/「简介：」类前缀，模型偶尔违反输出契约时不污染回填。
+   */
+  async generateEpisodeSynopsis(
+    modelId: string,
+    options: EpisodeSynopsisOptions,
+  ): Promise<{ synopsis: string }> {
+    const scenesText =
+      options.scenes && options.scenes.length > 0
+        ? options.scenes
+            .map((s) => `- ${s.name}: ${s.description || '暂无描述'}`)
+            .join('\n')
+        : '暂无场景信息（按用户描述中的地点写环境，不新造场景名）';
+    const charactersText =
+      options.characters && options.characters.length > 0
+        ? options.characters
+            .map((c) => {
+              const ageInfo = c.age ? ` [年龄: ${c.age}]` : '';
+              return `- ${c.name}${ageInfo}: ${c.description || '暂无描述'}`;
+            })
+            .join('\n')
+        : '暂无角色信息（按用户描述中出现的人名保留，不编造身份）';
+
+    const template = this.promptLoader.loadPromptTemplate(
+      modelId,
+      'drama/episode-synopsis-generation',
+    );
+    const systemPrompt = this.promptLoader.renderTemplate(template, {
+      scenes: scenesText,
+      characters: charactersText,
+    });
+
+    console.log(
+      `[generateEpisodeSynopsis] model=${modelId} 清单: 场景${options.scenes?.length ?? 0}/角色${options.characters?.length ?? 0} 描述=${(options.idea || '').slice(0, 60)}…`,
+    );
+
+    const response = await this.modelSDK.process({
+      modelId,
+      taskType: 'text',
+      operation: 'generate',
+      input: { text: `一句话故事描述：\n${options.idea}` },
+      // maxTokens 与 regenerateEpisodeShots 同值：推理模型（如 kimi-k3）的思考过程
+      // 计入输出预算，2000 会被思考吃光导致正文为空；简介正文仅 80-150 字，
+      // 多余预算不消耗计费（按实际 token 计）
+      parameters: { temperature: 0.7, maxTokens: 16000 },
+      options: { timeout: 600000 },
+    });
+
+    if (!response.success) {
+      throw new Error(response.error?.message || '生成片段简介失败');
+    }
+
+    const synopsis = this.cleanSynopsisText(response.data.content || '');
+    if (!synopsis) {
+      throw new Error('AI 返回内容为空，请重试或切换其他模型');
+    }
+    console.log(
+      `[generateEpisodeSynopsis] 完成: ${synopsis.length}字 ${synopsis.slice(0, 50)}…`,
+    );
+    return { synopsis };
+  }
+
+  /** 简介输出清洗：剥代码块围栏/包裹引号/「简介：」类前缀与首尾空白 */
+  private cleanSynopsisText(raw: string): string {
+    let text = (raw || '').trim();
+    // 代码块围栏（模型偶发把纯文本任务包成 ```…```）
+    const fenceMatch = text.match(/^```[a-zA-Z]*\n([\s\S]*?)\n?```$/);
+    if (fenceMatch) text = fenceMatch[1].trim();
+    // 「简介：」类前缀
+    text = text.replace(/^(片段)?简介[：:]\s*/, '').trim();
+    // 成对包裹引号（整体被引号包裹时才剥，避免误剥台词引号）
+    const quoteMatch = text.match(/^["“”'『「《]+([\s\S]*)["“”'』」》]$/);
+    if (quoteMatch && quoteMatch[1].trim().length > 0) text = quoteMatch[1].trim();
+    return text;
   }
 
   /**
