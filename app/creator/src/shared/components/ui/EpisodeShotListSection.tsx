@@ -1,12 +1,15 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Button, Spin, Tabs, Checkbox, Popconfirm } from 'antd';
 import { Edit3, Plus, Trash2, Film, Image as ImageIcon, ZoomIn, Wand2 } from 'lucide-react';
 import type { Episode, Shot, Character, Scene } from '../../types';
 import { generateShotPrompt, renderVisualPrompt, filterCharacterPortraitsByEpisode } from '@/modules/create/drama/workflow/utils/workflowUtils';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
+import { PROMPT_INVALIDATE_FIELDS } from '@/modules/create/drama/workflow/stores/workflowStore.episode';
 import { buildUniversalReferenceRequest } from '@/modules/create/drama/workflow/stores/workflowStore.episode.utils';
 import { getVideoPromptFormatter } from '@/modules/create/drama/workflow/providers/video-prompt-factory';
 import { IrDetailDialog } from '@/modules/create/drama/workflow/components/IrDetailDialog';
+import { fetchEpisodeIrDetailApi, type EpisodeIrDetail } from '@/modules/create/drama/workflow/api/episodeApi';
+import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { HoverImagePreview } from './HoverImagePreview';
 import type { HoverPreviewState } from './HoverImagePreview';
 
@@ -56,6 +59,49 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
   // IR 优化详情弹窗(2026-10-30 入口移至「增加分镜」左侧按钮):参考图列表打开时按提交口径现算
   const [irDetailOpen, setIrDetailOpen] = useState(false);
   const [irReferenceImages, setIrReferenceImages] = useState<string[]>([]);
+  // 按钮旁状态:undefined=查询中(不展示),null=无记录/未优化;输入变化或后台任务完成后自动刷新
+  const [irButtonDetail, setIrButtonDetail] = useState<EpisodeIrDetail | null | undefined>(undefined);
+  const isH3IrModel = episode.model?.includes('minimax-h3') ?? false;
+  // 输入失效字段与 updateEpisode 共用同一份清单,避免提示词/首末帧变更后按钮仍显示旧成功态
+  const irInputsVersion = JSON.stringify(
+    Object.fromEntries(PROMPT_INVALIDATE_FIELDS.map((field) => [field, episode[field as keyof Episode]])),
+  );
+  // 自动预热或关闭弹窗后的后台重优化完成时,也要刷新按钮状态
+  const completedIrTaskAt = useTaskQueueStore((state) =>
+    state.tasks.reduce(
+      (latest, task) =>
+        task.type === 'minimaxh3-ir' &&
+        task.metadata?.episodeId === episode.id &&
+        task.status === 'completed'
+          ? Math.max(latest, task.updatedAt)
+          : latest,
+      0,
+    ),
+  );
+
+  useEffect(() => {
+    if (!isH3IrModel) return;
+    let active = true;
+    setIrButtonDetail(undefined);
+    fetchEpisodeIrDetailApi(episode.id)
+      .then((res) => {
+        if (!active) return;
+        const detail = res.data ?? null;
+        setIrButtonDetail(detail);
+        console.log(
+          `[EpisodeShotListSection] IR 按钮状态 episode=${episode.id.slice(0, 8)} processed=${detail?.irProcessed === true} backend=${detail?.backend || '(无记录)'}`,
+        );
+      })
+      .catch((e) => {
+        // 查询失败不冒充「未优化」,保持不展示;详情弹窗仍可手动重试加载
+        if (active) {
+          console.warn(`[EpisodeShotListSection] IR 按钮状态加载失败 episode=${episode.id.slice(0, 8)}:`, e);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [episode.id, isH3IrModel, irInputsVersion, completedIrTaskAt]);
 
   /** 打开 IR 详情弹窗;现算 [图片N] 对照用的参考图列表(与提交侧 buildUniversalReferenceRequest 同口径) */
   const handleOpenIrDetail = () => {
@@ -86,8 +132,11 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
     }
   };
 
-  /** 弹窗「重新 IR 优化」:返回任务条目ID,由弹窗订阅真实终态 */
-  const handleIrReoptimize = () => useWorkflowStore.getState().retryIrTask(episode.id);
+  /** 弹窗「重新 IR 优化」:返回任务条目ID,由弹窗订阅真实终态;旧缓存重置后按钮立即改为未优化 */
+  const handleIrReoptimize = () => {
+    setIrButtonDetail((current) => (current ? { ...current, irProcessed: false } : null));
+    return useWorkflowStore.getState().retryIrTask(episode.id);
+  };
 
   // 计算分镜起始时间
   const getShotStartTime = (index: number) =>
@@ -171,16 +220,27 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
           activeTabKey === 'shot' ? (
             <div className="flex items-center gap-1">
               {/* IR 优化详情入口:仅 MiniMax H3 模型片段有 IR 缓存(后端 isH3IrModel 同口径) */}
-              {episode.model?.includes('minimax-h3') && (
-                <Button
-                  size="small"
-                  type="text"
-                  onClick={handleOpenIrDetail}
-                  icon={<Wand2 size={12} />}
-                  className="border-0"
-                >
-                  IR 优化详情
-                </Button>
+              {isH3IrModel && (
+                <>
+                  <Button
+                    size="small"
+                    type="text"
+                    onClick={handleOpenIrDetail}
+                    icon={<Wand2 size={12} />}
+                    className="border-0"
+                  >
+                    IR 优化详情
+                  </Button>
+                  {irButtonDetail !== undefined && (
+                    <span
+                      className={`text-[10px] whitespace-nowrap ${irButtonDetail?.irProcessed ? 'text-green-500' : 'text-amber-500'}`}
+                    >
+                      {irButtonDetail?.irProcessed
+                        ? `✅ ${irButtonDetail.backend || 'official'}`
+                        : '⚠️ 未优化'}
+                    </span>
+                  )}
+                </>
               )}
               <Button
                 size="small"

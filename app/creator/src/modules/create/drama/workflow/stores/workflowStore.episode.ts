@@ -216,7 +216,7 @@ type GetFn = StoreApi<WorkflowState>['getState'];
 let isGenerateEpisodesRunning = false;
 
 /** 会使 H3 Context-IR 优化失效的片段字段(提示词/首末帧变化;模型/分辨率变化不影响 IR 输入) */
-const PROMPT_INVALIDATE_FIELDS = [
+export const PROMPT_INVALIDATE_FIELDS = [
   'videoPrompt',
   'firstLastFrameVideoPrompt',
   'firstFramePrompt',
