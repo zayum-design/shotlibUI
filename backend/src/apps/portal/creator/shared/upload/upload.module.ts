@@ -10,6 +10,7 @@ import { CreatorDramaAssetEntity } from '../../modules/workspace/project-sync/en
 import { CreatorProjectEntity } from '../../modules/workspace/project-sync/entities/creator-project.entity';
 import { CreatorInstantAssetEntity } from '../../modules/workspace/project-sync/entities/creator-instant-asset.entity';
 import { CreatorInstantProjectEntity } from '../../modules/workspace/project-sync/entities/creator-instant-project.entity';
+import { AiAssetNameAllocationEntity } from './ai-asset-name-allocation.entity';
 
 @Module({
   imports: [
@@ -20,6 +21,7 @@ import { CreatorInstantProjectEntity } from '../../modules/workspace/project-syn
       CreatorProjectEntity,
       CreatorInstantAssetEntity,
       CreatorInstantProjectEntity,
+      AiAssetNameAllocationEntity,
     ]),
   ],
   controllers: [UploadController],

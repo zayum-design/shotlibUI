@@ -34,6 +34,7 @@ import {
 import { CreatorDramaEpisodeEntity } from '../../../workspace/project-sync/entities/creator-drama-episode.entity';
 import { CreatorDramaEpisodeDataEntity } from '../../../workspace/project-sync/entities/creator-drama-episode-data.entity';
 import { StylePresetService } from '@/shared/application/services/style-preset.service';
+import { buildDramaVideoAssetNaming } from './drama-video-naming.helper';
 
 /**
  * Bull 队列处理器传入的重启防重参数（非 API 入参）：
@@ -349,6 +350,50 @@ export class EpisodesService {
     return { success: true, data: { synopsis } };
   }
 
+  /** 视频命名使用实际提交模型；参考模式仍沿用既有能力回退规则 */
+  private resolveVideoModelId(
+    body: { model?: string },
+    referenceMode: boolean = false,
+    defaultModelId?: string,
+  ): string {
+    let modelId = body.model || defaultModelId || this.getDefaultVideoModelId();
+    if (referenceMode) {
+      const supports = this.modelMetadataService.getVariantSupports(modelId);
+      if (supports && supports.reference_image === false) {
+        modelId = this.getDefaultVideoModelId();
+      }
+    }
+    return modelId;
+  }
+
+  /** Bull 提交拍与轮询拍共用同一模板，避免完成转存时退回 ai_ 名称 */
+  buildVideoAssetNaming(
+    body: {
+      episodeNumber?: number;
+      episodeIndex?: number;
+      model?: string;
+      resolution?: string;
+    },
+    referenceMode: boolean = false,
+    defaultModelId?: string,
+  ) {
+    const modelId = this.resolveVideoModelId(body, referenceMode, defaultModelId);
+    const supports = this.modelMetadataService.getVariantSupports(modelId) as any;
+    const resolution = body.resolution || supports?.resolutions?.[0] || '720p';
+    const naming = buildDramaVideoAssetNaming({
+      episodeNumber: body.episodeNumber,
+      episodeIndex: body.episodeIndex,
+      modelId,
+      resolution,
+    });
+    if (naming) {
+      console.log(
+        `[视频资产命名] E=${body.episodeNumber} index=${body.episodeIndex} model=${modelId} resolution=${resolution} base=${naming.subdirectory}/${naming.baseName}`,
+      );
+    }
+    return naming;
+  }
+
   async generateVideo(
     id: string,
     body: GenerateVideoRequest,
@@ -387,6 +432,7 @@ export class EpisodesService {
         memberId,
         projectType: 'drama',
         projectId,
+        assetNaming: this.buildVideoAssetNaming(body, false, 'SVD'),
         resumeTaskId: resume?.resumeTaskId,
         onTaskId: resume?.onTaskId,
       };
@@ -598,7 +644,7 @@ export class EpisodesService {
       `[API] POST /api/creator/episode/${id}/video-with-frames - 模型: ${body.model || this.getDefaultVideoModelId()}, 片段ID: ${id}`,
     );
 
-    const modelId = body.model || this.getDefaultVideoModelId();
+    const modelId = this.resolveVideoModelId(body);
 
     try {
       const result = await this.videoProcessingService.processWithFrames({
@@ -628,6 +674,7 @@ export class EpisodesService {
         memberId,
         projectType: 'drama',
         projectId,
+        assetNaming: this.buildVideoAssetNaming(body),
         pollingMode,
         resumeTaskId: resume?.resumeTaskId,
         onTaskId: resume?.onTaskId,
@@ -719,6 +766,7 @@ export class EpisodesService {
         memberId,
         projectType: 'drama',
         projectId,
+        assetNaming: this.buildVideoAssetNaming(body, true),
         draftTaskId: body.draftTaskId,
         tools: body.tools,
         referenceVideos: body.referenceVideos,
@@ -763,6 +811,8 @@ export class EpisodesService {
         `[EpisodesService] error response:`,
         error?.response?.data || error?.response || '(no axios response)',
       );
+      // Bull 路径必须保留原始 code/details/retryable;同步 controller 仍走原响应契约
+      if (resume) throw error;
       // 非可重试错误(配置类)透出真实原因,同 generateVideoWithReferences
       const surfacingMessage =
         error?.retryable === false && error?.message
@@ -800,6 +850,10 @@ export class EpisodesService {
     modelId?: string,
     memberId?: number,
     projectId?: string,
+    episodeNumber?: number,
+    episodeIndex?: number,
+    resolution?: string,
+    referenceMode: boolean = false,
   ): Promise<any> {
     console.log(
       `[API] GET /api/creator/episode/${id}/video-task/${taskId} - 片段ID: ${id}, 任务ID: ${taskId}, 模型ID: ${modelId || '默认'}`,
@@ -814,6 +868,15 @@ export class EpisodesService {
         memberId,
         'drama',
         projectId,
+        this.buildVideoAssetNaming(
+          {
+            episodeNumber,
+            episodeIndex,
+            model: modelId,
+            resolution,
+          },
+          referenceMode,
+        ),
       );
 
       return {

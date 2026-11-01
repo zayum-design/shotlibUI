@@ -4,6 +4,7 @@ import {
   Post,
   HttpCode,
   Param,
+  Query,
   Body,
   HttpException,
   HttpStatus,
@@ -198,6 +199,85 @@ export class QueueStatusController {
         timestamp: job.timestamp,
       },
     };
+  }
+
+  /**
+   * 按项目反查本人在该项目的 Bull 任务列表（刷新/关浏览器后的任务找回）。
+   * 与 job-by-episode 的区别：LLM 文本任务（剧本/创意/片段生成等）的 job.data
+   * 无 episodeId、只有 projectId——前端凭 项目ID + 任务名 + 提交时间窗 做最佳匹配后
+   * 重新接续轮询，覆盖「提交响应未返回就刷新」导致前端丢失 jobId 的窗口。
+   * 安全：仅返回本人任务，且只回传匹配所需的轻量字段（job.data 含提示词/参考图
+   * 等业务数据，与 job-by-episode 一致不回传）。
+   */
+  @Get('jobs-by-project/:projectId')
+  async getJobsByProject(
+    @Param('projectId') projectId: string,
+    @CurrentUser('id') memberId: number,
+    @Query('episodeNumber') episodeNumber?: string,
+  ) {
+    const jobs = await this.queue.getJobs([
+      'active',
+      'waiting',
+      'delayed',
+      'completed',
+      'failed',
+    ]);
+    const epNum =
+      episodeNumber !== undefined && episodeNumber !== ''
+        ? Number(episodeNumber)
+        : undefined;
+    const matched: Array<{ job: (typeof jobs)[number]; state: string }> = [];
+    for (const job of jobs) {
+      if (!job) continue;
+      // job.data 两种形态：控制器直挂（memberId/projectId 在顶层，如角色/文本任务）
+      // 与 processing 包装（整条 request 在 data.request 里，如 generate-image 图片任务）——
+      // 归一化到同一取值口径，否则图片任务会被归属过滤误杀
+      const data = (job.data || {}) as Record<string, any>;
+      const nested = (data.request || {}) as Record<string, any>;
+      const jobMemberId = data.memberId ?? nested.memberId;
+      const jobProjectId = data.projectId ?? nested.projectId;
+      // 安全：仅本人任务（与 job-by-episode 同口径）
+      if (Number(jobMemberId) !== Number(memberId)) continue;
+      if (String(jobProjectId ?? '') !== String(projectId)) continue;
+      // 可选：限定分集序号（generate-episode / regenerate-episode-shots 的 data 均带）
+      if (
+        epNum !== undefined &&
+        !Number.isNaN(epNum) &&
+        Number(data.episodeNumber) !== epNum
+      ) {
+        continue;
+      }
+      matched.push({ job, state: await job.getState() });
+    }
+    // 优先级：进行中/排队中 > 已完成 > 已失败；同状态取最新提交
+    const priority = (s: string) =>
+      s === 'active'
+        ? 0
+        : s === 'waiting'
+          ? 1
+          : s === 'delayed'
+            ? 2
+            : s === 'completed'
+              ? 3
+              : 4;
+    matched.sort(
+      (a, b) =>
+        priority(a.state) - priority(b.state) ||
+        b.job.timestamp - a.job.timestamp,
+    );
+    const items = matched.slice(0, 50).map(({ job, state }) => ({
+      jobId: job.id,
+      name: job.name,
+      state,
+      timestamp: job.timestamp,
+      finishedOn: job.finishedOn,
+      failedReason: job.failedReason,
+      result: job.returnvalue,
+    }));
+    console.log(
+      `[jobs-by-project] memberId=${memberId} projectId=${projectId} episodeNumber=${episodeNumber ?? '-'} 命中=${items.length} 条`,
+    );
+    return { success: true, data: items };
   }
 
   /**

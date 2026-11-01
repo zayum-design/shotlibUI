@@ -18,6 +18,7 @@ import {
 import { CostPolicy } from '@/shared/billing/cost-policy';
 import { VariantConcurrencyGuard } from '../application/variant-concurrency.guard';
 import { PollingMode } from '../domain/types/task-status.enum';
+import type { AiAssetNamingTemplate } from '@/shared/upload/ai-asset-naming.type';
 
 interface GenerateScriptJobData {
   modelId: string;
@@ -210,6 +211,8 @@ interface GenerateVideoJobData {
   memberId?: number;
   projectType?: string;
   projectId?: string;
+  episodeNumber?: number;
+  episodeIndex?: number;
 }
 
 interface GenerateVideoWithFramesJobData {
@@ -225,6 +228,8 @@ interface GenerateVideoWithFramesJobData {
   memberId?: number;
   projectType?: string;
   projectId?: string;
+  episodeNumber?: number;
+  episodeIndex?: number;
 }
 
 interface GenerateVideoWithReferencesJobData {
@@ -245,6 +250,8 @@ interface GenerateVideoWithReferencesJobData {
   memberId?: number;
   projectType?: string;
   projectId?: string;
+  episodeNumber?: number;
+  episodeIndex?: number;
 }
 
 interface GenerateFirstFrameJobData {
@@ -996,7 +1003,7 @@ export class AiJobProcessor {
 
   @Process({ name: 'generate-video', concurrency: 50 })
   async handleGenerateVideo(job: Job<GenerateVideoJobData>) {
-    const { episodeId, videoPrompt, model, duration, resolution, memberId, projectId } =
+    const { episodeId, videoPrompt, model, duration, resolution, memberId, projectId, episodeNumber, episodeIndex } =
       job.data;
     const release = await this.concurrencyGuard.acquire(
       model || 'default-video',
@@ -1024,6 +1031,8 @@ export class AiJobProcessor {
           model,
           duration,
           resolution,
+          episodeNumber,
+          episodeIndex,
         },
         memberId,
         projectId,
@@ -1198,6 +1207,8 @@ export class AiJobProcessor {
       resolution,
       memberId,
       projectId,
+      episodeNumber,
+      episodeIndex,
     } = job.data;
     this.logger.log(
       `[Job ${job.id}] Starting generate-video-with-frames for ${episodeId}`,
@@ -1219,6 +1230,8 @@ export class AiJobProcessor {
               ratio,
               duration,
               resolution,
+              episodeNumber,
+              episodeIndex,
             } as any,
             memberId,
             projectId,
@@ -1227,6 +1240,14 @@ export class AiJobProcessor {
             PollingMode.CLIENT_SIDE,
             { onTaskId },
           ),
+        episodeNumber === undefined && episodeIndex === undefined
+          ? undefined
+          : this.episodesService.buildVideoAssetNaming({
+              model,
+              resolution,
+              episodeNumber,
+              episodeIndex,
+            }),
       );
       this.logger.log(
         `[Job ${job.id}] generate-video-with-frames completed in ${outcome.duration}ms`,
@@ -1285,6 +1306,8 @@ export class AiJobProcessor {
       resolution,
       memberId,
       projectId,
+      episodeNumber,
+      episodeIndex,
     } = job.data;
     console.log(
       `[AiJobProcessor] generate-video-with-references START jobId=${job.id} episodeId=${episodeId} model=${model} ratio=${ratio} duration=${duration} refImages=${referenceImageUrls?.length ?? 0} refAudios=${referenceAudios?.length ?? 0}`,
@@ -1320,6 +1343,8 @@ export class AiJobProcessor {
               ratio,
               duration,
               resolution,
+              episodeNumber,
+              episodeIndex,
             },
             memberId,
             projectId,
@@ -1328,6 +1353,17 @@ export class AiJobProcessor {
             PollingMode.CLIENT_SIDE,
             { onTaskId },
           ),
+        episodeNumber === undefined && episodeIndex === undefined
+          ? undefined
+          : this.episodesService.buildVideoAssetNaming(
+              {
+                model,
+                resolution,
+                episodeNumber,
+                episodeIndex,
+              },
+              true,
+            ),
       );
       this.logger.log(
         `[Job ${job.id}] generate-video-with-references completed in ${outcome.duration}ms`,
@@ -1355,9 +1391,13 @@ export class AiJobProcessor {
         await this.refundOnJobFailure(job);
       }
       // IR 优化失败(service 层已自动重试满次):同 generate-video,Bull 不再重试,
-      // 避免 3×3 放大;重试交给前端任务条目的重试按钮
+      // 避免 3×3 放大;重试交给前端任务条目的重试按钮。
+      // 新 direct 校验终态只读通用 details.unrecoverable,公共层不识别厂商错误码。
       // fixes-20261022-1: 「IR 已中止」同列——永久性错误,Bull 重试只会空转,直接 discard。
-      if (/Context-IR|IR 已中止/i.test(error?.message || '')) {
+      if (
+        error?.details?.unrecoverable === true ||
+        /Context-IR|IR 已中止/i.test(error?.message || '')
+      ) {
         // discard 前必须释放并发租约:同 with-frames,防名额永久泄漏
         this.concurrencyGuard.releaseByJobId(String(job.id));
         // fixes-20261020-12: 同 generate-video,Bull discard() 同步返回 undefined,不能 .catch
@@ -1428,6 +1468,7 @@ export class AiJobProcessor {
       message?: string;
       data?: any;
     }>,
+    assetNaming?: AiAssetNamingTemplate,
   ): Promise<{ success: true; data: any; duration: number }> {
     const jobId = String(job.id);
     const startTime = Date.now();
@@ -1460,6 +1501,7 @@ export class AiJobProcessor {
             memberId,
             job.data?.projectType,
             job.data?.projectId,
+            assetNaming,
           ),
           40_000,
           `queryTaskStatus 40s 硬超时 taskId=${persistedTaskId.slice(0, 8)}…`,

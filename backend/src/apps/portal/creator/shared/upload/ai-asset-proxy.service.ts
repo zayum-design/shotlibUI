@@ -1,4 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
@@ -9,6 +11,8 @@ import {
 } from '../../modules/workspace/cloud-storage.service';
 import { ImageAssetService } from './image-asset.service';
 import { fetchAssetBuffer } from './asset-fetch.util';
+import { AiAssetNameAllocationEntity } from './ai-asset-name-allocation.entity';
+import { AiAssetNamingHint } from './ai-asset-naming.type';
 
 /**
  * AI 生成附件代理服务
@@ -26,6 +30,8 @@ export class AiAssetProxyService {
     private readonly configService: AppConfigService,
     private readonly cloudStorageService: CloudStorageService,
     private readonly imageAssetService: ImageAssetService,
+    @InjectRepository(AiAssetNameAllocationEntity)
+    private readonly allocationRepo: Repository<AiAssetNameAllocationEntity>,
   ) {}
 
   /**
@@ -93,6 +99,7 @@ export class AiAssetProxyService {
     userId?: number,
     projectType?: string,
     projectId?: string,
+    namingHint?: AiAssetNamingHint,
   ): Promise<string> {
     // base64 data URI（部分模型直接返回 base64 而非 URL）：解码后转存到本地/OSS，
     // 避免巨型 base64 字符串入库 original_url（生产事故：道具图 base64 37MB 存 DB）
@@ -103,6 +110,7 @@ export class AiAssetProxyService {
         userId,
         projectType,
         projectId,
+        namingHint,
       );
     }
 
@@ -111,7 +119,6 @@ export class AiAssetProxyService {
     }
 
     try {
-      const mode = (this.configService.get('upload.mode') as string) || 'local';
       const filename = `ai_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
 
       this.logger.log(`[proxyUrl] 开始下载: ${remoteUrl}`);
@@ -127,26 +134,18 @@ export class AiAssetProxyService {
       }
 
       const contentType = response.headers.get('content-type') || undefined;
-      const ext = this.inferExtension(remoteUrl, contentType);
+      const inferredExt = this.inferExtension(remoteUrl, contentType);
+      const ext = moduleName === 'video' && inferredExt === 'bin' ? 'mp4' : inferredExt;
       const finalFilename = `${filename}.${ext}`;
-
-      if (mode === 'oss') {
-        return await this.uploadToOSS(
-          moduleName,
-          finalFilename,
-          response,
-          userId,
-          projectType,
-          projectId,
-        );
-      }
-      return await this.uploadToLocal(
+      const buffer = Buffer.from(await response.arrayBuffer());
+      return await this.uploadBufferToStorage(
         moduleName,
         finalFilename,
-        response,
+        buffer,
         userId,
         projectType,
         projectId,
+        namingHint,
       );
     } catch (error: any) {
       this.logger.error(`[proxyUrl] 代理失败 ${remoteUrl}: ${error.message}`);
@@ -164,6 +163,7 @@ export class AiAssetProxyService {
     userId?: number,
     projectType?: string,
     projectId?: string,
+    namingHint?: AiAssetNamingHint,
   ): Promise<string> {
     try {
       // 解析 data:[<mediatype>][;base64],<data>
@@ -178,7 +178,8 @@ export class AiAssetProxyService {
         this.logger.warn('[proxyDataUri] 解码后为空，跳过转存');
         return dataUri;
       }
-      const ext = this.inferExtension('', mime);
+      const inferredExt = this.inferExtension('', mime);
+      const ext = moduleName === 'video' && inferredExt === 'bin' ? 'mp4' : inferredExt;
       const filename = `ai_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.${ext}`;
       const url = await this.uploadBufferToStorage(
         moduleName,
@@ -187,6 +188,7 @@ export class AiAssetProxyService {
         userId,
         projectType,
         projectId,
+        namingHint,
       );
       this.logger.log(
         `[proxyDataUri] base64 转存成功: ${mime}, ${buffer.length} bytes -> ${url}`,
@@ -207,11 +209,24 @@ export class AiAssetProxyService {
     userId?: number,
     projectType?: string,
     projectId?: string,
+    namingHint?: AiAssetNamingHint,
   ): Promise<string[]> {
     if (!remoteUrls || remoteUrls.length === 0) return [];
     return Promise.all(
-      remoteUrls.map((url) =>
-        this.proxyUrl(url, moduleName, userId, projectType, projectId),
+      remoteUrls.map((url, index) =>
+        this.proxyUrl(
+          url,
+          moduleName,
+          userId,
+          projectType,
+          projectId,
+          namingHint
+            ? {
+                ...namingHint,
+                idempotencyKey: `${namingHint.idempotencyKey}:${index}`,
+              }
+            : undefined,
+        ),
       ),
     );
   }
@@ -476,27 +491,74 @@ export class AiAssetProxyService {
     userId?: number,
     projectType?: string,
     projectId?: string,
+    namingHint?: AiAssetNamingHint,
   ): Promise<string> {
     const mode = (this.configService.get('upload.mode') as string) || 'local';
-    const prefix = this.buildPrefix(moduleName, userId, projectType, projectId);
+    const prefix = this.buildPrefix(
+      moduleName,
+      userId,
+      projectType,
+      projectId,
+      namingHint?.subdirectory,
+    );
+    const rawProvider =
+      (this.configService.get('upload.ossProvider') as string) || 'aliyun';
+    const provider: CloudProvider =
+      rawProvider === 'amazon' ? 'amazon' : 'aliyun';
+
+    let finalFilename = filename;
+    if (namingHint) {
+      this.assertSafeFileBaseName(namingHint.baseName);
+      if (!namingHint.idempotencyKey) {
+        throw new Error('确定性资产命名缺少 idempotencyKey');
+      }
+      const extension = path.extname(filename).slice(1) || 'bin';
+      finalFilename = await this.allocateVersionedFilename(
+        prefix,
+        namingHint,
+        extension,
+        mode,
+        provider,
+      );
+    }
 
     if (mode === 'oss') {
-      const rawProvider =
-        (this.configService.get('upload.ossProvider') as string) || 'aliyun';
-      const provider: CloudProvider =
-        rawProvider === 'amazon' ? 'amazon' : 'aliyun';
       const tempDir = path.join(process.cwd(), 'uploads', 'temp');
       fs.mkdirSync(tempDir, { recursive: true });
-      const tempPath = path.join(tempDir, filename);
+      // 最终 key 已确定，但共享临时目录仍用随机名，防止并发下载互相覆盖
+      const tempPath = path.join(
+        tempDir,
+        `ai_proxy_${Date.now()}_${crypto.randomBytes(6).toString('hex')}_${path.basename(finalFilename)}`,
+      );
       try {
         fs.writeFileSync(tempPath, buffer);
-        const result = await this.cloudStorageService.uploadFiles(provider, prefix, tempDir, [
-          { localPath: tempPath, key: filename },
-        ]);
+        const result = await this.cloudStorageService.uploadFiles(
+          provider,
+          prefix,
+          tempDir,
+          [{ localPath: tempPath, key: finalFilename }],
+          { forbidOverwrite: !!namingHint },
+        );
         if (result.failed.length > 0) {
-          throw new Error(`OSS 上传失败: ${filename}`);
+          // 该 key 在登记前已检查不存在且由唯一记录保留；条件写冲突说明
+          // 同一幂等任务此前已上传成功，可直接复用，不可换版本重复转存。
+          if (namingHint && result.conflicted?.includes(finalFilename)) {
+            this.logger.log(
+              `[proxyUrl] 命中已上传的幂等对象: ${prefix}/${finalFilename}`,
+            );
+            return this.cloudStorageService.getPublicUrl(
+              provider,
+              prefix,
+              finalFilename,
+            );
+          }
+          throw new Error(`OSS 上传失败: ${finalFilename}`);
         }
-        return this.cloudStorageService.getPublicUrl(provider, prefix, filename);
+        return this.cloudStorageService.getPublicUrl(
+          provider,
+          prefix,
+          finalFilename,
+        );
       } finally {
         try {
           if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
@@ -507,10 +569,109 @@ export class AiAssetProxyService {
     // 本地存储模式
     const targetDir = path.join(process.cwd(), prefix);
     fs.mkdirSync(targetDir, { recursive: true });
-    const targetPath = path.join(targetDir, filename);
-    fs.writeFileSync(targetPath, buffer);
+    const targetPath = path.join(targetDir, finalFilename);
+    try {
+      fs.writeFileSync(targetPath, buffer, {
+        flag: namingHint ? 'wx' : 'w',
+      });
+    } catch (error: any) {
+      if (!namingHint || error?.code !== 'EEXIST') throw error;
+      this.logger.log(`[proxyUrl] 命中已写入的本地幂等对象: ${targetPath}`);
+    }
     const baseUrl = (this.configService.get('upload.baseUrl') as string) || '';
-    return `${baseUrl.replace(/\/+$/, '')}/${prefix}/${filename}`;
+    return `${baseUrl.replace(/\/+$/, '')}/${prefix}/${finalFilename}`;
+  }
+
+  /** 为确定性文件名分配持久版本；返回相对 prefix 的最终文件名 */
+  private async allocateVersionedFilename(
+    prefix: string,
+    namingHint: AiAssetNamingHint,
+    extension: string,
+    mode: string,
+    provider: CloudProvider,
+  ): Promise<string> {
+    const scope = prefix;
+    const idempotencyKey = crypto
+      .createHash('sha256')
+      .update(namingHint.idempotencyKey)
+      .digest('hex');
+    const existing = await this.allocationRepo.findOne({
+      where: { scope, idempotency_key: idempotencyKey },
+    });
+    if (existing) {
+      this.logger.log(
+        `[assetNaming] 复用任务分配 key=${existing.storage_key} version=${existing.version}`,
+      );
+      return existing.storage_key.slice(prefix.length + 1);
+    }
+
+    const baseKey = `${prefix}/${namingHint.baseName}`;
+    const latest = await this.allocationRepo.findOne({
+      where: { base_key: baseKey, extension },
+      order: { version: 'DESC' },
+    });
+    let version = (latest?.version || 0) + 1;
+
+    // 唯一约束处理并发；对象检查兼容登记功能上线前已存在的文件。
+    for (let attempts = 0; attempts < 10000; attempts++, version++) {
+      const suffix = version > 1 ? `_v${version}` : '';
+      const filename = `${namingHint.baseName}${suffix}.${extension}`;
+      const storageKey = `${baseKey}${suffix}.${extension}`;
+      const exists =
+        mode === 'oss'
+          ? await this.cloudStorageService.objectExists(
+              provider,
+              prefix,
+              filename,
+            )
+          : fs.existsSync(path.join(process.cwd(), prefix, filename));
+      if (exists) {
+        this.logger.log(`[assetNaming] 跳过已存在对象 key=${storageKey}`);
+        continue;
+      }
+
+      try {
+        await this.allocationRepo.insert({
+          scope,
+          idempotency_key: idempotencyKey,
+          base_key: baseKey,
+          extension,
+          version,
+          storage_key: storageKey,
+        });
+        this.logger.log(
+          `[assetNaming] 新分配 key=${storageKey} version=${version} idempotency=${namingHint.idempotencyKey}`,
+        );
+        return filename;
+      } catch (error: any) {
+        if (!this.isUniqueConstraintError(error)) throw error;
+        const allocated = await this.allocationRepo.findOne({
+          where: { scope, idempotency_key: idempotencyKey },
+        });
+        if (allocated) {
+          return allocated.storage_key.slice(prefix.length + 1);
+        }
+        // storage_key 被其他任务抢先登记，尝试下一版本
+      }
+    }
+    throw new Error(`确定性资产名称分配失败: ${baseKey}.${extension}`);
+  }
+
+  private isUniqueConstraintError(error: any): boolean {
+    return (
+      error?.code === '23505' ||
+      error?.code === 'SQLITE_CONSTRAINT' ||
+      error?.code === 'ER_DUP_ENTRY' ||
+      error?.errno === 19 ||
+      error?.errno === 1062
+    );
+  }
+
+  /** 文件名允许模型 ID 中的单点号（如 wan2.7），但禁止路径分隔符和连续点 */
+  private assertSafeFileBaseName(baseName: string): void {
+    if (!/^[a-zA-Z0-9_.-]+$/.test(baseName) || baseName.includes('..')) {
+      throw new Error('非法的资产基础文件名，仅允许字母、数字、下划线、连字符和单点号');
+    }
   }
 
   /**
@@ -540,6 +701,7 @@ export class AiAssetProxyService {
     userId?: number,
     projectType?: string,
     projectId?: string,
+    subdirectory?: string,
   ): string {
     const uid = userId ?? 'unknown';
     const pType = projectType || 'unknown';
@@ -547,83 +709,10 @@ export class AiAssetProxyService {
     this.assertSafePathSegment(moduleName, 'moduleName');
     this.assertSafePathSegment(pType, 'projectType');
     this.assertSafePathSegment(pId, 'projectId');
-    return `uploads/ai-assets/${uid}/${pType}/${pId}/${moduleName}`;
-  }
-
-  /**
-   * 本地存储模式：保存到 uploads/ai-assets/{userId}/{projectType}/{projectId}/{moduleName}/
-   */
-  private async uploadToLocal(
-    moduleName: string,
-    filename: string,
-    response: Response,
-    userId?: number,
-    projectType?: string,
-    projectId?: string,
-  ): Promise<string> {
-    const prefix = this.buildPrefix(moduleName, userId, projectType, projectId);
-    const targetDir = path.join(process.cwd(), prefix);
-    fs.mkdirSync(targetDir, { recursive: true });
-
-    const targetPath = path.join(targetDir, filename);
-    const buffer = Buffer.from(await response.arrayBuffer());
-    fs.writeFileSync(targetPath, buffer);
-
-    const baseUrl = this.configService.get('upload.baseUrl') || '';
-    const url = `${baseUrl}/${prefix}/${filename}`;
-    this.logger.log(`[proxyUrl] 本地保存成功: ${url}`);
-    return url;
-  }
-
-  /**
-   * OSS 模式：写入临时文件后上传
-   */
-  private async uploadToOSS(
-    moduleName: string,
-    filename: string,
-    response: Response,
-    userId?: number,
-    projectType?: string,
-    projectId?: string,
-  ): Promise<string> {
-    const rawProvider =
-      (this.configService.get('upload.ossProvider') as string) || 'aliyun';
-    const provider: CloudProvider =
-      rawProvider === 'amazon' ? 'amazon' : 'aliyun';
-    const prefix = this.buildPrefix(moduleName, userId, projectType, projectId);
-
-    const tempDir = path.join(process.cwd(), 'uploads', 'temp');
-    fs.mkdirSync(tempDir, { recursive: true });
-    const tempPath = path.join(tempDir, filename);
-
-    try {
-      const buffer = Buffer.from(await response.arrayBuffer());
-      fs.writeFileSync(tempPath, buffer);
-
-      const result = await this.cloudStorageService.uploadFiles(
-        provider,
-        prefix,
-        tempDir,
-        [{ localPath: tempPath, key: filename }],
-      );
-
-      if (result.failed.length > 0) {
-        throw new Error(`OSS 上传失败: ${filename}`);
-      }
-
-      const url = this.cloudStorageService.getPublicUrl(
-        provider,
-        prefix,
-        filename,
-      );
-      this.logger.log(`[proxyUrl] OSS 上传成功: ${url}`);
-      return url;
-    } finally {
-      try {
-        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
-      } catch {
-        // 清理失败忽略
-      }
+    if (subdirectory) {
+      this.assertSafePathSegment(subdirectory, 'subdirectory');
     }
+    return `uploads/ai-assets/${uid}/${pType}/${pId}/${moduleName}${subdirectory ? `/${subdirectory}` : ''}`;
   }
+
 }

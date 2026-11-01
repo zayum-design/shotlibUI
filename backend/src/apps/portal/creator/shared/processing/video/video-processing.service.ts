@@ -7,6 +7,7 @@ import { ModelConfigService } from '@/shared/providers/model-config.service';
 import { ModelSDKService } from '@/shared/ai/application/model-sdk.service';
 import { ModelMetadataService } from '@/shared/ai/application/model-metadata.service';
 import { AiAssetProxyService } from '@/shared/upload/ai-asset-proxy.service';
+import type { AiAssetNamingTemplate } from '@/shared/upload/ai-asset-naming.type';
 import { CostPolicy } from '@/shared/billing/cost-policy';
 import { PromptLoaderService } from '@/shared/ai/application/services/prompt-loader.service';
 import { UnifiedModelRequest } from '@/shared/ai/domain/types/unified-request.type';
@@ -56,6 +57,8 @@ export interface UnifiedVideoRequest extends ResumeHooks {
   seed?: number;
   generateAudio?: boolean;
   parameters?: Record<string, any>;
+  /** 可选确定性资产命名模板；taskId 在提交/查询后补为幂等键 */
+  assetNaming?: AiAssetNamingTemplate;
   /** 轮询模式：SERVER_SIDE（默认，submit 同步等待完成）/ CLIENT_SIDE（立即返回 taskId，前端轮询） */
   pollingMode?: PollingMode;
 }
@@ -87,6 +90,7 @@ export interface VideoWithFramesRequest extends ResumeHooks {
   memberId?: number;
   projectType?: string;
   projectId?: string;
+  assetNaming?: AiAssetNamingTemplate;
   /** 轮询模式：默认 SERVER_SIDE（submit 同步等待）；无队列环境的同步回退入口传 CLIENT_SIDE 立即返回 taskId */
   pollingMode?: PollingMode;
 }
@@ -121,6 +125,7 @@ export interface VideoWithReferencesRequest extends ResumeHooks {
   memberId?: number;
   projectType?: string;
   projectId?: string;
+  assetNaming?: AiAssetNamingTemplate;
   /** 轮询模式：默认 SERVER_SIDE（submit 同步等待）；MV2 等同步入口传 CLIENT_SIDE 立即返回 taskId */
   pollingMode?: PollingMode;
 }
@@ -327,6 +332,9 @@ export class VideoProcessingService {
       // 「瞬态失败掩码系统繁忙」——丢失后 IR 404/缺节点等配置问题全被掩成
       // 「系统繁忙」,看起来像瞬态故障,排障被严重误导(2026-10-20 排障实录)
       err.retryable = response.error?.retryable;
+      // 通用结构化错误透传:公共层只携带字段,不识别任何厂商错误码
+      err.code = response.error?.code;
+      err.details = response.error?.details;
       throw err;
     }
 
@@ -340,6 +348,12 @@ export class VideoProcessingService {
       memberId,
       projectType,
       projectId,
+      request.assetNaming
+        ? {
+            ...request.assetNaming,
+            idempotencyKey: response.data.taskId || allUrls[0] || 'empty-result',
+          }
+        : undefined,
     );
     return {
       videoUrl: proxiedUrls[0] || '',
@@ -419,6 +433,12 @@ export class VideoProcessingService {
       memberId,
       projectType,
       projectId,
+      request.assetNaming
+        ? {
+            ...request.assetNaming,
+            idempotencyKey: response.data.taskId || allUrls[0] || 'empty-result',
+          }
+        : undefined,
     );
     return {
       videoUrl: proxiedUrls[0] || '',
@@ -454,6 +474,7 @@ export class VideoProcessingService {
       memberId: request.memberId,
       projectType: request.projectType,
       projectId: request.projectId,
+      assetNaming: request.assetNaming,
       pollingMode: request.pollingMode,
       resumeTaskId: request.resumeTaskId,
       onTaskId: request.onTaskId,
@@ -485,6 +506,7 @@ export class VideoProcessingService {
       memberId: request.memberId,
       projectType: request.projectType,
       projectId: request.projectId,
+      assetNaming: request.assetNaming,
       pollingMode: request.pollingMode,
       resumeTaskId: request.resumeTaskId,
       onTaskId: request.onTaskId,
@@ -559,6 +581,7 @@ export class VideoProcessingService {
     memberId?: number,
     projectType?: string,
     projectId?: string,
+    assetNaming?: AiAssetNamingTemplate,
   ): Promise<any> {
     // 上限保护:防止长期运行内存膨胀(缓存仅在完成态写入,正常体量很小)
     if (this.completedProxyCache.size > 500) this.completedProxyCache.clear();
@@ -583,6 +606,7 @@ export class VideoProcessingService {
         memberId,
         projectType,
         projectId,
+        assetNaming ? { ...assetNaming, idempotencyKey: taskId } : undefined,
       ),
       response.data.extra?.lastFrameUrl
         ? this.aiAssetProxyService.proxyUrl(

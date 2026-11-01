@@ -342,6 +342,51 @@ export class DramaAssetProcessorService {
     }
   }
 
+  /** 当前/历史视频共用命名：新资产复用 OSS basename，旧资产按自身参数构造并防覆盖 */
+  private buildDramaVideoFileName(
+    episode: any,
+    epIndex: number,
+    url: string,
+    metadata: { model?: string; resolution?: string; version?: number } | undefined,
+    usedFileNames: Set<string>,
+  ): string {
+    const urlPath = new URL(url, 'http://local.invalid').pathname;
+    const ext = path.extname(urlPath) || '.mp4';
+    let urlBase = path.basename(urlPath, ext);
+    try {
+      urlBase = decodeURIComponent(urlBase);
+    } catch {
+      // 非法编码不是新规范名称，走下方元数据兜底
+    }
+    // 必须带真实分辨率后缀，避免把旧 ep_N_英文标题.mp4 误认为新规范名称
+    const isStandardName = /^ep_\d+_[a-zA-Z0-9_.-]+_(?:\d+p|\d+[kK])(?:_v\d+)?$/.test(
+      urlBase,
+    );
+    const safePart = (value: unknown, fallback: string) => {
+      const sanitized = String(value || '').replace(/[^a-zA-Z0-9_.-]/g, '_');
+      return sanitized || fallback;
+    };
+    const baseName = isStandardName
+      ? urlBase
+      : `ep_${epIndex + 1}_${safePart(metadata?.model || episode.model, 'unknown-model')}_${safePart(metadata?.resolution || episode.videoResolution, 'unknown-resolution')}`;
+    const parsedVersion = baseName.match(/_v(\d+)$/);
+    const rootName = baseName.replace(/_v\d+$/, '');
+    let version = parsedVersion
+      ? Number(parsedVersion[1])
+      : Number.isInteger(metadata?.version) && (metadata?.version as number) > 1
+        ? (metadata?.version as number)
+        : 1;
+
+    while (true) {
+      const candidate = `${rootName}${version > 1 ? `_v${version}` : ''}${ext}`;
+      if (!usedFileNames.has(candidate)) {
+        usedFileNames.add(candidate);
+        return candidate;
+      }
+      version = Math.max(2, version + 1);
+    }
+  }
+
   async processDramaEpisodes(
     projectId: string,
     filesPath: string,
@@ -361,6 +406,7 @@ export class DramaAssetProcessorService {
       : path.join(filesPath, 'videos');
     // videos/{E01} 在 zip/URL 中的相对前缀
     const videosRelPrefix = epDirName ? `videos/${epDirName}` : 'videos';
+    const usedVideoFileNames = new Set<string>();
     await this.io.ensureDirectoryExists(framesPath);
     await this.io.ensureDirectoryExists(videosPath);
 
@@ -412,13 +458,13 @@ export class DramaAssetProcessorService {
 
       // 生成的视频
       if (episode.generatedVideoUrl) {
-        const epPinyin = this.io.chineseToPinyin(episode.title || epId);
-        const urlPath =
-          this.isCloudUrl(episode.generatedVideoUrl) && !useRelativePath
-            ? path.basename(episode.generatedVideoUrl)
-            : new URL(episode.generatedVideoUrl).pathname;
-        const ext = path.extname(urlPath) || '.mp4';
-        const fileName = `ep_${epIndex + 1}_${epPinyin}${ext}`;
+        const fileName = this.buildDramaVideoFileName(
+          episode,
+          epIndex,
+          episode.generatedVideoUrl,
+          undefined,
+          usedVideoFileNames,
+        );
         const targetPath = path.join(videosPath, fileName);
         const success = await this.saveImageFile(
           episode.generatedVideoUrl,
@@ -442,13 +488,13 @@ export class DramaAssetProcessorService {
         for (let vIdx = 0; vIdx < episode.generatedVideos.length; vIdx++) {
           const video = episode.generatedVideos[vIdx];
           if (!video?.url) continue;
-          const epPinyin = this.io.chineseToPinyin(episode.title || epId);
-          const urlPath =
-            this.isCloudUrl(video.url) && !useRelativePath
-              ? path.basename(video.url)
-              : new URL(video.url).pathname;
-          const ext = path.extname(urlPath) || '.mp4';
-          const fileName = `ep_${epIndex + 1}_${epPinyin}-history-${vIdx}${ext}`;
+          const fileName = this.buildDramaVideoFileName(
+            episode,
+            epIndex,
+            video.url,
+            video,
+            usedVideoFileNames,
+          );
           const targetPath = path.join(videosPath, fileName);
           const success = await this.saveImageFile(
             video.url,

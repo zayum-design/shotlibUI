@@ -6,6 +6,7 @@ import {
   IsNumber,
   IsObject,
 } from 'class-validator';
+import type { AiAssetNamingTemplate } from '@/shared/upload/ai-asset-naming.type';
 
 export enum VideoProcessingType {
   GENERATION = 'generation',
@@ -161,6 +162,10 @@ export class VideoProcessingRequest {
   @IsNumber()
   @IsOptional()
   memberId?: number;
+
+  /** 可选确定性资产命名模板；缺省保持 ai_ 随机文件 */
+  @IsOptional()
+  assetNaming?: AiAssetNamingTemplate;
 
   /**
    * 服务端重启恢复专用（非 API 入参，处理器内部传）：

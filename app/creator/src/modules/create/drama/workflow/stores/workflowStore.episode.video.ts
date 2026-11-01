@@ -21,6 +21,7 @@ import { getComplianceHelpers, readAnyCompliance } from '../providers/compliance
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { calcSimulatedProgress, VIDEO_PROGRESS_TICK, VIDEO_PROGRESS_START } from '@/shared/utils/videoProgress';
 import { launchIrEntry, irPrewarmedThisSession } from './workflowStore.irEntry';
+import { createGeneratedVideoSnapshot, resolveVideoTaskNamingContext } from './workflowStore.episode.video-naming';
 
 type SetFn = StoreApi<WorkflowState>['setState'];
 type GetFn = StoreApi<WorkflowState>['getState'];
@@ -158,6 +159,8 @@ export function clearCancelledGenerationFlags(episodeIds: string[]): void {
 /** 视频提交上下文：generateEpisodeVideo 与 H3 批量预热共用的构造依赖(单一来源) */
 export interface VideoSubmitDeps {
   episode: any;
+  episodeNumber: number;
+  episodeIndex: number;
   characters: any[];
   scenes: any[];
   generationMode: string;
@@ -183,7 +186,8 @@ export function prepareVideoSubmitDeps(
   assetIdMap?: Map<string, string>,
 ): VideoSubmitDeps | null {
   const { episodes, characters, scenes } = get();
-  const episode = episodes.find((e: any) => e.id === episodeId);
+  const episodeIndex = episodes.findIndex((e: any) => e.id === episodeId);
+  const episode = episodeIndex >= 0 ? episodes[episodeIndex] : undefined;
   if (!episode) return null;
 
   const videoModels = get().videoModels;
@@ -270,7 +274,19 @@ export function prepareVideoSubmitDeps(
     return buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, finalAssetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl, get().currentEpisodeNumber ?? 1, getVisualStyleHints(get));
   };
 
-  return { episode, characters, scenes, generationMode, videoModels, replaceUrlWithAssetId, buildUniversalReferenceRequestLocal, assetIdMap, styleHints: getVisualStyleHints(get) };
+  return {
+    episode,
+    episodeNumber: get().currentEpisodeNumber ?? 1,
+    episodeIndex,
+    characters,
+    scenes,
+    generationMode,
+    videoModels,
+    replaceUrlWithAssetId,
+    buildUniversalReferenceRequestLocal,
+    assetIdMap,
+    styleHints: getVisualStyleHints(get),
+  };
 }
 
 /** 视频提交计划：invoke 为真实提交;prewarm 为 H3 Context-IR 预热端点参数(与 invoke 同源构造) */
@@ -360,7 +376,8 @@ export function buildEpisodeVideoSubmitRequest(
   deps: VideoSubmitDeps,
   episodeId: string,
 ): EpisodeVideoSubmitPlan {
-  const { episode, characters, scenes, videoModels, replaceUrlWithAssetId, buildUniversalReferenceRequestLocal, assetIdMap } = deps;
+  const { episode, episodeNumber, episodeIndex, characters, scenes, videoModels, replaceUrlWithAssetId, buildUniversalReferenceRequestLocal, assetIdMap } = deps;
+  const namingContext = { episodeNumber, episodeIndex };
   const generationMode = deps.generationMode;
   const styleHints = deps.styleHints;
 
@@ -397,7 +414,7 @@ export function buildEpisodeVideoSubmitRequest(
         mode: 'frames',
         invoke: () => workflowApi.generateEpisodeVideoWithFramesApi(
           episodeId, videoPrompt, firstFrameUrl, lastFrameUrl, frameSupportedModel,
-          canUseAudio, ratio, videoDuration, { resolution: episode.videoResolution },
+          canUseAudio, ratio, videoDuration, { resolution: episode.videoResolution, ...namingContext },
           true, VIDEO_GENERATION_API_TIMEOUT,
         ),
         prewarm: { videoPrompt, model: frameSupportedModel, duration: videoDuration, ratio, firstFrameUrl, lastFrameUrl },
@@ -408,7 +425,7 @@ export function buildEpisodeVideoSubmitRequest(
         mode: 'frames',
         invoke: () => workflowApi.generateEpisodeVideoWithFramesApi(
           episodeId, videoPrompt, firstFrameUrl, undefined, frameSupportedModel,
-          canUseAudio, ratio, videoDuration, { resolution: episode.videoResolution },
+          canUseAudio, ratio, videoDuration, { resolution: episode.videoResolution, ...namingContext },
           true, VIDEO_GENERATION_API_TIMEOUT,
         ),
         prewarm: { videoPrompt, model: frameSupportedModel, duration: videoDuration, ratio, firstFrameUrl },
@@ -418,7 +435,7 @@ export function buildEpisodeVideoSubmitRequest(
         mode: 'video',
         invoke: () => workflowApi.generateEpisodeVideoApi(
           episodeId, videoPrompt, frameSupportedModel, videoDuration,
-          undefined, true, VIDEO_GENERATION_API_TIMEOUT, undefined, episode.videoResolution,
+          undefined, true, VIDEO_GENERATION_API_TIMEOUT, undefined, episode.videoResolution, namingContext,
         ),
         prewarm: { videoPrompt, model: frameSupportedModel, duration: videoDuration },
       };
@@ -458,7 +475,7 @@ export function buildEpisodeVideoSubmitRequest(
         mode: 'video',
         invoke: () => workflowApi.generateEpisodeVideoApi(
           episodeId, refData.processedPrompt, episode.model, refData.totalDuration,
-          undefined, true, VIDEO_GENERATION_API_TIMEOUT, ratio, episode.videoResolution,
+          undefined, true, VIDEO_GENERATION_API_TIMEOUT, ratio, episode.videoResolution, namingContext,
         ),
         prewarm: { videoPrompt: refData.processedPrompt, model: episode.model, duration: refData.totalDuration, ratio },
       };
@@ -480,6 +497,7 @@ export function buildEpisodeVideoSubmitRequest(
           refData.referenceAudios.length > 0 || Object.keys(refData.referenceAudioMap).length > 0 || refData.referenceVideos.length > 0 || (refData.derivativeFirstFrames?.length ?? 0) > 0
             ? {
                 resolution: episode.videoResolution,
+                ...namingContext,
                 referenceVideos: refData.referenceVideos.length > 0 ? refData.referenceVideos : undefined,
                 referenceAudios: refData.referenceAudios.length > 0 ? refData.referenceAudios : undefined,
                 referenceAudioMap: Object.keys(refData.referenceAudioMap).length > 0 ? refData.referenceAudioMap : undefined,
@@ -488,6 +506,7 @@ export function buildEpisodeVideoSubmitRequest(
               }
             : {
                 resolution: episode.videoResolution,
+                ...namingContext,
                 derivativeFirstFrames: refData.derivativeFirstFrames?.length ? refData.derivativeFirstFrames : undefined,
               },
           true, VIDEO_GENERATION_API_TIMEOUT,
@@ -968,8 +987,9 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             if (e.id !== episodeId) return e;
             const existingHistory = e.generatedVideos || [];
             const currentUrl = e.generatedVideoUrl;
-            const newHistory = currentUrl && !existingHistory.some((v) => v.url === currentUrl)
-              ? [{ url: currentUrl, sequence: existingHistory.length + 1, createdAt: new Date().toISOString(), timestamp: Date.now(), generationMode: e.videoGenerationMode, assetId: e.generatedVideoAssetId }, ...existingHistory]
+            const snapshot = createGeneratedVideoSnapshot(e, existingHistory.length + 1);
+            const newHistory = currentUrl && !existingHistory.some((v) => v.url === currentUrl) && snapshot
+              ? [snapshot, ...existingHistory]
               : existingHistory;
             // 占位错串排查:归档进历史的必须是「本片段自己」的 url——若 currentUrl 是别的片段的
             // 视频,此处会把它永久压进本片段历史,占位立即显示 2 个视频且衍生选料会拿错参考
@@ -1015,7 +1035,21 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         try {
           // 构造提交计划(与 H3 批量预热共用同一构造,参数字节级一致)并执行真实提交
           const submitPlan = buildEpisodeVideoSubmitRequest(deps, episodeId);
-          console.log(`[generateEpisodeVideo/doGenerate] 提交 ${submitPlan.mode} episode=${episodeId} 条目=${taskId.slice(0, 12)} promptLen=${submitPlan.prewarm.videoPrompt.length} model=${submitPlan.prewarm.model}`);
+          // 实际提交模型可能已因首尾帧/参考能力发生回退；命名快照必须取提交计划，
+          // 不能取 episode.model，否则 Phase2 轮询会用另一个模型名保存同一产物。
+          const videoTaskNaming = {
+            episodeNumber: deps.episodeNumber,
+            episodeIndex: deps.episodeIndex,
+            modelId: submitPlan.prewarm.model || episode.model,
+            resolution: episode.videoResolution,
+            referenceMode: submitPlan.mode === 'references',
+          };
+          set((state) => ({
+            episodes: state.episodes.map((e) =>
+              e.id === episodeId ? { ...e, videoTaskNaming } : e
+            ),
+          }));
+          console.log(`[generateEpisodeVideo/doGenerate] 提交 ${submitPlan.mode} episode=${episodeId} 条目=${taskId.slice(0, 12)} promptLen=${submitPlan.prewarm.videoPrompt.length} model=${submitPlan.prewarm.model} naming=${videoTaskNaming.episodeNumber}/${videoTaskNaming.episodeIndex}/${videoTaskNaming.modelId}`);
           response = await submitPlan.invoke();
           console.log(`[generateEpisodeVideo/doGenerate] ${submitPlan.mode} 提交响应:`, response);
 
@@ -1070,8 +1104,9 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             );
             const newVideoAssetId = videoAssetIds.get(responseData.videoUrl);
             const existingVideos = episode.generatedVideos || [];
-            const newVideoHistory = episode.generatedVideoUrl
-              ? [...existingVideos, { url: episode.generatedVideoUrl, sequence: existingVideos.length + 1, createdAt: new Date().toISOString(), timestamp: Date.now(), generationMode: episode.videoGenerationMode, assetId: episode.generatedVideoAssetId }]
+            const previousVideo = createGeneratedVideoSnapshot(episode, existingVideos.length + 1);
+            const newVideoHistory = previousVideo
+              ? [...existingVideos, previousVideo]
               : existingVideos;
             set((state) => ({
               episodes: state.episodes.map((e) =>
@@ -1252,7 +1287,10 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
       const pollStartTime = Date.now();
 
       const episode = get().episodes.find((e) => e.id === episodeId);
-      const modelId = episode?.model;
+      const { modelId, ...namingContext } = resolveVideoTaskNamingContext(episode, {
+        episodeNumber: get().currentEpisodeNumber ?? 1,
+        episodeIndex: get().episodes.findIndex((e) => e.id === episodeId),
+      });
 
       // 恢复轮询场景（页面刷新后）也启动计时器；幂等，不会打断已在运行的计时器
       startVideoProgressTimer(episodeId);
@@ -1284,6 +1322,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
               taskId,
               modelId,
               get().currentProjectId,
+              namingContext,
             ),
             // 后端完成态要下载 ComfyUI 产物并转存 OSS,慢链路(大视频/弱网)可能超过
             // 15s——超时前端会再发一次查询,后端重复转存出新 OSS URL,同一任务两次
@@ -1377,18 +1416,23 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
                 { episodeId, title: currentEpisode.title, generationMode: currentEpisode.videoGenerationMode, model: currentEpisode.model },
               );
               const existingVideos = currentEpisode.generatedVideos || [];
-              let newVideoHistory = currentEpisode.generatedVideoUrl
-                ? [...existingVideos, { url: currentEpisode.generatedVideoUrl, sequence: existingVideos.length + 1, createdAt: new Date().toISOString(), timestamp: Date.now(), generationMode: currentEpisode.videoGenerationMode, assetId: currentEpisode.generatedVideoAssetId }]
+              const previousVideo = createGeneratedVideoSnapshot(currentEpisode, existingVideos.length + 1);
+              let newVideoHistory = previousVideo
+                ? [...existingVideos, previousVideo]
                 : existingVideos;
               if (extraUrlsPoll.length > 0) {
-                const extraVideos = extraUrlsPoll.map((url: string, idx: number) => ({
-                  url,
-                  sequence: newVideoHistory.length + idx + 1,
-                  createdAt: new Date().toISOString(),
-                  timestamp: Date.now(),
-                  generationMode: currentEpisode.videoGenerationMode,
-                  assetId: videoAssetIds.get(url),
-                }));
+                const extraVideos = extraUrlsPoll.map((url: string, idx: number) => {
+                  const snapshot = createGeneratedVideoSnapshot(
+                    {
+                      ...currentEpisode,
+                      generatedVideoUrl: url,
+                      generatedVideoAssetId: videoAssetIds.get(url),
+                    },
+                    newVideoHistory.length + idx + 1,
+                  );
+                  if (!snapshot) throw new Error('附加视频快照缺少 URL');
+                  return snapshot;
+                });
                 newVideoHistory = [...extraVideos, ...newVideoHistory];
               }
 
@@ -2097,8 +2141,11 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
               { episodeId, title: episode?.title, generationMode: episode?.videoGenerationMode, model: episode?.model },
             );
             const existingVideos = episode?.generatedVideos || [];
-            const newVideoHistory = episode?.generatedVideoUrl
-              ? [...existingVideos, { url: episode.generatedVideoUrl, sequence: existingVideos.length + 1, createdAt: new Date().toISOString(), timestamp: Date.now(), generationMode: episode.videoGenerationMode, assetId: episode.generatedVideoAssetId }]
+            const previousVideo = episode
+              ? createGeneratedVideoSnapshot(episode, existingVideos.length + 1)
+              : null;
+            const newVideoHistory = previousVideo
+              ? [...existingVideos, previousVideo]
               : existingVideos;
             set((state) => ({
               episodes: state.episodes.map((e) =>
