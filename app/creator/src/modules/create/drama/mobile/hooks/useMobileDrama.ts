@@ -49,6 +49,7 @@ function mergeServerVideoState(serverEpisodes: any[]): boolean {
         generatedVideoAssetId: se.generatedVideoAssetId,
         isGenerating: false,
         videoTaskId: undefined,
+        videoTaskNaming: undefined,
         videoTaskStatus: se.videoTaskStatus,
         videoTaskError: se.videoTaskError,
         videoGenerationProgress: 100,
@@ -61,6 +62,7 @@ function mergeServerVideoState(serverEpisodes: any[]): boolean {
     if (se.videoTaskId && se.videoTaskStatus === 'processing' && !localInFlight && !localHasVideo) {
       updates.set(se.id, {
         videoTaskId: se.videoTaskId,
+        videoTaskNaming: se.videoTaskNaming,
         videoTaskStatus: 'processing' as const,
         isGenerating: true,
       });

@@ -5,7 +5,6 @@
  */
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { useAuthStore } from '@/shared/stores/authStore';
-import { useLoadingStore } from '@/shared/stores/useLoadingStore';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import type { PreviewRequestData } from '@/shared/hooks/usePreviewRequest';
 import { buildGenerateAvatarRequestBody, buildGenerateCharacterViewsRequestBody, buildGenerateCharacterPortraitRequestBody } from '../api/characterApi';
@@ -117,8 +116,7 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
       }
 
       const doBatch = async () => {
-        const loading = useLoadingStore.getState();
-        loading.show({ title: '正在批量生成头像...', description: '请稍候，正在为您生成角色头像' });
+        // 任务为异步队列执行，不再弹全局 loading（避免遮罩挡住页面直到全部任务结束）
         setSkipPreview(true);
         try {
           const tasks: Promise<void>[] = [];
@@ -133,7 +131,6 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
           await Promise.allSettled(tasks);
         } finally {
           setSkipPreview(false);
-          loading.hide();
         }
       };
 
@@ -215,8 +212,7 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
       }
 
       const doBatchGenerate = async () => {
-        const loading = useLoadingStore.getState();
-        loading.show({ title: '正在批量生成形象照...', description: '请稍候，正在为您生成角色形象照和多视图' });
+        // 任务为异步队列执行，不再弹全局 loading
         setSkipPreview(true);
         try {
           const tasks: Promise<void>[] = [];
@@ -356,7 +352,6 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
           }
         } finally {
           setSkipPreview(false);
-          loading.hide();
         }
       };
 
@@ -425,8 +420,7 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
       }
 
       const doBatchGenerate = async () => {
-        const loading = useLoadingStore.getState();
-        loading.show({ title: '正在批量生成场景图...', description: '请稍候，正在为您生成场景图片' });
+        // 任务为异步队列执行，不再弹全局 loading
         setSkipPreview(true);
         try {
           const tasks: Promise<void>[] = [];
@@ -443,7 +437,6 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
           await Promise.allSettled(tasks);
         } finally {
           setSkipPreview(false);
-          loading.hide();
         }
       };
 
@@ -457,7 +450,7 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
 
     /**
      * 批量生成道具图（流程与 batchGenerateScenes 一致）：
-     * 积分总预检 → 全屏 loading → 并发提交任务队列 → 任务面板自动打开
+     * 积分总预检 → 并发提交任务队列 → 任务面板自动打开（不弹全局 loading）
      */
     batchGenerateProps: async (model?: string) => {
       const state = get();
@@ -503,8 +496,7 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
       }
 
       const doBatchGenerate = async () => {
-        const loading = useLoadingStore.getState();
-        loading.show({ title: '正在批量生成道具图...', description: '请稍候，正在为您生成道具图片' });
+        // 任务为异步队列执行，不再弹全局 loading
         setSkipPreview(true);
         try {
           const tasks: Promise<void>[] = [];
@@ -519,7 +511,6 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
           await Promise.allSettled(tasks);
         } finally {
           setSkipPreview(false);
-          loading.hide();
         }
       };
 

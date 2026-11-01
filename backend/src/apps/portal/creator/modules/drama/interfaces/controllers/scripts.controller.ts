@@ -410,6 +410,8 @@ export class ScriptsController {
         'generate-script',
         {
           memberId,
+          // 项目ID随任务入队：刷新/关浏览器后 jobs-by-project 凭它找回任务（项目隔离防错配）
+          projectId: body.projectId,
           credits: {
             provider: this.resolveModelProvider(body.model || 'deepseek'),
             variantId: body.model || 'deepseek',
@@ -909,6 +911,8 @@ export class ScriptsController {
         'parse-script',
         {
           memberId,
+          // 项目ID随任务入队：刷新/关浏览器后 jobs-by-project 凭它找回任务（项目隔离防错配）
+          projectId: body.projectId,
           credits: {
             provider: this.resolveModelProvider(body.model || 'deepseek'),
             variantId: body.model || 'deepseek',
@@ -1128,6 +1132,8 @@ export class ScriptsController {
         'review-script',
         {
           memberId,
+          // 项目ID随任务入队：刷新/关浏览器后 jobs-by-project 凭它找回任务（项目隔离防错配）
+          projectId: body.projectId,
           credits: {
             provider: this.resolveModelProvider(modelId),
             variantId: modelId,
@@ -1343,6 +1349,8 @@ export class ScriptsController {
         'review-assets',
         {
           memberId,
+          // 项目ID随任务入队：刷新/关浏览器后 jobs-by-project 凭它找回任务（项目隔离防错配）
+          projectId: body.projectId,
           credits: {
             provider: this.resolveModelProvider(modelId),
             variantId: modelId,
@@ -1473,6 +1481,8 @@ export class ScriptsController {
         'review-episodes',
         {
           memberId,
+          // 项目ID随任务入队：刷新/关浏览器后 jobs-by-project 凭它找回任务（项目隔离防错配）
+          projectId: body.projectId,
           credits: {
             provider: this.resolveModelProvider(modelId),
             variantId: modelId,

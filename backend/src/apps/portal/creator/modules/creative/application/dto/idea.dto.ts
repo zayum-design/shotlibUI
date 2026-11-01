@@ -77,6 +77,16 @@ export class GenerateCreativeIdeaRequest {
   @IsOptional()
   @IsBoolean()
   async?: boolean;
+
+  @ApiProperty({
+    example: 'proj-xxx',
+    description:
+      '项目ID（可选；异步队列模式随任务入队透传，供刷新/关浏览器后按项目反查任务找回）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  projectId?: string;
 }
 
 export class GenerateCreativeIdeaResponse {

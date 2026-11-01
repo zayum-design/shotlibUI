@@ -830,6 +830,8 @@ export class EpisodesController {
           model: body.model,
           duration: body.duration,
           resolution: body.resolution,
+          episodeNumber: body.episodeNumber,
+          episodeIndex: body.episodeIndex,
         },
         { jobId: randomUUID() },
       );
@@ -1239,6 +1241,8 @@ export class EpisodesController {
           ratio: body.ratio,
           duration: body.duration,
           resolution: body.resolution,
+          episodeNumber: body.episodeNumber,
+          episodeIndex: body.episodeIndex,
         },
         // 视频延迟自轮询预算：轮询唤醒(VIDEO_JOB_MAX_POLL_WAKES=720,×10s=2h,与旧
         // SERVER_SIDE 轮询 VIDEO_POLLING_CONFIG 对齐) + 提交重试(≤3,_submitAttempts 兜死)
@@ -1404,6 +1408,8 @@ export class EpisodesController {
           ratio: body.ratio,
           duration: body.duration,
           resolution: body.resolution,
+          episodeNumber: body.episodeNumber,
+          episodeIndex: body.episodeIndex,
         },
         // 视频延迟自轮询预算：轮询唤醒(VIDEO_JOB_MAX_POLL_WAKES=720,×10s=2h,与旧
         // SERVER_SIDE 轮询 VIDEO_POLLING_CONFIG 对齐) + 提交重试(≤3,_submitAttempts 兜死)
@@ -1592,6 +1598,10 @@ export class EpisodesController {
     @CurrentUser('id') memberId: number,
     @Query('modelId') modelId?: string,
     @Query('projectId') projectId?: string,
+    @Query('episodeNumber') episodeNumber?: string,
+    @Query('episodeIndex') episodeIndex?: string,
+    @Query('resolution') resolution?: string,
+    @Query('referenceMode') referenceMode?: string,
   ): Promise<any> {
     return this.episodesService.queryVideoTaskStatus(
       id,
@@ -1599,6 +1609,10 @@ export class EpisodesController {
       modelId,
       memberId,
       projectId,
+      episodeNumber === undefined ? undefined : Number(episodeNumber),
+      episodeIndex === undefined ? undefined : Number(episodeIndex),
+      resolution,
+      referenceMode === 'true',
     );
   }
 

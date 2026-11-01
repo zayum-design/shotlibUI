@@ -6,6 +6,8 @@ import {
   IsBoolean,
   IsArray,
   ValidateNested,
+  IsInt,
+  Min,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 
@@ -86,6 +88,20 @@ export class GenerateVideoRequest {
   @IsOptional()
   @IsString()
   projectId?: string;
+
+  @ApiProperty({ example: 5, description: '1 基分集号（视频资产命名）', required: false })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  episodeNumber?: number;
+
+  @ApiProperty({ example: 1, description: '0 基片段数组下标（视频资产命名）', required: false })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  episodeIndex?: number;
 }
 
 /**
@@ -393,6 +409,20 @@ export class GenerateVideoWithFramesRequest {
   @IsOptional()
   @IsString()
   projectId?: string;
+
+  @ApiProperty({ example: 5, description: '1 基分集号（视频资产命名）', required: false })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  episodeNumber?: number;
+
+  @ApiProperty({ example: 1, description: '0 基片段数组下标（视频资产命名）', required: false })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  episodeIndex?: number;
 }
 
 /**
@@ -661,6 +691,20 @@ export class GenerateVideoWithReferencesRequest {
   @IsOptional()
   @IsString()
   projectId?: string;
+
+  @ApiProperty({ example: 5, description: '1 基分集号（视频资产命名）', required: false })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  episodeNumber?: number;
+
+  @ApiProperty({ example: 1, description: '0 基片段数组下标（视频资产命名）', required: false })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  episodeIndex?: number;
 }
 
 /**

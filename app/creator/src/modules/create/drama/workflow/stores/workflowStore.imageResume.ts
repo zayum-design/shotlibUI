@@ -207,8 +207,22 @@ async function resubmitByKind(task: TaskEntry, meta: any): Promise<boolean> {
 /**
  * 图片任务重试入口(注册为 retryImageTaskHandler)。
  * 返回 true 表示已接管(取回/续等/重投);false 表示无法处理。
+ *
+ * opts.auto = 刷新自动恢复路径（recoverOrphanQueueTasks / recoverInterruptedTasks 委托）：
+ *   - 静默（不打 message 弹窗，页面加载时批量恢复会弹爆）;
+ *   - 任务失败/记录缺失时**不重新提交**——二级重投会重复计费，自动路径不经用户确认不允许。
  */
-export async function retryImageTask(task: TaskEntry): Promise<boolean> {
+export async function retryImageTask(
+  task: TaskEntry,
+  opts?: { auto?: boolean },
+): Promise<boolean> {
+  const auto = opts?.auto === true;
+  const notify = {
+    success: (msg: string) => (auto ? console.log(`[imageResume:auto] ${msg}`) : message.success(msg)),
+    info: (msg: string) => (auto ? console.log(`[imageResume:auto] ${msg}`) : message.info(msg)),
+    warning: (msg: string) => (auto ? console.warn(`[imageResume:auto] ${msg}`) : message.warning(msg)),
+    error: (msg: string) => (auto ? console.error(`[imageResume:auto] ${msg}`) : message.error(msg)),
+  };
   const meta: any = task.metadata || {};
   const { updateTask, completeTask, incrementPollCount } = useTaskQueueStore.getState();
   const jobId = meta.jobId;
@@ -224,16 +238,16 @@ export async function retryImageTask(task: TaskEntry): Promise<boolean> {
         if (job.state === 'completed') {
           const urls = extractImages(job.result);
           if (urls.length === 0) {
-            message.warning('任务已完成但未解析出图片,请重新生成');
+            notify.warning('任务已完成但未解析出图片,请重新生成');
             return true;
           }
           const assetIds = extractAssetIds(job.result);
           if (!writebackByKind(meta.kind, meta, urls, assetIds)) {
-            message.warning('该任务类型的写回暂不支持,请重新生成');
+            notify.warning('该任务类型的写回暂不支持,请重新生成');
             return true;
           }
           completeTask(task.id, { imageUrls: urls });
-          message.success('已取回图片并写回');
+          notify.success('已取回图片并写回');
           return true;
         }
         if (job.state === 'active' || job.state === 'waiting' || job.state === 'delayed') {
@@ -247,24 +261,33 @@ export async function retryImageTask(task: TaskEntry): Promise<boolean> {
           });
           if (!pollResult.success) {
             useTaskQueueStore.getState().failTask(task.id, pollResult.error || '执行失败');
-            message.error(pollResult.error || '图片生成失败');
+            notify.error(pollResult.error || '图片生成失败');
             return true;
           }
           const urls = extractImages(pollResult.data);
           const assetIds = extractAssetIds(pollResult.data);
           if (urls.length > 0 && writebackByKind(meta.kind, meta, urls, assetIds)) {
             completeTask(task.id, { imageUrls: urls });
-            message.success('图片生成成功');
+            notify.success('图片生成成功');
           } else {
             completeTask(task.id, pollResult.data ?? {});
           }
           return true;
         }
-        // failed 落到二级重投
+        // failed 落到二级重投（auto 模式不允重投，判死收尾）
       }
     } catch (e: any) {
       console.warn('[imageResume] 查询 Bull 任务失败,转重新提交:', e?.message || e);
     }
+  }
+
+  // auto 模式终点：任务失败/记录缺失只允许判死，禁止自动重投（避免重复计费）
+  if (auto) {
+    const latest = useTaskQueueStore.getState().tasks.find((t) => t.id === task.id);
+    if (latest && (latest.status === 'failed' || latest.status === 'polling' || latest.status === 'running')) {
+      useTaskQueueStore.getState().failTask(task.id, '任务已失败（自动恢复不重投，可手动点重试重新生成）');
+    }
+    return true;
   }
 
   // 二级:重新提交(重新计费)

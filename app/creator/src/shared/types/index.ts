@@ -139,6 +139,10 @@ export interface GeneratedVideo {
   timestamp: number;      // 加入时间 unix ms
   generationMode?: VideoGenerationMode;
   assetId?: string;       // 项目资产库视频资产ID（creator_drama_project_assets.asset_key）
+  /** 该历史视频自身的生成参数，优先从新规范 URL 解析；不能用下一次生成设置回填 */
+  model?: string;
+  resolution?: string;
+  version?: number;       // 1=基础文件名；2 起对应 _v2、_v3
 }
 
 export interface Episode {
@@ -182,6 +186,14 @@ export interface Episode {
   videoTaskStatus?: 'pending' | 'processing' | 'completed' | 'failed' | 'timeout'; // 视频生成任务状态
   videoTaskError?: string; // 视频生成错误信息
   videoTaskRetryCount?: number; // 重试次数
+  /** 视频任务命名快照：提交时确定，恢复轮询不得随当前页面设置/片段顺序漂移 */
+  videoTaskNaming?: {
+    episodeNumber: number;
+    episodeIndex: number;
+    modelId: string;
+    resolution?: string;
+    referenceMode: boolean;
+  };
   videoGenerationProgress?: number; // 视频生成进度 0-100
   // 片段序号（generateEpisodes 生成时为数组位置；新增/衍生片段设为唯一大值 episodes.length，
   // 避免后端 syncScenesFromEpisodeData 用 episode_number 匹配 scene 时与现有片段冲突被覆盖）

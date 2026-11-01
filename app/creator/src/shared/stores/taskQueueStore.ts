@@ -11,6 +11,7 @@ import {
 import { useProjectStore } from './projectStore';
 import { loggedFetch, getMemberTokenFromCookie } from '../config/api';
 import { userStorage } from '../utils/userScopedStorage';
+import { workerSleep } from '../utils/workerTimer';
 
 const STORAGE_KEY = 'shotlib_task_queue';
 const MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 小时后清理已完成/失败任务
@@ -267,8 +268,9 @@ interface TaskQueueState {
   retryVideoTaskHandler?: (task: TaskEntry) => void | Promise<void>;
   /** H3 Context-IR 优化任务重试回调（由短剧工作流注册）：失败 IR 条目的「重试」按钮 */
   retryIrTaskHandler?: (task: TaskEntry) => void | Promise<void>;
-  /** 图片任务重试回调（由短剧工作流注册）：失败图片条目的「重试」按钮(优先续轮询取回,不重复计费) */
-  retryImageTaskHandler?: (task: TaskEntry) => void | Promise<void>;
+  /** 图片任务重试回调（由短剧工作流注册）：失败图片条目的「重试」按钮(优先续轮询取回,不重复计费)。
+   *  opts.auto=true 为刷新自动恢复路径：静默、且禁止二级重投（避免未经确认的重复计费） */
+  retryImageTaskHandler?: (task: TaskEntry, opts?: { auto?: boolean }) => void | Promise<void>;
   /** 批量生成队列「跳过」回调（由短剧工作流注册）：运行中视频条目跳过并继续下一任务 */
   skipVideoTaskHandler?: (task: TaskEntry) => void | Promise<void>;
   /** 模型 id → 显示短名 的注册表（各模块 loadModels 时注册；未命中回退原始 id） */
@@ -290,7 +292,7 @@ interface TaskQueueState {
   setUserTaskPanelOpen: (open: boolean) => void;
   setRetryVideoTaskHandler: (handler?: (task: TaskEntry) => void | Promise<void>) => void;
   setRetryIrTaskHandler: (handler?: (task: TaskEntry) => void | Promise<void>) => void;
-  setRetryImageTaskHandler: (handler?: (task: TaskEntry) => void | Promise<void>) => void;
+  setRetryImageTaskHandler: (handler?: (task: TaskEntry, opts?: { auto?: boolean }) => void | Promise<void>) => void;
   setSkipVideoTaskHandler: (handler?: (task: TaskEntry) => void | Promise<void>) => void;
   /** 注册模型显示名（合并式，多模块可先后注册；同名 id 后注册覆盖） */
   registerModelNames: (entries: Array<{ id: string; name?: string }>) => void;
@@ -325,19 +327,11 @@ export const useTaskQueueStore = create<TaskQueueState>((set, get) => ({
   addTask: (task) => {
     const id = `${Date.now()}-${Math.random().toString(36).substring(2, 11)}`;
     const now = Date.now();
-    const newTask: TaskEntry = {
-      ...task,
-      id,
-      createdAt: now,
-      updatedAt: now,
-      pollCount: 0,
-    };
-    set((state) => ({ tasks: [...state.tasks, newTask] }));
 
-    // 异步保存到后端，失败不影响前端状态
-    const meta = newTask.metadata || {};
-
-    // 自动获取 projectId：优先使用 metadata 中传入的，否则从全局变量或 projectStore 获取
+    // 自动获取 projectId：优先使用 metadata 中传入的，否则从全局变量或 projectStore 获取。
+    // 除后端落库外同步写入本地条目 metadata——刷新恢复时 recoverOrphanQueueTasks
+    // 凭 metadata.projectId 反查 jobs-by-project 找回丢失 jobId 的任务
+    const meta = task.metadata || {};
     let projectId = meta.projectId as string | undefined;
     if (!projectId && typeof window !== 'undefined') {
       const winPid = (window as any).__shotlib_current_project_id;
@@ -352,6 +346,18 @@ export const useTaskQueueStore = create<TaskQueueState>((set, get) => ({
         // projectStore 未加载时忽略
       }
     }
+
+    const newTask: TaskEntry = {
+      ...task,
+      metadata: projectId ? { ...meta, projectId } : meta,
+      id,
+      createdAt: now,
+      updatedAt: now,
+      pollCount: 0,
+    };
+    set((state) => ({ tasks: [...state.tasks, newTask] }));
+
+    // 异步保存到后端，失败不影响前端状态
 
     // 瞬时 UI 任务（如 project-save）不需要持久化到后端
     if (newTask.type !== 'project-save') {
@@ -692,6 +698,22 @@ async function recoverInterruptedTasks() {
   if (interruptedTasks.length === 0) return;
 
   for (const task of interruptedTasks) {
+    // 图片类条目：委托 retryImageTaskHandler 结算（产物提取 + 按 kind 写回卡片）；
+    // generic 只结算抽屉卡不写回卡片，道具/场景图会永远转圈。无注册 handler 回落通用路径
+    const imageHandler = useTaskQueueStore.getState().retryImageTaskHandler;
+    if (IMAGE_WRITE_BACK_TYPES.has(task.type) && imageHandler) {
+      console.log(
+        `[recoverInterruptedTasks] ${task.name}(${task.type}) 图片类条目 → 委托 retryImageTaskHandler(auto)`,
+      );
+      try {
+        await imageHandler(task, { auto: true });
+      } catch (e: any) {
+        console.warn(
+          `[recoverInterruptedTasks] 图片类条目委托失败，保持 failed: ${e?.message || e}`,
+        );
+      }
+      continue;
+    }
     const jobId = (task.metadata!.jobId || task.metadata!.videoJobId) as string;
     const isVideoJob = !!task.metadata?.videoJobId && !task.metadata?.jobId;
     try {
@@ -737,10 +759,225 @@ async function recoverInterruptedTasks() {
   }
 }
 
+/**
+ * 任务条目 type → Bull job name 对照（jobs-by-project 无 jobId 恢复匹配用）。
+ * 覆盖 LLM 文本任务与图片/首帧/尾帧任务（视频任务走 checkPendingVideoTasks 的
+ * job-by-episode 双路探测，不在此通道）。
+ * 共用同一 job name 的条目（script-generate 双名、scene-image/prop-image 同名）
+ * 按时间窗就近匹配，同窗撞车时任一命中、另一条保持 failed。
+ * 注意：generate-image 图片任务的 memberId/projectId 在 job.data.request 里
+ * （processing 包装形态），后端 jobs-by-project 已做归一化取值。
+ */
+const JOB_NAME_BY_TASK_TYPE: Partial<Record<TaskType, string[]>> = {
+  'script-generate': ['generate-script', 'generate-creative-idea'],
+  'script-parse': ['parse-script'],
+  'script-review': ['review-script'],
+  'asset-review': ['review-assets'],
+  'episode-review': ['review-episodes'],
+  'episode-generate': ['generate-episode'],
+  'episode-shots-regeneration': ['regenerate-episode-shots'],
+  // ===== 图片/帧任务（图片类结算委托 retryImageTaskHandler 写回，见 IMAGE_WRITE_BACK_TYPES） =====
+  'scene-image': ['generate-image'],
+  'prop-image': ['generate-image'],
+  'character-avatar': ['generate-avatar'],
+  'character-views': ['generate-views'],
+  'character-portrait': ['generate-portrait'],
+  'first-frame': ['generate-first-frame'],
+  'last-frame': ['generate-last-frame'],
+};
+
+/**
+ * 图片类 type：找回后须委托 retryImageTaskHandler 结算（产物提取 + 按 kind 写回
+ * workflowStore 卡片）。generic 的 completeTask 只结算抽屉卡，不写回卡片，
+ * 道具/场景图会永远转圈（imageResume 模块头注释的已知坑）。
+ * character-fullbody/character-expand 未纳入：其 Bull name 归属待核实，缺匹配只是
+ * 不恢复（保持 failed），不会错结算。
+ */
+const IMAGE_WRITE_BACK_TYPES = new Set<TaskType>([
+  'scene-image',
+  'prop-image',
+  'character-avatar',
+  'character-views',
+  'character-portrait',
+]);
+
+/**
+ * 无 jobId 条目与 job 入队时间戳的匹配窗。
+ * 前窗放宽到 5 分钟：条目 createdAt 是客户端时钟、job.timestamp 是服务器时钟，
+ * 两端时钟漂移会吃掉前窗；建单先于提交的网络耗时也在此吸收。后窗覆盖排队窗口。
+ */
+const ORPHAN_MATCH_BEFORE_MS = 5 * 60 * 1000;
+const ORPHAN_MATCH_AFTER_MS = 15 * 60 * 1000;
+
+/**
+ * 第二遍恢复：无 jobId 的文本队列任务凭 projectId + 任务名 + 提交时间窗找回。
+ * 覆盖「提交响应未返回就刷新/关浏览器」的窗口——任务实际已入队但前端未拿到 jobId，
+ * loadPersistedTasks 只能标 failed；本函数按业务键反查 jobs-by-project 重新接续：
+ * 已完成/已失败直接结算；仍在跑则补记 jobId 并起有界续轮询直到终态。
+ */
+async function recoverOrphanQueueTasks() {
+  // 两类可恢复载体：
+  // 1) 本地条目：running/polling 刷新被判死（error=页面刷新，任务中断）
+  // 2) 后端载入条目：backendTaskToEntry 对「无任务ID」的 running 行映射为 cancelled
+  //    （error=页面刷新前中断（无任务ID，不可恢复））——jobs-by-project 通道打通后它们同样可找回
+  const RECOVERABLE_ERRORS = new Set([
+    '页面刷新，任务中断',
+    '页面刷新前中断（无任务ID，不可恢复）',
+  ]);
+  const entries = useTaskQueueStore.getState().tasks.filter(
+    (t) =>
+      RECOVERABLE_ERRORS.has(t.error || '') &&
+      !t.metadata?.jobId &&
+      !t.metadata?.videoJobId &&
+      typeof t.metadata?.projectId === 'string' &&
+      JOB_NAME_BY_TASK_TYPE[t.type],
+  );
+  if (entries.length === 0) return;
+
+  // 每个 projectId 只查一次；已被其他条目认领的 jobId 不再重复结算
+  const jobsCache = new Map<string, any[]>();
+  const usedJobIds = new Set<string>();
+  for (const t of useTaskQueueStore.getState().tasks) {
+    const jid = t.metadata?.jobId || t.metadata?.videoJobId;
+    if (typeof jid === 'string' && jid) usedJobIds.add(jid);
+  }
+
+  for (const entry of entries) {
+    const projectId = entry.metadata!.projectId as string;
+    const jobNames = JOB_NAME_BY_TASK_TYPE[entry.type]!;
+    try {
+      let jobs = jobsCache.get(projectId);
+      if (!jobs) {
+        const resp = await loggedFetch(
+          `/api/creator/queue/jobs-by-project/${encodeURIComponent(projectId)}`,
+          { source: 'api-request' },
+        );
+        const json = await resp.json().catch(() => null);
+        jobs = (json?.data?.data ?? json?.data ?? []) as any[];
+        jobsCache.set(projectId, jobs);
+      }
+      // 决策链日志：匹配条件 = 任务名一致 + 未被认领 + 时间窗内，取时间戳最近者
+      const candidates = (jobs || [])
+        .filter((j) => jobNames.includes(j?.name) && !usedJobIds.has(String(j.jobId)))
+        .filter((j) => {
+          const dt = Number(j.timestamp) - entry.createdAt;
+          return dt >= -ORPHAN_MATCH_BEFORE_MS && dt <= ORPHAN_MATCH_AFTER_MS;
+        })
+        .sort(
+          (a, b) =>
+            Math.abs(Number(a.timestamp) - entry.createdAt) -
+            Math.abs(Number(b.timestamp) - entry.createdAt),
+        );
+      const job = candidates[0];
+      if (!job) {
+        console.log(
+          `[recoverOrphanQueueTasks] ${entry.name}(${entry.type}) 项目${String(projectId).slice(0, 8)} 无匹配 job(names=${jobNames.join('/')}, 候选${(jobs || []).filter((j) => jobNames.includes(j?.name)).length}条) → 保持 failed`,
+        );
+        continue;
+      }
+      usedJobIds.add(String(job.jobId));
+      const dtSec = Math.round((Number(job.timestamp) - entry.createdAt) / 1000);
+      console.log(
+        `[recoverOrphanQueueTasks] ${entry.name}(${entry.type}) 找回 job=${String(job.jobId).slice(0, 8)} state=${job.state} 入队时间差=${dtSec}s`,
+      );
+      // 图片类条目：先把 jobId 补进 metadata，再委托 retryImageTaskHandler 统一结算——
+      // completed/在途/失败三种状态都由 handler 覆盖（产物提取 + 按 kind 写回卡片），
+      // generic 的 completeTask 只结算抽屉卡，道具/场景卡片会永远转圈
+      const imageHandler = useTaskQueueStore.getState().retryImageTaskHandler;
+      if (IMAGE_WRITE_BACK_TYPES.has(entry.type) && imageHandler) {
+        useTaskQueueStore.getState().updateTask(entry.id, {
+          error: undefined,
+          metadata: { ...entry.metadata, jobId: String(job.jobId) },
+        });
+        const fresh = useTaskQueueStore.getState().tasks.find((t) => t.id === entry.id);
+        if (fresh) {
+          try {
+            await imageHandler(fresh, { auto: true });
+          } catch (e: any) {
+            console.warn(
+              `[recoverOrphanQueueTasks] 图片类条目委托失败，回落通用结算: ${e?.message || e}`,
+            );
+          }
+        }
+        continue;
+      }
+      if (job.state === 'completed') {
+        useTaskQueueStore.getState().completeTask(entry.id, job.result);
+      } else if (job.state === 'failed') {
+        useTaskQueueStore.getState().updateTask(entry.id, {
+          status: 'failed',
+          error: job.failedReason || '后端任务执行失败',
+          metadata: { ...entry.metadata, jobId: String(job.jobId) },
+        });
+      } else if (job.state === 'active' || job.state === 'waiting' || job.state === 'delayed') {
+        // 任务仍在后端队列：恢复 polling 态并补记 jobId；起有界续轮询直到终态
+        //（文本队列任务无视频链路的 resumeBullVideoPolling 接管，必须自带续跑，
+        //  否则恢复成 polling 后无人驱动，永远停在中途态）
+        useTaskQueueStore.getState().updateTask(entry.id, {
+          status: 'polling',
+          error: undefined,
+          metadata: { ...entry.metadata, jobId: String(job.jobId) },
+        });
+        void settleRecoveredJob(entry.id, String(job.jobId));
+      }
+      // 其他状态（不存在/未知）保持 failed
+    } catch (e: any) {
+      console.warn(`[recoverOrphanQueueTasks] ${entry.name} 反查失败: ${e?.message}`);
+    }
+  }
+}
+
+/** 续轮询有界上限：与提交路径 pollJobStatus 的 60 分钟一致 */
+const RECOVER_POLL_INTERVAL = 5000;
+const RECOVER_POLL_MAX_MS = 60 * 60 * 1000;
+
+/**
+ * 恢复出的在途 job 的续跑循环：每 5s 查一次 Bull 状态，终态结算条目。
+ * workerSleep 走 Web Worker 定时器，后台 tab 隐藏 ≥5min 不被 Chrome 节流成 1 分钟一拍。
+ * 条目被用户删除/取消（状态不再是 polling）即停止，避免幽灵轮询。
+ */
+async function settleRecoveredJob(entryId: string, jobId: string) {
+  const start = Date.now();
+  while (Date.now() - start < RECOVER_POLL_MAX_MS) {
+    await workerSleep(RECOVER_POLL_INTERVAL);
+    const entry = useTaskQueueStore.getState().tasks.find((t) => t.id === entryId);
+    if (!entry || entry.status !== 'polling') return; // 条目已删除/取消/被他处结算
+    try {
+      const resp = await loggedFetch(`/api/creator/queue/job/${jobId}`, {
+        source: 'api-request',
+      });
+      const json = await resp.json().catch(() => null);
+      const jobData = json?.data?.data || json?.data;
+      const state = jobData?.state;
+      if (state === 'completed') {
+        useTaskQueueStore.getState().completeTask(entryId, jobData?.result);
+        console.log(`[settleRecoveredJob] job=${jobId.slice(0, 8)} 完成结算 entry=${entryId}`);
+        return;
+      }
+      if (state === 'failed') {
+        useTaskQueueStore.getState().updateTask(entryId, {
+          status: 'failed',
+          error: jobData?.failedReason || '后端任务执行失败',
+        });
+        console.log(`[settleRecoveredJob] job=${jobId.slice(0, 8)} 失败结算 entry=${entryId}`);
+        return;
+      }
+      if (state !== 'active' && state !== 'waiting' && state !== 'delayed') return; // job 不存在
+    } catch {
+      // 网络瞬断：下一拍重试
+    }
+  }
+  useTaskQueueStore.getState().updateTask(entryId, {
+    status: 'failed',
+    error: '恢复后轮询超时',
+  });
+}
+
 // store 初始化后延迟执行恢复（仅在已登录时执行，避免未登录请求 401）
 setTimeout(() => {
   if (getMemberTokenFromCookie()) {
     recoverInterruptedTasks();
+    recoverOrphanQueueTasks();
   }
 }, 500);
 

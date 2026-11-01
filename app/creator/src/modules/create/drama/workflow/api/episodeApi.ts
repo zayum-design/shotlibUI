@@ -356,7 +356,12 @@ export async function generateEpisodesStreamApi(
 
 // ============ 片段视频生成 API ============
 
-export interface GenerateEpisodeVideoRequest {
+export interface VideoAssetNamingContext {
+  episodeNumber?: number;
+  episodeIndex?: number;
+}
+
+export interface GenerateEpisodeVideoRequest extends VideoAssetNamingContext {
   videoPrompt: string;
   model?: string;
 }
@@ -367,7 +372,7 @@ export interface GenerateEpisodeVideoResponse {
   taskId?: string;
 }
 
-export interface GenerateEpisodeVideoWithFramesRequest {
+export interface GenerateEpisodeVideoWithFramesRequest extends VideoAssetNamingContext {
   videoPrompt: string;
   firstFrameUrl: string;
   lastFrameUrl: string;
@@ -397,7 +402,7 @@ export interface GenerateEpisodeVideoWithFramesResponse {
   taskId?: string;
 }
 
-export interface GenerateEpisodeVideoWithReferencesRequest {
+export interface GenerateEpisodeVideoWithReferencesRequest extends VideoAssetNamingContext {
   videoPrompt: string;
   referenceImageUrls: string[];
   model?: string;
@@ -468,12 +473,13 @@ export async function generateEpisodeVideoApi(
   timeout?: number,
   ratio?: string,
   resolution?: string,
+  namingContext?: VideoAssetNamingContext,
 ): Promise<ApiResponse<GenerateEpisodeVideoResponse>> {
   const url = buildUrl(API_ENDPOINTS.EPISODE_VIDEO, { id: episodeId });
 
   return apiRequest<ApiResponse<GenerateEpisodeVideoResponse>>(url, {
     method: 'POST',
-    body: { videoPrompt, model, duration, ratio, resolution, preview, async, projectId: getProjectId() },
+    body: { videoPrompt, model, duration, ratio, resolution, ...namingContext, preview, async, projectId: getProjectId() },
     timeout,
   });
 }
@@ -675,7 +681,11 @@ export async function queryVideoTaskStatusApi(
   episodeId: string,
   taskId: string,
   modelId?: string,
-  projectId?: string
+  projectId?: string,
+  namingContext?: VideoAssetNamingContext & {
+    resolution?: string;
+    referenceMode?: boolean;
+  },
 ): Promise<ApiResponse<QueryVideoTaskResponse>> {
   let url = buildUrl(API_ENDPOINTS.EPISODE_VIDEO_TASK, { id: episodeId, taskId });
   
@@ -684,6 +694,14 @@ export async function queryVideoTaskStatusApi(
   const params = new URLSearchParams();
   if (modelId) params.set('modelId', modelId);
   if (projectId) params.set('projectId', projectId);
+  if (namingContext?.episodeNumber !== undefined) {
+    params.set('episodeNumber', String(namingContext.episodeNumber));
+  }
+  if (namingContext?.episodeIndex !== undefined) {
+    params.set('episodeIndex', String(namingContext.episodeIndex));
+  }
+  if (namingContext?.resolution) params.set('resolution', namingContext.resolution);
+  if (namingContext?.referenceMode) params.set('referenceMode', 'true');
   const qs = params.toString();
   if (qs) url = `${url}?${qs}`;
 

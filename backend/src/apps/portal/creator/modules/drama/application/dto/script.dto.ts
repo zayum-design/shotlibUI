@@ -111,6 +111,16 @@ export class GenerateScriptRequest {
   @IsOptional()
   @IsString()
   creationMode?: string;
+
+  @ApiProperty({
+    example: 'proj-xxx',
+    description:
+      '项目ID（可选；异步队列模式随任务入队透传，供刷新/关浏览器后按项目反查任务找回）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  projectId?: string;
 }
 
 export class GenerateScriptResponse {
@@ -219,6 +229,16 @@ export class ReviewScriptRequest {
   @ValidateNested({ each: true })
   @Type(() => ReviewCharacterRefDto)
   characters?: ReviewCharacterRefDto[];
+
+  @ApiProperty({
+    example: 'proj-xxx',
+    description:
+      '项目ID（可选；异步队列模式随任务入队透传，供刷新/关浏览器后按项目反查任务找回）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  projectId?: string;
 }
 
 /** 校验审阅引用的角色清单条目（只读引用，最小字段集） */
@@ -454,6 +474,16 @@ export class ReviewAssetsRequest {
   @IsOptional()
   @IsBoolean()
   async?: boolean;
+
+  @ApiProperty({
+    example: 'proj-xxx',
+    description:
+      '项目ID（可选；异步队列模式随任务入队透传，供刷新/关浏览器后按项目反查任务找回）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  projectId?: string;
 }
 
 export class ReviewEpisodesRequest {
@@ -519,6 +549,16 @@ export class ReviewEpisodesRequest {
   @IsOptional()
   @IsBoolean()
   async?: boolean;
+
+  @ApiProperty({
+    example: 'proj-xxx',
+    description:
+      '项目ID（可选；异步队列模式随任务入队透传，供刷新/关浏览器后按项目反查任务找回）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  projectId?: string;
 }
 
 export class ParseScriptRequest {
@@ -601,6 +641,16 @@ export class ParseScriptRequest {
   @IsOptional()
   @IsString()
   artStyle?: string;
+
+  @ApiProperty({
+    example: 'proj-xxx',
+    description:
+      '项目ID（可选；异步队列模式随任务入队透传，供刷新/关浏览器后按项目反查任务找回）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  projectId?: string;
 }
 
 /** 前面分集角色清单条目（年龄基线） */

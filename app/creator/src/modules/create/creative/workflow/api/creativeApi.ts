@@ -6,6 +6,17 @@
 import { buildUrl, apiRequest, loggedFetch } from '@/shared/config/api';
 import type { ApiResponse } from '@/modules/create/drama/workflow/api/types';
 import { consumeSseStream } from '@/modules/create/drama/workflow/api/scriptApi';
+import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
+import { useProjectStore } from '@/shared/stores/projectStore';
+
+/** 项目ID（异步队列模式随请求透传：后端入队后供刷新/关浏览器按项目反查任务找回） */
+function getProjectId(): string | undefined {
+  return (
+    useWorkflowStore.getState().currentProjectId ??
+    useProjectStore.getState().currentProjectId ??
+    undefined
+  );
+}
 
 // ============ 预设类型定义（对应 backend/src/assets/presets/creative/video-types.json） ============
 
@@ -70,6 +81,7 @@ export interface GenerateCreativeIdeaRequest {
   platform?: string;
   preview?: boolean;
   async?: boolean;
+  projectId?: string;
 }
 
 export interface GenerateCreativeIdeaResponse {
@@ -100,7 +112,7 @@ export async function generateCreativeIdeaApi(
     {
       method: 'POST',
       timeout: 10 * 60 * 1000,
-      body,
+      body: { ...body, projectId: body.projectId ?? getProjectId() },
     },
   );
 }

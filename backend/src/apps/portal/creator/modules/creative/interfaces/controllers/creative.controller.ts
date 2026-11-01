@@ -202,6 +202,8 @@ export class CreativeController {
         'generate-creative-idea',
         {
           memberId,
+          // 项目ID随任务入队：刷新/关浏览器后 jobs-by-project 凭它找回任务（项目隔离防错配）
+          projectId: body.projectId,
           credits: {
             provider: this.resolveModelProvider(modelId),
             variantId: modelId,

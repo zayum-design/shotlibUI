@@ -5,6 +5,16 @@ import type { Character, Scene, Prop, Era, RelationshipNetwork } from '@/shared/
 import { buildUrl, apiRequest, loggedFetch, API_ENDPOINTS } from '@/shared/config/api';
 import type { ApiResponse } from './types';
 import { useWorkflowStore } from '../stores/workflowStore';
+import { useProjectStore } from '@/shared/stores/projectStore';
+
+/** 项目ID（异步队列模式随请求透传：后端入队后供刷新/关浏览器按项目反查任务找回） */
+function getProjectId(): string | undefined {
+  return (
+    useWorkflowStore.getState().currentProjectId ??
+    useProjectStore.getState().currentProjectId ??
+    undefined
+  );
+}
 
 // ============ 剧本生成 API ============
 
@@ -49,7 +59,7 @@ export async function generateScriptApi(
     method: 'POST',
     // 剧本生成耗时可超过默认 180s（不使用深度思考时无 SSE 保活），放宽到 10 分钟
     timeout: 10 * 60 * 1000,
-    body: { topic, model, agentType, skills, preview, subStyle, artStyle, async, isEnding, genre, creationMode },
+    body: { topic, model, agentType, skills, preview, subStyle, artStyle, async, isEnding, genre, creationMode, projectId: getProjectId() },
   });
 }
 
@@ -235,7 +245,7 @@ export async function reviewScriptApi(
     method: 'POST',
     // 剧本审阅耗时可超过默认 180s（不使用深度思考时无 SSE 保活），放宽到 10 分钟
     timeout: 10 * 60 * 1000,
-    body: { script, summary, mode, requirement, model, async, creationMode, characters, audiences },
+    body: { script, summary, mode, requirement, model, async, creationMode, characters, audiences, projectId: getProjectId() },
   });
 }
 
@@ -329,7 +339,7 @@ export async function reviewAssetsApi(
     method: 'POST',
     // 资产提示词审阅耗时可超过默认 180s（不使用深度思考时无 SSE 保活），放宽到 10 分钟
     timeout: 10 * 60 * 1000,
-    body: { script, characters, scenes, mode, requirement, model, async },
+    body: { script, characters, scenes, mode, requirement, model, async, projectId: getProjectId() },
   });
 }
 
@@ -399,7 +409,7 @@ export async function reviewEpisodesApi(
     method: 'POST',
     // 片段提示词审阅耗时可超过默认 180s（不使用深度思考时无 SSE 保活），放宽到 10 分钟
     timeout: 10 * 60 * 1000,
-    body: { script, episodes, characters, mode, requirement, model, async },
+    body: { script, episodes, characters, mode, requirement, model, async, projectId: getProjectId() },
   });
 }
 
@@ -584,6 +594,7 @@ export async function parseScriptApi(
       agentType: styleState.agentType || undefined,
       subStyle: styleState.subStyle || undefined,
       artStyle: styleState.artStyle || undefined,
+      projectId: getProjectId(),
     },
   });
 }

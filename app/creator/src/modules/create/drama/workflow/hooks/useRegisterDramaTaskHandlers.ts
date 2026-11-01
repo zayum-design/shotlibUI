@@ -80,9 +80,10 @@ export function useRegisterDramaTaskHandlers() {
     });
 
     // 2.5) 失败图片任务「重试」：优先凭 Bull jobId 取回/续等并写回 workflowStore
-    // (不重复计费);记录缺失才按 kind 重新提交(见 workflowStore.imageResume)
-    tq.setRetryImageTaskHandler(async (task) => {
-      await retryImageTask(task);
+    // (不重复计费);记录缺失才按 kind 重新提交(见 workflowStore.imageResume)。
+    // opts.auto = 刷新自动恢复路径委托——静默且不重新提交（避免重复计费），见 taskQueueStore
+    tq.setRetryImageTaskHandler(async (task, opts) => {
+      await retryImageTask(task, opts);
     });
 
     // 3) 批量运行中条目「跳过」：取消该片段远程生成并继续下一任务

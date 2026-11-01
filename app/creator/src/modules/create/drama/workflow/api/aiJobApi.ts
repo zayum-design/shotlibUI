@@ -46,6 +46,35 @@ export async function getJobStatusApi(
 }
 
 /**
+ * 按项目反查本人在该项目的 Bull 任务列表（jobs-by-project）。
+ * 用途：刷新/关浏览器后前端丢失 jobId 时，凭 项目ID + 任务名 + 提交时间窗 找回任务重新接续。
+ */
+export interface ProjectJobSummary {
+  jobId: string | number;
+  name: string;
+  state: string;
+  timestamp: number;
+  finishedOn?: number;
+  failedReason?: string;
+  result?: {
+    success: boolean;
+    data: any;
+    duration?: number;
+  };
+}
+
+export async function getJobsByProjectApi(
+  projectId: string,
+  episodeNumber?: number,
+): Promise<ApiResponse<ProjectJobSummary[]>> {
+  const qs =
+    episodeNumber !== undefined ? `?episodeNumber=${encodeURIComponent(String(episodeNumber))}` : '';
+  return apiRequest<ApiResponse<ProjectJobSummary[]>>(
+    buildUrl(`/api/creator/queue/jobs-by-project/${encodeURIComponent(projectId)}${qs}`),
+  );
+}
+
+/**
  * 取消仍在排队（未提交模型）的 Bull 任务
  * - waiting/delayed：直接移除 job
  * - active 但在并发守卫等待队列：标记取消，处理器唤醒后中止（不提交模型、不计费）
