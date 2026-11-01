@@ -6,6 +6,7 @@ import {
   buildOpenH3DirectMessages,
   toOpenAIMessages,
   validateOpenH3DirectOutput,
+  inspectOpenH3DirectOutput,
 } from './openh3-direct';
 
 describe('buildOpenH3DirectMessages(多模态消息组装)', () => {
@@ -115,5 +116,84 @@ describe('validateOpenH3DirectOutput(输出校验)', () => {
     expect(
       validateOpenH3DirectOutput('REF2V', noSummary, DIALOGUE, 2),
     ).toContain('缺少必备字段');
+  });
+
+  it('相同文案按出现次数消费:一句不足、两句通过、三句重复', () => {
+    const repeated = [
+      { text: '相同台词。', language: 'Chinese' },
+      { text: '相同台词。', language: 'Chinese' },
+    ];
+    const original = '<d>[Chinese] 最后一张，红桃K。</d> and <d>[Chinese] 梭哈，敢跟吗？</d>';
+    const withCount = (count: number) =>
+      BASE_OK.replace(
+        original,
+        Array.from({ length: count }, () => '<d>[Chinese] 相同台词。</d>').join(' '),
+      );
+
+    expect(validateOpenH3DirectOutput('REF2V', withCount(1), repeated, 2)).toContain(
+      '锁定台词未逐字出现',
+    );
+    expect(validateOpenH3DirectOutput('REF2V', withCount(2), repeated, 2)).toBeNull();
+    expect(validateOpenH3DirectOutput('REF2V', withCount(3), repeated, 2)).toContain(
+      '重复出现',
+    );
+    expect(inspectOpenH3DirectOutput('REF2V', withCount(3), repeated, 2).metrics).toEqual({
+      lockedCount: 2,
+      verbatimCount: 2,
+      missingCount: 0,
+      duplicateCount: 1,
+      markerLeakCount: 0,
+      unlockedCount: 0,
+      malformedDialogueTagCount: 0,
+      bareLanguageTagCount: 0,
+      voiceoverCount: 0,
+      voiceoverInvalidCount: 0,
+      musicContradictionCount: 0,
+    });
+  });
+
+  it('语言必须匹配 canonical 标签,错误语言不能靠相同文案通过', () => {
+    const wrong = BASE_OK.replace(
+      '<d>[Chinese] 最后一张，红桃K。</d>',
+      '<d>[English] 最后一张，红桃K。</d>',
+    );
+    expect(validateOpenH3DirectOutput('REF2V', wrong, DIALOGUE, 2)).toContain(
+      '锁定台词未逐字出现',
+    );
+    const alias = BASE_OK.replace(
+      '<d>[Chinese] 最后一张，红桃K。</d>',
+      '<d>[中文] 最后一张，红桃K。</d>',
+    );
+    expect(validateOpenH3DirectOutput('REF2V', alias, DIALOGUE, 2)).toBeNull();
+  });
+
+  it('只容忍成对装饰引号,单侧引号拒绝', () => {
+    const invalid = BASE_OK.replace(
+      '<d>[Chinese] 梭哈，敢跟吗？</d>',
+      '<d>[Chinese] "梭哈，敢跟吗？</d>',
+    );
+    expect(validateOpenH3DirectOutput('REF2V', invalid, DIALOGUE, 2)).toContain(
+      '锁定台词未逐字出现',
+    );
+  });
+
+  it('原始台词自身带成对引号时,逐字原样输出应通过', () => {
+    const original = '<d>[Chinese] 最后一张，红桃K。</d> and <d>[Chinese] 梭哈，敢跟吗？</d>';
+    const text = BASE_OK.replace(original, '<d>[Chinese] "你好。"</d>');
+    const dialogue = [{ text: '"你好。"', language: 'Chinese' }];
+    expect(validateOpenH3DirectOutput('REF2V', text, dialogue, 2)).toBeNull();
+  });
+
+  it('DIALOGUE 数字与字面量 N 都是编号泄漏;结构坏稿仍产出台词指标', () => {
+    const leaked = `${BASE_OK}\n[DIALOGUE-1] [DIALOGUE-N]`;
+    const inspection = inspectOpenH3DirectOutput('REF2V', leaked, DIALOGUE, 2);
+    expect(inspection.invalid).toContain('编号泄漏');
+    expect(inspection.metrics.markerLeakCount).toBe(2);
+
+    const noSummary = BASE_OK.replace('summary:', 'sum_hidden:');
+    const broken = inspectOpenH3DirectOutput('REF2V', noSummary, DIALOGUE, 2);
+    expect(broken.invalid).toContain('缺少必备字段');
+    expect(broken.metrics.lockedCount).toBe(2);
+    expect(broken.metrics.verbatimCount).toBe(2);
   });
 });

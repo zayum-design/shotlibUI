@@ -1216,6 +1216,11 @@ export function buildUniversalReferenceRequest(
       parts.push(`[图${costumeNum}]`);
     }
     const char = characters.find((c) => c.id === charId);
+    // 提交链与渲染层同口径:旧标签名字为空/零宽/漂移时按 ID 回源 canonical name
+    const canonicalName = (char?.name || name).replace(/[​‌‍﻿]/g, '').trim();
+    if (char && canonicalName !== name) {
+      console.warn(`[buildUniversalReferenceRequest] 角色名按ID回源 id=${charId} 原=${JSON.stringify(name)} 新=${canonicalName}`);
+    }
     // 音色提示词只要存在就输出（纯文本描述，不依赖是否选择音色）；
     // [音频N] 引用仍要求已选择音色且模型支持音频参考
     if (char?.voicePrompt) {
@@ -1224,8 +1229,8 @@ export function buildUniversalReferenceRequest(
       if (audioNum) { voiceDesc += `，发音音色必须严格参考 [音频${audioNum}]`; }
       parts.push(voiceDesc);
     }
-    if (parts.length === 0) return name;
-    return `${name}（${parts.join('，')}）`;
+    if (parts.length === 0) return canonicalName;
+    return `${canonicalName}（${parts.join('，')}）`;
   };
 
   let processedPrompt = episode.videoPrompt || '';

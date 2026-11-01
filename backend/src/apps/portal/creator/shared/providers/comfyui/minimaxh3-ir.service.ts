@@ -7,6 +7,8 @@ import { ModelConfigService } from '../model-config.service';
 import { ModelSDKService } from '@/shared/ai/application/model-sdk.service';
 import { VideoProcessingService } from '@/shared/processing/video/video-processing.service';
 import { loadWorkflowTemplate } from './comfyui-shared';
+import { ModelException } from '@/shared/ai/domain/exceptions/model.exception';
+import { inspectH3OutputQuality } from './h3-output-quality';
 import {
   buildH3SkillSystemPrompt,
   validateH3SkillOutput,
@@ -32,7 +34,7 @@ import {
 import {
   buildOpenH3DirectMessages,
   toOpenAIMessages,
-  validateOpenH3DirectOutput,
+  inspectOpenH3DirectOutput,
   postOpenH3DirectWrite,
 } from './openh3/openh3-direct';
 
@@ -83,6 +85,9 @@ import {
  * videoPrompt → appendVideoPromptDirectives(反AI后缀,指纹防重幂等) → r2v 标签转换(幂等)。
  * adapter 与预热端点都经同一 assembleMinimaxH3IrInputs,快照必然一致。
  */
+
+/** direct 输出校验错误:仅用于厂商层错误传播与日志,公共层只读 details.unrecoverable */
+const OPENH3_DIRECT_OUTPUT_VALIDATION_FAILED = 'OPENH3_DIRECT_OUTPUT_VALIDATION_FAILED';
 
 /** 原始入参(adapter 的 request 字段或预热端点 body,均未经反AI后缀/标签转换) */
 export interface MinimaxH3IrRawInput {
@@ -193,8 +198,10 @@ const MAX_IR_REFERENCE_IMAGES = 9;
  * 尾帧走 derivativeFirstFrames 字段由适配器在 IR 返回后拼接;deriveIrView/repackIrResult
  * 剥离机制整体移除(原剥离正则在提交路径因 <Picture 1> 格式静默失效,预热与提交口径
  * 永远不一致,衍生片段 IR 被双跑)。v3 起 IR 输入=片段基础态,预热与提交天然同源。
+ * v4(2026-11-01):新增画外音结构、对白纯度与音乐一致性质量门;旧 official/skill/direct
+ * 成功产物未经过新校验,按片段使用时懒重算一次,成功后正常复用。
  */
-const IR_INPUT_SCHEMA_VERSION = 'v3';
+const IR_INPUT_SCHEMA_VERSION = 'v4';
 
 /**
  * 组装 IR 输入(单一来源):与 comfyui-video.adapter.ts submit() 的
@@ -570,27 +577,12 @@ export class MinimaxH3IrService {
           `model=${row.model_variant} duration=${row.duration} ratio=${row.ratio || '(空)'} sig=${row.images_sig.slice(0, 12)} ` +
           `updated_at=${row.updated_at}`,
       );
-      // 过渡期(2026-10-29 修订,v2):表行是 official 产物(ir_processed=true)即**直接
-      // 复用**——按需求不再做任何对比(快照/变体/时长/画幅/参考签名全部跳过),直接用
-      // official 提示词生成视频。注意:即使片段换了模型变体/改了提示词,也复用旧
-      // official 产物,不回跑 IR、不覆盖表行。恢复严格口径:删除本段 + 下方注释行。
-      if (row.ir_processed && (row.ir_backend || 'official') === 'official') {
-        this.emit(
-          'log',
-          `[IR复用] episode=${raw.episodeId} 过渡期v2:命中 official 缓存(跳过全部对比),直接用 official 提示词生成视频`,
-        );
-        return row.processed_prompt!;
-      }
       const missReasons: string[] = [];
       if (!row.ir_processed) missReasons.push('ir_processed=false(提示词/帧被修改后未重新优化)');
-      // 过渡期(2026-10-29):MINIMAXH3_IR_BACKEND=skill 时,缓存中已有 official 产物直接
-      // 复用、不再重跑 IR 对比,直接用 official 提示词生成视频。原「后端一致」严格校验
-      // 暂时注释(下方),过渡期结束取消注释恢复;过渡期内仅非 official 行保留后端校验。
       const rowBackend = row.ir_backend || 'official';
-      if (rowBackend !== IR_BACKEND && rowBackend !== 'official') {
+      if (rowBackend !== IR_BACKEND) {
         missReasons.push(`IR 后端不同(表=${rowBackend} 现=${IR_BACKEND},切换后全量重跑一次)`);
       }
-      // if ((row.ir_backend || 'official') !== IR_BACKEND) missReasons.push(`IR 后端不同(表=${row.ir_backend || 'official'} 现=${IR_BACKEND},切换后全量重跑一次)`);
       if (row.prompt_snapshot !== inputs.prompt) missReasons.push('prompt_snapshot 与现算不一致');
       if (row.model_variant !== modelId) missReasons.push(`变体不同(表=${row.model_variant} 现=${modelId})`);
       if (row.duration !== inputs.duration) missReasons.push(`时长不同(表=${row.duration} 现=${inputs.duration})`);
@@ -896,29 +888,18 @@ export class MinimaxH3IrService {
     };
   }
 
-  /**
-   * 行可用条件:已优化标志 + IR 后端一致 + 快照/变体/时长/画幅/参考媒体签名全部一致
-   *
-   * 过渡期(2026-10-29 修订,v2):official 产物(ir_processed=true)无条件可用——
-   * MINIMAXH3_IR_BACKEND=skill 时直接命中,不做任何对比、不重跑 IR。原后端一致校验
-   * 暂时注释,过渡期结束恢复。
-   */
+  /** 行可用条件:已优化标志 + IR 后端一致 + 快照/变体/时长/画幅/参考媒体签名全部一致 */
   private isRowUsable(
     row: MinimaxH3PromptCacheEntity | null | undefined,
     modelId: string,
     inputs: MinimaxH3IrInputs,
   ): row is MinimaxH3PromptCacheEntity {
-    // 过渡期v2:official 行直接判可用(与 resolveForSubmit 的提前复用同口径)
-    if (!!row && row.ir_processed && (row.ir_backend || 'official') === 'official') {
-      return true;
-    }
     const rowBackend = row?.ir_backend || 'official';
-    const backendOk = rowBackend === IR_BACKEND || rowBackend === 'official';
+    const backendOk = rowBackend === IR_BACKEND;
     return (
       !!row &&
       row.ir_processed &&
       backendOk &&
-      // (row.ir_backend || 'official') === IR_BACKEND &&
       row.prompt_snapshot === inputs.prompt &&
       row.model_variant === modelId &&
       row.duration === inputs.duration &&
@@ -1047,7 +1028,7 @@ export class MinimaxH3IrService {
           return await this.callSkillRewriteOnce(inputs, modelId, episodeId);
         }
         if (IR_BACKEND === 'openh3') {
-          return await this.callOpenH3Once(inputs, modelId, episodeId);
+          return await this.callOpenH3Once(inputs, modelId, episodeId, attempt, maxAttempts);
         }
         return await this.callContextIrApiOnce(inputs, modelId, episodeId);
       } catch (e) {
@@ -1057,6 +1038,25 @@ export class MinimaxH3IrService {
           // 终态失败:错误带重试次数后缀,前端 IR 条目据此展示「已自动重试N次」
           const suffix =
             attempt > 1 ? `(已自动重试${attempt - 1}次)` : '';
+          if (
+            lastError instanceof ModelException &&
+            lastError.code === OPENH3_DIRECT_OUTPUT_VALIDATION_FAILED
+          ) {
+            // direct 校验已按预算重采样仍失败:给公共队列一个通用、结构化的终止信号。
+            // 仅这一厂商错误类型标记,网络/UNKNOWN/其他后端绝不附带 unrecoverable。
+            throw new ModelException(
+              `${lastError.message}${suffix}`,
+              lastError.code,
+              lastError.statusCode,
+              false,
+              {
+                ...lastError.details,
+                unrecoverable: true,
+                attempts: attempt,
+                maxAttempts,
+              },
+            );
+          }
           throw new Error(`${lastError.message}${suffix}`);
         }
         this.emit(
@@ -1077,6 +1077,12 @@ export class MinimaxH3IrService {
    * 任务状态 failed/cancelled/轮询超时 → 可重试(重新提交新任务)。
    */
   private isIrRetryable(e: Error): boolean {
+    if (
+      e instanceof ModelException &&
+      e.code === OPENH3_DIRECT_OUTPUT_VALIDATION_FAILED
+    ) {
+      return e.retryable;
+    }
     const m = (e?.message || '').trim();
     if (m.startsWith('IR 已中止')) return false;
     const http = m.match(/^HTTP\s+(\d{3})/);
@@ -1224,7 +1230,20 @@ export class MinimaxH3IrService {
     let text = (response.data?.content || '').toString().trim();
     // 部分模型会包 markdown 代码围栏,剥掉再校验
     text = text.replace(/^```[a-zA-Z]*\s*\n/, '').replace(/\n```\s*$/, '').trim();
-    const invalid = validateH3SkillOutput(mode, text);
+    const { dialogue } = extractOpenH3Dialogue(inputs.prompt);
+    const { invalid, metrics } = inspectH3OutputQuality({
+      mode,
+      text,
+      dialogue,
+      pictureCount: inputs.imageUrls.length,
+    });
+    this.emit(
+      'log',
+      `[IR台词指标](skill) episode=${episodeId || '(无)'} locked=${metrics.lockedCount} ` +
+        `verbatim=${metrics.verbatimCount} missing=${metrics.missingCount} duplicate=${metrics.duplicateCount} ` +
+        `unlocked=${metrics.unlockedCount} voiceoverBad=${metrics.voiceoverInvalidCount} ` +
+        `musicConflict=${metrics.musicContradictionCount} accepted=${invalid === null}`,
+    );
     if (invalid) {
       throw new Error(`Skill 改写输出校验失败(mode=${mode}): ${invalid}`);
     }
@@ -1251,13 +1270,15 @@ export class MinimaxH3IrService {
     inputs: MinimaxH3IrInputs,
     modelId?: string,
     episodeId?: string,
+    attempt: number = 1,
+    maxAttempts: number = IR_MAX_RETRY_TIMES,
   ): Promise<string> {
     void modelId; // 签位与 callSkillRewriteOnce 对齐(sidecar 编译不区分变体)
     if (!IR_OPENH3_URL) {
       throw new Error('openh3 后端未配置 MINIMAXH3_IR_OPENH3_URL');
     }
     if (IR_OPENH3_MODE === 'direct') {
-      return this.callOpenH3DirectOnce(inputs, episodeId);
+      return this.callOpenH3DirectOnce(inputs, episodeId, attempt, maxAttempts);
     }
     // 新一轮尝试清除该片段取消标记(与 official/skill 同语义)
     if (episodeId) this.abortedEpisodes.delete(episodeId);
@@ -1389,7 +1410,14 @@ export class MinimaxH3IrService {
           role: a.role,
           ...(a.note ? { note: a.note } : {}),
         })),
-        dialogue: enrichedDialogue.length ? enrichedDialogue : undefined,
+        dialogue: enrichedDialogue.length
+          ? enrichedDialogue.map((d) => {
+              const line: any = { text: d.text, language: d.language };
+              if (d.speaker) line.speaker = d.speaker;
+              if (d.voiceover) line.voiceover = true;
+              return line;
+            })
+          : undefined,
         effort: IR_OPENH3_EFFORT,
         ...(shotCount ? { shots: shotCount } : {}),
       },
@@ -1508,6 +1536,8 @@ export class MinimaxH3IrService {
   private async callOpenH3DirectOnce(
     inputs: MinimaxH3IrInputs,
     episodeId?: string,
+    attempt: number = 1,
+    maxAttempts: number = IR_MAX_RETRY_TIMES,
   ): Promise<string> {
     if (episodeId) this.abortedEpisodes.delete(episodeId);
     const startedAt = Date.now();
@@ -1541,6 +1571,7 @@ export class MinimaxH3IrService {
         messages: toOpenAIMessages(system, user),
         maxTokens: 8192,
         temperature: 0.3,
+        dialogue,
       },
       600_000,
     );
@@ -1549,17 +1580,41 @@ export class MinimaxH3IrService {
       .replace(/^```[a-zA-Z]*\s*\n/, '')
       .replace(/\n```\s*$/, '')
       .trim();
-    const invalid = validateOpenH3DirectOutput(
+    const { invalid, metrics } = inspectOpenH3DirectOutput(
       mode,
       text,
       dialogue,
       inputs.imageUrls.length,
     );
+    this.emit(
+      'log',
+      `[IR台词指标](openh3-direct) episode=${episodeId || '(无)'} attempt=${attempt}/${maxAttempts} ` +
+        `locked=${metrics.lockedCount} verbatim=${metrics.verbatimCount} missing=${metrics.missingCount} ` +
+        `duplicate=${metrics.duplicateCount} unlocked=${metrics.unlockedCount} markerLeak=${metrics.markerLeakCount} ` +
+        `bareLang=${metrics.bareLanguageTagCount} malformed=${metrics.malformedDialogueTagCount} ` +
+        `voiceover=${metrics.voiceoverCount} voiceoverBad=${metrics.voiceoverInvalidCount} ` +
+        `musicConflict=${metrics.musicContradictionCount} ` +
+        `finishReason=${resp.finishReason || '(none)'} accepted=${invalid === null}`,
+    );
     if (invalid) {
       // 校验失败也留全文底(2026-10-31 台词逐字校验失败:看不到模型实际把台词
       // 写成什么样就无法定位是改写/漏句/格式问题)——含台词段原文便于对照
       this.dbg(`[IR失败](openh3-direct) 校验失败=${invalid}\n实际产出全文:\n${text}`);
-      throw new Error(`openh3 direct 输出校验失败(mode=${mode}): ${invalid}`);
+      throw new ModelException(
+        `openh3 direct 输出校验失败(mode=${mode}): ${invalid}`,
+        OPENH3_DIRECT_OUTPUT_VALIDATION_FAILED,
+        500,
+        true,
+        {
+          mode,
+          invalid,
+          metrics,
+          finishReason: resp.finishReason,
+          attempt,
+          maxAttempts,
+          unrecoverable: false,
+        },
+      );
     }
     this.emit(
       'log',

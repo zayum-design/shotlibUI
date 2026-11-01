@@ -47,6 +47,28 @@ const H3IR_LANG_MAP: Record<string, string> = {
   阿拉伯文: 'Arabic',
 };
 
+const H3IR_CANONICAL_LANGUAGES = new Set(Object.values(H3IR_LANG_MAP));
+
+/** direct/briefs 共用语言规范化:中文别名 → 英文 canonical;未知语言不进入锁定台词协议 */
+export function normalizeOpenH3DialogueLanguage(raw: string): string | undefined {
+  const language = (raw || '').trim();
+  if (H3IR_LANG_MAP[language]) return H3IR_LANG_MAP[language];
+  return H3IR_CANONICAL_LANGUAGES.has(language) ? language : undefined;
+}
+
+export type OpenH3VoiceSource =
+  | 'outside_door'
+  | 'phone'
+  | 'loudspeaker'
+  | 'narration'
+  | 'unspecified';
+
+export interface OpenH3VoiceoverMeta {
+  source: OpenH3VoiceSource;
+  /** 原文命中证据,供 sidecar 逐句引导与排障 */
+  cue: string;
+}
+
 /** brief 单个附件条目(contract.asset_fields:name by sha256,kind 取 image;note 为绑定语义) */
 export interface OpenH3BriefAsset {
   sha256: string;
@@ -65,6 +87,10 @@ export interface OpenH3DialogueLine {
    *  【角色:X】/角色表名单提及;缺省时 h3ir 默认全挂 S1(2026-10-28 实测 4 句台词
    *  全堆 Shot 1 的 S1,即未传 speaker 的兜底行为) */
   speaker?: string;
+  /** 明确识别的画外音及实际声源;无强证据时不设置,避免误伤可见角色 */
+  voiceover?: OpenH3VoiceoverMeta;
+  /** 开放/中断结尾(——/…/逗号),禁止模型续写补音 */
+  openEnded?: boolean;
 }
 
 /** brief 请求体(字段名与 contract.brief_fields 一致:intent/assets/seconds/aspect/dialogue/effort/shots) */
@@ -97,7 +123,7 @@ export function extractOpenH3Dialogue(
   // 2026-10-31 stable 片段「下午三点,凯悦[图片10]婚礼酒店…」道具标记插在台词中间,
   // 被包进 dialogue.text 后模型写作时自然删除,逐字校验永远对不上(连带 Picture 越界)。
   const stripDialoguePictureTags = (s: string): string =>
-    (s || '').replace(/<Picture\s+\d+>/g, '').replace(/\s{2,}/g, ' ').trim();
+    (s || '').replace(/<Picture\s+\d+>/g, '').replace(/\s+/g, ' ').trim();
   // 台词槽位标记(round-07~10 实测:剥离后写作模型要把 dialogue 数组的台词"自己找位置"
   // 放回分镜,32B 也频繁丢句/错位;在原位留 [DIALOGUE-N] 锚点把放置变成填空题。
   // 默认关闭,生产待实测验证后开启)
@@ -116,6 +142,44 @@ export function extractOpenH3Dialogue(
       ],
     ),
   ].sort((a, b) => b.length - a.length);
+  /**
+   * 只按当前说话子句的强证据识别画外音,不按“手机/门口”等单词猜测。
+   * 输出 source 供 sidecar 与质量门使用,普通可见角色保持 undefined。
+   */
+  const detectVoiceover = (beforeIdx: number): OpenH3VoiceoverMeta | undefined => {
+    // 看台词前 240 字内全部子句,但只在“当前说话子句”或“紧邻前一句(反应句)”中找画外音信号,
+    // 避免跨句污染(如「门外画外音…。苏杰低声说{…}」不应把苏杰标成画外音)。
+    const recent = intent.slice(Math.max(0, beforeIdx - 240), beforeIdx);
+    const sentences = recent.split(/[。！？；\n]/).map((s) => s.trim()).filter(Boolean);
+    const current = sentences[sentences.length - 1] || '';
+    const previous = sentences[sentences.length - 2] || '';
+    // 当前句含说话动词(说/道/喊/问/答/念/嘟囔/嘀咕/低声/开口/脱口/回/应)时是可见角色台词,
+    // 即使前一句有画外音信号也不继承;仅当前句是反应/动作句(无说话动词)时才允许从前一句继承。
+    const speakVerb = /(?:说|道|喊|问|答|念|嘟囔|嘀咕|低声|开口|脱口|回|应)/;
+    const currentHasSignal =
+      /(?:画外音|旁白|内心独白|off-screen|voiceover|传来|传出|挤进来|喊声|叫喊|嗓门|电话|广播|扩音|喇叭|门外|屋外|隔壁|门缝|隔着门|门板后)/i.test(current);
+    const isVisibleSpeech = speakVerb.test(current) && !currentHasSignal;
+    const clause = currentHasSignal ? current : (isVisibleSpeech ? '' : previous || current);
+    const evidence = clause.slice(-120) || recent.slice(-120);
+    if (
+      /(?:门外|屋外|隔壁|门缝|隔着门|门板后)/.test(clause) &&
+      /(?:画外音|声音|嗓门|喊声|叫喊|传来|传出|挤进来)/.test(clause)
+    ) {
+      return { source: 'outside_door', cue: evidence };
+    }
+    if (/(?:电话那头|听筒里|电话里(?:传来|传出)|手机听筒)/.test(clause)) {
+      return { source: 'phone', cue: evidence };
+    }
+    if (/(?:广播里|广播中|扩音器|喇叭里|音响里)/.test(clause)) {
+      return { source: 'loudspeaker', cue: evidence };
+    }
+    if (/(?:画外音|旁白|内心独白|off-screen|voiceover)/i.test(clause)) {
+      return { source: 'narration', cue: evidence };
+    }
+    return undefined;
+  };
+  const isOpenEnded = (text: string): boolean => /(?:——|……|…|，|,)$/.test(text.trim());
+
   /**
    * 台词归属(保守,宁缺毋滥;2026-10-29 bench-alley-02 实测「最近提及」规则翻车:
    * 「从打手(…)后探出半个身子,{爹的台词}」把爹的台词错给了打手)。
@@ -181,24 +245,28 @@ export function extractOpenH3Dialogue(
     line?: OpenH3DialogueLine;
   };
   const picks: Pick[] = [];
-  // 1) <d>[语言] ...</d>(语言标签兼容中文名与英文全名两类写法)
-  const langAlt = Object.keys(H3IR_LANG_MAP)
-    .map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-    .join('|');
-  const englishAlt = 'Arabic|Chinese|English|French|German|Italian|Japanese|Korean|Portuguese|Russian|Spanish';
-  const taggedRe = new RegExp(
-    `<d>\\s*\\[(${langAlt}|${englishAlt})\\]\\s*([\\s\\S]*?)<\\/d>`,
-    'g',
-  );
+  // 1) <d>[语言] ...</d>:标签内容先宽松捕获,再由统一 helper 校验/规范化。
+  // 所有 <d> 区间都记录(含未知语言),防止内层 brace 被误当独立中文台词。
+  const taggedRe = /<d>\s*\[([^\]]+)\]\s*([\s\S]*?)<\/d>/g;
+  const taggedRanges: Array<{ start: number; end: number }> = [];
   for (const m of intent.matchAll(taggedRe)) {
-    const mapped = H3IR_LANG_MAP[m[1]] || m[1];
+    taggedRanges.push({ start: m.index!, end: m.index! + m[0].length });
+    const mapped = normalizeOpenH3DialogueLanguage(m[1]);
+    if (!mapped) continue;
     const content = stripDialoguePictureTags(m[2] || '');
     const speaker = attributeSpeaker(m.index!);
+    const voiceover = detectVoiceover(m.index!);
     picks.push({
       start: m.index!,
       end: m.index! + m[0].length,
       line: content
-        ? { text: content, language: mapped, ...(speaker ? { speaker } : {}) }
+        ? {
+            text: content,
+            language: mapped,
+            ...(speaker ? { speaker } : {}),
+            ...(voiceover ? { voiceover } : {}),
+            ...(isOpenEnded(content) ? { openEnded: true } : {}),
+          }
         : undefined,
     });
     if (!content) skipped++;
@@ -206,14 +274,25 @@ export function extractOpenH3Dialogue(
   // 2) {…}(前端台词标记):单行短段且含中文才视为台词;<音效> 用尖括号天然不冲突
   const braceRe = /\{([^{}\n]{1,300})\}/g;
   for (const m of intent.matchAll(braceRe)) {
+    // <d>[Chinese] {你好}</d> 已由外层标签提取,内层 brace 不得重复计为另一句
+    const start = m.index!;
+    const end = start + m[0].length;
+    if (taggedRanges.some((p) => start >= p.start && end <= p.end)) continue;
     const content = stripDialoguePictureTags(m[1] || '');
     // 含中文才提取(生产台词为中文;英文/数字花括号段不误伤,原样保留)
     if (!content || !/[一-鿿]/.test(content)) continue;
     const speaker = attributeSpeaker(m.index!);
+    const voiceover = detectVoiceover(m.index!);
     picks.push({
       start: m.index!,
       end: m.index! + m[0].length,
-      line: { text: content, language: 'Chinese', ...(speaker ? { speaker } : {}) },
+      line: {
+        text: content,
+        language: 'Chinese',
+        ...(speaker ? { speaker } : {}),
+        ...(voiceover ? { voiceover } : {}),
+        ...(isOpenEnded(content) ? { openEnded: true } : {}),
+      },
     });
   }
   const ordered = [...picks].sort((a, b) => a.start - b.start);

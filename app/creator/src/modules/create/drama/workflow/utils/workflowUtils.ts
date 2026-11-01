@@ -338,9 +338,17 @@ export const renderVisualPrompt = function renderVisualPromptImpl(prompt: string
 
       const char = findCharByIdOrName(filteredCharacters, entityId, name);
       if (char) {
+        // 角色 ID 是唯一事实源:旧 pill 的 data-name 为空/零宽/漂移时按清单恢复 canonical name
+        if (name !== char.name) {
+          console.warn(`[renderVisualPrompt] 角色名按ID回源 id=${char.id} 原=${JSON.stringify(name)} 新=${char.name}`);
+          name = char.name;
+        }
         entityId = char.id;
         imageUrl = getCharImage(char);
         lastRoleCharId = char.id;
+      } else {
+        // 无匹配角色时至少清理零宽字符,避免把不可见名字继续当有效 speaker
+        name = name.replace(/[​‌‍﻿]/g, '').trim();
       }
     } else if (tagContent.startsWith('【场景:')) {
       // 关键修复：后端 prompt 模板输出【场景:名称】中文方括号标记

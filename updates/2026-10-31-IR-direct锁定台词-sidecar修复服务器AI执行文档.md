@@ -1,234 +1,93 @@
-# IR direct 锁定台词修复 — 服务器端 AI 执行文档
+# IR direct 台词治理 — 服务器部署与回滚执行文档
 
-> 目标：在 IR 专机的 `ir-sidecar.py` 中，于请求转发 vLLM 前，把原始提示词中的锁定台词以编号清单追加到最后一条用户文本消息末尾，降低 32B 模型翻译、改写、漏写中文台词的概率。
+> 适用：远程 sidecar 已应用过初版“末尾锁定台词清单”补丁。此次为主仓库深查后的完整版本，增加幂等、语言协议、多行空白和嵌套提取修复。
 >
-> **不需要调整模型权重、vLLM 参数、temperature，也不允许放宽 NestJS 后端的逐字校验。**
->
-> 本文档可直接交给服务器端 AI 执行。只修改 sidecar；不要重启 vLLM，不要操作 ComfyUI。
+> **远程实际文件可能与我方文档存在差异。部署前必须先审查 diff 并备份，禁止直接覆盖未知改动。**
 
----
-
-## 1. 故障与修复方向
-
-当前 direct 请求只在 system prompt 中笼统要求“台词保持原语言、逐字不改”。原始台词埋在长提示词中，模型会偶发：
-
-- 把中文台词整句翻译成英文，却仍标 `[Chinese]`；
-- 改写台词或标点；
-- 多台词片段漏句、错位。
-
-NestJS 后端因此报：
+## 1. 主仓库权威文件
 
 ```text
-openh3 direct 输出校验失败(mode=REF2V):
-锁定台词未逐字出现在 <d> 中: …(已自动重试2次)
+backend/src/apps/portal/creator/shared/providers/comfyui/openh3/sidecar/ir-sidecar.py
+backend/src/apps/portal/creator/shared/providers/comfyui/openh3/sidecar/test_ir_sidecar_dialogue.py
 ```
 
-**修复必须发生在输入侧**：sidecar 从 `【原始提示词】` 提取台词，把逐字清单追加到同一条用户文本的末尾，利用近因效应明确要求模型复制。
+部署时使用**完整文件替换**，不要再机械执行旧版“新增函数/新增调用点”补丁，否则会产生两份注入逻辑。
 
-禁止采用以下“假修复”：
+本版本行为：
 
-1. 在模型返回后把英文/改写台词替换为中文；
-2. 删除或放宽后端逐字校验；
-3. 自动改原始台词、统一标点来迎合模型；
-4. 只靠增加重试次数碰运气。
+- 从最后一个含 `【原始提示词】` 的用户文本提取锁定台词；
+- 只从哨兵前的原 prompt 提取，旧清单中的 `<d>` 不会被二次提取；
+- 每次以“原文 + 一份清单”重建，重复执行结果不变；
+- 语言与 Nest 对齐：11 种英文 canonical 标签 + 中文别名；未知语言不进入清单；
+- 去 `<Picture N>` 后，所有连续空白（含单换行/tab）归一为单空格；
+- 跳过已识别 `<d>` 区间内的 brace，避免嵌套重复提取；
+- system、图片 part、URL、temperature、seed、max_tokens 不变；
+- 不修改模型返回，不放宽 Nest 校验，不做自动中文替换。
 
----
-
-## 2. 修改文件与运行边界
-
-服务器部署文件：
+日志形态：
 
 ```text
-/root/sj-fs/openh3/sidecar/ir-sidecar.py
+[ir-write] locked_dialogue_guard action=injected count=3
+[ir-write] locked_dialogue_guard action=already_present count=3
+[ir-write] locked_dialogue_guard action=no_dialogue count=0
+[ir-write] locked_dialogue_guard action=removed_stale count=0
 ```
 
-日志：
+## 2. 部署前：取得远程现状并备份
 
-```text
-/root/sj-fs/openh3/logs/ir-sidecar.log
-```
-
-运行链路：
-
-```text
-NestJS → ir-sidecar:8080 → vLLM 127.0.0.1:8000
-```
-
-只允许修改 `ir-sidecar.py`，并可新增一个纯函数测试文件。不要修改 vLLM 启动参数，不要改公网端口，不要动其他服务。
-
-先备份：
+在 IR 专机执行：
 
 ```bash
 export IR_HOME=/root/sj-fs/openh3
+export TS=$(date +%Y%m%d-%H%M%S)
+
 cp "$IR_HOME/sidecar/ir-sidecar.py" \
-  "$IR_HOME/sidecar/ir-sidecar.py.bak-20261031-dialogue-guard"
+  "$IR_HOME/sidecar/ir-sidecar.py.bak-$TS-dialogue-guard"
+
+sha256sum "$IR_HOME/sidecar/ir-sidecar.py"
+curl -s http://127.0.0.1:8080/health; echo
+pgrep -af 'ir-sidecar.py'
 ```
 
----
+将远程当前文件或 diff 与主仓库版本比较。重点确认：
 
-## 3. 实现要求
+1. 是否有人工额外改动；
+2. `inject_locked_dialogue_guard` 和调用点是否只有一份；
+3. 远程清单标题是否仍为 `【锁定台词——最高优先级,输出前逐句核对】`；
+4. 是否存在尚未回传主仓库的修复。
 
-### 3.1 提取口径与 NestJS 保持一致
+**发现未审查差异时先停止部署并回传，不得覆盖。**
 
-支持两种台词形态：
+## 3. 本地/服务器纯函数验证
 
-1. 已有标签：`<d>[Chinese] 台词</d>`，语言标签保留；
-2. 前端花括号：`{中文台词}`，语言按 `Chinese`。
-
-花括号提取限制：单行、1～300 字、含中文；英文/数字参数花括号不误判。
-
-台词中的 `<Picture N>` 是图片引用，不属于口播，提取时剥离；剥离后收敛连续空白并 trim。
-
-多个台词按在原始提示词中的出现顺序编号。
-
-### 3.2 在 sidecar 顶部增加
-
-在现有 `import re` 不存在时补上；已有则复用，不要重复 import。
-
-```python
-import re
-
-
-_DIALOGUE_BRACE_RE = re.compile(r"\{([^{}\n]{1,300})\}")
-_DIALOGUE_TAG_RE = re.compile(r"<d>\s*\[([^\]]+)\]\s*([\s\S]*?)</d>")
-_DIALOGUE_PICTURE_RE = re.compile(r"<Picture\s+\d+>")
-_DIALOGUE_CHINESE_RE = re.compile(r"[一-鿿]")
-
-
-def _clean_locked_dialogue(text: str) -> str:
-    """图片标记不属于口播;其他文字与标点必须原样保留"""
-    cleaned = _DIALOGUE_PICTURE_RE.sub("", text or "")
-    return re.sub(r"\s{2,}", " ", cleaned).strip()
-
-
-def extract_locked_dialogues(prompt: str) -> list[tuple[str, str]]:
-    """按原文顺序返回 (language, 逐字台词)"""
-    found: list[tuple[int, str, str]] = []
-
-    for match in _DIALOGUE_TAG_RE.finditer(prompt or ""):
-        language = (match.group(1) or "Chinese").strip() or "Chinese"
-        text = _clean_locked_dialogue(match.group(2))
-        if text:
-            found.append((match.start(), language, text))
-
-    for match in _DIALOGUE_BRACE_RE.finditer(prompt or ""):
-        text = _clean_locked_dialogue(match.group(1))
-        # 与后端口径一致:花括号只提取含中文的段,英文参数保留原样且不当台词
-        if text and _DIALOGUE_CHINESE_RE.search(text):
-            found.append((match.start(), "Chinese", text))
-
-    found.sort(key=lambda item: item[0])
-    return [(language, text) for _, language, text in found]
-
-
-def inject_locked_dialogue_guard(messages: list[Any]) -> int:
-    """把锁定台词追加到最后一个含【原始提示词】的用户文本块;返回锁定句数"""
-    for message in reversed(messages):
-        if message.get("role") != "user":
-            continue
-        content = message.get("content")
-        if not isinstance(content, list):
-            continue
-        for part in reversed(content):
-            if part.get("type") != "text":
-                continue
-            text = part.get("text") or ""
-            marker = "【原始提示词】"
-            if marker not in text:
-                continue
-            original_prompt = text.split(marker, 1)[1]
-            dialogues = extract_locked_dialogues(original_prompt)
-            if not dialogues:
-                return 0
-
-            lines = [
-                "\n\n【锁定台词——最高优先级,输出前逐句核对】",
-                f"本次共 {len(dialogues)} 句锁定台词。必须分别逐字复制到 "
-                "detailed_description 中对应镜头的 <d>[语言] …</d> 内,每句恰好一次。",
-                "禁止翻译、改写、润色、增删字、改变标点、合并或拆分;只改写非台词部分。",
-                "[DIALOGUE-N] 仅用于定位,不得把编号本身写进最终产物。",
-            ]
-            for index, (language, dialogue) in enumerate(dialogues, start=1):
-                lines.append(
-                    f"[DIALOGUE-{index}] <d>[{language}] {dialogue}</d>"
-                )
-            part["text"] = text + "\n".join(lines)
-            return len(dialogues)
-    return 0
-```
-
-注意：`Any` 已由现有文件从 `typing` 导入，直接使用；不要重复导入。
-
-### 3.3 在 `ir_write` 组装 payload 前调用
-
-定位现有代码：
-
-```python
-payload = {
-    "model": body.get("model") or VLLM_MODEL,
-```
-
-在它之前插入：
-
-```python
-locked_dialogue_count = inject_locked_dialogue_guard(messages)
-print(
-    f"[ir-write] locked_dialogue_guard count={locked_dialogue_count}",
-    flush=True,
-)
-```
-
-不要在日志打印完整提示词、台词全文、图片 URL 或密钥。
-
-### 3.4 保持原有行为
-
-- 有台词：只向原文本块末尾追加清单，不删除或替换原始提示词。
-- 无台词：`count=0`，请求保持原样。
-- 图片 content 数组顺序、图片 URL、system prompt、max_tokens、temperature、seed 全部不变。
-- 本阶段**不替换为 `[DIALOGUE-N]` 原位锚点**；先验证末尾清单效果，避免一次引入两种变化。
-
----
-
-## 4. 本地纯函数测试（不上 GPU）
-
-服务器 AI 应新建测试，至少覆盖以下断言：
-
-1. `下午三点，门给你们留着。敢来就行。` 中文逗号、句号逐字保留；
-2. 三句台词按原文顺序编号；
-3. `凯悦<Picture 10>婚礼酒店` 提取为 `凯悦婚礼酒店`；
-4. `{English only}` 不被当成中文台词；
-5. 无台词时消息完全不变；
-6. 图片 part 和 system message 不变；
-7. 清单位于原始提示词之后，并含明确 `<d>[Chinese] …</d>` 示例。
-
-可用 Python 标准库 `unittest`，无需新增依赖。完成后执行：
+上传完整 `ir-sidecar.py` 和 `test_ir_sidecar_dialogue.py` 到 `$IR_HOME/sidecar/` 后，先不重启：
 
 ```bash
-cd /root/sj-fs/openh3/sidecar
-python -m py_compile ir-sidecar.py
+cd "$IR_HOME/sidecar"
+python -m py_compile ir-sidecar.py test_ir_sidecar_dialogue.py
 python -m unittest -v test_ir_sidecar_dialogue.py
 ```
 
-**编译或测试失败不得重启部署。**
+测试必须全部通过，覆盖：
 
----
+- 二次执行和预置旧清单不重复注入；
+- 中文标点、语言映射、未知语言；
+- 多行空白、嵌套 brace、Picture 清理；
+- 无台词消息逐字节不变；
+- system 与图片 part 不变。
 
-## 5. 只重启 ir-sidecar
+测试失败不得部署。
 
-不要重启 vLLM。先确认当前进程与端口：
+## 4. 只重启 sidecar
 
-```bash
-pgrep -af 'ir-sidecar.py'
-ss -tlnp | grep ':8080'
-```
-
-若当前按 Runbook 使用 nohup 运行，停止旧 sidecar 后重新启动：
+不要重启 vLLM，不操作 ComfyUI。
 
 ```bash
 export IR_HOME=/root/sj-fs/openh3
 source "$IR_HOME/venv/h3ir/bin/activate"
 
-# 对 pgrep 找到的 sidecar PID 执行 kill;不要杀 vLLM
+pgrep -af 'ir-sidecar.py'
+# 仅 kill 上一步确认的 sidecar PID,不要杀 vLLM
 kill <旧 sidecar PID>
 
 VLLM_URL=http://127.0.0.1:8000/v1 VLLM_MODEL=vl \
@@ -240,73 +99,58 @@ curl -s http://127.0.0.1:8080/health; echo
 pgrep -af 'ir-sidecar.py'
 ```
 
-若服务器实际由 systemd/supervisor 管理，则使用对应管理方式重启 sidecar，不要再起第二个进程。
+若实际由 systemd/supervisor 管理，使用对应方式重启，避免重复进程。健康检查必须 `ok:true` 且 `models:["vl"]`。
 
-健康检查必须返回：
+## 5. stable 联合验收
 
-```json
-{"ok":true,"model":"vl","models":["vl"]}
-```
+先单独点“重新 IR 优化”，不要直接跑整批视频。
 
----
+至少覆盖：
 
-## 6. 验收（必须做真实 direct 请求）
+1. `下午三点，门给你们留着。敢来就行。` 等单句中文标点；
+2. 三句以上复杂多镜头；
+3. 无台词片段；
+4. 同一复杂片段连续 3 次。
 
-由用户在 stable 环境对单个片段点击“重新 IR 优化”，先不要点整批生成视频。
+检查：
 
-至少验证：
+- sidecar 每个 HTTP attempt 只出现一次注入日志；
+- 清单只有一份，输出没有 `[DIALOGUE-N]`；
+- Nest `[IR台词指标]` 成功稿满足：
+  `verbatim=locked、missing=0、duplicate=0、markerLeak=0、accepted=true`；
+- 正常返回的持续坏稿只运行 IR 内部预算次数，随后 references Bull release→discard，不出现第二轮 Bull 提交；
+- 网络/429/5xx 不携带 `unrecoverable`，保持原重试；
+- 外层 300 秒硬超时是独立既有边界，不计入“正常返回校验失败”的预算验收。
 
-1. 含 `下午三点，门给你们留着。敢来就行。` 的片段；
-2. 含三句台词的复杂多镜头片段；
-3. 无台词片段（确认无副作用）。
+## 6. 回滚
 
-sidecar 日志应出现：
+出现以下任一情况立即回滚：
 
-```text
-[ir-write] locked_dialogue_guard count=N
-```
+- 无台词请求行为变化；
+- 清单重复、正常台词被误拒；
+- 普通网络错误不再重试；
+- Bull 取消、退款、pending 或并发租约异常；
+- IR 出片质量下降。
 
-NestJS 最终必须自然通过原有校验：
-
-```text
-[IR完成](openh3-direct)
-```
-
-检查返回产物：
-
-- 所有锁定台词逐字位于 `<d>[Chinese] …</d>`；
-- 没有整句英文化；
-- 没有漏句、重复、串句；
-- 输出不含 `[DIALOGUE-N]` 编号；
-- 参考图数量与原有六段结构未受影响。
-
-同一复杂多台词片段建议连续验证 3 次；若仍漏句/错位，保留失败全文，再评估第二阶段“原位锚点”，不要直接加更多盲重试。
-
----
-
-## 7. 回滚
-
-若出现请求异常、无台词片段行为变化或输出质量退化：
+远程 sidecar 回滚：
 
 ```bash
 export IR_HOME=/root/sj-fs/openh3
-cp "$IR_HOME/sidecar/ir-sidecar.py.bak-20261031-dialogue-guard" \
+cp "$IR_HOME/sidecar/ir-sidecar.py.bak-<部署时TS>-dialogue-guard" \
   "$IR_HOME/sidecar/ir-sidecar.py"
-# 按 §5 只重启 sidecar,再做 /health
+# 按 §4 只重启 sidecar,再检查 /health
 ```
 
-回滚不触碰 vLLM 和 NestJS。
+主仓库回滚使用实施前文件快照，不使用 `git stash`，避免影响其他未提交改动。
 
----
+回滚后保留 sidecar 日志、Nest `[IR台词指标]` 和失败全文重新归因，不能用放宽校验掩盖问题。
 
-## 8. 完成后必须反馈
+## 7. 完成反馈
 
-服务器端 AI 完成后请返回：
+服务器端 AI 必须返回：
 
-1. 实际修改的文件与 diff；
-2. `py_compile` 和 unittest 输出；
-3. sidecar 重启后的 `/health`；
-4. 每个验收片段的 `locked_dialogue_guard count`；
-5. 成功/失败的真实结果，不得把“服务已重启”当作“故障已修复”。
-
-同时将最终 sidecar 补丁回传主仓库，避免下次部署被旧文件覆盖。
+1. 部署前备份路径与远程 diff 审查结果；
+2. `py_compile`、unittest 输出；
+3. `/health` 与新 PID；
+4. 每个验收片段的注入日志和 Nest 指标；
+5. 成功/失败真实结果，不能把“重启成功”当成“修复有效”。

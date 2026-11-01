@@ -31,8 +31,9 @@ export interface ParsedDialogueCharacter {
 
 // 对白行：角色名（1-12字，不含空白/标点/标记符）+ 冒号 + 引号包裹的台词。
 // 引号兼容多种形态（防模型输出漂移）：直角「」、『』、直双引号 ""、单引号 ''、中文弯引号 “ ”
+// 对白行：姓名（1-12 字，允许连字符年龄后缀如「林小满-童年」）+ 全角或半角冒号 + 引号台词
 const DIALOGUE_RE =
-  /^([^\s：「'"“‘【#\-·（(]{1,12})\s*[：:]\s*(?:「([^」\n]+)」|『([^』\n]+)』|"([^"\n]+)"|'([^'\n]+)'|“([^”\n]+)”)\s*(?:[（(][^）)]*[）)])?\s*$/;
+  /^([^\s：「'"“‘【#·（(]{1,14})\s*[：:]\s*(?:「([^」\n]+)」|『([^』\n]+)』|"([^"\n]+)"|'([^'\n]+)'|“([^”\n]+)”)\s*(?:[（(][^）)]*[）)])?\s*$/;
 
 // 人物关系段内的角色简介行：`- 角色名：性别，年龄，...`（允许缩进）。
 // 兼容模型输出漂移：编号列表（1. ）、加粗（**名**）、圆点/星号；跳过 `- 角色A —[关系]→ 角色B：说明` 关系行
@@ -266,7 +267,29 @@ function findShotSpeaker(
     const c = characters.find((ch) => ch.id === speakerId);
     if (c) return c.name;
   }
-  return markerName || NARRATOR_NAME;
+  const cleanMarkerName = markerName.replace(/[​‌‍﻿]/g, '').trim();
+  if (cleanMarkerName) return cleanMarkerName;
+
+  // 后续 shot 允许省图片标记但保留角色全名:按对白前最近出现的清单名回源,
+  // 防止把「林宸……{台词}」误归旁白;真正没有名字的才归旁白。
+  // 守卫:仅当说话子句含「说/道/喊/问/答/念/嘟囔/嘀咕」等动词时才回源,
+  // 避免把旁白/画外音误判给前文任意角色名(如场景描述里偶然出现的人名)。
+  const speakVerbRe = /(?:说|道|喊|问|答|念|嘟囔|嘀咕|低声|开口|脱口|回|应)/;
+  const lastSentence = before.split(/[。！？；\n]/).pop() || before;
+  if (!speakVerbRe.test(lastSentence)) return NARRATOR_NAME;
+
+  let nearest = -1;
+  let speaker = '';
+  for (const c of characters) {
+    const name = (c.name || '').trim();
+    if (!name) continue;
+    const pos = before.lastIndexOf(name);
+    if (pos > nearest) {
+      nearest = pos;
+      speaker = c.name;
+    }
+  }
+  return speaker || NARRATOR_NAME;
 }
 
 /**

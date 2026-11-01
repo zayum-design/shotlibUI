@@ -19,7 +19,6 @@
 
 import {
   buildH3SkillSystemPrompt,
-  validateH3SkillOutput,
   type H3SkillMode,
 } from '../h3-skill/prompt-builder';
 import type { OpenH3DialogueLine } from './openh3-client';
@@ -30,6 +29,8 @@ export interface OpenH3DirectRequest {
   maxTokens?: number;
   temperature?: number;
   seed?: number;
+  /** Nest 提取的权威台词/声音元数据,供 sidecar 逐句加音频约束;旧请求可缺省 */
+  dialogue?: OpenH3DialogueLine[];
 }
 
 /** direct 写作响应 */
@@ -38,10 +39,6 @@ export interface OpenH3DirectResponse {
   model?: string;
   wallS?: number;
   finishReason?: string;
-}
-
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
@@ -107,32 +104,34 @@ export function toOpenAIMessages(system: string, user: unknown[]): unknown[] {
   ];
 }
 
-/**
- * direct 输出校验(比 skill 路径严格:VL 写作的实测病理兜底)。
- * 返回 null=通过;否则为可重试的错误描述。
- * - validateH3SkillOutput 字段存在性(与 skill 同级);
- * - 锁定台词逐字出现在 <d> 中(容忍模型在台词外加的引号装饰);
- * - 无 <Video N> 幻觉引用;无越界 <Picture N>(大于附件数)。
- */
+export {
+  inspectH3OutputQuality,
+  type OpenH3DirectDialogueMetrics,
+  type OpenH3DirectInspection,
+} from '../h3-output-quality';
+import {
+  inspectH3OutputQuality,
+  type OpenH3DirectInspection,
+} from '../h3-output-quality';
+
+/** direct 兼容包装;skill 与 direct 共用 h3-output-quality 质量门 */
+export function inspectOpenH3DirectOutput(
+  mode: H3SkillMode,
+  text: string,
+  dialogue: OpenH3DialogueLine[],
+  pictureCount: number,
+): OpenH3DirectInspection {
+  return inspectH3OutputQuality({ mode, text, dialogue, pictureCount });
+}
+
+/** 保持原调用接口;需要指标时改用 inspectOpenH3DirectOutput */
 export function validateOpenH3DirectOutput(
   mode: H3SkillMode,
   text: string,
   dialogue: OpenH3DialogueLine[],
   pictureCount: number,
 ): string | null {
-  const invalid = validateH3SkillOutput(mode, text);
-  if (invalid) return invalid;
-  if (/<Video\s*\d/.test(text)) return '输出含 <Video N> 幻觉引用(未附视频)';
-  for (const d of dialogue) {
-    const re = new RegExp(
-      `<d>\\s*\\[[^\\]]*\\]\\s*["'「『]?${escapeRegExp(d.text)}["'」』]?\\s*</d>`,
-    );
-    if (!re.test(text)) return `锁定台词未逐字出现在 <d> 中: ${d.text.slice(0, 20)}`;
-  }
-  const refs = [...text.matchAll(/<Picture (\d+)>/g)].map((m) => Number(m[1]));
-  const out = refs.find((n) => n < 1 || n > pictureCount);
-  if (out !== undefined) return `输出引用越界 <Picture ${out}>(附件共 ${pictureCount} 张)`;
-  return null;
+  return inspectOpenH3DirectOutput(mode, text, dialogue, pictureCount).invalid;
 }
 
 /** 提交 direct 写作(POST {base}/v1/ir-write;sidecar 薄代理转发 vLLM,超时给足 10 分钟) */
@@ -149,6 +148,7 @@ export async function postOpenH3DirectWrite(
       ...(request.maxTokens ? { max_tokens: request.maxTokens } : {}),
       ...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
       ...(request.seed !== undefined ? { seed: request.seed } : {}),
+      ...(request.dialogue ? { dialogue: request.dialogue } : {}),
     }),
     signal: AbortSignal.timeout(timeoutMs),
   });

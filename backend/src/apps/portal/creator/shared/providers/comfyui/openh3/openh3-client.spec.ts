@@ -214,6 +214,52 @@ describe('extractOpenH3Dialogue(<d> 台词锁定提取)', () => {
       { text: '再见。', language: 'Chinese' },
     ]);
   });
+
+  it('多行台词空白统一归一(单换行/tab 也与 sidecar 一致)', () => {
+    const out = extractOpenH3Dialogue('<d>[中文] 第一行\n\t第二行  第三行</d>');
+    expect(out.dialogue[0].text).toBe('第一行 第二行 第三行');
+  });
+
+  it('已识别 <d> 区间内的 brace 不重复提取', () => {
+    const out = extractOpenH3Dialogue('<d>[Chinese] {嵌套只算一次}</d>');
+    expect(out.dialogue).toEqual([
+      { text: '{嵌套只算一次}', language: 'Chinese' },
+    ]);
+  });
+
+  it('语言标签允许空白并统一 canonical', () => {
+    const out = extractOpenH3Dialogue('<d>[ Chinese ] 你好。</d>');
+    expect(out.dialogue).toEqual([{ text: '你好。', language: 'Chinese' }]);
+    expect(out.intent).toBe('');
+  });
+
+  it('未知语言内嵌 brace 仍整段原样保留,不改判中文', () => {
+    const src = '<d>[粤语] {洗唔洗手?}</d>';
+    const out = extractOpenH3Dialogue(src);
+    expect(out.dialogue).toEqual([]);
+    expect(out.intent).toBe(src);
+  });
+
+  it('门外画外音与开放结尾携带权威音频元数据', () => {
+    const src =
+      '粗嗓门从门缝挤进来{林公子！王管事传话——期限改明日巳时！}' +
+      '门外画外音接着砸进来{人不到，宅子契和账底一块儿送侯府！}' +
+      '苏杰惊讶地低声说{曼曼？！你怎么——}';
+    const out = extractOpenH3Dialogue(src);
+    expect(out.dialogue).toHaveLength(3);
+    expect(out.dialogue[0].voiceover?.source).toBe('outside_door');
+    expect(out.dialogue[1].voiceover?.source).toBe('outside_door');
+    expect(out.dialogue[2].voiceover).toBeUndefined();
+    expect(out.dialogue[2].openEnded).toBe(true);
+  });
+
+  it('可见角色拿手机/持话筒亲自说话不误标画外音', () => {
+    const src =
+      '【角色:周正】拿着手机，对林晚说{我在楼下}' +
+      '【角色:司仪】站在台上，对着话筒说{婚礼开始}';
+    const out = extractOpenH3Dialogue(src);
+    expect(out.dialogue.every((d) => !d.voiceover)).toBe(true);
+  });
 });
 
 describe('mapOpenH3Role(角色词汇映射)', () => {
