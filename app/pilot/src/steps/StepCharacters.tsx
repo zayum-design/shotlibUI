@@ -19,6 +19,7 @@ import { buildGlobalPrompt } from '@/contracts/prompts'
 import type { Character, CharacterImage } from '@/contracts/types'
 import PreviewDocModal from './PreviewDocModal'
 import type { PreviewDoc } from './PreviewDocModal'
+import ModelSelect from './ModelSelect'
 import ImageGrid from './ImageGrid'
 
 /** 子阶段：头像 → 多视图 → 形象照 */
@@ -350,6 +351,7 @@ export default function StepCharacters() {
 
           {/* 操作区 */}
           <Space wrap>
+            <ModelSelect kind="image" value={imageModel} onChange={(id) => setOption('imageModel', id)} disabled={generating} />
             <Button onClick={handlePreview} loading={generating} disabled={phase === 'generated'}>
               预览请求
             </Button>

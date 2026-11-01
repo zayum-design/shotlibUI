@@ -14,6 +14,7 @@ import { buildUniversalReference } from '@/contracts/videoAssembly'
 import { planVideoSubmit } from '@/video/submitVideo'
 import type { VideoSubmitPlan } from '@/video/submitVideo'
 import PreviewDocModal from './PreviewDocModal'
+import ModelSelect from './ModelSelect'
 import type { PreviewDoc } from './PreviewDocModal'
 
 type Phase = 'idle' | 'preview' | 'generating' | 'done'
@@ -33,7 +34,7 @@ export default function StepVideo() {
   const {
     currentStep, gotoStep, markStepDone,
     projectId, characters, scenes, props, episodes,
-    episodeMaxDuration, aspectRatio, subStyleHint, artStylePromptHint, models,
+    episodeMaxDuration, aspectRatio, subStyleHint, artStylePromptHint, models, videoModel,
     setOption, saveEpisodeData,
   } = usePilotStore()
 
@@ -227,6 +228,12 @@ export default function StepVideo() {
           </div>
 
           <Space wrap>
+            <ModelSelect
+              kind="video"
+              value={ep.model || videoModel}
+              onChange={(id) => patchEpisode(index, { model: id })}
+              disabled={phase === 'generating'}
+            />
             <Button onClick={handlePreview} disabled={phase === 'generating'}>预览请求</Button>
             <Button
               type="primary"

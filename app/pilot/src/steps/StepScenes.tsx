@@ -8,6 +8,7 @@ import { buildSceneFullPrompt } from '@/contracts/prompts'
 import type { Scene } from '@/contracts/types'
 import PreviewDocModal from './PreviewDocModal'
 import type { PreviewDoc } from './PreviewDocModal'
+import ModelSelect from './ModelSelect'
 import ImageGrid from './ImageGrid'
 
 /** 阶段：生成前（可编辑提示词/预览/确认生成）| 已生成待确认（确认此结果/重新生成） */
@@ -237,6 +238,7 @@ export default function StepScenes() {
 
       {/* 操作区 */}
       <Space wrap>
+        <ModelSelect kind="image" value={imageModel} onChange={(id) => setOption('imageModel', id)} disabled={generating} />
         <Button onClick={handlePreview} loading={generating} disabled={phase === 'generated'}>
           预览请求
         </Button>

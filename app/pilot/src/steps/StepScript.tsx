@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Button, Input, Modal, Space, Typography, message } from 'antd'
 import { usePilotStore } from '@/persistence/projectStore'
 import { runTask } from '@/tasks/taskStore'
+import ModelSelect from './ModelSelect'
 import { generateScriptApi, reviewScriptApi } from '@/api/scriptApi'
 import type { GenerateScriptData, ReviewScriptData } from '@/api/scriptApi'
 
@@ -176,6 +177,7 @@ export default function StepScript() {
           style={{ maxWidth: 640 }}
         />
         <Space wrap>
+          <ModelSelect kind="text" value={textModel} onChange={(id) => setOption('textModel', id)} disabled={generating} />
           {currentStep > 0 && <Button onClick={() => gotoStep(currentStep - 1)}>上一步</Button>}
           <Button type="primary" loading={generating} onClick={handleGenerate}>
             {script ? '重新生成' : '生成剧本'}

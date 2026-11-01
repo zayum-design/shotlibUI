@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Button, Collapse, Space, Statistic, Typography, message, Row, Col } from 'antd'
 import { usePilotStore } from '@/persistence/projectStore'
 import { runTask } from '@/tasks/taskStore'
+import ModelSelect from './ModelSelect'
 import { parseScriptApi } from '@/api/scriptApi'
 import type { ParseScriptData } from '@/api/scriptApi'
 import type { Character, Prop, Scene } from '@/contracts/types'
@@ -14,7 +15,7 @@ export default function StepParse() {
   const {
     currentStep, gotoStep, markStepDone,
     projectId, script, characters, scenes, props, era, relationshipNetwork, textModel, agentType, subStyle, artStyle,
-    setParseResult, saveAssets, saveProjectData,
+    setParseResult, saveAssets, saveProjectData, setOption,
   } = usePilotStore()
 
   const [parsing, setParsing] = useState(false)
@@ -137,6 +138,7 @@ export default function StepParse() {
       <Typography.Paragraph type="secondary">把剧本解析为角色、场景、道具、故事背景与关系网，作为后续所有生成链路的输入。</Typography.Paragraph>
       <Space direction="vertical" style={{ width: '100%' }} size={16}>
         <Space wrap>
+          <ModelSelect kind="text" value={textModel} onChange={(id) => setOption('textModel', id)} disabled={parsing} />
           {currentStep > 0 && <Button onClick={() => gotoStep(currentStep - 1)}>上一步</Button>}
           <Button type="primary" loading={parsing} onClick={handleParse}>
             {hasResult ? '重新分解' : '开始分解'}

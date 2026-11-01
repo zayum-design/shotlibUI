@@ -3,6 +3,7 @@ import { Button, Card, Collapse, List, message, Space, Tag, Typography } from 'a
 import type { Episode } from '@/contracts/types'
 import { usePilotStore } from '@/persistence/projectStore'
 import { runTask } from '@/tasks/taskStore'
+import ModelSelect from './ModelSelect'
 import { generateEpisodesApi } from '@/api/episodeApi'
 import type { GenerateEpisodesData } from '@/api/episodeApi'
 
@@ -15,7 +16,7 @@ export default function StepEpisodes() {
     currentStep, gotoStep, markStepDone,
     script, characters, scenes, props, textModel, episodeMaxDuration,
     creationMode, agentType, subStyle, artStyle, projectId, models,
-    episodes, setEpisodes, saveEpisodeData,
+    episodes, setEpisodes, saveEpisodeData, setOption,
   } = usePilotStore()
   const [generating, setGenerating] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -91,7 +92,8 @@ export default function StepEpisodes() {
   return (
     <div>
       <Typography.Title level={5}>步骤 11 · 片段分解</Typography.Title>
-      <Space style={{ marginBottom: 16 }}>
+      <Space style={{ marginBottom: 16 }} wrap>
+        <ModelSelect kind="text" value={textModel} onChange={(id) => setOption('textModel', id)} disabled={generating} />
         <Button type="primary" loading={generating} onClick={startGenerate}>
           {episodes.length > 0 ? '重新分解' : '开始片段分解'}
         </Button>
