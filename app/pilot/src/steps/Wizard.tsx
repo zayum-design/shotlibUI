@@ -39,6 +39,7 @@ export default function Wizard() {
         <Typography.Title level={4} style={{ margin: 0 }}>shotlib pilot</Typography.Title>
         {projectId && <Typography.Text type="secondary">项目：{projectName}（{projectId.slice(0, 8)}…）</Typography.Text>}
         <Button style={{ marginLeft: 'auto' }} icon={<UnorderedListOutlined />} onClick={() => setPanelOpen(true)}>任务中心</Button>
+        <Button onClick={() => usePilotStore.getState().resetSession()}>返回项目列表</Button>
       </Layout.Header>
       <Layout.Content style={{ padding: '24px 24px 96px' }}>
         <Card>

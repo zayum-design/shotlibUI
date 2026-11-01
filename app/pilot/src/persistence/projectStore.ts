@@ -7,6 +7,10 @@ import {
   bulkSaveProjectAssetsApi,
   saveDramaEpisodeDataApi,
   resolveImageAssetsApi,
+  getProjectDataApi,
+  listProjectAssetsApi,
+  listDramaEpisodesApi,
+  getDramaEpisodeDataApi,
 } from '@/api/projectApi'
 
 /** 本地持久化 key（按项目隔离，pilot 自管理，与 creator 的 localStorage 无耦合） */
@@ -15,6 +19,9 @@ const LS_PROJECT = 'pilot_current_project'
 export type CreationMode = 'drama' | 'story' | 'mood'
 
 interface PilotState {
+  // ===== 会话（首页 vs 向导） =====
+  /** true=进入创作向导；false=项目列表首页 */
+  sessionOpen: boolean
   // ===== 项目标识（步骤0） =====
   projectId: string | null
   projectName: string
@@ -62,6 +69,12 @@ interface PilotState {
   maxReachedStep: number
 
   // ===== actions =====
+  /** 首页「新增项目」：清空工作态并进入向导步骤0（项目创建在向导内完成） */
+  openNewProject: () => void
+  /** 首页「继续创作」：从后端加载已有项目全量数据并进入向导（断点续作） */
+  loadProject: (projectId: string, name: string) => Promise<void>
+  /** 返回项目列表首页：清空全部工作态 */
+  resetSession: () => void
   createProject: (name: string) => Promise<void>
   setOption: <K extends keyof PilotState>(key: K, value: PilotState[K]) => void
   setScriptResult: (script: string, summary: string) => void
@@ -105,7 +118,29 @@ function stripCharacterForSave(c: Character): Character {
   return { ...c, avatarImages: strip(c.avatarImages), multiViewImages: strip(c.multiViewImages), fullBodyImages: strip(c.fullBodyImages) }
 }
 
+/** 根据已加载数据推断已完成步骤（断点续作：回到第一个未完成步骤） */
+function deriveProgress(s: Pick<PilotState, 'script' | 'characters' | 'scenes' | 'props' | 'episodes' | 'composedVideoUrl'>) {
+  const step4 = !!s.script
+  const step5 = s.characters.length > 0 && s.scenes.length > 0
+  const step6 = s.characters.length > 0 && s.characters.every((c) => (c.fullBodyImages ?? []).length > 0)
+  const step7 = s.scenes.every((sc) => (sc.imageAssetIds ?? []).length > 0)
+  const step8 = s.props.every((p) => (p.imageAssetIds ?? []).length > 0)
+  const step11 = s.episodes.length > 0
+  const step12 = !!s.composedVideoUrl || (s.episodes.length > 0 && s.episodes.every((e) => !!e.generatedVideoUrl))
+  const done: Record<number, boolean> = {
+    1: true, 2: true, 3: true, // 选项类总有默认值
+    4: step4, 5: step5, 6: step6, 7: step7, 8: step8,
+    9: step5, 10: step5, // 关系网/故事背景随分解确认
+    11: step11, 12: step12,
+  }
+  let maxReached = 0
+  for (let i = 1; i <= 12; i++) if (done[i]) maxReached = i
+  const next = Math.min(maxReached + 1, 12)
+  return { maxReached, next }
+}
+
 export const usePilotStore = create<PilotState>((set, get) => ({
+  sessionOpen: false,
   projectId: null,
   projectName: '',
   episodeIdMap: {},
@@ -143,6 +178,85 @@ export const usePilotStore = create<PilotState>((set, get) => ({
   currentStep: 0,
   maxReachedStep: 0,
 
+  /** 首页「新增项目」：清空工作态并进入向导步骤0（项目创建在向导内完成） */
+  openNewProject: () => {
+    localStorage.removeItem(LS_PROJECT)
+    set({
+      sessionOpen: true,
+      projectId: null, projectName: '', episodeIdMap: {}, currentEpisodeNumber: 1, episodeDataVersion: null,
+      topic: '', script: '', summary: '', characters: [], scenes: [], props: [],
+      era: null, relationshipNetwork: null, episodes: [], composedVideoUrl: '',
+      currentStep: 0, maxReachedStep: 0,
+    })
+    console.log('[pilot] 新增项目：进入向导步骤0')
+  },
+
+  /** 首页「继续创作」：加载已有项目全量数据（creator 写入的同样可读），断点续作 */
+  loadProject: async (projectId, name) => {
+    console.log('[pilot] 加载项目:', projectId, name)
+    // 1) 项目全局数据（风格三要素/era/relationshipNetwork/模型配置）
+    const dataRes = await getProjectDataApi(projectId, 'drama')
+    const pdata = (dataRes.data ?? {}) as Record<string, any>
+    // 2) 角色/场景/道具资产行（a.data 即实体 JSON，按 orderIndex 排序）
+    const assetsRes = await listProjectAssetsApi(projectId, 'character,scene,prop')
+    const rows = (assetsRes.data ?? []) as any[]
+    const byOrder = (a: any, b: any) => (a?.data?.orderIndex ?? 0) - (b?.data?.orderIndex ?? 0)
+    const characters = rows.filter((r) => r.category === 'character').sort(byOrder).map((r) => r.data as Character)
+    const scenes = rows.filter((r) => r.category === 'scene').sort(byOrder).map((r) => r.data as Scene)
+    const props = rows.filter((r) => r.category === 'prop').sort(byOrder).map((r) => r.data as Prop)
+    // 3) 分集列表 → episodeIdMap；4) 第1集数据（topic/summary/episodes）
+    const epListRes = await listDramaEpisodesApi(projectId)
+    const epRows = (epListRes.data ?? []) as any[]
+    const episodeIdMap: Record<number, string> = {}
+    for (const r of epRows) if (r.episode_number != null && r.id) episodeIdMap[r.episode_number] = r.id
+    let topic = '', summary = '', episodes: Episode[] = [], composedVideoUrl = '', version: number | null = null
+    const epId = episodeIdMap[1]
+    if (epId) {
+      const epDataRes = await getDramaEpisodeDataApi(epId)
+      // creator 同源口径：data.episodeData.data 为分集数据，episodeData.version 为乐观锁版本
+      const epRow = (epDataRes.data ?? {}) as Record<string, any>
+      const edata = (epRow.episodeData?.data ?? {}) as Record<string, any>
+      topic = edata.topic ?? ''
+      summary = edata.summary ?? ''
+      episodes = (edata.episodes ?? []) as Episode[]
+      composedVideoUrl = edata.composedVideoUrl ?? ''
+      version = epRow.episodeData?.version ?? null
+    }
+    set({
+      sessionOpen: true,
+      projectId, projectName: name, episodeIdMap, currentEpisodeNumber: 1, episodeDataVersion: version,
+      creationMode: pdata.creationMode ?? 'drama',
+      genre: pdata.genre ?? '', agentType: pdata.agentType ?? 'realism',
+      subStyle: pdata.subStyle ?? '', subStyleHint: pdata.subStyleHint ?? '',
+      artStyle: pdata.artStyle ?? '', artStylePromptHint: pdata.artStylePromptHint ?? '',
+      skills: pdata.skills ?? ['character', 'scene', 'dialogue', 'plot'],
+      textModel: pdata.textModel ?? '', imageModel: pdata.imageModel ?? '', videoModel: pdata.videoModel ?? '',
+      episodeMaxDuration: pdata.episodeMaxDuration ?? 15,
+      era: pdata.era ?? null, relationshipNetwork: pdata.relationshipNetwork ?? null,
+      topic, summary, characters, scenes, props, episodes, composedVideoUrl,
+    })
+    // 5) 图片 URL 还原（assetId → 可访问 URL）
+    await get().hydrateImageUrls()
+    // 6) 断点推断：回到第一个未完成步骤
+    const { maxReached, next } = deriveProgress(get())
+    set({ currentStep: next, maxReachedStep: maxReached })
+    localStorage.setItem(LS_PROJECT, JSON.stringify({ projectId, projectName: name, episodeIdMap }))
+    console.log('[pilot] 项目加载完成, 断点: step', next, 'maxReached', maxReached, `角色${characters.length}/场景${scenes.length}/道具${props.length}/片段${episodes.length}`)
+  },
+
+  /** 返回项目列表首页：清空全部工作态 */
+  resetSession: () => {
+    localStorage.removeItem(LS_PROJECT)
+    set({
+      sessionOpen: false,
+      projectId: null, projectName: '', episodeIdMap: {}, currentEpisodeNumber: 1, episodeDataVersion: null,
+      topic: '', script: '', summary: '', characters: [], scenes: [], props: [],
+      era: null, relationshipNetwork: null, episodes: [], composedVideoUrl: '',
+      currentStep: 0, maxReachedStep: 0,
+    })
+    console.log('[pilot] 返回项目列表')
+  },
+
   /** 步骤0：项目创建三连（projects → drama/episodes → 本地存 episodeIdMap） */
   createProject: async (name) => {
     const id = crypto.randomUUID()
@@ -152,7 +266,7 @@ export const usePilotStore = create<PilotState>((set, get) => ({
     const episodeId = (epRes.data as { id: string })?.id
     if (!episodeId) throw new Error('分集创建未返回 episodeId')
     const episodeIdMap = { 1: episodeId }
-    set({ projectId: id, projectName: name, episodeIdMap })
+    set({ sessionOpen: true, projectId: id, projectName: name, episodeIdMap })
     localStorage.setItem(LS_PROJECT, JSON.stringify({ projectId: id, projectName: name, episodeIdMap }))
     console.log('[pilot] 项目创建完成, episodeIdMap:', episodeIdMap)
   },

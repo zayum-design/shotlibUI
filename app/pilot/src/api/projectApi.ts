@@ -44,6 +44,29 @@ export async function createProjectApi(
   });
 }
 
+/** 项目列表条目（对照后端 CreatorProjectEntity；列表页展示用宽松类型） */
+export interface ProjectListItem {
+  id: string;
+  name: string;
+  category?: string;
+  type?: string;
+  cover_url?: string | null;
+  episode_count?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+/**
+ * GET /api/creator/projects?status=active
+ * 当前用户项目列表（分页；与 creator 项目列表同源，pilot 建的项目 creator 也可见）
+ */
+export async function listProjectsApi(
+  status: 'active' | 'trashed' = 'active',
+): Promise<ApiResponse<{ items?: ProjectListItem[]; list?: ProjectListItem[]; total?: number } & ProjectListItem[]>> {
+  console.log('[pilot-api] GET /api/creator/projects status:', status);
+  return apiRequest(buildUrl('/api/creator/projects', { status }), { method: 'GET' });
+}
+
 /** 项目全局数据保存请求体（契约 §10；来源对照 SaveProjectDataRequest） */
 export interface SaveProjectDataBody {
   /** 固定 'drama' */
