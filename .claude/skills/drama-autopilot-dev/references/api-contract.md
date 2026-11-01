@@ -87,15 +87,23 @@
 ## 5. 场景图（步骤 7，逐场景循环）
 
 - `POST /image-processing/generate` ✅preview
-- body：`{prompt*(=buildSceneFullPrompt 拼接：imagePrompt+画风+「纯场景、无人物」后缀), model, numImages(默认4), globalPrompt?, aspectRatio?, promptType:'scene', assetType:'scene_image', episodeNumber:0, projectType:'drama', referenceImages?, sceneMultiView?, projectId?, async, preview}`
+- ⚠️ **body 为后端 DTO 嵌套结构**（`image-processing.dto.ts:175` ImageProcessingRequest；已核对，契约初版描述的扁平结构有误）：
+```json
+{
+  "modelId": "<模型>", "type": "generation", "async": true, "preview": false,
+  "projectType": "drama", "projectId": "<项目id>", "assetType": "scene_image", "episodeNumber": 0,
+  "data": { "modelId": "<模型>", "prompt": "<globalPrompt，prompt 已拼进>", "promptType": "scene",
+            "aspectRatio": "...", "numImages": 4, "sceneMultiView": false, "referenceImages": [] }
+}
+```
+- globalPrompt **由前端以中文逗号拼进 prompt**（creator sceneApi.ts:89 逐行口径：`${globalPrompt}，${prompt}`），不是独立字段
 - 响应（同步）：`{images[], assetIds[], modelId, type, processingTime, prompt, metadata}`；async：`{jobId,status}`（job result 同同步结构）
-- 单视角重生成：同端点带 `viewAngle/viewIndex/referenceImageUrl`
-- 源：`backend/src/apps/portal/creator/shared/processing/image/image-processing.controller.ts:75`；前端 `sceneApi.ts:156-230`
-- 保存：scene.imageAssetIds = 返回 assetIds（权威字段）
+- 单视角重生成：同端点 `data.referenceImages=[原图]`（creator 视角图走独立请求体，见 sceneApi.ts buildSceneViewRequestBody，带 viewAngle/viewIndex）
+- 源：`backend/src/apps/portal/creator/shared/processing/image/image-processing.controller.ts:75`；前端 `sceneApi.ts:78-110`
 
 ## 6. 道具图（步骤 8，逐道具循环）
 
-- 同 `/image-processing/generate`，`promptType:'prop'`, `assetType:'prop_image'`, numImages=1
+- 同 `/image-processing/generate` 嵌套 body，`data.promptType:'prop'`、顶层 `assetType:'prop_image'`、numImages=1
 - prompt = buildPropFullPrompt（`imagePrompt+「纯道具特写、无人物、纯色背景」后缀`），源 `propApi.ts`
 - 保存：prop.imageAssetIds
 
