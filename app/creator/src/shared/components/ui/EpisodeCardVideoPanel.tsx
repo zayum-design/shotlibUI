@@ -7,12 +7,13 @@ import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflo
 import { message } from '@/shared/utils/message';
 import type { Episode, ModelConfig } from '../../types';
 import { getVideoResolutionOptions } from '@/shared/utils/videoResolution';
+import { parseVideoNamingFromUrl } from '@/modules/create/drama/workflow/stores/workflowStore.episode.video-naming';
 
 interface EpisodeCardVideoPanelProps {
   episode: Episode;
   aspectRatioClass: string;
-  currentVideo: { url: string; generationMode?: string } | null;
-  allVideos: { url: string; generationMode?: string }[];
+  currentVideo: { url: string; generationMode?: string; resolution?: string } | null;
+  allVideos: { url: string; generationMode?: string; resolution?: string }[];
   currentVideoIndex: number;
   handlePrevVideo: () => void;
   handleNextVideo: () => void;
@@ -71,6 +72,15 @@ export const EpisodeCardVideoPanel: React.FC<EpisodeCardVideoPanelProps> = ({
       setDeriving(false);
     }
   };
+
+  // 当前显示视频自身的分辨率（用于右上角徽标，如 "480p 最新"）：
+  // 优先取历史快照记录的 resolution；当前视频无快照字段则从规范 URL 解析；
+  // 旧资产 URL 解析不到时回退到片段当前分辨率设置
+  const currentVideoResolution = useMemo(() => {
+    const item = allVideos[currentVideoIndex];
+    if (!item) return undefined;
+    return item.resolution ?? parseVideoNamingFromUrl(item.url)?.resolution ?? episode.videoResolution ?? undefined;
+  }, [allVideos, currentVideoIndex, episode.videoResolution]);
 
   // 检查 taskQueueStore 中是否有同一片段的活跃视频任务
   const hasRunningTask = useTaskQueueStore((state) =>
@@ -210,10 +220,10 @@ export const EpisodeCardVideoPanel: React.FC<EpisodeCardVideoPanelProps> = ({
                 {currentVideoIndex + 1} / {allVideos.length}
               </div>
             )}
-            {/* 完成标记 */}
+            {/* 完成标记（前置当前视频分辨率，如 "480p 最新"） */}
             <div className="absolute top-2 right-2 bg-accent-success text-white text-xs px-2 py-1 rounded-full flex items-center gap-1">
               <CheckCircle2 size={12} />
-              {currentVideoIndex === 0 ? '最新' : '历史'}
+              {currentVideoResolution ? `${currentVideoResolution} ` : ''}{currentVideoIndex === 0 ? '最新' : '历史'}
             </div>
             {/* 生成方式标记 */}
             {currentVideo.generationMode && (
