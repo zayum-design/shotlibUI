@@ -35,12 +35,14 @@ function loadFile(file: string): string {
  * @param duration 目标时长(秒,已夹取 4~15)
  * @param ratio    画幅(adaptive 时为空串)
  * @param referenceList 参考媒体清单文本(标签/角色/用途说明;无参考图时为空串)
+ * @param extraOverlayFile 可选的调用模式专属护栏;仅 direct 传入,skill 保持原提示词
  */
 export function buildH3SkillSystemPrompt(
   mode: H3SkillMode,
   duration: number,
   ratio: string,
   referenceList: string,
+  extraOverlayFile?: string,
 ): string {
   const tpl = loadFile('skill-system-prompt.md');
   const baseGuide = loadFile('references-base-en.txt');
@@ -58,7 +60,8 @@ export function buildH3SkillSystemPrompt(
       .replaceAll('{{BASE_GUIDE}}', baseGuide)
       .replaceAll('{{REF_GUIDE}}', refGuide) +
     '\n\n---\n\n' +
-    voiceoverGuard;
+    voiceoverGuard +
+    (extraOverlayFile ? '\n\n---\n\n' + loadFile(extraOverlayFile) : '');
   return prompt;
 }
 

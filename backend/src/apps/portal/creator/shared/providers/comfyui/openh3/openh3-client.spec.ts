@@ -259,6 +259,15 @@ describe('extractOpenH3Dialogue(<d> 台词锁定提取)', () => {
     expect(out.intent).toBe(src);
   });
 
+  it('台词后缀画外音注记也携带权威元数据,普通 delivery 注记不误判', () => {
+    const src =
+      '【分镜4 | 3s】双手掀牌,{请开牌。}（画外音，短促，一字一顿）。' +
+      '另一人只是压低声音,{坐下。}（音量提高）。';
+    const out = extractOpenH3Dialogue(src);
+    expect(out.dialogue[0].voiceover?.source).toBe('narration');
+    expect(out.dialogue[1].voiceover).toBeUndefined();
+  });
+
   it('门外画外音与开放结尾携带权威音频元数据', () => {
     const src =
       '粗嗓门从门缝挤进来{林公子！王管事传话——期限改明日巳时！}' +

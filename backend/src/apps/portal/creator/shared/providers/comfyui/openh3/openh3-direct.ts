@@ -73,6 +73,7 @@ export function buildOpenH3DirectMessages(opts: {
     opts.duration,
     opts.ratio,
     refList,
+    'overlay-direct-semantics.md',
   );
   const parts: unknown[] = [];
   if (opts.imageUrls.length) {
@@ -120,8 +121,9 @@ export function inspectOpenH3DirectOutput(
   text: string,
   dialogue: OpenH3DialogueLine[],
   pictureCount: number,
+  sourcePrompt?: string,
 ): OpenH3DirectInspection {
-  return inspectH3OutputQuality({ mode, text, dialogue, pictureCount });
+  return inspectH3OutputQuality({ mode, text, dialogue, pictureCount, sourcePrompt });
 }
 
 /** 保持原调用接口;需要指标时改用 inspectOpenH3DirectOutput */
@@ -130,8 +132,9 @@ export function validateOpenH3DirectOutput(
   text: string,
   dialogue: OpenH3DialogueLine[],
   pictureCount: number,
+  sourcePrompt?: string,
 ): string | null {
-  return inspectOpenH3DirectOutput(mode, text, dialogue, pictureCount).invalid;
+  return inspectOpenH3DirectOutput(mode, text, dialogue, pictureCount, sourcePrompt).invalid;
 }
 
 /** 提交 direct 写作(POST {base}/v1/ir-write;sidecar 薄代理转发 vLLM,超时给足 10 分钟) */

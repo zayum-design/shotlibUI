@@ -3,6 +3,7 @@
  */
 describe('MinimaxH3IrService v4 缓存懒失效', () => {
   let ServiceClass: any;
+  let assembleInputs: any;
   let oldEnv: Record<string, string | undefined>;
   const inputs = {
     prompt: '当前提示词{台词}',
@@ -37,6 +38,7 @@ describe('MinimaxH3IrService v4 缓存懒失效', () => {
     process.env.MINIMAXH3_IR_OPENH3_URL = 'http://sidecar.test';
     process.env.MINIMAXH3_IR_RETRY_DELAY_MS = '0';
     ServiceClass = require('./minimaxh3-ir.service').MinimaxH3IrService;
+    assembleInputs = require('./minimaxh3-ir.service').assembleMinimaxH3IrInputs;
   });
 
   afterAll(() => {
@@ -112,5 +114,24 @@ describe('MinimaxH3IrService v4 缓存懒失效', () => {
     expect(svc.callContextIrApiLoop).toHaveBeenCalledTimes(1);
     release('新优化结果');
     await expect(Promise.all([p1, p2])).resolves.toEqual(['新优化结果', '新优化结果']);
+  });
+
+  it('direct 使用独立 v5-direct 签名,旧 direct 缓存懒失效且 official/skill 公式不变', () => {
+    const assembled = assembleInputs({
+      isFl2v: false,
+      isR2v: true,
+      prompt: '分镜提示词',
+      referenceImageUrls: ['https://oss/ref.png'],
+    });
+    const officialSig = require('crypto')
+      .createHash('sha1')
+      .update('v4\nhttps://oss/ref.pngreference_image')
+      .digest('hex');
+    const directSig = require('crypto')
+      .createHash('sha1')
+      .update('v5-direct\nhttps://oss/ref.pngreference_image')
+      .digest('hex');
+    expect(assembled.imagesSig).toBe(directSig);
+    expect(assembled.imagesSig).not.toBe(officialSig);
   });
 });

@@ -156,6 +156,38 @@ class LockedDialogueTest(unittest.TestCase):
         self.assertEqual(result, {"action": "removed_stale", "count": 0})
         self.assertNotIn("【锁定台词——最高优先级", messages[1]["content"][0]["text"])
 
+    def test_character_annotation_in_dialogue_is_stripped(self):
+        self.assertEqual(
+            ir_sidecar.extract_locked_dialogues(
+                "{巫姑（<Picture 8>，<Picture 4>，苍老威严的老年女声，音色沙哑低沉，"
+                "语速缓慢一字一顿，语气多疑冷峻，标准普通话，无明显口音），"
+                "那道光救了我，他们不是祸根。}"
+            ),
+            [("Chinese", "巫姑，那道光救了我，他们不是祸根。")],
+        )
+
+    def test_pure_picture_annotation_and_inline_annotation_stripped(self):
+        self.assertEqual(
+            ir_sidecar.extract_locked_dialogues("{巫姑（<Picture 1>，<Picture 2>）救了我}"),
+            [("Chinese", "巫姑救了我")],
+        )
+        self.assertEqual(
+            ir_sidecar.extract_locked_dialogues("{住手！巫姑（，，苍老女声）是我师父}"),
+            [("Chinese", "住手！巫姑是我师父")],
+        )
+
+    def test_legitimate_parentheses_preserved(self):
+        self.assertEqual(
+            ir_sidecar.extract_locked_dialogues(
+                "{你（还愣着干什么？）倒是说话啊}"
+            ),
+            [("Chinese", "你（还愣着干什么？）倒是说话啊")],
+        )
+        self.assertEqual(
+            ir_sidecar.extract_locked_dialogues("{我叫（停顿）巫姑}"),
+            [("Chinese", "我叫（停顿）巫姑")],
+        )
+
     def test_picture_is_removed_only_from_guard_dialogue(self):
         messages = [
             {

@@ -200,8 +200,12 @@ const MAX_IR_REFERENCE_IMAGES = 9;
  * 永远不一致,衍生片段 IR 被双跑)。v3 起 IR 输入=片段基础态,预热与提交天然同源。
  * v4(2026-11-01):新增画外音结构、对白纯度与音乐一致性质量门;旧 official/skill/direct
  * 成功产物未经过新校验,按片段使用时懒重算一次,成功后正常复用。
+ * v5-direct(2026-11-02):仅 openh3 direct 缓存签名升级——新增 Subject/speaker 对齐、
+ * 源色彩与牌面视觉事实质量门;旧 direct 坏稿缓存下次使用时一次性懒重算。official/skill
+ * 缓存签名保持 v4,不做无谓整体失效。
  */
 const IR_INPUT_SCHEMA_VERSION = 'v4';
+const IR_DIRECT_SCHEMA_VERSION = 'v5-direct';
 
 /**
  * 组装 IR 输入(单一来源):与 comfyui-video.adapter.ts submit() 的
@@ -245,13 +249,25 @@ export function assembleMinimaxH3IrInputs(opts: {
     : opts.isR2v
       ? (opts.referenceImageUrls || []).filter(Boolean).slice(0, MAX_IR_REFERENCE_IMAGES)
       : [];
+  // fixes-20261101-1 引用越界治理:r2v 参考图截断到 9 张后,prompt 里超出范围的
+  // <Picture N> 引用必须同步剔除——否则 skill 校验「输出引用越界 <Picture 10>(附件共 9 张)」
+  // 确定性失败(实测 11 张参考图片段 3 次提交全部白跑:每次 IR 内部重试2次×5分钟硬超时)。
+  // 只剔除标签本身,不重编号(1~9 保持原序号,与保留附件一一对应)。
+  if (opts.isR2v) {
+    const kept = imageUrls.length;
+    if ((opts.referenceImageUrls || []).filter(Boolean).length > kept) {
+      prompt = prompt.replace(/<Picture (\d+)>/g, (m, n) =>
+        Number(n) > kept ? '' : m,
+      );
+    }
+  }
   const imageRoles = opts.isFl2v
     ? ['first_frame', 'last_frame']
     : imageUrls.map(() => 'reference_image');
   const imagesSig = createHash('sha1')
     .update(
-      // 首行为口径版本号(IR_INPUT_SCHEMA_VERSION):口径升级时旧行整体失效(见该常量注释)
-      `${IR_INPUT_SCHEMA_VERSION}\n` +
+      // 首行为口径版本号(direct 使用独立版本,official/skill 不受影响;旧 direct 坏稿懒重算)
+      `${IR_BACKEND === 'openh3' && IR_OPENH3_MODE === 'direct' ? IR_DIRECT_SCHEMA_VERSION : IR_INPUT_SCHEMA_VERSION}\n` +
       imageUrls
         .map((url, i) => `${url}${imageRoles[i] || ''}`)
         .join('\n'),
@@ -1580,11 +1596,12 @@ export class MinimaxH3IrService {
       .replace(/^```[a-zA-Z]*\s*\n/, '')
       .replace(/\n```\s*$/, '')
       .trim();
-    const { invalid, metrics } = inspectOpenH3DirectOutput(
+    const { invalid, metrics, skipReasons } = inspectOpenH3DirectOutput(
       mode,
       text,
       dialogue,
       inputs.imageUrls.length,
+      inputs.prompt,
     );
     this.emit(
       'log',
@@ -1593,7 +1610,10 @@ export class MinimaxH3IrService {
         `duplicate=${metrics.duplicateCount} unlocked=${metrics.unlockedCount} markerLeak=${metrics.markerLeakCount} ` +
         `bareLang=${metrics.bareLanguageTagCount} malformed=${metrics.malformedDialogueTagCount} ` +
         `voiceover=${metrics.voiceoverCount} voiceoverBad=${metrics.voiceoverInvalidCount} ` +
-        `musicConflict=${metrics.musicContradictionCount} ` +
+        `musicConflict=${metrics.musicContradictionCount} subjectBad=${metrics.subjectInvalidCount} ` +
+        `speakerBad=${metrics.speakerInvalidCount} semanticBad=${metrics.semanticInvalidCount} ` +
+        `semanticSkip=${metrics.semanticSkipCount} ` +
+        (skipReasons.length ? `skip=${skipReasons.join(' / ')} ` : '') +
         `finishReason=${resp.finishReason || '(none)'} accepted=${invalid === null}`,
     );
     if (invalid) {

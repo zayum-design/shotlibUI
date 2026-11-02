@@ -178,7 +178,15 @@ export function extractOpenH3Dialogue(
    * 只按当前说话子句的强证据识别画外音,不按“手机/门口”等单词猜测。
    * 输出 source 供 sidecar 与质量门使用,普通可见角色保持 undefined。
    */
-  const detectVoiceover = (beforeIdx: number): OpenH3VoiceoverMeta | undefined => {
+  const detectVoiceover = (beforeIdx: number, afterIdx: number): OpenH3VoiceoverMeta | undefined => {
+    // 台词后的短注记也是权威信号,如「{请开牌。}（画外音，短促，一字一顿）」。
+    // 只读取紧邻的一对括号,不扫描后续动作句,避免把下一句画外音传染给当前可见台词。
+    const suffix = intent
+      .slice(afterIdx, afterIdx + 100)
+      .match(/^\s*[（(]([^（）()\n]{0,80})[）)]/);
+    if (suffix && /(?:画外音|off-screen|voiceover)/i.test(suffix[1])) {
+      return { source: 'narration', cue: suffix[0].trim() };
+    }
     // 看台词前 240 字内全部子句,但只在“当前说话子句”或“紧邻前一句(反应句)”中找画外音信号,
     // 避免跨句污染(如「门外画外音…。苏杰低声说{…}」不应把苏杰标成画外音)。
     const recent = intent.slice(Math.max(0, beforeIdx - 240), beforeIdx);
@@ -294,7 +302,7 @@ export function extractOpenH3Dialogue(
     if (!mapped) continue;
     const content = cleanDialogueText(m[2] || '');
     const speaker = attributeSpeaker(m.index!);
-    const voiceover = detectVoiceover(m.index!);
+    const voiceover = detectVoiceover(m.index!, m.index! + m[0].length);
     picks.push({
       start: m.index!,
       end: m.index! + m[0].length,
@@ -326,7 +334,7 @@ export function extractOpenH3Dialogue(
       (/\s/.test(content) || /[.!?…,。！？，]["'”’)\]]*$/.test(content));
     if (!content || (!hasChinese && !isEnglishDialogue)) continue;
     const speaker = attributeSpeaker(m.index!);
-    const voiceover = detectVoiceover(m.index!);
+    const voiceover = detectVoiceover(m.index!, m.index! + m[0].length);
     picks.push({
       start: m.index!,
       end: m.index! + m[0].length,

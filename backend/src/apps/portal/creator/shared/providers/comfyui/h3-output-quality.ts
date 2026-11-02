@@ -24,11 +24,17 @@ export interface OpenH3DirectDialogueMetrics {
   voiceoverCount: number;
   voiceoverInvalidCount: number;
   musicContradictionCount: number;
+  subjectInvalidCount: number;
+  speakerInvalidCount: number;
+  semanticInvalidCount: number;
+  semanticSkipCount: number;
 }
 
 export interface OpenH3DirectInspection {
   invalid: string | null;
   metrics: OpenH3DirectDialogueMetrics;
+  /** 新增语义检查的保守跳过原因;不放宽原有结构/台词/音频校验 */
+  skipReasons: string[];
 }
 
 export interface H3OutputQualityOptions {
@@ -36,6 +42,8 @@ export interface H3OutputQualityOptions {
   text: string;
   dialogue: OpenH3DialogueLine[];
   pictureCount: number;
+  /** direct 传入原始提示词以启用源语义校验;skill/旧调用缺省时行为不变 */
+  sourcePrompt?: string;
 }
 
 interface MatchedDialogue {
@@ -167,6 +175,257 @@ function musicContradiction(soundscape: string, music: string): boolean {
   return negative > 0;
 }
 
+interface SubjectAlias {
+  alias: string;
+  normalized: string;
+  subject: number;
+}
+
+interface SubjectIndex {
+  aliases: SubjectAlias[];
+  environments: Set<number>;
+  skipReasons: string[];
+}
+
+interface SemanticAnalysis {
+  subjectIssues: string[];
+  speakerIssues: string[];
+  semanticIssues: string[];
+  skipReasons: string[];
+}
+
+const escapeQualityRegExp = (value: string): string =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const normalizeSubjectAlias = (value: string): string =>
+  value.trim().toLocaleLowerCase().replace(/\s+/g, ' ');
+const maskDialogue = (value: string): string =>
+  value.replace(/<d>[\s\S]*?<\/d>/g, (tag) => ' '.repeat(tag.length));
+
+/** 只接受定义中明确写出的中英双语文名,不猜拼音或靠图片顺序推断身份 */
+function buildSubjectIndex(text: string): SubjectIndex {
+  const definitions = section(text, 'subject_definitions', 'summary');
+  const environments = new Set<number>();
+  const candidates = new Map<string, SubjectAlias[]>();
+  for (const match of definitions.matchAll(/<Subject\s+(\d+)>\s+is\s+([^\n]+)/gi)) {
+    const subject = Number(match[1]);
+    const body = match[2];
+    if (/\benvironment\b/i.test(body)) environments.add(subject);
+    const named = body.match(
+      /^(?:the\s+)?(?:character\s+)?([A-Za-z][A-Za-z .'-]{0,50}?)\s*\(([\p{Script=Han}·]{2,12})\)/u,
+    );
+    if (!named) continue;
+    for (const alias of [named[1].trim(), named[2].trim()]) {
+      const item = { alias, normalized: normalizeSubjectAlias(alias), subject };
+      candidates.set(item.normalized, [...(candidates.get(item.normalized) || []), item]);
+    }
+  }
+  const aliases: SubjectAlias[] = [];
+  const skipReasons: string[] = [];
+  for (const [normalized, items] of candidates) {
+    const subjects = new Set(items.map((item) => item.subject));
+    if (subjects.size !== 1) {
+      skipReasons.push(`角色别名 ${items[0].alias} 对应多个 Subject,跳过该别名绑定检查`);
+      continue;
+    }
+    aliases.push(items[0]);
+  }
+  aliases.sort((a, b) => b.alias.length - a.alias.length);
+  return { aliases, environments, skipReasons };
+}
+
+function aliasPattern(alias: string, suffix = ''): RegExp {
+  const escaped = escapeQualityRegExp(alias);
+  // 英文名加单词边界,中文名按原文精确匹配;不猜测其他别名
+  const body = /[A-Za-z]/.test(alias)
+    ? `(?<![A-Za-z])${escaped}(?![A-Za-z])`
+    : escaped;
+  return new RegExp(`${body}${suffix}`, 'giu');
+}
+
+function validateDetailedSubjectReferences(
+  text: string,
+  index: SubjectIndex,
+): string[] {
+  const detailed = maskDialogue(section(text, 'detailed_description', 'overall_soundscape'));
+  const issues: string[] = [];
+  const seenAliases = new Set<string>();
+  for (const item of index.aliases) {
+    for (const match of detailed.matchAll(aliasPattern(item.alias))) {
+      // 每名角色只校验首次具名引用,避免把后续反应/旁听者的自然裸名提及全部判错
+      if (seenAliases.has(item.normalized)) continue;
+      seenAliases.add(item.normalized);
+      const before = detailed.slice(Math.max(0, match.index! - 100), match.index!);
+      // <Subject 2>, He Yiguan (荷一官) 中的中文括号名与英文名是同一引用,不重复要求标签
+      const bilingualContinuation = index.aliases.some(
+        (other) =>
+          other.subject === item.subject &&
+          other.alias !== item.alias &&
+          (before.endsWith(`${other.alias} (`) || before.endsWith(`${other.alias}(`)),
+      );
+      if (bilingualContinuation) continue;
+      const binding = before.match(/<Subject\s+(\d+)>(?:\s*\(S\d+\))?\s*,\s*$/i);
+      if (!binding || Number(binding[1]) !== item.subject) {
+        issues.push(
+          `${item.alias} 缺少正确的视觉 <Subject ${item.subject}> 紧邻绑定` +
+            (binding ? `(实际为 Subject ${binding[1]})` : ''),
+        );
+      }
+    }
+  }
+  return issues;
+}
+
+interface VocalCandidate {
+  position: number;
+  key: string;
+  voiceId: number;
+}
+
+/** 从输出自身还原说话主体;输入 speaker 为空时仍能检查实际发声顺序 */
+function resolveVisibleVocalBinding(
+  text: string,
+  match: MatchedDialogue,
+  index: SubjectIndex,
+): { key: string; voiceId: number } | undefined {
+  const shotStart = Math.max(0, text.lastIndexOf('[Shot ', match.start));
+  const before = maskDialogue(text.slice(shotStart, match.start));
+  const candidates: VocalCandidate[] = [];
+  for (const subject of before.matchAll(/<Subject\s+(\d+)>(?:\s*\(S(\d+)\))?/gi)) {
+    candidates.push({
+      position: subject.index!,
+      key: `subject:${Number(subject[1])}`,
+      voiceId: Number(subject[2] || 0),
+    });
+  }
+  for (const item of index.aliases) {
+    for (const alias of before.matchAll(aliasPattern(item.alias, '(?:\\s*\\(S(\\d+)\\))?'))) {
+      candidates.push({
+        position: alias.index!,
+        key: `subject:${item.subject}`,
+        voiceId: Number(alias[1] || 0),
+      });
+    }
+  }
+  candidates.sort((a, b) => a.position - b.position);
+  const current = candidates[candidates.length - 1];
+  if (!current) return undefined;
+  if (current.voiceId) return { key: current.key, voiceId: current.voiceId };
+  const previous = [...candidates]
+    .reverse()
+    .find((candidate) => candidate.key === current.key && candidate.voiceId > 0);
+  return { key: current.key, voiceId: previous?.voiceId || 0 };
+}
+
+function validateVisibleSpeakers(
+  text: string,
+  matched: MatchedDialogue[],
+  index: SubjectIndex,
+): { issues: string[]; skipReasons: string[] } {
+  const visible = matched.filter((match) => !match.input.voiceover);
+  const resolved = visible.map((match) => resolveVisibleVocalBinding(text, match, index));
+  if (resolved.some((binding) => !binding)) {
+    return {
+      issues: [],
+      skipReasons: ['部分可见台词缺少可解析的输出说话主体,跳过整组 speaker 顺序校验'],
+    };
+  }
+  const issues: string[] = [];
+  const expectedBySubject = new Map<string, number>();
+  const subjectByVoice = new Map<number, string>();
+  resolved.forEach((binding, i) => {
+    const current = binding!;
+    const subject = Number(current.key.split(':')[1]);
+    if (index.environments.has(subject)) {
+      issues.push(`环境 <Subject ${subject}> 被绑定为普通台词说话人`);
+    }
+    let expected = expectedBySubject.get(current.key);
+    if (!expected) {
+      expected = expectedBySubject.size + 1;
+      expectedBySubject.set(current.key, expected);
+    }
+    if (!current.voiceId) {
+      issues.push(`第 ${i + 1} 句可见台词的 <Subject ${subject}> 缺少 (S${expected})`);
+      return;
+    }
+    if (current.voiceId !== expected) {
+      issues.push(
+        `第 ${i + 1} 句可见台词 <Subject ${subject}> 应复用/使用 (S${expected}),实际为 (S${current.voiceId})`,
+      );
+    }
+    const owner = subjectByVoice.get(current.voiceId);
+    if (owner && owner !== current.key) {
+      issues.push(`(S${current.voiceId}) 同时绑定 ${owner} 与 ${current.key}`);
+    } else {
+      subjectByVoice.set(current.voiceId, current.key);
+    }
+  });
+  return { issues, skipReasons: [] };
+}
+
+function validateSourceVisualSemantics(sourcePrompt: string, text: string): string[] {
+  const detailed = section(text, 'detailed_description', 'overall_soundscape');
+  const opening = detailed.split(/\[Shot\s+1\]/i)[0];
+  const issues: string[] = [];
+  // 只认源文明确的肯定式高饱和要求;通用禁令中的“禁过于饱和”不会命中
+  const sourceHighSaturation = /画面[^。\n]{0,16}高饱和|高饱和(?:画面|色调|色彩)/.test(sourcePrompt);
+  if (
+    sourceHighSaturation &&
+    /desaturated|low[-\s]saturation|muted (?:color|colour|palette)/i.test(opening)
+  ) {
+    issues.push('源分镜明确要求高饱和,全局风格却写成 desaturated/low-saturation');
+  }
+  if (
+    /desaturated|low[-\s]saturation/i.test(opening) &&
+    /high[-\s]saturation|highly saturated/i.test(opening)
+  ) {
+    issues.push('全局色彩描述同时包含低饱和与高饱和');
+  }
+
+  const sourceShots = new Map<number, string>();
+  for (const match of sourcePrompt.matchAll(/【分镜\s*(\d+)[^】]*】([\s\S]*?)(?=【分镜\s*\d+|$)/g)) {
+    sourceShots.set(Number(match[1]), match[2]);
+  }
+  const outputShots = new Map<number, string>();
+  for (const match of detailed.matchAll(/\[Shot\s+(\d+)\]([\s\S]*?)(?=\[Shot\s+\d+\]|$)/gi)) {
+    outputShots.set(Number(match[1]), match[2]);
+  }
+  for (const [shot, source] of sourceShots) {
+    if (!/点数未露|点数未见|将见点数未见|牌面(?:内容)?(?:悬而)?未露|牌面将露未露|牌面不出现可辨认文字数字/.test(source)) {
+      continue;
+    }
+    const output = maskDialogue(outputShots.get(shot) || '');
+    if (!output) continue;
+    const valueRevealPatterns = [
+      /\breveal(?:ing|s)?\s+(?:the\s+)?(?:card\s+)?(?:numbers?|ranks?|values?|points?)\b/gi,
+      /\b(?:numbers?|ranks?|values?|points?)\s+(?:are|become|becomes)\s+(?:fully\s+)?(?:visible|readable|exposed)\b/gi,
+    ];
+    const revealsValues = valueRevealPatterns.some((pattern) =>
+      [...output.matchAll(pattern)].some((match) => {
+        // without/before/stop 等否定或拦截语境不算“牌面已经可见”
+        const before = output.slice(Math.max(0, match.index! - 40), match.index!);
+        return !/(?:without|before|stop(?:ping)?|avoid(?:ing)?|until|not)\s+$/i.test(before);
+      }),
+    );
+    if (revealsValues) issues.push(`[Shot ${shot}] 源分镜要求牌面未露,输出却明确写出点数/牌面可见`);
+  }
+  return issues;
+}
+
+function analyzeDirectSemantics(
+  sourcePrompt: string,
+  text: string,
+  matched: MatchedDialogue[],
+): SemanticAnalysis {
+  const index = buildSubjectIndex(text);
+  const speakers = validateVisibleSpeakers(text, matched, index);
+  return {
+    subjectIssues: validateDetailedSubjectReferences(text, index),
+    speakerIssues: speakers.issues,
+    semanticIssues: validateSourceVisualSemantics(sourcePrompt, text),
+    skipReasons: [...index.skipReasons, ...speakers.skipReasons],
+  };
+}
+
 /** skill/direct 共用检查;所有指标先于任何校验提前返回计算 */
 export function inspectH3OutputQuality(
   opts: H3OutputQualityOptions,
@@ -220,6 +479,9 @@ export function inspectH3OutputQuality(
     section(text, 'overall_soundscape', 'non_diegetic_music'),
     section(text, 'non_diegetic_music'),
   );
+  const semantics = opts.sourcePrompt
+    ? analyzeDirectSemantics(opts.sourcePrompt, text, matched)
+    : undefined;
   const metrics: OpenH3DirectDialogueMetrics = {
     lockedCount,
     verbatimCount: matched.length,
@@ -232,6 +494,10 @@ export function inspectH3OutputQuality(
     voiceoverCount,
     voiceoverInvalidCount: voiceoverIssues.length,
     musicContradictionCount: musicConflict ? 1 : 0,
+    subjectInvalidCount: semantics?.subjectIssues.length || 0,
+    speakerInvalidCount: semantics?.speakerIssues.length || 0,
+    semanticInvalidCount: semantics?.semanticIssues.length || 0,
+    semanticSkipCount: semantics?.skipReasons.length || 0,
   };
 
   let invalid = validateH3SkillOutput(mode, text);
@@ -255,5 +521,14 @@ export function inspectH3OutputQuality(
     invalid = `画外音结构不完整: ${voiceoverIssues[0]}`;
   }
   if (!invalid && musicConflict) invalid = 'overall_soundscape 与 non_diegetic_music 配乐语义冲突';
-  return { invalid, metrics };
+  if (!invalid && semantics && semantics.subjectIssues.length > 0) {
+    invalid = `角色 Subject 绑定错误: ${semantics.subjectIssues[0]}`;
+  }
+  if (!invalid && semantics && semantics.speakerIssues.length > 0) {
+    invalid = `说话人编号错误: ${semantics.speakerIssues[0]}`;
+  }
+  if (!invalid && semantics && semantics.semanticIssues.length > 0) {
+    invalid = `源视觉语义冲突: ${semantics.semanticIssues[0]}`;
+  }
+  return { invalid, metrics, skipReasons: semantics?.skipReasons || [] };
 }

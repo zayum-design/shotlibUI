@@ -79,10 +79,42 @@ def _canonical_dialogue_language(raw: str) -> str | None:
     return None
 
 
+_CHARACTER_ANNOTATION_RE = re.compile(
+    r"([一-鿿A-Za-z0-9·]{1,12})[（(]([^（）()]{0,140})[）)]"
+)
+_VOICE_KEYWORDS = re.compile(
+    r"嗓音|音色|语速|语气|普通话|口音|方言|男|女|岁|参考|复刻|遵守|装束|发型|五官|面部|锁定|保持|一致|形象|声线|威严|沙哑|清亮|低沉|高亢",
+    re.I,
+)
+
+
+def _looks_like_character_annotation(inner: str) -> bool:
+    """角色标注括号判定:空/纯逗号残留/逗号分隔项含声线关键词且无句读"""
+    t = (inner or "").strip()
+    if not t:
+        return True
+    if not re.sub(r"[，,\s]", "", t):
+        return True
+    if re.search(r"[。！？!?…—]", t):
+        return False
+    if "，" in inner or "," in inner:
+        return any(_VOICE_KEYWORDS.search(seg) for seg in re.split(r"[，,]", inner))
+    return False
+
+
+def _strip_character_annotations(s: str) -> str:
+    def _repl(m: re.Match) -> str:
+        return m.group(1) if _looks_like_character_annotation(m.group(2)) else m.group(0)
+
+    return _CHARACTER_ANNOTATION_RE.sub(_repl, s)
+
+
 def _clean_locked_dialogue(text: str) -> str:
-    """图片标记不属于口播;所有连续空白(含单换行/tab)与 Nest 同口径归一"""
+    """图片标记不属于口播;所有连续空白(含单换行/tab)与 Nest 同口径归一;
+    角色标注括号(角色名+图引用+声线描述)剥离,保留角色名作为称呼"""
     cleaned = _DIALOGUE_PICTURE_RE.sub("", text or "")
-    return re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return _strip_character_annotations(cleaned)
 
 
 def extract_locked_dialogues(prompt: str) -> list[tuple[str, str]]:
