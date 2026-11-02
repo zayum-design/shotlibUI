@@ -215,6 +215,10 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
   const { removeTask, retryVideoTaskHandler, retryIrTaskHandler, retryImageTaskHandler, skipVideoTaskHandler, cancelTask, completeTask, modelNameMap } = useTaskQueueStore();
   // 模型标签:优先显示注册短名(如「参考生视频 优化版」)，未注册回退原始 id
   const modelLabel = task.modelVariant ? (modelNameMap[task.modelVariant] ?? task.modelVariant) : null;
+  // 视频任务展示提交时锁定的分辨率快照;旧任务无该元数据时不拿当前页面设置回填
+  const videoResolution = task.type.includes('video') && typeof task.metadata?.resolution === 'string'
+    ? task.metadata.resolution.trim()
+    : '';
   const [isRetrying, setIsRetrying] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
   const isActive = task.status === 'pending' || task.status === 'running' || task.status === 'polling';
@@ -536,8 +540,12 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
                   {taskTypeLabels[task.type] || task.type}
                 </Tag>
                 {modelLabel && (
-                  <Tag color="blue" className="text-xs px-1.5 py-0" title={`使用模型: ${task.modelVariant}`}>
-                    {modelLabel}
+                  <Tag
+                    color="blue"
+                    className="text-xs px-1.5 py-0"
+                    title={`使用模型: ${task.modelVariant}${videoResolution ? ` · 分辨率: ${videoResolution}` : ''}`}
+                  >
+                    {modelLabel}{videoResolution ? ` · ${videoResolution}` : ''}
                   </Tag>
                 )}
               </div>

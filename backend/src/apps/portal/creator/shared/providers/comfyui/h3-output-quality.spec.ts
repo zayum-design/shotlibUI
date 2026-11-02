@@ -50,6 +50,31 @@ describe('h3-output-quality 音频协议', () => {
     expect(result.metrics.unlockedCount).toBe(1);
   });
 
+  it('语言切换回归:中英文锁定台词通过,全半角标点等价但文字不得变化', () => {
+    const dialogue: OpenH3DialogueLine[] = [
+      { text: '你中文说得比我还标准！', language: 'Chinese' },
+      { text: "Oh my God, five years! I can't believe it!", language: 'English' },
+    ];
+    const text = makeText({
+      detailed:
+        '[Shot 1] Zhang (S1) says <d>[Chinese] 你中文说得比我还标准!</d> ' +
+        "[Shot 2] Emily (S2) replies <d>[English] Oh my God, five years! I can't believe it!</d>",
+    });
+    const ok = inspectH3OutputQuality({ mode: 'REF2V', text, dialogue, pictureCount: 2 });
+    expect(ok.invalid).toBeNull();
+    expect(ok.metrics).toMatchObject({
+      lockedCount: 2,
+      verbatimCount: 2,
+      missingCount: 0,
+      unlockedCount: 0,
+    });
+
+    const changedWords = text.replace('你中文说得比我还标准!', '你中文说得非常标准!');
+    expect(
+      inspectH3OutputQuality({ mode: 'REF2V', text: changedWords, dialogue, pictureCount: 2 }).invalid,
+    ).toContain('锁定台词未逐字');
+  });
+
   it('裸语言标签与残缺 <d> 都拒绝', () => {
     const bare = makeText({ detailed: '[Shot 1] He says [Chinese] 你好。' });
     expect(inspectH3OutputQuality({ mode: 'REF2V', text: bare, dialogue: [], pictureCount: 1 }).invalid).toContain('裸语言标签');

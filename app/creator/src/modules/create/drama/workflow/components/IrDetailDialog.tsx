@@ -81,6 +81,7 @@ export const IrDetailDialog: React.FC<IrDetailDialogProps> = ({
   referenceImages = [],
 }) => {
   const [detail, setDetail] = useState<EpisodeIrDetail | null | undefined>(undefined);
+  const [detailLoadFailed, setDetailLoadFailed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [activeEntryId, setActiveEntryId] = useState<string | null>(null);
   const detailRequestSeq = useRef(0);
@@ -92,6 +93,26 @@ export const IrDetailDialog: React.FC<IrDetailDialogProps> = ({
     activeTask?.status === 'pending' ||
     activeTask?.status === 'running' ||
     activeTask?.status === 'polling';
+  // 无缓存首次优化:提交后由静态空态切换为真实任务进度,完成后仍由 load() 拉取结果
+  const activeAttempt = Math.max(1, Number(activeTask?.metadata?.irAttempts) || 1);
+  const progressTitle = activeTask?.status === 'completed'
+    ? 'IR 优化完成，正在加载结果…'
+    : activeTask?.status === 'pending'
+      ? 'IR 优化任务排队中…'
+      : activeTask?.status === 'polling'
+        ? 'IR 后端优化中，正在轮询结果…'
+        : activeTask?.status === 'running'
+          ? '正在请求 IR 改写模型…'
+          : '正在提交 IR 优化请求…';
+  const activeStatusLabel = activeTask?.status === 'pending'
+    ? '排队等待'
+    : activeTask?.status === 'polling'
+      ? '轮询中'
+      : activeTask?.status === 'running'
+        ? '模型处理中'
+        : activeTask?.status === 'completed'
+          ? '已完成'
+          : '提交中';
 
   const load = async () => {
     if (!episodeId) return null;
@@ -100,12 +121,16 @@ export const IrDetailDialog: React.FC<IrDetailDialogProps> = ({
       const res = (await fetchEpisodeIrDetailApi(episodeId)) as any;
       const d = (res?.data ?? res?.data?.data ?? null) as EpisodeIrDetail | null;
       // 旧请求晚返回不得覆盖重优化完成后的新详情
-      if (seq === detailRequestSeq.current) setDetail(d);
+      if (seq === detailRequestSeq.current) {
+        setDetail(d);
+        setDetailLoadFailed(false);
+      }
       return d;
     } catch (e) {
       if (seq === detailRequestSeq.current) {
         message.error('加载 IR 详情失败');
         setDetail(null);
+        setDetailLoadFailed(true);
       }
       return null;
     }
@@ -114,6 +139,7 @@ export const IrDetailDialog: React.FC<IrDetailDialogProps> = ({
   useEffect(() => {
     if (open) {
       setDetail(undefined);
+      setDetailLoadFailed(false);
       setSubmitting(false);
       // 重开弹窗时找回同片段在途条目,继续展示真实状态而非重新提交
       const active = useTaskQueueStore.getState().tasks.find(
@@ -146,6 +172,7 @@ export const IrDetailDialog: React.FC<IrDetailDialogProps> = ({
       return;
     }
     if (reprocessing) return;
+    setDetailLoadFailed(false);
     setSubmitting(true);
     try {
       const entryId = await onReoptimize();
@@ -210,24 +237,43 @@ export const IrDetailDialog: React.FC<IrDetailDialogProps> = ({
           <Spin tip="加载中…" />
         </div>
       ) : detail === null ? (
-        // 无优化记录:同样给出优化入口(按钮从记录块剥离,无记录时也能发起首次优化)
-        <div className="flex flex-col gap-4">
-          <ReadonlyPromptBlock text="该片段暂无 IR 优化记录" />
-          {onReoptimize && (
-            <div className="flex justify-end">
-              <Button
-                type="primary"
-                size="small"
-                icon={<RefreshCw size={14} />}
-                loading={reprocessing}
-                onClick={handleReoptimize}
-                className="bg-accent-primary border-0"
-              >
-                重新 IR 优化
-              </Button>
+        reprocessing || (activeTask?.status === 'completed' && !detailLoadFailed) ? (
+          // 首次优化在途:只展示真实进度,不重复显示「暂无记录」与可重复点击按钮
+          <div className="rounded-lg border border-accent-primary/30 bg-accent-primary/5 p-4">
+            <div className="flex items-center gap-2 text-sm text-text-secondary">
+              <Spin size="small" />
+              <span>{progressTitle}</span>
             </div>
-          )}
-        </div>
+            {activeTask ? (
+              <div className="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs text-text-muted">
+                <span>请求进度：第 {activeAttempt} 次改写</span>
+                <span>状态轮询：已查询 {activeTask.pollCount} 次</span>
+                <span>任务状态：{activeStatusLabel}</span>
+              </div>
+            ) : (
+              <div className="mt-2 text-xs text-text-muted">正在创建任务并等待后端受理…</div>
+            )}
+          </div>
+        ) : (
+          // 无优化记录:初始仅显示空态与优化入口;失败后保留真实错误并允许重试
+          <div className="flex flex-col gap-4">
+            <ReadonlyPromptBlock text="该片段暂无 IR 优化记录" />
+            {onReoptimize && (
+              <div className="flex justify-end">
+                <Button
+                  type="primary"
+                  size="small"
+                  icon={<RefreshCw size={14} />}
+                  loading={reprocessing}
+                  onClick={handleReoptimize}
+                  className="bg-accent-primary border-0"
+                >
+                  重新 IR 优化
+                </Button>
+              </div>
+            )}
+          </div>
+        )
       ) : (
         <div className="flex flex-col gap-4">
           {/* 上半:原始提示词(与分镜提示词同渲染样式);标题旁标注片段 id 便于对照 */}

@@ -110,7 +110,8 @@ export interface OpenH3BriefRequest {
  * 从提示词提取台词为 h3ir dialogue 数组,并把原文从 intent 中剥离。两种标记:
  * 1. <d>[语言] ...</d>(官方 skill 口径;语言标签映射到 h3ir 词汇表,未知语言原样保留在 intent);
  * 2. {…}(前端台词标记,如 {最后一张,红桃K。};2026-10-28 实测生产提示词用此格式)——
- *    仅提取内容含中文的段(英文花括号段多为参数/占位,原样保留),语言记 Chinese。
+ *    含中文的段记 Chinese;自然语言英文段(含词间空白或句末标点)记 English;
+ *    参数/数字等花括号占位(如 {ratio_16x9}/{2026})原样保留。
  * 2026-10-28 三轮实测:台词嵌 intent 不被 h3ir 识别为锁定对白(被 D4 拒或被 Q2 丢弃);
  * 顶层 dialogue 字段才是锁定入口,产线逐字保留。
  */
@@ -124,6 +125,37 @@ export function extractOpenH3Dialogue(
   // 被包进 dialogue.text 后模型写作时自然删除,逐字校验永远对不上(连带 Picture 越界)。
   const stripDialoguePictureTags = (s: string): string =>
     (s || '').replace(/<Picture\s+\d+>/g, '').replace(/\s+/g, ' ').trim();
+
+  // 角色标注括号剥离(2026-11-01 stable 片段21实测):片段分解 LLM 会把被称呼者的
+  // 角色标注写进 {} 台词内,如「{巫姑([图5],[图2],苍老威严的老年女声…),那道光救了我}」。
+  // 规则:空括号/纯图引用括号直接删除;图片引用+声线关键词是角色标注强证据,
+  // 即使声线说明末尾带句号也整段删除;保留角色名作为称呼。
+  // 无强证据时,带句读或动作描述的合法括号一律保留,避免误删真实台词。
+  const CHARACTER_ANNOTATION_RE =
+    /([\p{Script=Han}A-Za-z0-9·]{1,12})[（(]([^（）()]{0,140})[）)]/gu;
+  const VOICE_KEYWORDS =
+    /嗓音|音色|语速|语气|普通话|口音|方言|男|女|岁|参考|复刻|遵守|装束|发型|五官|面部|锁定|保持|一致|形象|声线|威严|沙哑|清亮|低沉|高亢/i;
+  const looksLikeCharacterAnnotation = (inner: string): boolean => {
+    const t = inner.trim();
+    if (!t) return true; // 空括号(图引用剥完后的残留)
+    const pictureTags = t.match(/<Picture\s+\d+>/g) || [];
+    // 纯图引用/逗号/空白括号 = 角色图片标注,不是口播内容
+    if (!t.replace(/<Picture\s+\d+>/g, '').replace(/[，,\s]/g, '')) return true;
+    // 图片+声线关键词是强证据,优先级高于句号判断(声线说明常以「热情外放。」收尾)
+    if (pictureTags.length > 0 && VOICE_KEYWORDS.test(t)) return true;
+    if (/[。！？!?…—]/.test(t)) return false; // 无强证据时有句读 = 台词内容
+    if (inner.includes('，') || inner.includes(',')) {
+      return inner.split(/[，,]/).some((seg) => VOICE_KEYWORDS.test(seg));
+    }
+    return false;
+  };
+  const stripCharacterAnnotations = (s: string): string =>
+    s.replace(CHARACTER_ANNOTATION_RE, (whole, name: string, inner: string) =>
+      looksLikeCharacterAnnotation(inner) ? name : whole,
+    );
+  // 先带图片证据识别角色括号,再清理台词正文里其他 Picture 标记;顺序不能反
+  const cleanDialogueText = (s: string): string =>
+    stripDialoguePictureTags(stripCharacterAnnotations(s));
   // 台词槽位标记(round-07~10 实测:剥离后写作模型要把 dialogue 数组的台词"自己找位置"
   // 放回分镜,32B 也频繁丢句/错位;在原位留 [DIALOGUE-N] 锚点把放置变成填空题。
   // 默认关闭,生产待实测验证后开启)
@@ -167,7 +199,14 @@ export function extractOpenH3Dialogue(
     ) {
       return { source: 'outside_door', cue: evidence };
     }
-    if (/(?:电话那头|听筒里|电话里(?:传来|传出)|手机听筒)/.test(clause)) {
+    // 「对电话那头说/报/问」是画面内角色向远端说话,不是远端画外音;
+    // 只有「电话那头/听筒里传来」或「电话那头的人说」等远端声源形态才标 phone。
+    const visiblePhoneSpeech =
+      /(?:对(?:着)?|向(?:着)?)电话那头[^，。！？；]{0,12}(?:说|讲|问|答|报|喊|聊|解释|开口)/.test(clause);
+    if (
+      !visiblePhoneSpeech &&
+      /(?:电话那头|听筒里|电话里(?:传来|传出)|手机听筒)/.test(clause)
+    ) {
       return { source: 'phone', cue: evidence };
     }
     if (/(?:广播里|广播中|扩音器|喇叭里|音响里)/.test(clause)) {
@@ -253,7 +292,7 @@ export function extractOpenH3Dialogue(
     taggedRanges.push({ start: m.index!, end: m.index! + m[0].length });
     const mapped = normalizeOpenH3DialogueLanguage(m[1]);
     if (!mapped) continue;
-    const content = stripDialoguePictureTags(m[2] || '');
+    const content = cleanDialogueText(m[2] || '');
     const speaker = attributeSpeaker(m.index!);
     const voiceover = detectVoiceover(m.index!);
     picks.push({
@@ -271,16 +310,21 @@ export function extractOpenH3Dialogue(
     });
     if (!content) skipped++;
   }
-  // 2) {…}(前端台词标记):单行短段且含中文才视为台词;<音效> 用尖括号天然不冲突
+  // 2) {…}(前端台词标记):中文段记 Chinese;自然语言英文段记 English。
+  // 英文需含词间空白或句末标点,继续排除 {ratio_16x9}/{2026}/{error.message} 等占位。
   const braceRe = /\{([^{}\n]{1,300})\}/g;
   for (const m of intent.matchAll(braceRe)) {
     // <d>[Chinese] {你好}</d> 已由外层标签提取,内层 brace 不得重复计为另一句
     const start = m.index!;
     const end = start + m[0].length;
     if (taggedRanges.some((p) => start >= p.start && end <= p.end)) continue;
-    const content = stripDialoguePictureTags(m[1] || '');
-    // 含中文才提取(生产台词为中文;英文/数字花括号段不误伤,原样保留)
-    if (!content || !/[一-鿿]/.test(content)) continue;
+    const content = cleanDialogueText(m[1] || '');
+    const hasChinese = /[一-鿿]/.test(content);
+    const isEnglishDialogue =
+      !hasChinese &&
+      /[A-Za-z]/.test(content) &&
+      (/\s/.test(content) || /[.!?…,。！？，]["'”’)\]]*$/.test(content));
+    if (!content || (!hasChinese && !isEnglishDialogue)) continue;
     const speaker = attributeSpeaker(m.index!);
     const voiceover = detectVoiceover(m.index!);
     picks.push({
@@ -288,7 +332,7 @@ export function extractOpenH3Dialogue(
       end: m.index! + m[0].length,
       line: {
         text: content,
-        language: 'Chinese',
+        language: hasChinese ? 'Chinese' : 'English',
         ...(speaker ? { speaker } : {}),
         ...(voiceover ? { voiceover } : {}),
         ...(isOpenEnded(content) ? { openEnded: true } : {}),

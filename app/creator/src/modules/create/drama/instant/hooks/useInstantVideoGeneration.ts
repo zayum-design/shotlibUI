@@ -298,7 +298,7 @@ export function useInstantVideoGeneration({
         status: 'running',
         prompt: effectiveBody.videoPrompt,
         modelVariant: effectiveBody.model,
-        metadata: { subId: itemId, projectId },
+        metadata: { subId: itemId, projectId, resolution: effectiveBody.resolution },
       });
 
       try {

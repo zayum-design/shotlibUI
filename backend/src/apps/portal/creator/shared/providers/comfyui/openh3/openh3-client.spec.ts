@@ -199,6 +199,25 @@ describe('extractOpenH3Dialogue(<d> 台词锁定提取)', () => {
     expect(out.intent).toBe(src);
   });
 
+  it('语言切换片段:英文花括号台词提取为 English,中文保持 Chinese', () => {
+    const src =
+      '张军军称赞{你中文说得比我还标准！}；' +
+      "艾米丽兴奋回答{Oh my God, five years! I can't believe it!}";
+    const out = extractOpenH3Dialogue(src);
+    expect(out.dialogue).toEqual([
+      { text: '你中文说得比我还标准！', language: 'Chinese' },
+      { text: "Oh my God, five years! I can't believe it!", language: 'English' },
+    ]);
+    expect(out.intent).toBe('张军军称赞；艾米丽兴奋回答');
+  });
+
+  it('英文台词按自然语言形态识别,单词感叹句通过,参数占位继续排除', () => {
+    const src = '她喊{Stop!};占位 {ratio_16x9} {2026} {error.message} {hello} 保留';
+    const out = extractOpenH3Dialogue(src);
+    expect(out.dialogue).toEqual([{ text: 'Stop!', language: 'English' }]);
+    expect(out.intent).toBe('她喊;占位 {ratio_16x9} {2026} {error.message} {hello} 保留');
+  });
+
   it('音效标记 <哗啦啦> 尖括号天然不参与花括号提取', () => {
     const src = '筹码滑过<哗啦啦>,他说 {跟。}';
     const out = extractOpenH3Dialogue(src);
@@ -259,6 +278,67 @@ describe('extractOpenH3Dialogue(<d> 台词锁定提取)', () => {
       '【角色:司仪】站在台上，对着话筒说{婚礼开始}';
     const out = extractOpenH3Dialogue(src);
     expect(out.dialogue.every((d) => !d.voiceover)).toBe(true);
+  });
+
+  it('对电话那头说/报是可见角色通话,不误标电话画外音', () => {
+    const src =
+      '罗大鹏握着手机对电话那头报上姓氏{姓罗。先准备，人马上到。}' +
+      '罗大鹏继续对电话那头说{淋雨昏过去了，我十分钟到。}' +
+      '罗大鹏对电话那头低声说{撑着点。}';
+    const out = extractOpenH3Dialogue(src);
+    expect(out.dialogue).toHaveLength(3);
+    expect(out.dialogue.every((d) => !d.voiceover)).toBe(true);
+  });
+
+  it('电话远端真实传来的声音仍标记 phone 画外音', () => {
+    const out = extractOpenH3Dialogue(
+      '电话那头传来{我马上到}听筒里传来{请先准备}电话里传出{收到}',
+    );
+    expect(out.dialogue.map((d) => d.voiceover?.source)).toEqual(['phone', 'phone', 'phone']);
+  });
+
+  it('台词内角色标注括号剥离:保留称呼,去掉图引用+声线描述(2026-11-01 stable 片段21)', () => {
+    const src =
+      '【角色:阿岩（<Picture 5>，<Picture 2>，热血莽直的少年男声）】躬下身，' +
+      '{巫姑（<Picture 8>，<Picture 4>，苍老威严的老年女声，音色沙哑低沉，' +
+      '语速缓慢一字一顿，语气多疑冷峻，带久居上位的压迫感，标准普通话，无明显口音），' +
+      '那道光救了我，他们不是祸根。}';
+    const out = extractOpenH3Dialogue(src);
+    expect(out.dialogue).toHaveLength(1);
+    expect(out.dialogue[0].text).toBe('巫姑，那道光救了我，他们不是祸根。');
+  });
+
+  it('纯图引用括号同样剥离,保留角色名', () => {
+    const out = extractOpenH3Dialogue('他说{巫姑（<Picture 1>，<Picture 2>）救了我}');
+    expect(out.dialogue[0].text).toBe('巫姑救了我');
+  });
+
+  it('台词中间出现的标注括号也剥离', () => {
+    const out = extractOpenH3Dialogue('他喊{住手！巫姑（，，苍老女声）是我师父}');
+    expect(out.dialogue[0].text).toBe('住手！巫姑是我师父');
+  });
+
+  it('角色声线标注末尾带句号也剥离:图片+声线关键词强证据优先', () => {
+    const src =
+      '{艾米丽（<Picture 5>，<Picture 3>，明朗清亮的年轻女声，音高偏高，' +
+      '中文部分语速偏慢、一字一顿，带明显美式口音，认真而可爱；' +
+      '英语部分为加州美式英语，语速快、连珠炮式，情绪热情外放。），' +
+      '有句话，我必须当面跟你说清楚。}';
+    const out = extractOpenH3Dialogue(src);
+    expect(out.dialogue).toEqual([
+      { text: '艾米丽，有句话，我必须当面跟你说清楚。', language: 'Chinese' },
+    ]);
+  });
+
+  it('合法括号内容(带句读/动作描述/无关键词)一律保留', () => {
+    const out = extractOpenH3Dialogue(
+      '甲说{你（还愣着干什么？）倒是说话啊}' +
+      '乙说{我叫（停顿）巫姑}' +
+      '丙说{他说（好吧）}',
+    );
+    expect(out.dialogue[0].text).toBe('你（还愣着干什么？）倒是说话啊');
+    expect(out.dialogue[1].text).toBe('我叫（停顿）巫姑');
+    expect(out.dialogue[2].text).toBe('他说（好吧）');
   });
 });
 

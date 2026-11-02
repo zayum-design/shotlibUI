@@ -368,6 +368,7 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
                 episodeId: item.episodeId,
                 subId: item.episodeId,
                 projectId: queue.projectId,
+                resolution: ep?.videoResolution,
                 stage: '正在接管未完成的生成任务…',
               },
             });
@@ -413,7 +414,12 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
                 status: 'pending',
                 modelVariant: get().episodes.find((e) => e.id === item.episodeId)?.model,
                 // subId 必传:落库 creator_llm_tasks.sub_id,后端防重(429)按它生效
-                metadata: { episodeId: item.episodeId, subId: item.episodeId, projectId: queue.projectId },
+                metadata: {
+                  episodeId: item.episodeId,
+                  subId: item.episodeId,
+                  projectId: queue.projectId,
+                  resolution: ep?.videoResolution,
+                },
               });
             }
             // 衍生片段：上一片段视频必须已生成成功；前序无视频(实际未生成,如前序被

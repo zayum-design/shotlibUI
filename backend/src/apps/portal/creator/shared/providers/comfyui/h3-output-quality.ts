@@ -44,8 +44,21 @@ interface MatchedDialogue {
   end: number;
 }
 
+// 只统一等价全半角标点,文字与空白仍严格比较;避免模型把「！」写成「!」引发无效重试
+const DIALOGUE_PUNCTUATION_MAP: Record<string, string> = {
+  '！': '!',
+  '？': '?',
+  '，': ',',
+  '。': '.',
+  '：': ':',
+  '；': ';',
+  '（': '(',
+  '）': ')',
+};
+const normalizeDialoguePunctuation = (text: string): string =>
+  text.replace(/[！？，。：；（）]/g, (punctuation) => DIALOGUE_PUNCTUATION_MAP[punctuation]);
 const dialogueKey = (language: string, text: string): string =>
-  JSON.stringify([language, text]);
+  JSON.stringify([language, normalizeDialoguePunctuation(text)]);
 
 /** 仅去掉成对装饰引号;原文带引号时由调用方优先按 raw 匹配 */
 function stripPairedDialogueQuotes(raw: string): string {

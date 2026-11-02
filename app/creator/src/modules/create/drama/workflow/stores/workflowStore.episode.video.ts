@@ -975,7 +975,13 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             // subId 必传:落库 creator_llm_tasks.sub_id,后端 checkDuplicateVideoTask
             // 按它查 running 防同片段重复提交(缺失时 429 防重完全失效,重复 job 各自
             // 提交 ComfyUI 造成远端多任务——2026-10-20 实测根因)
-            metadata: { episodeId, subId: episodeId, projectId: get().currentProjectId },
+            metadata: {
+              episodeId,
+              subId: episodeId,
+              projectId: get().currentProjectId,
+              // 任务创建时锁定分辨率快照,历史面板不得随页面后续设置变化
+              resolution: episode.videoResolution,
+            },
           });
         }
 
