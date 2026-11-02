@@ -55,6 +55,8 @@ const CANCELLED_VIDEO_POLLS = new Set<string>();
 /** 已请求取消的生成流程（episodeId）：拦截瞬态重试的延迟重提交 */
 const CANCELLED_GENERATIONS = new Set<string>();
 const ACTIVE_BULL_POLLS = new Set<string>();
+/** 无ID视频反查重入锁：页面挂载/数据加载/任务订阅多入口共用，探测终态后释放 */
+const NO_ID_RECOVERY_PROBES = new Set<string>();
 // 进度算法与常量复用自 @/shared/utils/videoProgress（与 generate 模块视频占位共用同一曲线）
 
 /** 提交遇瞬态错误时的自动重试上限与间隔 */
@@ -606,6 +608,9 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
       if (t.type !== 'episode-video') return false;
       if (prevStatusById.get(t.id) === t.status) return false;
       if (t.status === 'polling') return !!(t.metadata?.videoTaskId || t.metadata?.videoJobId);
+      // 后端水合的「刷新中断且无ID」条目：交由 noIdTasks 按 episodeId 反查。
+      // 手动取消没有 refreshInterrupted 标记，不会从这里复活。
+      if (t.status === 'cancelled') return t.metadata?.refreshInterrupted === true;
       if (t.status === 'failed') {
         return (
           t.error === '页面刷新，任务中断' ||
@@ -1624,8 +1629,11 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         // 超时只代表前端停止轮询，后端 Bull job 可能已完成并产出 taskId
         // 「任务中断且无法恢复」是此前缺少 jobId 被标记的，本轮起可通过 episodeId 反查后端任务恢复
         const interruptedVideoTasks = taskQueueState.tasks.filter(
-          (t) => t.type === 'episode-video' && t.status === 'failed' &&
-            (t.error === '页面刷新，任务中断' || t.error === 'Bull 任务轮询超时' || t.error === '任务中断且无法恢复（缺少 jobId/videoTaskId）')
+          (t) => t.type === 'episode-video' && (
+            (t.status === 'failed' &&
+              (t.error === '页面刷新，任务中断' || t.error === 'Bull 任务轮询超时' || t.error === '任务中断且无法恢复（缺少 jobId/videoTaskId）')) ||
+            (t.status === 'cancelled' && t.metadata?.refreshInterrupted === true)
+          )
         );
 
         const pollingWithVideoTaskId = taskQueueState.tasks.filter(
@@ -1821,12 +1829,28 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
           console.log(`[checkPendingVideoTasks] ${noIdTasksAll.length} 个中断任务缺少 jobId/videoTaskId，尝试按 episodeId 反查后端任务`);
         }
         for (const task of noIdTasksAll) {
-          const taskEpisodeId = (task.metadata?.episodeId as string | undefined)
-            || (task.metadata?.subId as string | undefined);
-          if (!taskEpisodeId) continue;
+          if (NO_ID_RECOVERY_PROBES.has(task.id)) continue;
+          const recoveryMetadata = task.metadata;
+          const clearRefreshInterrupted = () => {
+            // 终态才清除标记：反查窗口内再次刷新仍可接管；同时读取最新metadata，避免擦掉他处写入的任务ID。
+            const fresh = useTaskQueueStore.getState().tasks.find((t) => t.id === task.id);
+            if (fresh?.metadata?.refreshInterrupted) {
+              taskQueueState.updateTask(task.id, {
+                metadata: { ...fresh.metadata, refreshInterrupted: false },
+              });
+            }
+          };
+          const taskEpisodeId = (recoveryMetadata?.episodeId as string | undefined)
+            || (recoveryMetadata?.subId as string | undefined);
+          if (!taskEpisodeId) {
+            clearRefreshInterrupted();
+            continue;
+          }
+          NO_ID_RECOVERY_PROBES.add(task.id);
 
           void (async () => {
             const markUnrecoverable = () => {
+              clearRefreshInterrupted();
               // 该 episode 可能已被其他恢复路径接管（pendingEpisodes 分支用服务端持久化的
               // videoTaskId 恢复了轮询）——此时不得覆盖，否则会把正在恢复的生成状态打回失败
               const currentEp = get().episodes.find((e) => e.id === taskEpisodeId);
@@ -1866,7 +1890,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
                 taskQueueState.updateTask(task.id, {
                   status: 'polling',
                   error: undefined,
-                  metadata: { ...task.metadata, episodeId: taskEpisodeId, videoTaskId: matchedEp.videoTaskId },
+                  metadata: { ...recoveryMetadata, refreshInterrupted: false, episodeId: taskEpisodeId, videoTaskId: matchedEp.videoTaskId },
                 });
                 set((state) => ({
                   episodes: state.episodes.map((e) =>
@@ -1891,7 +1915,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
                   taskQueueState.updateTask(task.id, {
                     status: 'polling',
                     error: undefined,
-                    metadata: { ...task.metadata, videoJobId: String(foundJobId) },
+                    metadata: { ...recoveryMetadata, refreshInterrupted: false, videoJobId: String(foundJobId) },
                   });
                   set((state) => ({
                     episodes: state.episodes.map((e) =>
@@ -1916,14 +1940,19 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
                 }
                 // 任务已被其他恢复路径接管（pendingEpisodes 分支/用户重新生成）则停止探测
                 const fresh = useTaskQueueStore.getState().tasks.find((t) => t.id === task.id);
-                if (!fresh || fresh.status === 'polling' || fresh.status === 'completed') return;
+                if (!fresh || fresh.status === 'polling' || fresh.status === 'completed') {
+                  clearRefreshInterrupted();
+                  return;
+                }
                 if (await probeOnce()) return;
               }
             } catch {
               // 探测过程出错按不可恢复处理
             }
             markUnrecoverable();
-          })();
+          })().finally(() => {
+            NO_ID_RECOVERY_PROBES.delete(task.id);
+          });
         }
       };
 

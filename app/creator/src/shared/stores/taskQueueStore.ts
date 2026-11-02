@@ -9,9 +9,10 @@ import {
   type LlmTask,
 } from '../api/taskHistoryApi';
 import { useProjectStore } from './projectStore';
-import { loggedFetch, getMemberTokenFromCookie } from '../config/api';
+import { loggedFetch } from '../config/api';
 import { userStorage } from '../utils/userScopedStorage';
 import { workerSleep } from '../utils/workerTimer';
+import { useAuthStore } from './authStore';
 
 const STORAGE_KEY = 'shotlib_task_queue';
 const MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 小时后清理已完成/失败任务
@@ -46,6 +47,9 @@ function backendTaskToEntry(task: LlmTask): TaskEntry {  const createdAt = new D
   // 它们永远无法恢复,展示成失败只会每次刷新都制造「任务中断」噪音残留
   let status = task.status;
   let error = task.error_message || undefined;
+  // 仅标记「后端仍在途、但前端没有任何任务ID」的刷新中断行。
+  // 视频恢复凭这个结构化标记接回 job-by-episode；手动取消的原行不经过此分支，不会被误恢复。
+  let refreshInterrupted = false;
   if (status === 'running' || status === 'polling') {
     const req = (task.request_data || {}) as Record<string, unknown>;
     const hasRecoverableId = !!(
@@ -61,6 +65,7 @@ function backendTaskToEntry(task: LlmTask): TaskEntry {  const createdAt = new D
     } else {
       status = 'cancelled';
       error = '页面刷新前中断（无任务ID，不可恢复）';
+      refreshInterrupted = true;
       console.log(`[backendTaskToEntry] 后端行#${task.id} ${task.task_type} ${task.status}→cancelled(无任务ID,不可恢复,不再显示中断失败)`);
     }
   }
@@ -84,6 +89,7 @@ function backendTaskToEntry(task: LlmTask): TaskEntry {  const createdAt = new D
       subId: task.sub_id || undefined,
       projectType: task.project_type,
       ...(task.request_data || {}),
+      ...(refreshInterrupted ? { refreshInterrupted: true } : {}),
     },
   };
 }
@@ -973,11 +979,38 @@ async function settleRecoveredJob(entryId: string, jobId: string) {
   });
 }
 
+/**
+ * 统一恢复入口：串行执行带ID恢复与无ID反查。
+ * 多入口（本地初始化/后端历史合并/登录/用户切换）并发触发时，运行中的请求只登记一次
+ * 后续复跑；这样历史合并期间新增的条目也一定会在下一遍被看到，且不会重复启动图片结算。
+ */
+let recoveryRun: Promise<void> | null = null;
+let recoveryPending = false;
+async function recoverAllTasks(): Promise<void> {
+  if (recoveryRun) {
+    recoveryPending = true;
+    console.log('[recoverAllTasks] 恢复进行中，登记一次后续复跑');
+    return recoveryRun;
+  }
+  recoveryRun = (async () => {
+    let round = 0;
+    do {
+      recoveryPending = false;
+      round += 1;
+      console.log(`[recoverAllTasks] 开始第${round}遍恢复（带ID → 无ID反查）`);
+      await recoverInterruptedTasks();
+      await recoverOrphanQueueTasks();
+    } while (recoveryPending);
+  })().finally(() => {
+    recoveryRun = null;
+  });
+  return recoveryRun;
+}
+
 // store 初始化后延迟执行恢复（仅在已登录时执行，避免未登录请求 401）
 setTimeout(() => {
-  if (getMemberTokenFromCookie()) {
-    recoverInterruptedTasks();
-    recoverOrphanQueueTasks();
+  if (useAuthStore.getState().isAuthenticated) {
+    void recoverAllTasks();
   }
 }, 500);
 
@@ -989,7 +1022,7 @@ let backendTasksRetried = false;
 /** 从后端加载历史任务并合并到本地 */
 async function loadBackendTasks() {
   // 未登录时直接跳过，避免产生 401 噪音
-  if (!getMemberTokenFromCookie()) return;
+  if (!useAuthStore.getState().isAuthenticated) return;
   if (loadingBackendTasks) return;
 
   loadingBackendTasks = true;
@@ -1035,44 +1068,44 @@ async function loadBackendTasks() {
   } finally {
     loadingBackendTasks = false;
     useTaskQueueStore.setState({ historyLoading: false, historyLoaded: true });
+    // 本地500ms恢复可能早于本次历史合并；无论成功/空列表/失败，都在此再串行检查一遍。
+    // 若本地恢复仍在跑，recoverAllTasks 会登记后续复跑，不会漏掉刚合并的后端条目。
+    await recoverAllTasks();
   }
 }
 
 // store 初始化后延迟加载后端历史任务（仅在已登录时执行）
 setTimeout(() => {
-  if (getMemberTokenFromCookie()) {
-    loadBackendTasks();
+  if (useAuthStore.getState().isAuthenticated) {
+    void loadBackendTasks();
   }
 }, 800);
 
 // 监听用户登录事件：登录成功后重新拉取后端历史任务（避免未登录时的 401 噪音）
-let prevAuthenticated = !!getMemberTokenFromCookie();
+let prevAuthenticated = useAuthStore.getState().isAuthenticated;
 setInterval(() => {
-  const currentAuthenticated = !!getMemberTokenFromCookie();
+  const currentAuthenticated = useAuthStore.getState().isAuthenticated;
   if (currentAuthenticated && !prevAuthenticated) {
-    // 从未登录变为登录，触发加载
-    recoverInterruptedTasks();
-    loadBackendTasks();
+    // 从未登录变为登录，触发本地恢复与后端历史加载（历史结束后还会统一复跑）
+    void recoverAllTasks();
+    void loadBackendTasks();
   }
   prevAuthenticated = currentAuthenticated;
 }, 1000);
 
 // 用户 ID 就绪/切换时，按当前用户前缀重新加载本地持久化任务。
-// store 模块初始化时 authStore 的 userIdResolver 可能尚未注册（读到 guest 前缀），
-// 或同浏览器刚切换过账号——两种情况下都要以「当前用户」为准重新水合，防止读到他人任务。
-let prevScopeUserId: number | null | undefined = undefined;
+// authStore 静态引入已在首次 loadPersistedTasks 前注册 userIdResolver；
+// 后续真实登录/换号仍在这里按 member.id 重新水合，避免读到他人任务。
+let prevScopeUserId = useAuthStore.getState().member?.id ?? null;
 setInterval(() => {
-  // 延迟 import 避免与 authStore 的潜在循环依赖
-  void import('./authStore').then(({ useAuthStore }) => {
-    const uid = useAuthStore.getState().member?.id ?? null;
-    if (uid === prevScopeUserId) return;
-    prevScopeUserId = uid;
-    if (uid == null) return;
-    // 用当前用户的持久化数据覆盖内存中的任务列表（guest/旧用户数据不可信）
-    useTaskQueueStore.setState({ tasks: loadPersistedTasks() });
-    recoverInterruptedTasks();
-    loadBackendTasks();
-  });
+  const uid = useAuthStore.getState().member?.id ?? null;
+  if (uid === prevScopeUserId) return;
+  prevScopeUserId = uid;
+  if (uid == null) return;
+  // 用当前用户的持久化数据覆盖内存中的任务列表（guest/旧用户数据不可信）
+  useTaskQueueStore.setState({ tasks: loadPersistedTasks() });
+  void recoverAllTasks();
+  void loadBackendTasks();
 }, 1000);
 
 // 便捷 hook：获取活跃任务数量
