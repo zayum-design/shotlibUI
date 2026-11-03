@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { Alert, Button, Card, Empty, message, Select, Space, Tag, Typography } from 'antd'
+import { Alert, Button, Card, Empty, message, Radio, Select, Space, Switch, Tag, Tooltip, Typography } from 'antd'
+import { GitBranch } from 'lucide-react'
 import type { Episode } from '@/modules/create/drama/pilot/contracts/types'
 import { usePilotStore } from '@/modules/create/drama/pilot/persistence/projectStore'
 import { runTask, runVideoTask, addTask, updateTask, useTaskStore } from '@/modules/create/drama/pilot/tasks/taskStore'
@@ -16,6 +17,7 @@ import type { GenerateEpisodeVideoData, GenerateEpisodeVideoBody, GenerateEpisod
 import { buildUniversalReference } from '@/modules/create/drama/pilot/contracts/videoAssembly'
 import { planVideoSubmit } from '@/modules/create/drama/pilot/video/submitVideo'
 import type { VideoSubmitPlan } from '@/modules/create/drama/pilot/video/submitVideo'
+import { pilotDeriveEpisodeFromVideo, pilotPrepareDerivativeFirstFrame } from '@/modules/create/drama/pilot/video/derive'
 import { VisualPromptEditor } from '@/shared/components/ui/VisualPromptEditor'
 import IrDetailDialog from '@/modules/create/drama/pilot/components/IrDetailDialog'
 import { normalizePromptMarkers } from './pilotPromptUtils'
@@ -49,9 +51,22 @@ export default function StepVideo() {
   const [composing, setComposing] = useState(false)
   /** 重新生成中（done 态下触发，独立于 phase，保证按钮 loading 不消失） */
   const [regenerating, setRegenerating] = useState(false)
+  /** 片段衍生：一键衍生截尾帧/插片段中 */
+  const [deriving, setDeriving] = useState(false)
+  /** 衍生片段：生成前置截尾帧中 */
+  const [preparingDerivative, setPreparingDerivative] = useState(false)
 
   const ep = episodes[index]
   const allGenerated = episodes.length > 0 && episodes.every((e) => !!e.generatedVideoUrl)
+
+  // ===== 片段衍生（PC 版同款口径）：可见列表定位上一片段，第 1 个片段无承接对象不显示衔接区 =====
+  const visibleEps = episodes.filter((e) => !e.deleted)
+  const visibleIndex = ep ? visibleEps.findIndex((e) => e.id === ep.id) : -1
+  const canDerive = visibleIndex > 0
+  const prevVisibleEp = canDerive ? visibleEps[visibleIndex - 1] : undefined
+  const prevVideoUrl = prevVisibleEp?.generatedVideoUrl || ''
+  /** 衍生参考方式：缺省 'first_frame'（尾帧作图1首帧参照）；'video'=上一视频作视频延长接续 */
+  const derivativeRefMode = ep?.derivativeRefMode ?? 'first_frame'
 
   // 切换片段：已有生成视频的直接置 done（视频常显），否则回到待预览
   useEffect(() => {
@@ -158,9 +173,100 @@ export default function StepVideo() {
   /** 装配参考 + 提交决策（确认生成/重新生成共用的提交计划，按当前片段） */
   const buildPlan = () => buildPlanFor(ep)
 
+  // ===== 片段衍生交互（复刻 PC EpisodeCard 口径） =====
+
+  /** 衍生片段开关：开启即（首帧参考方式）预截上一视频尾帧；关闭清除 firstFrame 三字段 */
+  const handleDerivativeToggle = async (checked: boolean) => {
+    if (!ep) return
+    if (checked) {
+      patchEpisode(index, { isDerivative: true })
+      if (derivativeRefMode === 'first_frame') {
+        setPreparingDerivative(true)
+        try {
+          const ok = await pilotPrepareDerivativeFirstFrame(ep.id)
+          if (!ok) message.warning('截取上一视频尾帧失败，请先生成上一个视频')
+        } finally {
+          setPreparingDerivative(false)
+        }
+      }
+    } else {
+      patchEpisode(index, {
+        isDerivative: false,
+        firstFrameImageUrl: undefined,
+        firstFrameImageAssetId: undefined,
+        firstFrameSourceVideoUrl: undefined,
+      })
+    }
+    // 开关状态持久化（best-effort，防刷新丢衍生标记）
+    saveEpisodeData().catch((e) => console.warn('[pilot-step-12] 衍生开关落库失败（不阻断）', e))
+  }
+
+  /** 衍生参考方式切换：切到首帧参考且开关已打开时立即预截尾帧（幂等） */
+  const handleDerivativeRefModeChange = (mode: 'video' | 'first_frame') => {
+    if (!ep) return
+    patchEpisode(index, { derivativeRefMode: mode })
+    if (ep.isDerivative && mode === 'first_frame') {
+      setPreparingDerivative(true)
+      pilotPrepareDerivativeFirstFrame(ep.id)
+        .then((ok) => { if (!ok) message.warning('截取上一视频尾帧失败，请先生成上一个视频') })
+        .finally(() => setPreparingDerivative(false))
+    }
+    saveEpisodeData().catch((e) => console.warn('[pilot-step-12] 衍生方式落库失败（不阻断）', e))
+  }
+
+  /** 一键衍生：截当前片段视频尾帧 → 插入衍生片段 → 跳到新片段（PC deriveEpisodeFromVideo 同款） */
+  const handleDerive = async () => {
+    if (!ep) return
+    setDeriving(true)
+    try {
+      const newEpisodeId = await pilotDeriveEpisodeFromVideo(ep.id)
+      if (!newEpisodeId) {
+        message.warning('片段衍生失败：请确认当前片段已生成视频')
+        return
+      }
+      message.success('已在该片段后插入衍生片段')
+      console.log('[pilot-step-12] 一键衍生完成, 跳转新片段:', newEpisodeId)
+      // 新片段插在源片段之后 = 当前下标 + 1；useEffect 依 ep?.id/index 重置 phase 为 idle
+      setIndex(index + 1)
+    } catch (e) {
+      console.error('[pilot-step-12] 片段衍生失败:', e)
+      message.error(`片段衍生失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setDeriving(false)
+    }
+  }
+
+  /** 衍生片段生成前置守卫：上一片段必须有已生成视频，且尾帧资产就绪（幂等，来源变了自动重截） */
+  const guardDerivativeBeforeGenerate = async (target: Episode): Promise<boolean> => {
+    if (!target.isDerivative) return true
+    const visible = episodes.filter((e) => !e.deleted)
+    const prev = visible[visible.findIndex((e) => e.id === target.id) - 1]
+    if (!prev?.generatedVideoUrl) {
+      message.warning('该片段开启了衍生模式，请先生成上一个视频')
+      console.warn('[pilot-step-12] 衍生前置拦截：上一片段无已生成视频', target.id)
+      return false
+    }
+    setPreparingDerivative(true)
+    try {
+      const ok = await pilotPrepareDerivativeFirstFrame(target.id)
+      if (!ok) message.error('衍生首帧准备失败，已中止生成')
+      return ok
+    } finally {
+      setPreparingDerivative(false)
+    }
+  }
+
   /** 按指定片段装配提交计划（buildPlan 与手动 IR 优化共用） */
   const buildPlanFor = (target: Episode | undefined) => {
     if (!target || !projectId) throw new Error('缺少片段或项目')
+    // 衍生「参考视频=视频延长」方式：上一片段视频作为 reference_video（视频1）提交（公网 URL 原样，
+    // 禁 asset://——AIGC 组视频资产传 asset:// 会被火山判 internal error 500）；「首帧参考」方式传空串，
+    // 不提交上一视频，尾帧由装配侧作图1收集（非 context_ir 置顶图1 / context_ir 走 derivativeFirstFrames 后置）
+    const isVideoRefMode =
+      !!target.isDerivative && (target.derivativeRefMode ?? 'first_frame') === 'video'
+    const visible = episodes.filter((e) => !e.deleted)
+    const prev = visible[visible.findIndex((e) => e.id === target.id) - 1]
+    const derivativePrevVideoUrl = isVideoRefMode ? (prev?.generatedVideoUrl || '') : ''
     // 参考装配（契约 §9 提交前步骤1-2）：优先级组装 referenceImageUrls + prompt 加工链
     const asm = buildUniversalReference(
       {
@@ -172,6 +278,7 @@ export default function StepVideo() {
         maxTotalDuration: episodeMaxDuration,
         aspectRatio,
         styleHints: [subStyleHint, artStylePromptHint],
+        derivativePrevVideoUrl,
       },
       models.video,
     )
@@ -185,6 +292,9 @@ export default function StepVideo() {
       episodeModel: videoModel || ep.model || models.video[0]?.id || '',
       resolution: globalResolution,
       duration: ep.videoDuration,
+      // 衍生片段标记：'video' 方式由提交决策注入「向后延续<Video 1>，画面无缝延续，」引导语
+      isDerivative: target.isDerivative,
+      derivativeRefMode: target.derivativeRefMode,
     })
   }
 
@@ -249,7 +359,12 @@ export default function StepVideo() {
       console.warn('[pilot-step-12] 在途任务拦截重复提交:', ep.id)
       return
     }
-    const plan = directPlan ?? buildPlan()
+    // 衍生片段前置守卫（幂等截尾帧，上一视频重出来源变了自动重截）
+    const freshEp = usePilotStore.getState().episodes.find((e) => e.id === ep.id) ?? ep
+    if (!(await guardDerivativeBeforeGenerate(freshEp))) return
+    // prepare 可能刚往 store 注入 firstFrame 字段，闭包 ep 已过期——装配前重读最新片段
+    const latestEp = usePilotStore.getState().episodes.find((e) => e.id === ep.id) ?? ep
+    const plan = directPlan ?? buildPlanFor(latestEp)
     // IR 预热门控（契约 §9 提交前步骤4）：仅 supports.context_ir 模型，失败不阻断；
     // 登记任务面板条目并轮询状态（cached/skipped 即完成，processing 轮询至 irProcessed/error）
     const m = models.video.find((x) => x.id === plan.body.model)
@@ -400,6 +515,75 @@ export default function StepVideo() {
           }
         >
           <Typography.Paragraph type="secondary">{ep.description}</Typography.Paragraph>
+
+          {/* 片段衔接（PC 版同款）：第 1 个片段无上一片段可承接不显示；
+              首帧参考=上一视频尾帧作图1首帧参照（默认）；参考视频=上一视频作视频延长接续 */}
+          {canDerive && (
+            <div style={{ marginBottom: 12 }}>
+              <Space wrap size={8}>
+                <Radio.Group
+                  size="small"
+                  optionType="button"
+                  buttonStyle="solid"
+                  value={derivativeRefMode}
+                  onChange={(e) => handleDerivativeRefModeChange(e.target.value as 'video' | 'first_frame')}
+                  disabled={phase === 'generating'}
+                >
+                  <Radio.Button value="first_frame">首帧参考</Radio.Button>
+                  <Radio.Button value="video">参考视频</Radio.Button>
+                </Radio.Group>
+                <Tooltip title="开启后：生成视频时自动以上一片段视频的尾帧作为本片段首帧参照，实现画面无缝衔接。上一片段必须先生成视频。">
+                  <Space size={4}>
+                    <Switch
+                      size="small"
+                      checked={!!ep.isDerivative}
+                      onChange={handleDerivativeToggle}
+                      disabled={phase === 'generating'}
+                    />
+                    <Typography.Text type={ep.isDerivative ? undefined : 'secondary'} style={{ fontSize: 12 }}>
+                      衍生片段
+                    </Typography.Text>
+                  </Space>
+                </Tooltip>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  {derivativeRefMode === 'video'
+                    ? '开启后生成视频时自动承接上一片段视频，画面无缝衔接'
+                    : '开启后以 上一片段视频的尾帧 作为本片段首帧参照'}
+                </Typography.Text>
+              </Space>
+              {/* 参考预览：参考视频显示上一片段视频；首帧参考显示上一视频尾帧图；上一视频未生成给提示 */}
+              {ep.isDerivative && (
+                <div style={{ marginTop: 8 }}>
+                  {preparingDerivative ? (
+                    <Typography.Text type="secondary">正在截取上一视频尾帧…</Typography.Text>
+                  ) : !prevVideoUrl ? (
+                    <Typography.Text type="warning">上一个视频还未生成</Typography.Text>
+                  ) : derivativeRefMode === 'video' ? (
+                    <Space align="start">
+                      <video src={prevVideoUrl} controls width={240} style={{ borderRadius: 8 }} />
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        上一片段视频将作为「视频1」提交，模型从上一视频结尾无缝接续生成
+                      </Typography.Text>
+                    </Space>
+                  ) : ep.firstFrameImageUrl ? (
+                    <Space align="start">
+                      <img
+                        src={ep.firstFrameImageUrl}
+                        alt="上一片段视频尾帧"
+                        style={{ maxWidth: 240, borderRadius: 8, display: 'block' }}
+                      />
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        上一视频尾帧将作为本片段首帧参照图（上一视频重新生成后自动重截）
+                      </Typography.Text>
+                    </Space>
+                  ) : (
+                    <Typography.Text type="secondary">尾帧尚未截取，生成视频前将自动截取</Typography.Text>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           <div style={{ marginBottom: 12 }}>
             <Typography.Text strong>视频提示词（可编辑，引用标记以图片 pill 展示）</Typography.Text>
             {/* 复用 creator VisualPromptEditor（pilot 模板标记先归一化为其原生形态）；
@@ -427,6 +611,16 @@ export default function StepVideo() {
                 onClick={() => handleGenerate()}
               >
                 确认生成
+              </Button>
+            )}
+            {phase === 'done' && ep.generatedVideoUrl && (
+              <Button
+                icon={<GitBranch size={14} />}
+                loading={deriving}
+                disabled={deriving}
+                onClick={handleDerive}
+              >
+                片段衍生
               </Button>
             )}
             {phase === 'done' && (
