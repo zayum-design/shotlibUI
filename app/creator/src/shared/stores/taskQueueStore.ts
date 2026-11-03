@@ -70,6 +70,23 @@ function backendTaskToEntry(task: LlmTask): TaskEntry {  const createdAt = new D
     }
   }
 
+  // 历史「陈旧行自愈」误杀行的恢复通道（2026-11-03 防重根治第三轮）：
+  // 旧防重把每次提交刚建的 running 行误判陈旧置 cancelled（行#3586/3591/3593 等），
+  // 但 Bull job 可能仍在 delayed/active 在途（stable 实测片段18/19）。
+  // 必须与「手动取消」区分：手动取消行不进反查（避免误复活）；误杀行凭
+  // error_message 前缀识别，打 refreshInterrupted 标记，走既有
+  // cancelled+refreshInterrupted → job-by-episode 反查接管——在途则续跑结算，
+  // 已完成/失败按真实状态落终态，查无 job 走 markUnrecoverable。
+  if (
+    status === 'cancelled' &&
+    task.task_type === 'episode-video' &&
+    typeof task.error_message === 'string' &&
+    task.error_message.startsWith('陈旧行自愈')
+  ) {
+    refreshInterrupted = true;
+    console.log(`[backendTaskToEntry] 后端行#${task.id} 陈旧行自愈误杀行 → 标记 refreshInterrupted,进入反查接管`);
+  }
+
   return {
     id: `backend-${task.id}`,
     type: task.task_type as TaskType,
