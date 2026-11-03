@@ -343,6 +343,22 @@ interface GenerateLyricsJobData {
  */
 export const VIDEO_JOB_MAX_POLL_WAKES = 720;
 
+/**
+ * 视频提交拍硬超时预算(2026-11-03 双任务修复):
+ * 旧值 300s,实测 IR 优化(20~95s)+串行取料/传参考图(OSS 抖动时单张可达 60s)
+ * +POST /prompt 在 ComfyUI 队列积压(实测 queueNumber=83)时轻松超限——
+ * 超时会触发 Bull 重试重新提交,而底层提交链路无法被取消、迟到成功变孤儿任务
+ * (ComfyUI 双任务、白耗 GPU,结果无人认领)。放宽到 600s 并配宽限窗(见下)。
+ */
+export const VIDEO_SUBMIT_HARD_TIMEOUT_MS = 600_000;
+
+/**
+ * 提交硬超时后的宽限窗:超时≠失败——底层提交 promise 无法取消,
+ * 在宽限窗内继续等迟到的提交结果,拿到 taskId 即落盘转轮询拍(不重复提交);
+ * 宽限耗尽仍无 taskId 才判提交失败、计入 _submitAttempts 上限。
+ */
+export const VIDEO_SUBMIT_GRACE_MS = 120_000;
+
 @Processor('creator-ai-generation')
 export class AiJobProcessor {
   private readonly logger = new Logger(AiJobProcessor.name);
@@ -1573,17 +1589,42 @@ export class AiJobProcessor {
     const submitAttempts = (job.data?._submitAttempts ?? 0) as number;
     let capturedTaskId: string | undefined;
     try {
-      // 硬超时兜底(同轮询拍 rationale):提交链路含 IR 优化(20~95s)+prompt 提交,
-      // 响应体流中途停滞会让 submit 永久挂起——按提交失败计数,_submitAttempts
-      // 兜死重复提交,5 分钟预算给足 IR 峰值
-      const result = await this.withTimeout(
-        submitFn({
-          onTaskId: (taskId: string) => {
-            capturedTaskId = taskId;
-          },
-        }),
-        300_000,
-        '视频提交 5 分钟硬超时',
+      // 硬超时兜底:提交链路含 IR 优化(20~95s)+OSS 取料/传图(串行,单张预算 60s+120s)
+      // +POST /prompt,响应体流中途停滞会让 submit 永久挂起——实测 handler 卡死
+      // 50+ 分钟、并发租约泄漏、同 variant 全队列排队假死(2026-10-31 build)。
+      // 超时(600s)后不死判失败:进宽限窗等迟到的提交结果(2026-11-03 ComfyUI 双任务修复),
+      // 拿到 taskId 落盘转轮询拍,绝不在底层提交未取消的情况下重复提交模型。
+      const result = await this.raceSubmitWithGrace(
+        jobId,
+        VIDEO_SUBMIT_HARD_TIMEOUT_MS,
+        VIDEO_SUBMIT_GRACE_MS,
+        () =>
+          submitFn({
+            onTaskId: (taskId: string) => {
+              capturedTaskId = taskId;
+            },
+          }),
+        async (lateTaskId: string) => {
+          // 迟到的提交成功:与正常提交成功完全同构的落盘,转延迟自轮询拍续查
+          try {
+            await job.progress({ taskId: lateTaskId });
+          } catch {
+            /* 落盘失败由后续 onTaskId 回调/重试兜底 */
+          }
+          try {
+            await job.update({
+              ...job.data,
+              _submitAttempts: submitAttempts + 1,
+              _pollWakes: 0,
+            });
+          } catch {
+            /* 计数失败不遮蔽哨兵 */
+          }
+          this.logger.log(
+            `[Job ${jobId}] 提交迟回但已受理 taskId=${lateTaskId.slice(0, 8)}…,转延迟自轮询(不重复提交)`,
+          );
+        },
+        () => capturedTaskId,
       );
       if (!result.success) {
         throw new Error(result.message || '视频生成服务调用失败');
@@ -1697,6 +1738,60 @@ export class AiJobProcessor {
         },
       );
     });
+  }
+
+  /**
+   * 提交拍 race(2026-11-03 ComfyUI 双任务修复):
+   * 硬超时后不死判失败重试——底层提交链路(IR/取料/传图/POST)无法被取消,
+   * 旧实现超时即抛错、Bull 重试重新提交,迟到成功的旧提交变孤儿远端任务
+   * (实测同场景 ComfyUI 出现 2 个同参任务,一个无人认领白耗 GPU)。
+   * 新语义:硬超时后进入宽限窗继续等迟到的提交结果——
+   * - 宽限内拿到 taskId:onLateCapture 落盘(job.progress),抛哨兵转轮询拍续查;
+   * - 宽限耗尽仍无 taskId:远端大概率未受理,抛超时错误按提交失败计次重试。
+   * 全程对 start() 的迟到 settle 消费,防 unhandledRejection。
+   */
+  private async raceSubmitWithGrace<T>(
+    jobId: string,
+    hardTimeoutMs: number,
+    graceMs: number,
+    start: () => Promise<T>,
+    onLateCapture: (taskId: string) => Promise<void>,
+    getCapturedTaskId: () => string | undefined,
+  ): Promise<T> {
+    let settled = false;
+    let ok: T | undefined;
+    let err: any;
+    const done = start()
+      .then((value) => {
+        settled = true;
+        ok = value;
+      })
+      .catch((e) => {
+        settled = true;
+        err = e;
+      });
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+    await Promise.race([done, sleep(hardTimeoutMs)]);
+    if (!settled) {
+      this.logger.warn(
+        `[Job ${jobId}] 提交 ${hardTimeoutMs / 1000}s 未回(底层链路无法取消),进入 ${graceMs / 1000}s 宽限窗等迟到结果,宽限内不重复提交`,
+      );
+      await Promise.race([done, sleep(graceMs)]);
+    }
+    if (settled) {
+      if (err) throw err;
+      return ok as T;
+    }
+    const lateTaskId = getCapturedTaskId();
+    if (lateTaskId) {
+      await onLateCapture(lateTaskId);
+      throw this.createVideoPendingError();
+    }
+    throw new Error(
+      `视频提交硬超时(>${(hardTimeoutMs + graceMs) / 1000}s 无响应,远端未确认受理)`,
+    );
   }
 
   /**

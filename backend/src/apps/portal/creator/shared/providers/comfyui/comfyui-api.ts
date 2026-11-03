@@ -111,7 +111,10 @@ export async function submitPrompt(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ prompt: workflow }),
-    timeout: 60000,
+    // 2026-11-03 双任务修复:队列积压时(实测 queueNumber=83)/prompt 回执明显变慢,
+    // 60s 误杀会把已受理的提交判成失败、触发重复提交——放宽到 120s
+    // (公共层提交拍还有 600s 总预算+宽限窗兜底,不会无限挂)
+    timeout: 120000,
   });
   if (!resp.ok) {
     const text = await resp.text().catch(() => '');

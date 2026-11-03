@@ -52,6 +52,44 @@ import {
 } from './comfyui-shared';
 import { MinimaxH3IrService } from './minimaxh3-ir.service';
 
+/**
+ * 提交链路分阶段超时预算(2026-11-03 双任务修复):
+ * 旧实现只有公共层一道 300s 总超时——IR/取料/传图任一阶段抖动都会顶爆总预算,
+ * 超时被判失败后 Bull 重试重新提交,而底层链路无法取消、迟到成功变孤儿 ComfyUI 任务。
+ * 现在在厂商层把预算按阶段拆开(单阶段超预算快速失败,总预算由公共层 600s 兜底):
+ * - IR:云端/本地文本大模型调用,峰值 95s,超 180s 视为挂死(孤儿调用纯文本无副作用);
+ * - 取料+上传(参考图/参考视频,串行):OSS 取料单张 60s+上传单张 120s 已有个体超时,
+ *   再叠阶段总预算 300s,防串行累积顶爆公共层总预算。
+ * 预算耗尽抛瞬态错误 → 公共层按提交失败计次重试,绝不带着半份提交挂在半路。
+ */
+const STAGE_IR_BUDGET_MS = 180_000;
+const STAGE_FETCH_UPLOAD_BUDGET_MS = 300_000;
+
+/** Promise race 预算:超时拒绝,原始 promise 的迟到 settle 由调用方兜底消费 */
+function raceWithBudget<T>(
+  promise: Promise<T>,
+  budgetMs: number,
+  label: string,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(label));
+      // race 已拒绝,迟到的原始拒绝需被消费,防 unhandledRejection
+      promise.catch(() => {});
+    }, budgetMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
 @Injectable()
 export class ComfyUIVideoAdapter extends BaseAdapter {
   readonly config: AdapterConfig = {
@@ -224,20 +262,26 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
           this.minimaxH3Ir.note('[IR判定] parameters.episodeId 缺失,本次优化结果不会写入专用表');
         }
         const irStartedAt = Date.now();
-        prompt = await this.minimaxH3Ir.resolveForSubmit({
-          episodeId,
-          modelId: request.modelId,
-          videoPrompt: prompt,
-          duration: durationSec,
-          ratio:
-            (typeof p.ratio === 'string' && p.ratio) ||
-            (typeof p.aspectRatio === 'string' && p.aspectRatio) ||
-            undefined,
-          firstFrameUrl: request.input.firstFrameUrl,
-          lastFrameUrl: request.input.lastFrameUrl,
-          referenceImageUrls: request.input.referenceImageUrls,
-          imageUrl: request.input.imageUrl,
-        });
+        // 阶段超时预算:IR 调用挂死时快速失败(瞬态),不等它吃光公共层 600s 总预算;
+        // 孤儿 IR 调用纯文本推理、不占 GPU,迟到的完成只会写缓存,无副作用
+        prompt = await raceWithBudget(
+          this.minimaxH3Ir.resolveForSubmit({
+            episodeId,
+            modelId: request.modelId,
+            videoPrompt: prompt,
+            duration: durationSec,
+            ratio:
+              (typeof p.ratio === 'string' && p.ratio) ||
+              (typeof p.aspectRatio === 'string' && p.aspectRatio) ||
+              undefined,
+            firstFrameUrl: request.input.firstFrameUrl,
+            lastFrameUrl: request.input.lastFrameUrl,
+            referenceImageUrls: request.input.referenceImageUrls,
+            imageUrl: request.input.imageUrl,
+          }),
+          STAGE_IR_BUDGET_MS,
+          `IR 优化阶段超时(>${STAGE_IR_BUDGET_MS / 1000}s,按瞬态失败重试)`,
+        );
         this.minimaxH3Ir.note(
           `[IR接入] 优化完成 用时=${Date.now() - irStartedAt}ms 优化后promptLen=${prompt.length} 预览=${prompt.replace(/\s+/g, ' ').slice(0, 100)}`,
         );
@@ -309,6 +353,18 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     // 节点注入在 workflow 生成之后执行
     const needRefImages = !!template['r2v'];
     const fetchedRefImages: { name: string; origIdx: number }[] = [];
+    // 取料+上传阶段预算起点(含下方参考视频循环,同一阶段口径):
+    // 单张个体超时(取料 60s/上传 120s)之外再叠阶段总预算,防串行累积顶爆
+    // 公共层 600s 总预算后被误判重试(2026-11-03 双任务修复)
+    const fetchUploadStartedAt = Date.now();
+    const assertFetchUploadBudget = (stepLabel: string) => {
+      const elapsed = Date.now() - fetchUploadStartedAt;
+      if (elapsed > STAGE_FETCH_UPLOAD_BUDGET_MS) {
+        throw new Error(
+          `取料上传阶段超时(${stepLabel},已累计 ${Math.round(elapsed / 1000)}s>${STAGE_FETCH_UPLOAD_BUDGET_MS / 1000}s,按瞬态失败重试)`,
+        );
+      }
+    };
     if (needRefImages) {
       const refUrls = (request.input.referenceImageUrls || []).filter((u) => !!u);
       const stamp = Date.now();
@@ -316,6 +372,7 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
       // 失败的跳过并同步移除提示词里对应的 <Picture N> 标记,成功的按原顺序重编号,
       // 保证 <Picture N> 与 ref_image_N 槽位一一对应;最多取满 9 个槽位为止
       for (let i = 0; i < refUrls.length && fetchedRefImages.length < 9; i++) {
+        assertFetchUploadBudget(`参考图 ${i + 1}/${refUrls.length}`);
         try {
           const blob = await fetchImageBlob(refUrls[i]);
           const name = await uploadImage(
@@ -388,6 +445,7 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
         );
       }
       const stamp = Date.now();
+      assertFetchUploadBudget('首尾帧');
       const [firstName, lastName] = await Promise.all([
         uploadImage(fetcher, baseUrl, await fetchImageBlob(firstUrl), `shotlib_first_${stamp}.png`),
         uploadImage(fetcher, baseUrl, await fetchImageBlob(lastUrl), `shotlib_last_${stamp}.png`),
@@ -444,6 +502,7 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
         );
         const stamp = Date.now();
         for (let i = 0; i < Math.min(referenceVideoUrls.length, 3); i++) {
+          assertFetchUploadBudget(`参考视频 ${i + 1}/${referenceVideoUrls.length}`);
           const name = await uploadImage(
             fetcher,
             baseUrl,
