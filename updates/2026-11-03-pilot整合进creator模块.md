@@ -332,9 +332,54 @@ PC 版（EpisodeShotListSection.tsx:64,236-240）口径照搬到 pilot StepVideo
   卡片/图片/视频/pre/textarea/下拉 `max-width:100%`，contenteditable 编辑器
   `word-break:break-word; overflow-wrap:anywhere`。`tsc` 无需（纯 CSS）。
 
-- 「陈旧行自愈」误伤修复：pilot 适配层 addTask 不落 sub_id（只传 episodeId/projectId），
-  而后端 checkDuplicateVideoTask 以 llm_tasks.sub_id 为查询键——导致 ① pilot 重复提交后端
-  永不拦截；② pilot 提交同片段时命中 PC 的 running 行，Bull 核验瞬态 miss 即把 PC 在途行
-  自愈置 cancelled（error='陈旧行自愈（Bull 无在途任务，自动放行）'）。已核实库里 pilot 行
-  sub_id 全 NULL。修复：addTask 传 subId=episodeId（对齐 PC 口径）。
-  存量被误自愈的行（cancelled）不影响后续提交，可自行删除。`tsc -b` 通过。
+---
+
+## 追加修复 13（push 后本轮）：「陈旧行自愈」误伤 PC 在途任务 + pilot 任务后端不防重
+
+### 问题现象
+
+PC 版任务面板中「进行中/排队中」的任务，在 pilot 的历史任务里显示
+`错误：陈旧行自愈（Bull 无在途任务，自动放行）` 且被置为已取消——同一任务两端状态不一致。
+
+### 定位（逐层核实）
+
+1. 文案来源：`backend .../episodes.controller.ts:163`——视频提交防重
+   `checkDuplicateVideoTask`：同片段存在 running 的 llm_tasks 行时，交叉核验 Bull 队列
+   （active/waiting/delayed 中 name 以 `generate-video` 开头且 episodeId/memberId 匹配的 job）；
+   **核验 miss 即判定「陈旧行」，把该行置 cancelled（error_message='陈旧行自愈…'）并放行本次提交**。
+   设计意图是清理"前端刷新残留的永久 running 行"（注释 120-122 行）。
+2. 查询键：`findRunningTaskBySubId(memberId, episodeId, 'episode-video')`——**以 llm_tasks.sub_id
+   匹配片段 id**。
+3. 只读核查 dev 库：`SELECT id, task_type, status, sub_id IS NOT NULL ... ORDER BY id DESC LIMIT 8`
+   ——**pilot 创建的全部行（1766-1773，含 episode-video/minimaxh3-ir/character-portrait）
+   sub_id 全为 NULL**。
+4. 根因链：pilot 适配层 `addTask` 只把 episodeId 放进 metadata，而 creator `addTask` 持久化时
+   `sub_id = meta.subId`——pilot 没传 subId → 行 sub_id 为 NULL。后果有二：
+   - **① pilot 的重复提交后端永不拦截**（按 sub_id 查在途永远查不到 pilot 自己的行；
+     前端在途守卫只在同源 store 生效，挡不住手机端另源提交）——即早前「两个一样的任务」的另一半根因；
+   - **② pilot 提交同片段时，checkDuplicate 命中的是 PC 的行**（PC 行 sub_id 有值且 running），
+     Bull 核验一旦出现瞬态 miss（任务完成瞬间 job 已清理、网关抖动等），就把 **PC 正在进行的行
+     误判陈旧自愈**置 cancelled——用户看到两端不一致。
+
+### 修复（仅前端一处）
+
+`app/creator/src/modules/create/drama/pilot/tasks/taskStore.ts` 适配层 `addTask`：
+传 **`subId = metadata.episodeId`**（对齐 PC 口径；缺省回退 meta.subId），
+metadata 同时保留 projectId。此后 pilot 任务的 llm 行 sub_id 与 PC 同规约：
+- 后端防重可正常拦截 pilot 重复提交（429「该片段已有视频生成任务在运行」）；
+- 陈旧自愈只可能命中真正无在途 job 的行，不再误伤 PC 在途任务；
+- 历史/恢复按 sub_id（片段）关联口径统一。
+
+### 二次核查
+
+- Bull job name 核对：`generate-video` / `generate-video-with-frames` /
+  `generate-video-with-references`（ai-job.processor.ts:1004/1194/1289）均以
+  `generate-video` 开头——name 匹配条件本身无误，问题只在 sub_id 查询键；
+- 存量影响：此前被误自愈的行保持 cancelled，不影响后续提交，用户可面板内删除
+  （删除按钮同步删后端行）；修复后新建的行 sub_id 正确；
+- `tsc -b` 通过；本轮仅此一处前端改动。
+
+### 待验证
+
+pilot 提交视频任务后查 llm-tasks 行 sub_id 应等于片段 id；同片段重复提交应被后端 429 拦截；
+PC 在途任务不再被 pilot 提交误标记。
