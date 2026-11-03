@@ -37,6 +37,8 @@ export interface CreateLlmTaskDto {
 export interface UpdateLlmTaskDto {
   status?: 'running' | 'polling' | 'completed' | 'failed' | 'cancelled';
   response_data?: Record<string, unknown>;
+  // 拿到远端 videoTaskId / Bull jobId 后回写（视频防重远端核验 + 刷新恢复依赖）
+  request_data?: Record<string, unknown>;
   resource_urls?: string[];
   error_message?: string;
   duration_ms?: number;

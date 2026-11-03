@@ -9,6 +9,7 @@ import * as workflowApi from '../api/workflowApi';
 import { getCurrentProjectAspectRatio, saveWorkflowStateToLocal, filterCharacterPortraitsByEpisode } from '../utils/workflowUtils';
 import { buildUrl } from '@/shared/config/api';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
+import { updateLlmTask } from '@/shared/api/taskHistoryApi';
 import { useLoadingStore } from '@/shared/stores/useLoadingStore';
 import { shouldPreview, triggerPreview, useWorkflowStore } from './workflowStore';
 import type { WorkflowState } from './workflowStore';
@@ -374,6 +375,30 @@ export function prewarmH3IrItems(
  * 构造视频提交计划(原 doGenerate 内的 API 调用构造,逐行搬移)。
  * doGenerate 调 invoke(); 批量预热调 prewarm —— 参数与真实提交字节级一致。
  */
+/**
+ * 拿到远端 videoTaskId / Bull jobId 后回写后端 llm_tasks.request_data：
+ * ① 后端 checkDuplicateVideoTask 的远端核验以其为判据（简版 CLIENT_SIDE 模式下
+ *   Bull job 提交后即 completed，防重只能凭 taskId 查远端真实状态）；
+ * ② 刷新后 backendTaskToEntry 凭可恢复 ID 接续轮询。
+ * 后端 update 为 request_data 整列替换，故以条目最新 metadata 为底合并，避免丢字段。
+ */
+function syncEpisodeVideoRemoteIds(
+  taskEntryId: string,
+  ids: { videoTaskId?: string; videoJobId?: string },
+): void {
+  const entry = useTaskQueueStore.getState().tasks.find((t) => t.id === taskEntryId);
+  const backendId = entry?.metadata?.backendId as number | undefined;
+  if (!backendId) return; // 建单 Promise 未回时跳过（与 completeTask 回写同口径）
+  updateLlmTask(backendId, {
+    request_data: {
+      ...(entry?.metadata ?? {}),
+      ...ids,
+      // backendTaskToEntry 的可恢复 ID 认 jobId/videoJobId/videoTaskId/taskId 任一
+      ...(ids.videoJobId ? { jobId: ids.videoJobId } : {}),
+    },
+  }).catch(() => {});
+}
+
 export function buildEpisodeVideoSubmitRequest(
   deps: VideoSubmitDeps,
   episodeId: string,
@@ -1146,6 +1171,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
               status: 'polling',
               metadata: { ...useTaskQueueStore.getState().tasks.find(t => t.id === taskId)?.metadata, videoTaskId },
             });
+            syncEpisodeVideoRemoteIds(taskId, { videoTaskId });
 
             // 拿到 videoTaskId 后立即持久化到后端，确保页面刷新后可恢复轮询
             try {
@@ -1168,6 +1194,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
               status: 'polling',
               metadata: { ...useTaskQueueStore.getState().tasks.find(t => t.id === taskId)?.metadata, videoJobId: jobId },
             });
+            syncEpisodeVideoRemoteIds(taskId, { videoJobId: jobId });
             get().resumeBullVideoPolling(taskId, jobId, episodeId);
           }
         } catch (error: any) {
@@ -1191,6 +1218,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
               status: 'polling',
               metadata: { ...useTaskQueueStore.getState().tasks.find(t => t.id === taskId)?.metadata, videoTaskId: preservedTaskId },
             });
+            syncEpisodeVideoRemoteIds(taskId, { videoTaskId: preservedTaskId });
             set((state) => ({
               episodes: state.episodes.map((e) =>
                 e.id === episodeId
@@ -2143,6 +2171,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             useTaskQueueStore.getState().updateTask(taskQueueTaskId, {
               metadata: { ...task.metadata, videoTaskId: result.taskId },
             });
+            syncEpisodeVideoRemoteIds(taskQueueTaskId, { videoTaskId: result.taskId });
             set((state) => ({
               episodes: state.episodes.map((e) =>
                 e.id === episodeId

@@ -118,27 +118,25 @@ export class EpisodesController {
   /**
    * 检查同一片段是否已有在途的视频生成任务，有则 429 拦截。
    *
-   * 防重事实源 = Bull 在途 job（active/waiting/delayed），不是 llm_tasks 行。
+   * 防重事实源分两层（llm_tasks 行只是展示载体，不单独作判据）：
+   * ① Bull 在途 job（active/waiting/delayed）——frames/references 延迟自轮询全程覆盖；
+   * ② running 行携带的远端 taskId → 查厂商真实状态——覆盖简版 generate-video
+   *   （CLIENT_SIDE：Bull job 提交后立即 completed，远端在途期间 Bull 无 job），
+   *   以及 Bull job discard（提交穷尽/轮询超时）后远端仍在跑的任务。
    *
-   * 历史教训（2026-11-03 行#3586 实锤）：旧实现「先查 running 行 → 再交叉核验 Bull，
+   * 历史教训（2026-11-03 行#3586 实锤）：旧实现「先查 running 行 → 交叉核验 Bull，
    * 无 job 则判陈旧行置 cancelled 放行」必然误杀——前端提交时序是
-   * 「先 POST /llm-tasks 建 running 行，再调本接口」（workflowStore.episode.video.ts
-   * addTask → 提交 API），行创建时 Bull 必然还没有 job，于是每次新提交都把
-   * **自己刚创建的行**判为陈旧行取消（实测创建后 54ms 被自杀）。后果：
-   * ① 刷新后历史水合显示「已取消（陈旧行自愈）」，任务实际仍在跑；
-   * ② 行被误杀后，第二次提交查不到 running 行，连 Bull 核验都跳过，
-   *    防重形同虚设 → 同片段重复入队 → ComfyUI 双任务。
-   *
-   * Bull job 才是任务真实载体：有在途 job 则任务必在排队/生成，终态（完成/失败/
-   * 取消移除）后自然允许重新生成；delayed 自轮询 job 跨重启存活，重启后防重仍有效。
-   * llm_tasks 行仅是展示载体（前端回写终态，刷新/中断会留下永久 running 行），
-   * 不再参与防重，「陈旧行自愈」逻辑随之整体删除（它治的是"行拦死提交"，
-   * 行不再拦提交后该问题不复存在，前端恢复链对遗留 running 行有 markUnrecoverable 兜底）。
+   * 「先 POST /llm-tasks 建 running 行，再调本接口」，行创建时 Bull 必然还没有 job，
+   * 于是每次新提交都把**自己刚创建的行**判为陈旧行取消（实测创建后 54ms 被自杀）。
+   * 后果：① 刷新后历史水合误显示「已取消」；② 行被误杀后防重整体跳过 → 双任务。
+   * 因此本函数绝不修改行状态（无"陈旧行自愈"），只做核验与 429。
    */
   private async checkDuplicateVideoTask(
     memberId: number,
     episodeId: string,
   ): Promise<void> {
+    // ① Bull 在途核验：有在途 job 则任务必在排队/生成，终态后自然允许重新生成；
+    // delayed 自轮询 job 跨重启存活，重启后防重仍有效
     if (this.aiQueue) {
       try {
         const jobs = await this.aiQueue.getJobs([
@@ -163,29 +161,76 @@ export class EpisodesController {
         }
       } catch (e) {
         if (e instanceof HttpException) throw e;
-        // Bull 查询失败（Redis 瞬态抖动）：放行。此时 aiQueue.add 同样会失败，
-        // 不会产生双任务；拦截只会用 429 误导用户（旧逻辑仅在存在 running 行时
-        // 才查 Bull，失败保守拦截影响面小；现在每次提交都查，失败必须放行）
+        // Bull 查询失败（Redis 瞬态抖动）：放行继续走②远端核验。此时 aiQueue.add
+        // 同样会失败，不会产生双任务；拦截只会用 429 误导用户
         console.warn(
-          `[checkDuplicateVideoTask] Bull 在途核验失败,放行(入队失败会自然报错) episode=${episodeId}: ${e?.message}`,
+          `[checkDuplicateVideoTask] Bull 在途核验失败,继续远端核验 episode=${episodeId}: ${e?.message}`,
         );
       }
-      return;
     }
 
-    // 无队列环境（REDIS_ENABLED=false，CLIENT_SIDE 同步提交）：保留行防重，
-    // 但豁免 120s 内刚创建的行——那正是本次提交自己刚建的行（同自杀根因），
-    // 不拦截也不取消。超过窗口的 running/polling 行才可能是他在途/遗留行，维持 429。
+    // ② running 行携带远端 taskId → 查厂商真实状态（简版 CLIENT_SIDE 唯一可靠判据）
     const existingTask = await this.llmTaskService.findRunningTaskBySubId(
       memberId,
       episodeId,
       'episode-video',
     );
     if (!existingTask) return;
+    const req = (existingTask.request_data ?? {}) as Record<string, unknown>;
+    const remoteTaskId = (req.videoTaskId || req.taskId) as string | undefined;
+    if (remoteTaskId && existingTask.model_id) {
+      try {
+        // 10s 硬超时：防重不能拖住提交；底层查询迟到 settle 全程消费防 unhandledRejection。
+        // 注：queryTaskStatus 在完成态会触发产物转存（幂等），属有益副作用——
+        // 旧任务已完成时顺带完成转存，前端恢复链更容易结算
+        const query = this.videoProcessingService.queryTaskStatus(
+          remoteTaskId,
+          existingTask.model_id,
+          memberId,
+        );
+        // 超时后底层查询迟到 settle 全程消费，防 unhandledRejection
+        query.catch(() => {});
+        const remote = await Promise.race([
+          query,
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error('远端状态查询 10s 超时')), 10_000),
+          ),
+        ]);
+        const status = String((remote as any)?.status || '');
+        if (status === 'pending' || status === 'running') {
+          console.log(
+            `[checkDuplicateVideoTask] episode=${episodeId} 行#${existingTask.id} 远端 taskId=${remoteTaskId} 仍在执行(status=${status}) → 429 拦截重复提交`,
+          );
+          throw new HttpException(
+            '该片段已有视频生成任务在运行，请等待完成后再试',
+            HttpStatus.TOO_MANY_REQUESTS,
+          );
+        }
+        console.log(
+          `[checkDuplicateVideoTask] episode=${episodeId} 行#${existingTask.id} 远端 taskId=${remoteTaskId} 已终态(status=${status || '未知'}) → 放行重新生成`,
+        );
+        return;
+      } catch (e) {
+        if (e instanceof HttpException) throw e;
+        // 远端查询失败（厂商瞬态/模型已下线）：放行，不用防重把用户拦死
+        console.warn(
+          `[checkDuplicateVideoTask] 远端状态核验失败,放行 episode=${episodeId} taskId=${remoteTaskId}: ${e?.message}`,
+        );
+        return;
+      }
+    }
+
+    // ③ 行无远端 taskId：有 Bull 时 Bull 已是事实源，一律放行
+    // （本次提交自己刚建的行 / 历史遗留 running 行都不拦截、不取消）
+    if (this.aiQueue) return;
+
+    // 无队列环境（REDIS_ENABLED=false，CLIENT_SIDE）：提交在途（IR/取料阶段）时
+    // 行 running 无 taskId，只能按时间窗区分「自己刚建的行」与「他设备提交在途」：
+    // <120s 放行（自己）；120s~30min 429（他设备在途）；>30min 放行（陈旧行不拦死）
     const ageMs = Date.now() - new Date(existingTask.created_at).getTime();
-    if (ageMs < 120_000) {
+    if (ageMs < 120_000 || ageMs > 30 * 60_000) {
       console.log(
-        `[checkDuplicateVideoTask] 无队列模式: 行#${existingTask.id} 创建仅 ${Math.round(ageMs / 1000)}s,视为本次提交自己的行,放行 episode=${episodeId}`,
+        `[checkDuplicateVideoTask] 无队列模式: 行#${existingTask.id} 无远端 taskId,行龄 ${Math.round(ageMs / 1000)}s,放行 episode=${episodeId}`,
       );
       return;
     }
