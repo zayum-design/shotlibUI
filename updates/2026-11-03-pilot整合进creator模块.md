@@ -331,3 +331,10 @@ PC 版（EpisodeShotListSection.tsx:64,236-240）口径照搬到 pilot StepVideo
   pilotMobile.css 加溢出防护——根容器/Layout/Content `overflow-x:hidden; max-width:100vw`，
   卡片/图片/视频/pre/textarea/下拉 `max-width:100%`，contenteditable 编辑器
   `word-break:break-word; overflow-wrap:anywhere`。`tsc` 无需（纯 CSS）。
+
+- 「陈旧行自愈」误伤修复：pilot 适配层 addTask 不落 sub_id（只传 episodeId/projectId），
+  而后端 checkDuplicateVideoTask 以 llm_tasks.sub_id 为查询键——导致 ① pilot 重复提交后端
+  永不拦截；② pilot 提交同片段时命中 PC 的 running 行，Bull 核验瞬态 miss 即把 PC 在途行
+  自愈置 cancelled（error='陈旧行自愈（Bull 无在途任务，自动放行）'）。已核实库里 pilot 行
+  sub_id 全 NULL。修复：addTask 传 subId=episodeId（对齐 PC 口径）。
+  存量被误自愈的行（cancelled）不影响后续提交，可自行删除。`tsc -b` 通过。

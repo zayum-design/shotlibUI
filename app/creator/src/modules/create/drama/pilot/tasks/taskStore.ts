@@ -59,10 +59,15 @@ const actions = {
   setPanelOpen: (open: boolean) => useTaskQueueStore.getState().setUserTaskPanelOpen(open),
   addTask: (t: PilotTaskInput) => {
     const projectId = usePilotStore.getState().projectId ?? undefined
+    // subId 必须与 PC 口径一致（=片段/实体 id）：后端 llm_tasks 的 sub_id 是
+    // checkDuplicateVideoTask 防重/陈旧自愈的查询键；缺了会导致 ① pilot 重复提交后端不拦、
+    // ② pilot 提交时把同片段 PC 在途行误判陈旧自愈（error='陈旧行自愈'）
+    const meta = t.metadata ?? {}
+    const subId = (meta.episodeId as string | undefined) ?? (meta.subId as string | undefined)
     return useTaskQueueStore.getState().addTask({
       ...t,
       type: mapType(t.type),
-      metadata: { ...t.metadata, projectId },
+      metadata: { ...meta, projectId, subId },
     } as Omit<TaskEntry, 'id' | 'createdAt' | 'updatedAt' | 'pollCount'>)
   },
   updateTask: (id: string, patch: Partial<Omit<TaskEntry, 'id' | 'createdAt'>>) =>
