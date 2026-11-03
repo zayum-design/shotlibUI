@@ -9,9 +9,10 @@ import type { GenreItem } from '@/api/scriptApi'
  * 从后端加载剧本类型列表，选中后才能进入下一步。存值为 id ?? name。
  */
 export default function StepGenre() {
-  const { currentStep, gotoStep, markStepDone, genre, setOption } = usePilotStore()
+  const { currentStep, gotoStep, nextStep, genre, setOption } = usePilotStore()
   const [genres, setGenres] = useState<GenreItem[]>([])
   const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
 
   useEffect(() => {
     console.log('[pilot-step-2] 加载剧本类型列表')
@@ -24,10 +25,17 @@ export default function StepGenre() {
       .finally(() => setLoading(false))
   }, [])
 
-  const handleNext = () => {
+  /** 下一步前及时落库（persistForStep(2)=saveProjectData） */
+  const handleNext = async () => {
     console.log('[pilot-step-2] 确认剧本类型:', genre)
-    markStepDone(currentStep)
-    gotoStep(currentStep + 1)
+    setSaving(true)
+    try {
+      await nextStep()
+    } catch (e) {
+      message.error(`保存失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setSaving(false)
+    }
   }
 
   return (
@@ -47,7 +55,7 @@ export default function StepGenre() {
       />
       <Space style={{ marginTop: 24, display: 'flex' }}>
         {currentStep > 0 && <Button onClick={() => gotoStep(currentStep - 1)}>上一步</Button>}
-        <Button type="primary" disabled={!genre} onClick={handleNext}>下一步</Button>
+        <Button type="primary" loading={saving} disabled={!genre} onClick={handleNext}>下一步</Button>
       </Space>
     </div>
   )

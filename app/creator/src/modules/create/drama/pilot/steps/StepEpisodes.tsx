@@ -1,0 +1,152 @@
+import { useState } from 'react'
+import { Button, Card, Collapse, List, message, Space, Tag, Typography } from 'antd'
+import type { Episode } from '@/modules/create/drama/pilot/contracts/types'
+import { usePilotStore } from '@/modules/create/drama/pilot/persistence/projectStore'
+import { runTask } from '@/modules/create/drama/pilot/tasks/taskStore'
+import ModelSelect from './ModelSelect'
+import { VisualPromptEditor } from '@/shared/components/ui/VisualPromptEditor'
+import { normalizePromptMarkers } from './pilotPromptUtils'
+import { generateEpisodesApi } from '@/modules/create/drama/pilot/api/episodeApi'
+import type { GenerateEpisodesData } from '@/modules/create/drama/pilot/api/episodeApi'
+
+/**
+ * 步骤11：片段分解（整集 episodes 生成 → 逐个 Card 展示 → 确认门落库）
+ * 确认门：「确认并保存」→ nextStep（片段数组 saveEpisodeData + 模型选择 saveProjectData）
+ */
+export default function StepEpisodes() {
+  const {
+    currentStep, gotoStep, nextStep,
+    script, characters, scenes, props, textModel, episodeMaxDuration, currentEpisodeNumber,
+    creationMode, agentType, subStyle, artStyle, projectId, models,
+    episodes, setEpisodes, setOption,
+  } = usePilotStore()
+  const [generating, setGenerating] = useState(false)
+  const [saving, setSaving] = useState(false)
+
+  console.log('[pilot-step-11] 片段分解, 已有片段数:', episodes.length)
+
+  /** 开始片段分解：整集生成（async 恒 true，任务系统轮询 jobId） */
+  const startGenerate = async () => {
+    if (!script) {
+      message.warning('缺少剧本，请先完成剧本生成')
+      return
+    }
+    setGenerating(true)
+    try {
+      const data = await runTask<GenerateEpisodesData>({
+        type: 'episode-generate',
+        name: '片段分解',
+        submit: () =>
+          generateEpisodesApi({
+            script,
+            characters,
+            scenes,
+            props,
+            model: textModel,
+            episodeNumber: currentEpisodeNumber,
+            maxEpisodeDuration: episodeMaxDuration,
+            creationMode,
+            agentType,
+            subStyle,
+            artStyle,
+            projectId: projectId ?? undefined,
+            async: true,
+          }),
+      })
+      // 补默认值：id/model/视频参数缺省值 + shots 元素 id（契约 §8 生成产物字段可能缺失）
+      const eps: Episode[] = (data?.episodes ?? []).map((ep, i) => ({
+        ...ep,
+        id: ep.id || crypto.randomUUID(),
+        model: ep.model || models.video[0]?.id || '',
+        videoGenerationMode: ep.videoGenerationMode || 'reference_image',
+        videoResolution: ep.videoResolution || '480p',
+        videoDuration: ep.videoDuration || episodeMaxDuration,
+        index: ep.index ?? i,
+        shots: (ep.shots ?? []).map((s) => ({ ...s, id: s.id || crypto.randomUUID() })),
+      }))
+      setEpisodes(eps)
+      message.success(`片段分解完成，共 ${eps.length} 个片段`)
+      console.log('[pilot-step-11] 片段分解完成, 片段数:', eps.length)
+    } catch (e) {
+      message.error(`片段分解失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setGenerating(false)
+    }
+  }
+
+  /** 确认门：片段数组 + 模型选择落库（persistForStep(11)=saveEpisodeData+saveProjectData）后进入下一步 */
+  const confirmSave = async () => {
+    if (episodes.length === 0) {
+      message.warning('暂无片段可保存')
+      return
+    }
+    setSaving(true)
+    try {
+      await nextStep()
+    } catch (e) {
+      message.error(`保存失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div>
+      <Typography.Title level={5}>步骤 11 · 片段分解</Typography.Title>
+      <Space style={{ marginBottom: 16 }} wrap>
+        <ModelSelect kind="text" value={textModel} onChange={(id) => setOption('textModel', id)} disabled={generating} />
+        <Button type="primary" loading={generating} onClick={startGenerate}>
+          {episodes.length > 0 ? '重新分解' : '开始片段分解'}
+        </Button>
+        {episodes.length > 0 && (
+          <Button type="primary" loading={saving} onClick={confirmSave}>确认并保存</Button>
+        )}
+        <Button onClick={() => gotoStep(currentStep - 1)}>上一步</Button>
+      </Space>
+
+      {episodes.length > 0 && (
+        <List
+          grid={{ gutter: 16, column: 1 }}
+          dataSource={episodes}
+          renderItem={(ep, i) => (
+            <List.Item key={ep.id || i}>
+              <Card
+                title={<Space>{`片段 ${i + 1} · ${ep.title}`}{ep.deleted && <Tag color="red">已删除</Tag>}</Space>}
+                size="small"
+              >
+                <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
+                  {ep.description}
+                </Typography.Paragraph>
+                <Space style={{ marginBottom: 8 }} wrap>
+                  <Tag color="blue">分镜 {ep.shots?.length ?? 0} 个</Tag>
+                  <Tag>时长 {ep.videoDuration ?? episodeMaxDuration}s</Tag>
+                  <Tag>{ep.videoResolution || '480p'}</Tag>
+                  <Tag>{ep.videoGenerationMode === 'reference_image' ? '参考图模式' : '首尾帧模式'}</Tag>
+                </Space>
+                <Collapse
+                  ghost
+                  items={[
+                    {
+                      key: 'prompt',
+                      label: '视频提示词（点击展开）',
+                      children: (
+                        // 复用 creator VisualPromptEditor 只读渲染（pilot 模板标记先归一化为其原生形态）
+                        <VisualPromptEditor
+                          value={normalizePromptMarkers(ep.videoPrompt ?? '')}
+                          onChange={() => {}}
+                          characters={characters}
+                          scenes={scenes}
+                          readOnly
+                        />
+                      ),
+                    },
+                  ]}
+                />
+              </Card>
+            </List.Item>
+          )}
+        />
+      )}
+    </div>
+  )
+}

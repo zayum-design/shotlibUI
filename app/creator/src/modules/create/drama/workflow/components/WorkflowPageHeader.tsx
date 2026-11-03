@@ -4,6 +4,7 @@ import { X, Film, Upload, Download, Loader2, Folder, LayoutGrid } from 'lucide-r
 import { ThemeToggle } from '@/shared/components/ui/ThemeToggle';
 import { WorkflowProjectAssetDrawer } from './WorkflowProjectAssetDrawer';
 import { MobileQRButton } from './MobileQRButton';
+import { PilotQRButton } from '@/modules/create/drama/pilot/components/PilotQRButton';
 
 interface WorkflowPageHeaderProps {
   projectName?: string;
@@ -130,6 +131,9 @@ export const WorkflowPageHeader: React.FC<WorkflowPageHeaderProps> = ({
 
             {/* 手机扫码查看（按钮位于项目资产库右侧） */}
             <MobileQRButton projectId={projectId} />
+
+            {/* pilot 全流程创作（与手机二维码并列，扫码打开 /pilot/:projectId） */}
+            <PilotQRButton projectId={projectId} />
 
             {/* 关闭项目（返回项目列表，onBack 内含返回前保存逻辑） */}
             <button

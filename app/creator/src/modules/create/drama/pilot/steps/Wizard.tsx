@@ -1,0 +1,146 @@
+import { Layout, Steps, Card, Typography, theme as antdTheme } from 'antd'
+import {
+  FileAddOutlined, AppstoreAddOutlined, TagsOutlined,
+  FormatPainterOutlined, FileTextOutlined, ApartmentOutlined, UserAddOutlined, EnvironmentOutlined,
+  GiftOutlined, ShareAltOutlined, GlobalOutlined, ScissorOutlined, VideoCameraOutlined, HomeOutlined,
+} from '@ant-design/icons'
+import { usePilotStore } from '@/modules/create/drama/pilot/persistence/projectStore'
+import { useIsMobile } from '@/modules/create/drama/pilot/hooks/useIsMobile'
+import PilotHeader from '@/modules/create/drama/pilot/home/PilotHeader'
+import StepProject from './StepProject'
+import StepMode from './StepMode'
+import StepGenre from './StepGenre'
+import StepStyle from './StepStyle'
+import StepScript from './StepScript'
+import StepParse from './StepParse'
+import StepCharacters from './StepCharacters'
+import StepScenes from './StepScenes'
+import StepProps from './StepProps'
+import StepRelations from './StepRelations'
+import StepEra from './StepEra'
+import StepEpisodes from './StepEpisodes'
+import StepVideo from './StepVideo'
+
+/** 步骤定义：0-12 与用户流程一一对应（1=创作模式 2=剧本类型 3=风格画风） */
+const STEP_TITLES = [
+  '建立项目', '创作模式', '剧本类型', '风格与画风', '剧本生成', '剧本分解',
+  '角色生成', '场景生成', '道具生成', '关系网确认', '故事背景确认', '片段分解', '视频生成',
+]
+
+/** 各步骤图标（手机端左置竖排步骤条纯图标展示；桌面端横向条文字+图标） */
+const STEP_ICONS = [
+  <FileAddOutlined key="0" />, <AppstoreAddOutlined key="1" />, <TagsOutlined key="2" />,
+  <FormatPainterOutlined key="3" />, <FileTextOutlined key="4" />, <ApartmentOutlined key="5" />,
+  <UserAddOutlined key="6" />, <EnvironmentOutlined key="7" />, <GiftOutlined key="8" />,
+  <ShareAltOutlined key="9" />, <GlobalOutlined key="10" />, <ScissorOutlined key="11" />,
+  <VideoCameraOutlined key="12" />,
+]
+
+const STEP_COMPONENTS = [
+  StepProject, StepMode, StepGenre, StepStyle, StepScript, StepParse,
+  StepCharacters, StepScenes, StepProps, StepRelations, StepEra, StepEpisodes, StepVideo,
+]
+
+/** 步骤圆徽标：纯 span 固定宽高 + 50% 圆角（antd Avatar 在 Steps 图标容器内会被挤压成椭圆） */
+function StepBadge(props: { icon: React.ReactNode; active: boolean }) {
+  const { token } = antdTheme.useToken()
+  return (
+    <span
+      style={{
+        width: 36,
+        height: 36,
+        borderRadius: '50%',
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        flex: 'none',
+        fontSize: 18,
+        background: props.active ? token.colorPrimary : token.colorFillTertiary,
+        color: props.active ? '#fff' : token.colorTextSecondary,
+      }}
+    >
+      {props.icon}
+    </span>
+  )
+}
+
+export default function Wizard() {
+  const { token } = antdTheme.useToken()
+  const isMobile = useIsMobile()
+  const { currentStep, maxReachedStep, projectId, projectName, episodeIdMap, gotoStep, backToEpisodes } = usePilotStore()
+  const ActiveStep = STEP_COMPONENTS[currentStep] ?? StepProject
+
+  const stepIcon = (i: number) => <StepBadge icon={STEP_ICONS[i]} active={i === currentStep} />
+
+  /** 步骤条跳转门控：上一步完成即可打开（N ≤ maxReached+1，前沿步骤可回点；两种形态共用） */
+  const handleStepChange = (s: number) => {
+    if (s <= maxReachedStep + 1) gotoStep(s)
+  }
+
+  return (
+    <Layout style={{ height: '100vh' }}>
+      <PilotHeader showBackToEpisodes />
+
+      <Layout>
+        {/* 手机端：左侧竖排纯图标步骤条（隐藏文字，点击可回跳已完成步骤） */}
+        {isMobile && (
+          <Layout.Sider
+            className="pilot-steps-sider"
+            width={70}
+            style={{
+              background: token.colorBgContainer,
+              borderRight: `1px solid ${token.colorBorder}`,
+              overflow: 'auto',
+            }}
+          >
+            <Steps
+              direction="vertical"
+              size="small"
+              current={currentStep}
+              onChange={handleStepChange}
+              items={STEP_TITLES.map((t, i) => ({
+                icon: stepIcon(i),
+                disabled: i > maxReachedStep + 1,
+                // 纯图标展示：title 置空；悬浮/长按经外层 Tooltip 提示步骤名
+                title: '',
+              }))}
+              style={{ padding: '12px 4px 12px 0', position: 'sticky', top: 0 }}
+            />
+          </Layout.Sider>
+        )}
+
+        <Layout.Content
+          style={{
+            padding: isMobile ? '8px 8px 72px' : '24px 24px 96px',
+            // 内容区独立滚动：超出高度出滚动条，左侧步骤栏固定顶对齐不动
+            overflowY: 'auto',
+            height: 'calc(100vh - 56px)',
+          }}
+        >
+          {/* 桌面端：顶部横向步骤条（文字+图标） */}
+          {!isMobile && (
+            <Steps
+              current={currentStep}
+              size="small"
+              onChange={handleStepChange}
+              items={STEP_TITLES.map((t, i) => ({ title: t, icon: stepIcon(i), disabled: i > maxReachedStep + 1 }))}
+              className="pilot-steps-top"
+              style={{ marginBottom: 24 }}
+            />
+          )}
+          {/* 手机端当前步骤指示（纯图标步骤条的文字补充） */}
+          {isMobile && (
+            <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 8, fontSize: 12 }}>
+              步骤 {currentStep + 1}/{STEP_TITLES.length} · {STEP_TITLES[currentStep]}
+            </Typography.Text>
+          )}
+          <Card>
+            {/* 步骤切换由当前步骤组件内的「上一步/下一步」驱动；步骤条仅允许回跳已完成步骤 */}
+            <ActiveStep />
+          </Card>
+        </Layout.Content>
+      </Layout>
+
+    </Layout>
+  )
+}

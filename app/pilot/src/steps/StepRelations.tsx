@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Button, Card, Empty, Input, message, Space, Typography } from 'antd'
 import { EditOutlined, SaveOutlined } from '@ant-design/icons'
 import { usePilotStore } from '@/persistence/projectStore'
+import RelationshipNetworkDisplay from './RelationshipNetworkDisplay'
 
 /** 关系网判空：null/空数组/无 relationships 字段的空对象/relationships 为空数组 均视为空 */
 function isEmptyNetwork(v: unknown): boolean {
@@ -17,10 +18,10 @@ function isEmptyNetwork(v: unknown): boolean {
 
 /**
  * 步骤9：关系网确认（剧本分解产出 → 展示/JSON 编辑 → 确认落库）
- * 确认门：编辑校验通过 + 「确认保存」→ saveProjectData → markStepDone(9) → gotoStep(10)
+ * 确认门：编辑校验通过 + 「确认保存」→ nextStep（saveProjectData 落 relationshipNetwork）
  */
 export default function StepRelations() {
-  const { currentStep, gotoStep, markStepDone, relationshipNetwork, setOption, saveProjectData } = usePilotStore()
+  const { currentStep, gotoStep, nextStep, relationshipNetwork, setOption } = usePilotStore()
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
   const [saving, setSaving] = useState(false)
@@ -45,12 +46,11 @@ export default function StepRelations() {
     }
   }
 
+  /** 确认/跳过统一走 nextStep：persistForStep(9)=saveProjectData（relationshipNetwork 全量落库） */
   const confirm = async () => {
     setSaving(true)
     try {
-      await saveProjectData()
-      markStepDone(9)
-      gotoStep(10)
+      await nextStep()
     } catch (e) {
       message.error(`保存失败：${e instanceof Error ? e.message : String(e)}`)
     } finally {
@@ -63,7 +63,7 @@ export default function StepRelations() {
       <Typography.Title level={5}>步骤 9 · 关系网确认</Typography.Title>
       {empty ? (
         <Empty description="剧本分解未产出关系网，可直接跳过本步骤">
-          <Button type="primary" onClick={() => { markStepDone(9); gotoStep(10) }}>
+          <Button type="primary" loading={saving} onClick={confirm}>
             跳过，下一步
           </Button>
         </Empty>
@@ -89,11 +89,8 @@ export default function StepRelations() {
               style={{ fontFamily: 'monospace' }}
             />
           ) : (
-            <Typography.Paragraph>
-              <pre style={{ maxHeight: 480, overflow: 'auto', background: '#f6f8fa', padding: 12, borderRadius: 8, margin: 0 }}>
-                {JSON.stringify(relationshipNetwork, null, 2)}
-              </pre>
-            </Typography.Paragraph>
+            // 参照 creator RelationshipNetworkDisplay：按角色分卡 + 关系类型彩色 Tag + 强度条
+            <RelationshipNetworkDisplay network={relationshipNetwork} />
           )}
         </Card>
       )}

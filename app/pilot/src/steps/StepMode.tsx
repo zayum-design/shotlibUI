@@ -1,4 +1,5 @@
-import { Button, Radio, Space, Typography } from 'antd'
+import { useState } from 'react'
+import { Button, Radio, Space, Typography, message } from 'antd'
 import { usePilotStore } from '@/persistence/projectStore'
 import type { CreationMode } from '@/persistence/projectStore'
 
@@ -14,12 +15,20 @@ const MODE_OPTIONS: { value: CreationMode; label: string; hint: string }[] = [
  * 选择即确认，选中任意项即可进入下一步。
  */
 export default function StepMode() {
-  const { currentStep, gotoStep, markStepDone, creationMode, setOption } = usePilotStore()
+  const { currentStep, gotoStep, nextStep, creationMode, setOption } = usePilotStore()
+  const [saving, setSaving] = useState(false)
 
-  const handleNext = () => {
+  /** 下一步前及时落库（persistForStep(1)=saveProjectData，选项类字段全量保存） */
+  const handleNext = async () => {
     console.log('[pilot-step-1] 确认创作模式:', creationMode)
-    markStepDone(currentStep)
-    gotoStep(currentStep + 1)
+    setSaving(true)
+    try {
+      await nextStep()
+    } catch (e) {
+      message.error(`保存失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setSaving(false)
+    }
   }
 
   return (
@@ -43,7 +52,7 @@ export default function StepMode() {
       </Radio.Group>
       <Space style={{ marginTop: 24 }}>
         {currentStep > 0 && <Button onClick={() => gotoStep(currentStep - 1)}>上一步</Button>}
-        <Button type="primary" onClick={handleNext}>下一步</Button>
+        <Button type="primary" loading={saving} onClick={handleNext}>下一步</Button>
       </Space>
     </div>
   )

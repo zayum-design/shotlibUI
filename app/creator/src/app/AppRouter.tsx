@@ -5,6 +5,7 @@
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import { InstantCreatePage } from '@/modules/create/drama/instant/pages/InstantCreatePage';
 import { MobileDramaPage } from '@/modules/create/drama/mobile/pages/MobileDramaPage';
+import PilotPage from '@/modules/create/drama/pilot/PilotPage';
 import App from './App';
 import { GlobalFloatingButtons } from '@/shared/components/ui/GlobalFloatingButtons';
 import { GlobalLoading } from '@/shared/components/ui/GlobalLoading';
@@ -31,6 +32,9 @@ const AppRouter = () => {
 
         {/* 手机扫码只读页（开源版无免登桥接，票据兑换失败时回退登录页回跳） */}
         <Route path="/m/drama/:projectId" element={<MobileDramaPage key="mobile-drama" />} />
+
+        {/* pilot 全流程创作向导（creator 内模块，与 mobile 并列；二维码直达 /pilot/:projectId?t=） */}
+        <Route path="/pilot/:projectId?" element={<PilotPage key="pilot" />} />
 
         {/* 404 页面 */}
         <Route path="*" element={<div key="404">页面不存在</div>} />

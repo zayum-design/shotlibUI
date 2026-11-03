@@ -12,10 +12,10 @@ import type { GenerateScriptData, ReviewScriptData } from '@/api/scriptApi'
  */
 export default function StepScript() {
   const {
-    currentStep, gotoStep, markStepDone,
+    currentStep, gotoStep, nextStep,
     projectId, topic, script, summary,
     textModel, agentType, skills, subStyle, artStyle, genre, creationMode,
-    setOption, setScriptResult, saveScriptAsset, saveEpisodeData,
+    setOption, setScriptResult,
   } = usePilotStore()
 
   const [generating, setGenerating] = useState(false)
@@ -151,10 +151,8 @@ export default function StepScript() {
     setSaving(true)
     try {
       console.log('[pilot-step-4] 确认剧本, 开始落库')
-      await saveScriptAsset()
-      await saveEpisodeData()
-      markStepDone(currentStep)
-      gotoStep(currentStep + 1)
+      // 落库由 nextStep → persistForStep(4)=saveScriptAsset+saveEpisodeData 统一完成
+      await nextStep()
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       console.error('[pilot-step-4] 保存剧本失败:', msg)

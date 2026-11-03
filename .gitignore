@@ -39,4 +39,4 @@ test-vendor/data/
 dist-stable/
 
 logs
-backup
+backup.pilot-dev/

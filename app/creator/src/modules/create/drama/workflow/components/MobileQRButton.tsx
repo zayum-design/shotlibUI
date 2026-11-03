@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Button, Modal, Tooltip, message } from 'antd';
-import { Smartphone, RefreshCw, Loader2 } from 'lucide-react';
+import { Smartphone, RefreshCw, Loader2, ExternalLink } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { issueMobileTicket, fetchMobileQrHost } from '../../mobile/api/mobileApi';
 
@@ -98,6 +98,13 @@ export const MobileQRButton: React.FC<MobileQRButtonProps> = ({ projectId }) => 
               手机访问地址：{qrBase}
             </p>
           )}
+          <Button
+            icon={<ExternalLink size={14} />}
+            onClick={() => window.open(qrUrl, '_blank', 'noopener')}
+            disabled={!qrUrl}
+          >
+            新页面打开
+          </Button>
           <Button
             icon={<RefreshCw size={14} />}
             onClick={refreshTicket}

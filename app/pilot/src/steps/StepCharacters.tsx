@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Alert, Button, Card, Input, Space, Typography, message } from 'antd'
+import { Alert, Button, Card, Image, Input, Space, Tag, Typography, message } from 'antd'
 import { usePilotStore } from '@/persistence/projectStore'
 import { runTask } from '@/tasks/taskStore'
 import {
@@ -20,20 +20,13 @@ import type { Character, CharacterImage } from '@/contracts/types'
 import PreviewDocModal from './PreviewDocModal'
 import type { PreviewDoc } from './PreviewDocModal'
 import ModelSelect from './ModelSelect'
-import ImageGrid from './ImageGrid'
 
-/** 子阶段：头像 → 多视图 → 形象照 */
-type SubPhase = 'avatar' | 'views' | 'portrait'
-/** 阶段：生成前（可编辑提示词/预览/确认生成）| 已生成待确认（确认此结果/重新生成） */
-type Phase = 'before' | 'generated'
+/** 生成区块 key：头像 / 多视图 / 形象照槽位（`portrait-${槽位下标}`，每槽独立提示词与生成） */
+type GenKey = 'avatar' | 'views' | `portrait-${number}`
 
-const SUB_PHASE_TITLES: Record<SubPhase, string> = {
-  avatar: '头像',
-  views: '多视图（全身照）',
-  portrait: '形象照',
-}
-
-/** 步骤6：逐角色确认生成（头像 → 多视图 → 形象照） */
+/** 步骤6：逐角色生成（头像投票 / 多视图 / 形象照 三区同屏展示）
+ * 下一步 = 下一个角色（及时落库）；最后一个角色的下一步 = 保存并进入场景生成（步骤7）。
+ */
 export default function StepCharacters() {
   const {
     projectId,
@@ -45,30 +38,24 @@ export default function StepCharacters() {
     currentStep,
     setOption,
     gotoStep,
-    markStepDone,
+    nextStep,
     saveAssets,
-    saveProjectData,
   } = usePilotStore()
 
   const [index, setIndex] = useState(0)
-  const [subPhase, setSubPhase] = useState<SubPhase>('avatar')
-  const [phase, setPhase] = useState<Phase>('before')
   const [avatarPrompt, setAvatarPrompt] = useState('')
-  const [portraitPrompt, setPortraitPrompt] = useState('')
-  const [generating, setGenerating] = useState(false)
+  /** 各区块/槽位独立生成中标记（互不影响，可同时排队） */
+  const [generating, setGenerating] = useState<Record<string, boolean>>({})
   const [saving, setSaving] = useState(false)
-  const [allDone, setAllDone] = useState(false)
   const [previewOpen, setPreviewOpen] = useState(false)
   const [previewDoc, setPreviewDoc] = useState<PreviewDoc | null>(null)
 
   const c: Character | undefined = characters[index]
 
-  // 切换角色/子阶段时重置本地编辑态（提示词默认值取角色当前字段）
+  // 切换角色时重置本地编辑态（头像提示词取角色当前字段；形象照提示词在槽位数据内）
   useEffect(() => {
     setAvatarPrompt(c?.avatarPrompt ?? '')
-    setPortraitPrompt(c?.imagePrompt ?? '')
-    setPhase('before')
-  }, [index, subPhase, c?.id]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [index, c?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
   /** 更新 store 中第 index 个角色（数组整体替换，符合 setOption 约定） */
   const patchCharacter = (patch: Partial<Character>) => {
@@ -80,6 +67,39 @@ export default function StepCharacters() {
 
   const globalPrompt = buildGlobalPrompt(era, subStyleHint, artStylePromptHint)
 
+  /** 当前投票选中的头像 URL（多视图/形象照的参考图） */
+  const selectedAvatarUrl = c?.avatarImages?.[c?.currentAvatarIndex || 0]?.imageUrl
+
+  // ===== 形象照槽位：每个槽位独立提示词 + 独立生成（prompt 存 CharacterImage.prompt，与 creator 同字段） =====
+  const portraitSlots = c?.fullBodyImages ?? []
+
+  const patchPortraitSlot = (i: number, patch: Partial<CharacterImage>) => {
+    const slots = portraitSlots.slice()
+    if (!slots[i]) return
+    slots[i] = { ...slots[i], ...patch }
+    patchCharacter({ fullBodyImages: slots })
+  }
+
+  /** 添加形象照槽位：默认提示词取角色设定，上限 9（与 creator MAX_PORTRAITS_PER_CHARACTER 一致） */
+  const addPortraitSlot = () => {
+    if (portraitSlots.length >= 9) {
+      message.warning('形象照最多 9 张')
+      return
+    }
+    patchCharacter({
+      fullBodyImages: [
+        ...portraitSlots,
+        { isPortrait: true, name: `形象照${portraitSlots.length + 1}`, prompt: c?.imagePrompt ?? '', episodeNumber: 0 },
+      ],
+    })
+  }
+
+  const removePortraitSlot = (i: number) => {
+    const slots = portraitSlots.slice()
+    slots.splice(i, 1)
+    patchCharacter({ fullBodyImages: slots })
+  }
+
   const guard = (): Character | null => {
     if (!projectId) {
       message.warning('请先完成项目创建')
@@ -89,13 +109,13 @@ export default function StepCharacters() {
     return c
   }
 
-  /** 当前子阶段的提示词预览请求（preview=true，data.preview 为预览文档） */
-  const handlePreview = async () => {
+  /** 提示词预览请求（preview=true，data.preview 为预览文档） */
+  const handlePreview = async (key: GenKey) => {
     const ch = guard()
     if (!ch) return
-    setGenerating(true)
+    setGenerating((g) => ({ ...g, [key]: true }))
     try {
-      if (subPhase === 'avatar') {
+      if (key === 'avatar') {
         const body: GenerateAvatarBody = {
           avatarPrompt,
           model: imageModel,
@@ -108,10 +128,10 @@ export default function StepCharacters() {
         const res = await generateAvatarApi(ch.id, body)
         if (!res.success) throw new Error(res.error || res.message || '预览失败')
         setPreviewDoc(((res.data as unknown as Record<string, unknown>)?.preview as PreviewDoc) ?? { local: { body } })
-      } else if (subPhase === 'views') {
+      } else if (key === 'views') {
         const body: GenerateCharacterViewsBody = {
           model: imageModel,
-          referenceAvatarUrl: ch.avatarImages?.[0]?.imageUrl,
+          referenceAvatarUrl: selectedAvatarUrl,
           globalPrompt,
           imagePrompt: ch.imagePrompt,
           aspectRatio: '16:9',
@@ -124,9 +144,12 @@ export default function StepCharacters() {
         if (!res.success) throw new Error(res.error || res.message || '预览失败')
         setPreviewDoc(((res.data as unknown as Record<string, unknown>)?.preview as PreviewDoc) ?? { local: { body } })
       } else {
+        // 形象照槽位：key=`portrait-${槽位下标}`
+        const slotIndex = Number(key.slice('portrait-'.length))
+        const slotPrompt = c?.fullBodyImages?.[slotIndex]?.prompt ?? ''
         const body: GenerateCharacterPortraitBody = {
-          avatarUrl: ch.avatarImages?.[0]?.imageUrl ?? '',
-          portraitPrompt,
+          avatarUrl: selectedAvatarUrl ?? '',
+          portraitPrompt: slotPrompt,
           model: imageModel,
           globalPrompt,
           episodeNumber: 0,
@@ -139,22 +162,22 @@ export default function StepCharacters() {
         setPreviewDoc(((res.data as unknown as Record<string, unknown>)?.preview as PreviewDoc) ?? { local: { body } })
       }
       setPreviewOpen(true)
-      console.log('[pilot-step-6] 预览请求:', ch.name, SUB_PHASE_TITLES[subPhase])
+      console.log('[pilot-step-6] 预览请求:', ch.name, key)
     } catch (e) {
       console.error('[pilot-step-6] 预览失败:', e)
       message.error(e instanceof Error ? e.message : '预览请求失败')
     } finally {
-      setGenerating(false)
+      setGenerating((g) => ({ ...g, [key]: false }))
     }
   }
 
-  /** 当前子阶段的确认生成（async=true，经任务系统提交/轮询） */
-  const handleGenerate = async () => {
+  /** 确认生成（async=true，经任务系统提交/轮询）；头像候选追加供投票，多视图/形象照按槽位替换 */
+  const handleGenerate = async (key: GenKey) => {
     const ch = guard()
     if (!ch) return
-    setGenerating(true)
+    setGenerating((g) => ({ ...g, [key]: true }))
     try {
-      if (subPhase === 'avatar') {
+      if (key === 'avatar') {
         const data = await runTask<GenerateAvatarData>({
           type: 'character-avatar',
           name: `角色头像 · ${ch.name}`,
@@ -172,16 +195,18 @@ export default function StepCharacters() {
           assetId: data.avatarAssetIds?.[i],
           imageUrl: url,
         }))
-        patchCharacter({ avatarImages })
-        console.log('[pilot-step-6] 头像生成成功:', ch.name, data.avatarUrls.length, '张')
-      } else if (subPhase === 'views') {
+        // 追加候选（保留历史供投票），投票选中项下标不变
+        patchCharacter({ avatarImages: [...(ch.avatarImages ?? []), ...avatarImages] })
+        console.log('[pilot-step-6] 头像生成成功:', ch.name, data.avatarUrls.length, '张, 累计候选', (ch.avatarImages ?? []).length + avatarImages.length)
+      } else if (key === 'views') {
+        if (!selectedAvatarUrl) throw new Error('缺少头像参考图，请先生成头像并投票选中')
         const data = await runTask<GenerateCharacterViewsData>({
           type: 'character-views',
           name: `角色多视图 · ${ch.name}`,
           submit: () =>
             generateCharacterViewsApi(ch.id, {
               model: imageModel,
-              referenceAvatarUrl: ch.avatarImages?.[0]?.imageUrl,
+              referenceAvatarUrl: selectedAvatarUrl,
               globalPrompt,
               imagePrompt: ch.imagePrompt,
               aspectRatio: '16:9',
@@ -198,15 +223,18 @@ export default function StepCharacters() {
         patchCharacter({ multiViewImages })
         console.log('[pilot-step-6] 多视图生成成功:', ch.name, data.fullBodyUrls.length, '张')
       } else {
-        const avatarUrl = ch.avatarImages?.[0]?.imageUrl
-        if (!avatarUrl) throw new Error('缺少头像参考图，请先生成头像')
+        // 形象照槽位：结果写回该槽位（imageUrl/assetId + prompt 固化）
+        if (!selectedAvatarUrl) throw new Error('缺少头像参考图，请先生成头像并投票选中')
+        const slotIndex = Number(key.slice('portrait-'.length))
+        const slotPrompt = ch.fullBodyImages?.[slotIndex]?.prompt ?? ''
+        if (!slotPrompt.trim()) throw new Error('请先填写该形象照的提示词')
         const data = await runTask<GenerateCharacterPortraitData>({
           type: 'character-portrait',
-          name: `角色形象照 · ${ch.name}`,
+          name: `角色形象照 · ${ch.name} #${slotIndex + 1}`,
           submit: () =>
             generateCharacterPortraitApi(ch.id, {
-              avatarUrl,
-              portraitPrompt,
+              avatarUrl: selectedAvatarUrl,
+              portraitPrompt: slotPrompt,
               model: imageModel,
               globalPrompt,
               episodeNumber: 0,
@@ -214,49 +242,43 @@ export default function StepCharacters() {
               async: true,
             }),
         })
-        const fullBodyImages: CharacterImage[] = data.portraitUrls.map((url, i) => ({
-          assetId: data.portraitAssetIds?.[i],
+        const url = data.portraitUrls[0]
+        if (!url) throw new Error('形象照生成未返回图片')
+        patchPortraitSlot(slotIndex, {
+          assetId: data.portraitAssetIds?.[0],
           imageUrl: url,
+          prompt: slotPrompt,
           isPortrait: true,
-          name: '形象照',
           episodeNumber: 0,
-        }))
-        patchCharacter({ fullBodyImages })
-        console.log('[pilot-step-6] 形象照生成成功:', ch.name, data.portraitUrls.length, '张')
+        })
+        console.log('[pilot-step-6] 形象照生成成功:', ch.name, '槽位', slotIndex + 1)
       }
-      setPhase('generated')
     } catch (e) {
       console.error('[pilot-step-6] 生成失败:', e)
       message.error(e instanceof Error ? e.message : '生成失败')
     } finally {
-      setGenerating(false)
+      setGenerating((g) => ({ ...g, [key]: false }))
     }
   }
 
-  /** 确认当前子阶段结果，推进子阶段/角色 */
-  const handleConfirm = () => {
-    if (subPhase === 'avatar') {
-      setSubPhase('views')
-    } else if (subPhase === 'views') {
-      setSubPhase('portrait')
-    } else if (index >= characters.length - 1) {
-      setAllDone(true)
-      console.log('[pilot-step-6] 全部角色生成完成')
-    } else {
-      setIndex(index + 1)
-      setSubPhase('avatar')
-    }
+  /** 头像投票：点选候选设为当前头像（多视图/形象照以当前头像为参考图） */
+  const voteAvatar = (i: number) => {
+    patchCharacter({ currentAvatarIndex: i })
+    console.log('[pilot-step-6] 头像投票:', c?.name, '选中候选 #', i + 1)
   }
 
-  /** 全部完成：权威保存 + 项目数据落库 + 进入下一步 */
-  const handleFinish = async () => {
+  /** 下一步：中间角色先落库再切换；最后一个角色保存并进入场景生成（步骤7） */
+  const handleNext = async () => {
     setSaving(true)
     try {
-      console.log('[pilot-step-6] 全部完成，保存并继续')
-      await saveAssets()
-      await saveProjectData()
-      markStepDone(currentStep)
-      gotoStep(currentStep + 1)
+      if (index < characters.length - 1) {
+        console.log('[pilot-step-6] 保存并进入下一个角色')
+        await saveAssets()
+        setIndex(index + 1)
+      } else {
+        console.log('[pilot-step-6] 最后一个角色，保存并进入场景生成')
+        await nextStep()
+      }
     } catch (e) {
       console.error('[pilot-step-6] 保存失败:', e)
       message.error(e instanceof Error ? e.message : '保存失败')
@@ -272,20 +294,16 @@ export default function StepCharacters() {
         <Alert type="info" message="剧本分解未产出角色，本步骤可跳过" />
         <Space>
           <Button onClick={() => gotoStep(currentStep - 1)}>上一步</Button>
-          <Button type="primary" loading={saving} onClick={handleFinish}>跳过并继续</Button>
+          <Button type="primary" loading={saving} onClick={handleNext}>跳过并继续</Button>
         </Space>
       </Space>
     )
   }
 
-  const currentImages: string[] =
-    subPhase === 'avatar'
-      ? (c?.avatarImages ?? []).map((i) => i.imageUrl).filter((u): u is string => Boolean(u))
-      : subPhase === 'views'
-        ? (c?.multiViewImages ?? []).map((i) => i.imageUrl).filter((u): u is string => Boolean(u))
-        : (c?.fullBodyImages ?? []).map((i) => i.imageUrl).filter((u): u is string => Boolean(u))
-
-  const promptEditable = subPhase !== 'views'
+  const avatarList = (c?.avatarImages ?? []).filter((i) => i.imageUrl)
+  const viewList = (c?.multiViewImages ?? []).filter((i) => i.imageUrl)
+  const portraitList = (c?.fullBodyImages ?? []).filter((i) => i.imageUrl)
+  const currentAvatarIndex = c?.currentAvatarIndex || 0
 
   return (
     <Space direction="vertical" style={{ width: '100%' }} size={16}>
@@ -295,7 +313,6 @@ export default function StepCharacters() {
           <Typography.Text strong>
             第 {index + 1} / {characters.length} 个角色
           </Typography.Text>
-          <Typography.Text>当前环节：{SUB_PHASE_TITLES[subPhase]}</Typography.Text>
           <Typography.Text strong>{c?.name}</Typography.Text>
           {c?.age !== undefined && <Typography.Text type="secondary">年龄：{c.age}</Typography.Text>}
           {c?.gender && <Typography.Text type="secondary">{c.gender}</Typography.Text>}
@@ -307,90 +324,199 @@ export default function StepCharacters() {
         )}
       </Card>
 
-      {allDone ? (
-        <Card size="small">
-          <Space direction="vertical">
-            <Typography.Text strong>全部 {characters.length} 个角色的头像/多视图/形象照均已确认</Typography.Text>
-            <Button type="primary" loading={saving} onClick={handleFinish}>
-              全部完成，保存并继续
-            </Button>
-          </Space>
-        </Card>
-      ) : (
-        <>
-          {/* 提示词展示（头像/形象照可编辑；多视图用角色 imagePrompt 直发） */}
-          {subPhase === 'views' ? (
-            <Card size="small" title="生成提示词（角色设定，由后端模板加工）">
-              <Typography.Paragraph style={{ whiteSpace: 'pre-wrap', marginBottom: 0 }}>
-                {c?.imagePrompt || '（空）'}
-              </Typography.Paragraph>
-            </Card>
-          ) : (
-            <Card size="small" title={`提示词（${SUB_PHASE_TITLES[subPhase]}）`}>
-              <Input.TextArea
-                rows={5}
-                value={subPhase === 'avatar' ? avatarPrompt : portraitPrompt}
-                disabled={phase === 'generated'}
-                onChange={(e) => {
-                  if (subPhase === 'avatar') {
-                    setAvatarPrompt(e.target.value)
-                    patchCharacter({ avatarPrompt: e.target.value })
-                  } else {
-                    setPortraitPrompt(e.target.value)
-                  }
-                }}
-                placeholder="生成提示词"
-              />
-              {subPhase === 'portrait' && (
-                <Typography.Text type="secondary" style={{ display: 'block', marginTop: 4 }}>
-                  形象照提示词默认取角色设定提示词，可按需修改。
-                </Typography.Text>
-              )}
-            </Card>
-          )}
-
-          {/* 操作区 */}
+      {/* 区块一：头像（提示词 + 候选投票） */}
+      <Card
+        size="small"
+        title="头像"
+        extra={
           <Space wrap>
-            <ModelSelect kind="image" value={imageModel} onChange={(id) => setOption('imageModel', id)} disabled={generating} />
-            <Button onClick={handlePreview} loading={generating} disabled={phase === 'generated'}>
-              预览请求
-            </Button>
+            <ModelSelect kind="image" value={imageModel} onChange={(id) => setOption('imageModel', id)} disabled={!!generating['avatar']} />
+            <Button size="small" onClick={() => handlePreview('avatar')} loading={!!generating['avatar']}>预览请求</Button>
             <Button
+              size="small"
               type="primary"
-              loading={generating}
-              disabled={phase === 'generated' || (promptEditable && !(subPhase === 'avatar' ? avatarPrompt : portraitPrompt).trim())}
-              onClick={handleGenerate}
+              loading={!!generating['avatar']}
+              disabled={!avatarPrompt.trim()}
+              onClick={() => handleGenerate('avatar')}
             >
-              确认生成
+              {avatarList.length > 0 ? '再生成一组' : '生成头像'}
             </Button>
           </Space>
-
-          {/* 已生成结果确认区 */}
-          {phase === 'generated' && (
-            <Card size="small" title={`生成结果 · ${SUB_PHASE_TITLES[subPhase]}`}>
-              <Space direction="vertical" size={12} style={{ width: '100%' }}>
-                <ImageGrid images={currentImages} />
-                <Space wrap>
-                  <Button type="primary" onClick={handleConfirm}>
-                    确认此结果
-                  </Button>
-                  <Button onClick={() => setPhase('before')}>重新生成</Button>
-                </Space>
+        }
+      >
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <div>
+            <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 4 }}>头像提示词</Typography.Text>
+            <Input.TextArea
+              rows={3}
+              value={avatarPrompt}
+              onChange={(e) => {
+                setAvatarPrompt(e.target.value)
+                patchCharacter({ avatarPrompt: e.target.value })
+              }}
+              placeholder="头像生成提示词"
+            />
+          </div>
+          {avatarList.length > 0 ? (
+            <div>
+              <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 8 }}>
+                已生成头像（点击投票选中，多视图/形象照将以当前头像为参考图）
+              </Typography.Text>
+              <Space wrap>
+                {avatarList.map((img, i) => {
+                  const selected = i === currentAvatarIndex
+                  return (
+                    <div key={img.assetId || img.imageUrl || i} style={{ textAlign: 'center', cursor: 'pointer' }} onClick={() => voteAvatar(i)}>
+                      <Image
+                        src={img.imageUrl}
+                        width={120}
+                        height={120}
+                        preview={{ mask: '放大' }}
+                        style={{
+                          objectFit: 'cover',
+                          borderRadius: 8,
+                          border: selected ? '3px solid #1677ff' : '3px solid transparent',
+                        }}
+                      />
+                      <div>
+                        <Tag color={selected ? 'blue' : 'default'} style={{ marginTop: 4 }}>
+                          {selected ? '✓ 当前' : `投票 #${i + 1}`}
+                        </Tag>
+                      </div>
+                    </div>
+                  )
+                })}
               </Space>
-            </Card>
+            </div>
+          ) : (
+            <Typography.Text type="secondary">尚未生成头像</Typography.Text>
           )}
-        </>
-      )}
+        </Space>
+      </Card>
 
+      {/* 区块二：多视图（提示词只读 + 已生成图） */}
+      <Card
+        size="small"
+        title="多视图（全身照）"
+        extra={
+          <Space wrap>
+            <Button size="small" onClick={() => handlePreview('views')} loading={!!generating['views']}>预览请求</Button>
+            <Button
+              size="small"
+              type="primary"
+              loading={!!generating['views']}
+              disabled={!selectedAvatarUrl}
+              onClick={() => handleGenerate('views')}
+            >
+              {viewList.length > 0 ? '重新生成' : '生成多视图'}
+            </Button>
+          </Space>
+        }
+      >
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <div>
+            <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 4 }}>多视图提示词（角色设定，由后端模板加工）</Typography.Text>
+            <Typography.Paragraph style={{ whiteSpace: 'pre-wrap', marginBottom: 0, background: '#f6f8fa', padding: 8, borderRadius: 6 }}>
+              {c?.imagePrompt || '（空）'}
+            </Typography.Paragraph>
+          </div>
+          {viewList.length > 0 ? (
+            <Space wrap>
+              {viewList.map((img, i) => (
+                <div key={img.assetId || img.imageUrl || i} style={{ textAlign: 'center' }}>
+                  {/* 宽度固定 160、高度 auto（自然比例） */}
+                  <Image src={img.imageUrl} width={160} preview={{ mask: '放大' }} style={{ borderRadius: 8 }} />
+                  <div><Tag style={{ marginTop: 4 }}>#{i + 1}</Tag></div>
+                </div>
+              ))}
+            </Space>
+          ) : (
+            <Typography.Text type="secondary">尚未生成多视图</Typography.Text>
+          )}
+        </Space>
+      </Card>
+
+      {/* 区块三：形象照（多槽位，每个槽位独立提示词 + 独立生成） */}
+      <Card
+        size="small"
+        title="形象照（每个槽位独立提示词，可添加多张）"
+        extra={
+          <Space wrap>
+            <ModelSelect kind="image" value={imageModel} onChange={(id) => setOption('imageModel', id)} disabled={Object.values(generating).some(Boolean)} />
+            <Button size="small" onClick={addPortraitSlot} disabled={portraitSlots.length >= 9}>
+              添加形象照
+            </Button>
+          </Space>
+        }
+      >
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          {portraitSlots.length === 0 && (
+            <Typography.Text type="secondary">尚未添加形象照，点击右上角「添加形象照」创建槽位（最多 9 张）</Typography.Text>
+          )}
+          {portraitSlots.map((slot, i) => {
+            const slotKey: GenKey = `portrait-${i}`
+            const gen = generating[slotKey]
+            return (
+              <Card
+                key={slot.assetId || i}
+                size="small"
+                type="inner"
+                title={`${slot.name || `形象照 ${i + 1}`}${slot.imageUrl ? '' : '（未生成）'}`}
+                extra={
+                  <Space wrap>
+                    <Button size="small" onClick={() => handlePreview(slotKey)} loading={gen}>预览请求</Button>
+                    <Button
+                      size="small"
+                      type="primary"
+                      loading={gen}
+                      disabled={!selectedAvatarUrl || !(slot.prompt ?? '').trim()}
+                      onClick={() => handleGenerate(slotKey)}
+                    >
+                      {slot.imageUrl ? '重新生成' : '生成'}
+                    </Button>
+                    <Button size="small" danger onClick={() => removePortraitSlot(i)}>删除</Button>
+                  </Space>
+                }
+              >
+                <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                  <Input
+                    size="small"
+                    value={slot.name ?? ''}
+                    onChange={(e) => patchPortraitSlot(i, { name: e.target.value })}
+                    placeholder="形象照名称（如：李艾艾-素裙出行照）"
+                  />
+                  <Input.TextArea
+                    rows={2}
+                    value={slot.prompt ?? ''}
+                    onChange={(e) => patchPortraitSlot(i, { prompt: e.target.value })}
+                    placeholder="该形象照的独立提示词（默认取角色设定提示词，可按需修改）"
+                  />
+                  {slot.imageUrl ? (
+                    // 宽度固定 160、高度 auto（自然比例）
+                    <Image src={slot.imageUrl} width={160} preview={{ mask: '放大' }} style={{ borderRadius: 8 }} />
+                  ) : (
+                    <Typography.Text type="secondary">填写提示词后点击「生成」</Typography.Text>
+                  )}
+                </Space>
+              </Card>
+            )
+          })}
+        </Space>
+      </Card>
+
+      {/* 底部导航：上一步 / 下一步（下一个角色；末位进场景生成） */}
       <Space>
         <Button onClick={() => gotoStep(currentStep - 1)} disabled={saving}>
           上一步
+        </Button>
+        <Button type="primary" loading={saving} onClick={handleNext}>
+          {index < characters.length - 1 ? '下一步（下一个角色）' : '下一步（场景生成）'}
         </Button>
       </Space>
 
       <PreviewDocModal
         open={previewOpen}
-        title={`角色 · ${c?.name ?? ''} · ${SUB_PHASE_TITLES[subPhase]}`}
+        title={`角色 · ${c?.name ?? ''}`}
         doc={previewDoc}
         onCancel={() => setPreviewOpen(false)}
       />

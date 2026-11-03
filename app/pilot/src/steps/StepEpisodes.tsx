@@ -4,19 +4,20 @@ import type { Episode } from '@/contracts/types'
 import { usePilotStore } from '@/persistence/projectStore'
 import { runTask } from '@/tasks/taskStore'
 import ModelSelect from './ModelSelect'
+import PromptDisplay from './PromptDisplay'
 import { generateEpisodesApi } from '@/api/episodeApi'
 import type { GenerateEpisodesData } from '@/api/episodeApi'
 
 /**
  * 步骤11：片段分解（整集 episodes 生成 → 逐个 Card 展示 → 确认门落库）
- * 确认门：「确认并保存」→ saveEpisodeData（data.episodes=片段数组）→ markStepDone(11) → gotoStep(12)
+ * 确认门：「确认并保存」→ nextStep（片段数组 saveEpisodeData + 模型选择 saveProjectData）
  */
 export default function StepEpisodes() {
   const {
-    currentStep, gotoStep, markStepDone,
-    script, characters, scenes, props, textModel, episodeMaxDuration,
+    currentStep, gotoStep, nextStep,
+    script, characters, scenes, props, textModel, episodeMaxDuration, currentEpisodeNumber,
     creationMode, agentType, subStyle, artStyle, projectId, models,
-    episodes, setEpisodes, saveEpisodeData, setOption,
+    episodes, setEpisodes, setOption,
   } = usePilotStore()
   const [generating, setGenerating] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -41,7 +42,7 @@ export default function StepEpisodes() {
             scenes,
             props,
             model: textModel,
-            episodeNumber: 1,
+            episodeNumber: currentEpisodeNumber,
             maxEpisodeDuration: episodeMaxDuration,
             creationMode,
             agentType,
@@ -72,6 +73,7 @@ export default function StepEpisodes() {
     }
   }
 
+  /** 确认门：片段数组 + 模型选择落库（persistForStep(11)=saveEpisodeData+saveProjectData）后进入下一步 */
   const confirmSave = async () => {
     if (episodes.length === 0) {
       message.warning('暂无片段可保存')
@@ -79,9 +81,7 @@ export default function StepEpisodes() {
     }
     setSaving(true)
     try {
-      await saveEpisodeData()
-      markStepDone(11)
-      gotoStep(12)
+      await nextStep()
     } catch (e) {
       message.error(`保存失败：${e instanceof Error ? e.message : String(e)}`)
     } finally {
@@ -129,9 +129,7 @@ export default function StepEpisodes() {
                       key: 'prompt',
                       label: '视频提示词（点击展开）',
                       children: (
-                        <pre style={{ maxHeight: 300, overflow: 'auto', background: '#f6f8fa', padding: 12, borderRadius: 8, margin: 0, whiteSpace: 'pre-wrap' }}>
-                          {ep.videoPrompt}
-                        </pre>
+                        <PromptDisplay prompt={ep.videoPrompt ?? ''} />
                       ),
                     },
                   ]}

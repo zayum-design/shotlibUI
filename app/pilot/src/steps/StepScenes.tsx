@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Alert, Button, Card, Input, Space, Typography, message } from 'antd'
+import { Alert, Button, Card, Image, Input, Select, Space, Tag, Typography, message } from 'antd'
 import { usePilotStore } from '@/persistence/projectStore'
 import { runTask } from '@/tasks/taskStore'
 import { generateImageApi } from '@/api/imageApi'
@@ -9,7 +9,6 @@ import type { Scene } from '@/contracts/types'
 import PreviewDocModal from './PreviewDocModal'
 import type { PreviewDoc } from './PreviewDocModal'
 import ModelSelect from './ModelSelect'
-import ImageGrid from './ImageGrid'
 
 /** 阶段：生成前（可编辑提示词/预览/确认生成）| 已生成待确认（确认此结果/重新生成） */
 type Phase = 'before' | 'generated'
@@ -25,9 +24,8 @@ export default function StepScenes() {
     currentStep,
     setOption,
     gotoStep,
-    markStepDone,
+    nextStep,
     saveAssets,
-    saveProjectData,
   } = usePilotStore()
 
   const [index, setIndex] = useState(0)
@@ -40,12 +38,15 @@ export default function StepScenes() {
   const [previewDoc, setPreviewDoc] = useState<PreviewDoc | null>(null)
 
   const scene: Scene | undefined = scenes[index]
+  const withImagesCount = scenes.filter((sc) => (sc.imageUrls?.length ?? 0) > 0).length
 
-  // 切换场景时重置本地编辑态（提示词默认值 = buildSceneFullPrompt 拼接结果）
+  // 切换场景或图片回填（hydrate 异步）时重置本地编辑态
+  // 依赖必须含 imageUrls 长度：assetId-only 场景挂载时 imageUrls 为空，resolve 回填后
+  // scene.id 不变，缺此依赖 phase 会永远卡在 'before' 导致图片不显示（道具直存 URL 才没踩到）
   useEffect(() => {
     setPrompt(scene ? buildSceneFullPrompt(scene, artStylePromptHint) : '')
     setPhase(scene?.imageUrls?.length ? 'generated' : 'before')
-  }, [index, scene?.id]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [index, scene?.id, scene?.imageUrls?.length]) // eslint-disable-line react-hooks/exhaustive-deps
 
   /** 更新 store 中第 index 个场景（数组整体替换，符合 setOption 约定） */
   const patchScene = (patch: Partial<Scene>) => {
@@ -159,10 +160,28 @@ export default function StepScenes() {
     setSaving(true)
     try {
       console.log('[pilot-step-7] 全部场景确认完成，保存并继续')
-      await saveAssets()
-      await saveProjectData()
-      markStepDone(currentStep)
-      gotoStep(currentStep + 1)
+      // 落库由 nextStep → persistForStep=saveAssets+saveProjectData 统一完成
+      await nextStep()
+    } catch (e) {
+      console.error('[pilot-step-7] 保存失败:', e)
+      message.error(e instanceof Error ? e.message : '保存失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  /** 底部「下一步」：中间场景先落库再切换；最后一个场景保存并进入道具生成（步骤8） */
+  const handleNext = async () => {
+    setSaving(true)
+    try {
+      if (index < scenes.length - 1) {
+        console.log('[pilot-step-7] 保存并进入下一个场景')
+        await saveAssets()
+        setIndex(index + 1)
+      } else {
+        console.log('[pilot-step-7] 最后一个场景，保存并进入道具生成')
+        await nextStep()
+      }
     } catch (e) {
       console.error('[pilot-step-7] 保存失败:', e)
       message.error(e instanceof Error ? e.message : '保存失败')
@@ -184,10 +203,8 @@ export default function StepScenes() {
             onClick={async () => {
               setSaving(true)
               try {
-                await saveAssets()
-                await saveProjectData()
-                markStepDone(currentStep)
-                gotoStep(currentStep + 1)
+                // 落库由 nextStep → persistForStep=saveAssets+saveProjectData 统一完成
+                await nextStep()
               } finally {
                 setSaving(false)
               }
@@ -204,12 +221,23 @@ export default function StepScenes() {
 
   return (
     <Space direction="vertical" style={{ width: '100%' }} size={16}>
-      {/* 顶部进度 */}
+      {/* 顶部进度 + 跳转 */}
       <Card size="small">
         <Space split="·" wrap>
           <Typography.Text strong>
             第 {index + 1} / {scenes.length} 个场景
           </Typography.Text>
+          <Select
+            size="small"
+            style={{ minWidth: 240 }}
+            value={index}
+            onChange={(i) => setIndex(i)}
+            options={scenes.map((sc, i) => ({
+              value: i,
+              label: `${i + 1}. ${sc.name}${(sc.imageUrls?.length ?? 0) > 0 ? '（有图）' : '（无图）'}`,
+            }))}
+          />
+          <Tag color={withImagesCount > 0 ? 'blue' : 'default'}>有图 {withImagesCount} / {scenes.length}</Tag>
           <Typography.Text strong>{scene?.name}</Typography.Text>
           {scene?.location && <Typography.Text type="secondary">地点：{scene.location}</Typography.Text>}
           {scene?.timeOfDay && <Typography.Text type="secondary">{scene.timeOfDay}</Typography.Text>}
@@ -256,11 +284,11 @@ export default function StepScenes() {
       {phase === 'generated' && (
         <Card size="small" title="生成结果（点击可放大，单张不满意可单独重生成）">
           <Space direction="vertical" size={12} style={{ width: '100%' }}>
+            {/* 宽度固定 220、高度 auto（自然比例），换行排列；单张重生成按钮挂在对应图下 */}
             <Space wrap>
               {images.map((url, i) => (
                 <div key={url + i} style={{ textAlign: 'center' }}>
-                  {/* ImageGrid 单张渲染 + 单张操作按钮 */}
-                  <ImageGrid images={[url]} />
+                  <Image src={url} width={220} style={{ borderRadius: 8 }} />
                   <Button
                     size="small"
                     style={{ marginTop: 4 }}
@@ -285,9 +313,13 @@ export default function StepScenes() {
         </Card>
       )}
 
+      {/* 底部导航：上一步 / 下一步（下一个场景；末位进道具生成） */}
       <Space>
         <Button onClick={() => gotoStep(currentStep - 1)} disabled={saving}>
           上一步
+        </Button>
+        <Button type="primary" loading={saving} onClick={handleNext}>
+          {index < scenes.length - 1 ? '下一步（下一个场景）' : '下一步（道具生成）'}
         </Button>
       </Space>
 

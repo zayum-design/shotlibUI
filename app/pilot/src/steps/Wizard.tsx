@@ -1,5 +1,5 @@
 import { Layout, Steps, Button, FloatButton, Card, Typography } from 'antd'
-import { UnorderedListOutlined } from '@ant-design/icons'
+import { UnorderedListOutlined, AppstoreOutlined } from '@ant-design/icons'
 import { usePilotStore } from '@/persistence/projectStore'
 import { useTaskStore } from '@/tasks/taskStore'
 import TaskPanel from '@/tasks/TaskPanel'
@@ -29,7 +29,7 @@ const STEP_COMPONENTS = [
 ]
 
 export default function Wizard() {
-  const { currentStep, maxReachedStep, projectId, projectName, gotoStep } = usePilotStore()
+  const { currentStep, maxReachedStep, projectId, projectName, episodeIdMap, gotoStep, backToEpisodes } = usePilotStore()
   const setPanelOpen = useTaskStore((s) => s.setPanelOpen)
   const ActiveStep = STEP_COMPONENTS[currentStep] ?? StepProject
 
@@ -39,6 +39,9 @@ export default function Wizard() {
         <Typography.Title level={4} style={{ margin: 0 }}>shotlib pilot</Typography.Title>
         {projectId && <Typography.Text type="secondary">项目：{projectName}（{projectId.slice(0, 8)}…）</Typography.Text>}
         <Button style={{ marginLeft: 'auto' }} icon={<UnorderedListOutlined />} onClick={() => setPanelOpen(true)}>任务中心</Button>
+        {Object.keys(episodeIdMap).length > 0 && (
+          <Button icon={<AppstoreOutlined />} onClick={() => backToEpisodes()}>返回分集</Button>
+        )}
         <Button onClick={() => usePilotStore.getState().resetSession()}>返回项目列表</Button>
       </Layout.Header>
       <Layout.Content style={{ padding: '24px 24px 96px' }}>

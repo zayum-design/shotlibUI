@@ -1,0 +1,59 @@
+/**
+ * pilot 手机端（<768px）界面优化样式
+ *
+ * 作用域限定 .pilot-root（PilotApp 根节点），不影响 creator 其他页面。
+ * 布局级改动（步骤条左置竖排/弹窗宽度）在组件内经 useIsMobile 分支；
+ * 这里负责：紧凑间距、图片不溢出、跳转下拉满宽、长文本换行等通用细节。
+ * 注意：antd Modal/Drawer 渲染在 body 门户，不受 .pilot-root 约束，其宽度一律走组件 width 属性适配。
+ */
+
+/* 手机端根容器：禁止横向溢出/回弹（竖滑时左右晃动的根因是有子元素超出视口宽） */
+@media (max-width: 768px) {
+  .pilot-root, .pilot-root .ant-layout, .pilot-root .ant-layout-content { overflow-x: hidden; max-width: 100vw; }
+  .pilot-root .ant-card, .pilot-root .ant-card-body { max-width: 100%; overflow-x: hidden; }
+  .pilot-root img, .pilot-root video, .pilot-root pre, .pilot-root textarea, .pilot-root .ant-select { max-width: 100%; }
+  /* contenteditable 提示词编辑器：长 pill/文本必须可换行 */
+  .pilot-root [contenteditable] { word-break: break-word; overflow-wrap: anywhere; max-width: 100%; }
+  /* 卡片/内容区紧凑内边距 */
+  .pilot-root .ant-card-body { padding: 12px; }
+  .pilot-root .ant-layout-header { padding: 0 8px !important; gap: 8px !important; }
+  .pilot-root .ant-layout-content { padding: 8px !important; }
+
+  /* 步骤侧栏：纯图标竖排，贴边紧凑；隐藏内容区（无文字）彻底去掉右边距，项整体居中 */
+  .pilot-root .pilot-steps-sider { width: 70px !important; min-width: 70px !important; max-width: 70px !important; flex: 0 0 70px !important; }
+  /* 图标 box 靠侧栏右侧、顶对齐；圆底断线间距减半 */
+  .pilot-root .pilot-steps-sider .ant-steps { align-items: flex-end; }
+  .pilot-root .pilot-steps-sider .ant-steps-item { padding-bottom: 7px; display: flex; justify-content: center; }
+  .pilot-root .pilot-steps-sider .ant-steps-item-icon { margin: 0 !important; }
+  .pilot-root .pilot-steps-sider .ant-steps-item-content { display: none !important; }
+
+  /* 顶部步骤条横向滚动兜底（平板横屏等中间态） */
+  .pilot-root .pilot-steps-top { overflow-x: auto; padding-bottom: 4px; }
+  .pilot-root .pilot-steps-top .ant-steps-item { white-space: nowrap; }
+
+  /* 跳转下拉/输入占满内容宽 */
+  .pilot-root .pilot-jump-select { width: 100% !important; }
+
+  /* 卡片 extra（头像/形象照等操作区）：允许换行靠右，防挤成一片 */
+  .pilot-root .ant-card-extra { white-space: normal; max-width: 62%; }
+  .pilot-root .ant-card-extra .ant-space { flex-wrap: wrap; row-gap: 6px; justify-content: flex-end; }
+  /* 模型选择：下拉收窄（前置标签已整体移除） */
+  .pilot-root .pilot-model-select { min-width: 136px !important; }
+
+  /* 生成图片不溢出、自然缩放 */
+  .pilot-root .ant-image-img { max-width: 100%; height: auto; }
+
+  /* 按钮组可换行、不挤压 */
+  .pilot-root .ant-space { row-gap: 8px; }
+
+  /* 长提示词/描述换行 */
+  .pilot-root .ant-typography { word-break: break-word; }
+
+  /* 头部标题与按钮紧凑 */
+  .pilot-root .pilot-header-title { font-size: 16px !important; margin: 0; }
+
+  /* 卡片头部：标题区可收缩省略，extra 按钮不遮标题 */
+  .pilot-root .ant-card-head-title { flex: 1 1 auto !important; min-width: 0; overflow: hidden; }
+  .pilot-root .ant-card-head-title > * { min-width: 0; }
+  .pilot-root .ant-card-head-title .ant-typography { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+}

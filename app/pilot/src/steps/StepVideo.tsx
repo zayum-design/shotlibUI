@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Alert, Button, Card, Empty, Input, message, Space, Tag, Typography } from 'antd'
 import type { Episode } from '@/contracts/types'
 import { usePilotStore } from '@/persistence/projectStore'
@@ -14,6 +14,7 @@ import { buildUniversalReference } from '@/contracts/videoAssembly'
 import { planVideoSubmit } from '@/video/submitVideo'
 import type { VideoSubmitPlan } from '@/video/submitVideo'
 import PreviewDocModal from './PreviewDocModal'
+import PromptDisplay from './PromptDisplay'
 import ModelSelect from './ModelSelect'
 import type { PreviewDoc } from './PreviewDocModal'
 
@@ -35,7 +36,8 @@ export default function StepVideo() {
     currentStep, gotoStep, markStepDone,
     projectId, characters, scenes, props, episodes,
     episodeMaxDuration, aspectRatio, subStyleHint, artStylePromptHint, models, videoModel,
-    setOption, saveEpisodeData,
+    currentEpisodeNumber,
+    setOption, saveEpisodeData, saveProjectData,
   } = usePilotStore()
 
   /** 当前片段下标 */
@@ -48,9 +50,19 @@ export default function StepVideo() {
   /** 最近一次预览的提交计划（确认生成/重新生成复用同一 body） */
   const [lastPlan, setLastPlan] = useState<VideoSubmitPlan | null>(null)
   const [composing, setComposing] = useState(false)
+  /** 重新生成中（done 态下触发，独立于 phase，保证按钮 loading 不消失） */
+  const [regenerating, setRegenerating] = useState(false)
 
   const ep = episodes[index]
   const allGenerated = episodes.length > 0 && episodes.every((e) => !!e.generatedVideoUrl)
+
+  // 切换片段：已有生成视频的直接置 done（视频常显），否则回到待预览
+  useEffect(() => {
+    setPhase(ep?.generatedVideoUrl ? 'done' : 'idle')
+    setLastPlan(null)
+    setPreviewOpen(false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [index, ep?.id])
   const composedVideoUrl = usePilotStore((s) => s.composedVideoUrl)
 
   console.log('[pilot-step-12] 视频生成, 片段数:', episodes.length, '当前下标:', index, '阶段:', phase)
@@ -62,12 +74,46 @@ export default function StepVideo() {
     setOption('episodes', next)
   }
 
-  /** 切换到下一个片段：重置阶段与提交计划 */
-  const gotoNext = () => {
+  /** 切换到下一个片段：已生成的视频 URL 先落库（防刷新丢失），再重置阶段与提交计划 */
+  const gotoNext = async () => {
+    try {
+      await saveEpisodeData()
+    } catch (e) {
+      console.warn('[pilot-step-12] 片段进度落库失败（不阻断推进）', e)
+    }
     setIndex(index + 1)
     setPhase('idle')
     setLastPlan(null)
     setPreviewOpen(false)
+  }
+
+  /** 装配参考 + 提交决策（预览/生成/重新生成共用的提交计划） */
+  const buildPlan = () => {
+    if (!ep || !projectId) throw new Error('缺少片段或项目')
+    // 参考装配（契约 §9 提交前步骤1-2）：优先级组装 referenceImageUrls + prompt 加工链
+    const asm = buildUniversalReference(
+      {
+        episode: ep,
+        characters,
+        scenes,
+        props,
+        currentEpisodeNumber,
+        maxTotalDuration: episodeMaxDuration,
+        aspectRatio,
+        styleHints: [subStyleHint, artStylePromptHint],
+      },
+      models.video,
+    )
+    // 提交决策：hasReferences → video-with-references，否则回退纯文生 video
+    return planVideoSubmit(ep.id, asm, {
+      models: models.video,
+      episodeNumber: currentEpisodeNumber,
+      episodeIndex: index,
+      projectId,
+      episodeModel: ep.model || models.video[0]?.id || '',
+      resolution: ep.videoResolution || '480p',
+      duration: ep.videoDuration,
+    })
   }
 
   /** 预览请求：装配参考 + 决策端点，preview:true 获取真实请求文档 */
@@ -75,30 +121,7 @@ export default function StepVideo() {
     if (!ep || !projectId) return
     console.log('[pilot-step-12] 预览请求, 片段:', ep.id, ep.title)
     try {
-      // 参考装配（契约 §9 提交前步骤1-2）：优先级组装 referenceImageUrls + prompt 加工链
-      const asm = buildUniversalReference(
-        {
-          episode: ep,
-          characters,
-          scenes,
-          props,
-          currentEpisodeNumber: 1,
-          maxTotalDuration: episodeMaxDuration,
-          aspectRatio,
-          styleHints: [subStyleHint, artStylePromptHint],
-        },
-        models.video,
-      )
-      // 提交决策：hasReferences → video-with-references，否则回退纯文生 video
-      const plan = planVideoSubmit(ep.id, asm, {
-        models: models.video,
-        episodeNumber: 1,
-        episodeIndex: index,
-        projectId,
-        episodeModel: ep.model || models.video[0]?.id || '',
-        resolution: ep.videoResolution || '480p',
-        duration: ep.videoDuration,
-      })
+      const plan = buildPlan()
       setLastPlan(plan)
       const body = { ...plan.body, preview: true }
       const res =
@@ -117,38 +140,43 @@ export default function StepVideo() {
     }
   }
 
-  /** 确认生成（先预览过才可提交）：IR 预热门控 + 两阶段轮询 */
-  const handleGenerate = async () => {
-    if (!ep || !lastPlan) return
+  /** 确认生成（先预览过才可提交）；传 plan 时跳过预览直接提交（重新生成用） */
+  const handleGenerate = async (directPlan?: VideoSubmitPlan) => {
+    if (!ep) return
+    const plan = directPlan ?? lastPlan
+    if (!plan) {
+      message.warning('请先预览请求')
+      return
+    }
     // IR 预热门控（契约 §9 提交前步骤4）：仅 supports.context_ir 模型，失败不阻断
-    const m = models.video.find((x) => x.id === lastPlan.body.model)
+    const m = models.video.find((x) => x.id === plan.body.model)
     if (m?.supports?.context_ir) {
       preprocessH3IrApi(ep.id, {
-        videoPrompt: lastPlan.body.videoPrompt,
-        model: lastPlan.body.model,
-        duration: lastPlan.body.duration,
-        ratio: lastPlan.body.ratio,
-        firstFrameUrl: lastPlan.body.firstFrameUrl,
-        referenceImageUrls: lastPlan.body.referenceImageUrls,
+        videoPrompt: plan.body.videoPrompt,
+        model: plan.body.model,
+        duration: plan.body.duration,
+        ratio: plan.body.ratio,
+        firstFrameUrl: plan.body.firstFrameUrl,
+        referenceImageUrls: plan.body.referenceImageUrls,
       }).catch((e) => console.warn('IR预热失败(不阻断)', e))
     }
     setPhase('generating')
-    console.log('[pilot-step-12] 确认生成, 片段:', ep.id, 'mode:', lastPlan.mode)
+    console.log('[pilot-step-12] 确认生成, 片段:', ep.id, 'mode:', plan.mode)
     try {
       const data = await runVideoTask<GenerateEpisodeVideoData>({
         episodeId: ep.id,
         episodeIndex: index,
         name: `生成片段视频: ${ep.title}`,
         submit: () =>
-          lastPlan.mode === 'video-with-references'
-            ? generateEpisodeVideoWithReferencesApi(ep.id, lastPlan.body as GenerateEpisodeVideoWithReferencesBody)
-            : generateEpisodeVideoApi(ep.id, lastPlan.body as GenerateEpisodeVideoBody),
+          plan.mode === 'video-with-references'
+            ? generateEpisodeVideoWithReferencesApi(ep.id, plan.body as GenerateEpisodeVideoWithReferencesBody)
+            : generateEpisodeVideoApi(ep.id, plan.body as GenerateEpisodeVideoBody),
         extraQuery: {
-          modelId: lastPlan.body.model,
+          modelId: plan.body.model,
           projectId: projectId ?? undefined,
-          episodeNumber: 1,
+          episodeNumber: currentEpisodeNumber,
           episodeIndex: index,
-          resolution: lastPlan.body.resolution,
+          resolution: plan.body.resolution,
         },
       })
       if (!data.videoUrl) throw new Error('任务完成但未返回视频地址')
@@ -181,7 +209,9 @@ export default function StepVideo() {
         },
       })
       setOption('composedVideoUrl', data.videoUrl)
+      // composedVideoUrl 落分集数据 + 视频模型选择落项目数据（步骤12无「下一步」，在此一并保存）
       await saveEpisodeData()
+      await saveProjectData()
       message.success('整集视频合成完成')
       markStepDone(12)
       console.log('[pilot-step-12] 整集合成完成:', data.videoUrl)
@@ -225,6 +255,12 @@ export default function StepVideo() {
               style={{ marginTop: 6, fontFamily: 'monospace' }}
               onChange={(e) => patchEpisode(index, { videoPrompt: e.target.value })}
             />
+            {/* 参照 creator VisualPromptEditor 展示形态：引用标记渲染成 图片+名字 pill */}
+            {!!ep.videoPrompt && (
+              <div style={{ marginTop: 8, padding: 12, background: '#fafafa', borderRadius: 8 }}>
+                <PromptDisplay prompt={ep.videoPrompt} />
+              </div>
+            )}
           </div>
 
           <Space wrap>
@@ -234,28 +270,46 @@ export default function StepVideo() {
               onChange={(id) => patchEpisode(index, { model: id })}
               disabled={phase === 'generating'}
             />
-            <Button onClick={handlePreview} disabled={phase === 'generating'}>预览请求</Button>
-            <Button
-              type="primary"
-              loading={phase === 'generating'}
-              disabled={!lastPlan || phase === 'generating' || phase === 'done'}
-              onClick={handleGenerate}
-            >
-              确认生成
-            </Button>
-            {phase === 'done' && (
+            {phase !== 'done' && ep.generatedVideoUrl && (
+              // 已生成视频的重新生成进行中（phase 已切 generating，原 done 块不渲染）
+              <Button loading disabled>重新生成中…</Button>
+            )}
+            {phase !== 'done' && !ep.generatedVideoUrl && (
               <>
-                <Button onClick={handleGenerate}>重新生成</Button>
-                {index < episodes.length - 1 ? (
-                  <Button type="primary" onClick={gotoNext}>确认，下一个</Button>
-                ) : (
-                  <Typography.Text type="success">全部片段已生成</Typography.Text>
-                )}
+                <Button onClick={handlePreview} disabled={phase === 'generating'}>预览请求</Button>
+                <Button
+                  type="primary"
+                  loading={phase === 'generating'}
+                  disabled={!lastPlan || phase === 'generating'}
+                  onClick={() => handleGenerate()}
+                >
+                  确认生成
+                </Button>
               </>
+            )}
+            {phase === 'done' && (
+              <Button
+                loading={regenerating}
+                disabled={regenerating}
+                onClick={async () => {
+                  // 重新生成：现场装配提交计划直接提交，无需先预览
+                  try {
+                    setRegenerating(true)
+                    await handleGenerate(buildPlan())
+                  } catch (e) {
+                    message.error(e instanceof Error ? e.message : '装配提交计划失败')
+                  } finally {
+                    setRegenerating(false)
+                  }
+                }}
+              >
+                重新生成
+              </Button>
             )}
           </Space>
 
-          {phase === 'done' && ep.generatedVideoUrl && (
+          {/* 已生成的视频常显（含载入的存量） */}
+          {ep.generatedVideoUrl && (
             <div style={{ marginTop: 16 }}>
               <video src={ep.generatedVideoUrl} controls width={240} style={{ borderRadius: 8 }} />
             </div>
@@ -282,8 +336,12 @@ export default function StepVideo() {
         </Card>
       )}
 
+      {/* 底部导航：上一步 / 下一步（下一个片段） */}
       <Space style={{ marginTop: 16 }}>
         <Button onClick={() => gotoStep(currentStep - 1)}>上一步</Button>
+        {index < episodes.length - 1 && (
+          <Button type="primary" onClick={gotoNext}>下一步（下一个片段）</Button>
+        )}
       </Space>
 
       <PreviewDocModal

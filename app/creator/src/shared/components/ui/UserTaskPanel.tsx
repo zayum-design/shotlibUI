@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect } from 'react';
 import { Drawer, Button, Card, Tag, Empty, Image, Popconfirm } from 'antd';
 import { motion } from 'framer-motion';
 import {
@@ -19,7 +19,7 @@ import {
   Square,
   SkipForward,
 } from 'lucide-react';
-import { useTaskQueueStore, type TaskEntry, type TaskType, type TaskStatus } from '../../stores/taskQueueStore';
+import { useTaskQueueStore, loadBackendTasks, type TaskEntry, type TaskType, type TaskStatus } from '../../stores/taskQueueStore';
 import { message } from '../../utils/message';
 import { parseVisualPromptToText } from './visualPromptEditorUtils';
 import { RemoteIdChip } from './RemoteIdChip';
@@ -804,6 +804,12 @@ export const UserTaskPanel: React.FC = () => {
   const { tasks, isUserTaskPanelOpen, setUserTaskPanelOpen, clearCompleted, clearAll, historyLoading } = useTaskQueueStore();
   const [filter, setFilter] = useState<MediaFilter>('all');
 
+  // 每次打开面板都从后端重新合并历史（不同设备/源 localStorage 各自独立，
+  // 仅启动时合并一次会导致两端列表不一致；backendId 去重幂等，重复触发安全）
+  useEffect(() => {
+    if (isUserTaskPanelOpen) void loadBackendTasks();
+  }, [isUserTaskPanelOpen]);
+
   const filteredTasks = useMemo(() => {
     return tasks
       .filter((task) => {
@@ -858,6 +864,13 @@ export const UserTaskPanel: React.FC = () => {
             <h3 className="text-lg font-medium text-text-primary">生成任务历史</h3>
             <p className="text-xs text-text-muted">查看所有生成任务的提示词与结果</p>
           </div>
+          <button
+            onClick={() => void loadBackendTasks()}
+            disabled={historyLoading}
+            className="ml-2 px-2 py-1 text-xs rounded border border-border text-text-secondary hover:text-text-primary hover:bg-bg-tertiary transition-colors disabled:opacity-50"
+          >
+            {historyLoading ? '载入中…' : '刷新历史'}
+          </button>
         </div>
       }
       placement="left"

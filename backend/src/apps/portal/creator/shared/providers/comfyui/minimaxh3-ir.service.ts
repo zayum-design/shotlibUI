@@ -559,6 +559,14 @@ export class MinimaxH3IrService {
 
   private async resolveForSubmitCore(raw: MinimaxH3IrRawInput): Promise<string> {
     const startedAt = Date.now();
+    // fixes-20261103-1: 新一轮 IR 执行即清除上一轮的尽力取消标记。旧标记若残留,
+    // callContextIrApiLoop 第 1 次 attempt 的 assertNotAborted 会在提交前立即抛
+    // 「IR 已中止(片段任务被取消)」,而后端 once 函数内的 delete(各后端分支)在循环
+    // 检查之后才执行,永远走不到——该片段此后每次手动重优化都必失败(.stable/backend.log
+    // 2026-11-03 12:48:23 cancelJob 置标记后,12:51/12:56 两轮重优化均首轮即中止)。
+    // 与 abortEpisode 注释语义对齐:上一轮尽力取消只作用于旧轮询,不影响本次新执行;
+    // 本轮内再发生的取消仍由 loop/poll 拍内检查捕获。
+    if (raw.episodeId) this.abortedEpisodes.delete(raw.episodeId);
     this.dbg(
       `[resolveForSubmit] 入参 episode=${raw.episodeId || '(无)'} model=${raw.modelId} ` +
         `duration=${raw.duration} ratio=${raw.ratio || '(未传)'} ` +
@@ -681,7 +689,8 @@ export class MinimaxH3IrService {
           return optimized;
         })
         .catch((e) => {
-          this.lastErrorByEpisode.set(key, e?.message || String(e));
+          // 原始错误进日志,注解后的文案进 status 端点供前端展示(fixes-20261103-2)
+          this.lastErrorByEpisode.set(key, this.annotateIrError(e?.message || String(e)));
           // 终态:清重试进度(attempts 只在在途时有意义,status 端点按 inflight 门槛展示)
           this.attemptsByEpisode.delete(key);
           throw e;
@@ -1082,6 +1091,58 @@ export class MinimaxH3IrService {
       }
     }
     throw lastError!;
+  }
+
+  /**
+   * fixes-20261103-2: IR 错误面向用户的「原因+建议」注解。
+   * 原始错误(英文/内部口径)只写进日志;经 status 端点透传给任务面板/优化详情弹窗的
+   * 文案在此追加口语化说明与处理意见,用户看到失败即知道发生了什么、下一步做什么。
+   * 只追加不改写前缀——isIrRetryable 的 startsWith('IR 已中止') 与 ai-job.processor 的
+   * /Context-IR|IR 已中止/i 判定均依赖原始前缀,必须保持命中。
+   */
+  private annotateIrError(message: string): string {
+    const m = (message || '').trim();
+    if (!m) return m;
+    // 规则按特异性降序:更具体的模式在前,避免被宽泛规则抢先匹配
+    const rules: Array<[RegExp, string]> = [
+      [/^IR 已中止\(视频队列被一键清空\)/,
+        '原因:你执行了停止/清空批量生成,队列里未完成的 IR 优化被一并中止|建议:重新点击「重新 IR 优化」即可,片段其它数据不受影响'],
+      [/^IR 已中止\(片段任务被取消\)/,
+        '原因:该片段的视频任务被取消,进行中的 IR 优化被一并中止|建议:重新点击「重新 IR 优化」'],
+      [/^HTTP\s+429|rate.?limit/i,
+        '原因:IR 服务商限流(同时处理的任务数达到上限)|建议:稍后重试;避免同时提交过多片段的优化'],
+      [/^HTTP\s+401|^HTTP\s+403/i,
+        '原因:IR 服务商鉴权失败(API Key 无效或没有权限)|建议:联系管理员检查后端 MINIMAX_API_KEY 配置'],
+      [/Context-IR 任务cancelled/,
+        '原因:IR 服务商侧的任务被取消|建议:重新点击「重新 IR 优化」'],
+      [/Context-IR 任务failed/,
+        '原因:IR 服务商侧处理失败(内容审核拒绝/参数无效等)|建议:调整提示词或减少参考图后重试;多次失败请联系管理员查服务商控制台任务详情'],
+      [/Context-IR 轮询超时/,
+        '原因:IR 服务商处理超时,结果未能及时返回|建议:重新点击「重新 IR 优化」'],
+      [/Context-IR 返回空 prompt/,
+        '原因:IR 服务商返回了空的优化结果(响应异常)|建议:重新点击「重新 IR 优化」'],
+      [/Context-IR 未返回任务 ID/,
+        '原因:IR 服务商接口响应异常(未给任务 ID)|建议:查看后端日志 [IR提交] 响应原文,联系管理员排查后重试'],
+      [/^Skill 改写输出校验失败/,
+        '原因:本地改写后端产出的提示词未通过质量校验(台词丢失/格式不符等)|建议:重试(每次会重新生成),多次失败请联系管理员检查 IR 后端'],
+      [/openh3 direct 输出校验失败/,
+        '原因:IR 改写模型产出的提示词未通过台词逐字/格式校验|建议:重试(每次重新采样),多次失败请联系管理员检查 IR 后端'],
+      [/openh3 后端未配置/,
+        '原因:IR 后端环境变量未配置|建议:联系管理员配置 MINIMAXH3_IR_OPENH3_URL 后重试'],
+      [/首尾帧上传失败|参考图全部上传失败/,
+        '原因:IR 服务器无法拉取参考图(地址不可达或已过期)|建议:重新上传角色/场景图后再优化'],
+      [/^HTTP\s+5/,
+        '原因:IR 服务商服务端错误|建议:稍后重试'],
+      [/^HTTP\s+4/,
+        '原因:请求被 IR 服务商拒绝(参数超限/内容审核等)|建议:减少参考图数量或调整提示词后重试'],
+      [/网络|timeout|timed out|ECONNRESET|ETIMEDOUT|failed to fetch/i,
+        '原因:网络瞬断或超时|建议:稍后重试'],
+    ];
+    for (const [re, note] of rules) {
+      if (re.test(m)) return `${m}｜${note}`;
+    }
+    // 兜底:未识别的错误统一给通用处置口径
+    return `${m}｜原因:未归类的 IR 错误|建议:重试;多次失败请把完整错误信息发给管理员排查`;
   }
 
   /**

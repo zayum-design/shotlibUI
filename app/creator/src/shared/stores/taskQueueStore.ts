@@ -986,7 +986,8 @@ async function settleRecoveredJob(entryId: string, jobId: string) {
  */
 let recoveryRun: Promise<void> | null = null;
 let recoveryPending = false;
-async function recoverAllTasks(): Promise<void> {
+/** 刷新恢复（导出供外部触发） */
+export async function recoverAllTasks(): Promise<void> {
   if (recoveryRun) {
     recoveryPending = true;
     console.log('[recoverAllTasks] 恢复进行中，登记一次后续复跑');
@@ -1019,8 +1020,8 @@ let loadingBackendTasks = false;
 /** 本会话是否已对历史任务加载失败做过一次重试（防无限重试） */
 let backendTasksRetried = false;
 
-/** 从后端加载历史任务并合并到本地 */
-async function loadBackendTasks() {
+/** 从后端加载历史任务并合并到本地（导出供外部触发，如 pilot 模块挂载/手动刷新） */
+export async function loadBackendTasks() {
   // 未登录时直接跳过，避免产生 401 噪音
   if (!useAuthStore.getState().isAuthenticated) return;
   if (loadingBackendTasks) return;

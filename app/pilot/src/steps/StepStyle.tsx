@@ -26,9 +26,9 @@ type AgentTypeFull = Omit<AgentTypeItem, 'subStyles' | 'artStyles'> & {
  */
 export default function StepStyle() {
   const {
-    currentStep, gotoStep, markStepDone,
+    currentStep, gotoStep, nextStep,
     agentType, subStyle, artStyle,
-    setOption, saveProjectData,
+    setOption,
   } = usePilotStore()
   const [agentTypes, setAgentTypes] = useState<AgentTypeFull[]>([])
   const [loading, setLoading] = useState(true)
@@ -53,9 +53,8 @@ export default function StepStyle() {
     setSaving(true)
     try {
       console.log('[pilot-step-3] 保存风格三要素:', { agentType, subStyle, artStyle })
-      await saveProjectData()
-      markStepDone(currentStep)
-      gotoStep(currentStep + 1)
+      // 落库由 nextStep → persistForStep(3)=saveProjectData 统一完成
+      await nextStep()
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       console.error('[pilot-step-3] 保存项目数据失败:', msg)

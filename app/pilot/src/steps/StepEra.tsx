@@ -8,10 +8,10 @@ type EraFormValues = Pick<Era, 'name' | 'year' | 'location' | 'description' | 's
 
 /**
  * 步骤10：故事背景确认（展示 + 可编辑 → 合并进 era 对象 → 确认落库）
- * 确认门：字段编辑即合并 setOption('era', nextEra)；「确认保存」→ saveProjectData → markStepDone(10) → gotoStep(11)
+ * 确认门：字段编辑即合并 setOption('era', nextEra)；「确认保存」→ nextStep（saveProjectData 落 era）
  */
 export default function StepEra() {
-  const { currentStep, gotoStep, markStepDone, era, setOption, saveProjectData } = usePilotStore()
+  const { currentStep, gotoStep, nextStep, era, setOption } = usePilotStore()
   const [saving, setSaving] = useState(false)
   const [form] = Form.useForm<EraFormValues>()
 
@@ -24,12 +24,11 @@ export default function StepEra() {
     console.log('[pilot-step-10] era 字段更新:', Object.keys(changed).join(','))
   }
 
+  /** 确认/跳过统一走 nextStep：persistForStep(10)=saveProjectData（era 全量落库） */
   const confirm = async () => {
     setSaving(true)
     try {
-      await saveProjectData()
-      markStepDone(10)
-      gotoStep(11)
+      await nextStep()
     } catch (e) {
       message.error(`保存失败：${e instanceof Error ? e.message : String(e)}`)
     } finally {
@@ -42,7 +41,7 @@ export default function StepEra() {
       <div>
         <Typography.Title level={5}>步骤 10 · 故事背景确认</Typography.Title>
         <Empty description="剧本分解未产出故事背景（era），可直接跳过本步骤">
-          <Button type="primary" onClick={() => { markStepDone(10); gotoStep(11) }}>
+          <Button type="primary" loading={saving} onClick={confirm}>
             跳过，下一步
           </Button>
         </Empty>

@@ -2,17 +2,15 @@ import { useEffect, useState } from 'react'
 import { Button, Input, Space, Typography, message } from 'antd'
 import { usePilotStore } from '@/persistence/projectStore'
 import { getGenresApi, getAgentTypesApi } from '@/api/scriptApi'
-import { getModelsApi } from '@/api/modelApi'
 import type { GenreItem, AgentTypeItem } from '@/api/scriptApi'
-import type { ModelInfo } from '@/contracts/types'
 
 /**
  * 步骤0：建立项目
- * 创建项目 → 拉取模型注册表并按「recommended 优先否则第一项」设置默认模型 → 进入下一步。
+ * 创建项目 → 拉取模型注册表（ensureModelsLoaded 懒加载，老项目载入路径同样走它）→ 进入下一步。
  * 已创建项目则展示已建状态，只允许继续。
  */
 export default function StepProject() {
-  const { currentStep, gotoStep, markStepDone, projectId, projectName, createProject, setModels, setOption } = usePilotStore()
+  const { currentStep, gotoStep, nextStep, projectId, projectName, createProject } = usePilotStore()
   const [name, setName] = useState('')
   const [creating, setCreating] = useState(false)
   // 预取选项数据存组件 state（步骤2/3 会自己再拉，这里仅作预热缓存用途）
@@ -27,11 +25,6 @@ export default function StepProject() {
       .catch((e) => console.warn('[pilot-step-0] 预取选项失败（不影响主流程）', e))
   }, [])
 
-  /** 从模型注册表按「recommended 优先否则第一项」挑默认模型 id */
-  function pickDefault(list: ModelInfo[]): string {
-    return (list.find((m) => m.recommended) ?? list[0])?.id ?? ''
-  }
-
   async function handleCreate() {
     const trimmed = name.trim()
     if (!trimmed) {
@@ -42,22 +35,10 @@ export default function StepProject() {
     try {
       console.log('[pilot-step-0] 创建项目:', trimmed)
       await createProject(trimmed)
-      // 项目创建后拉取模型注册表，设置三类默认模型
-      const res = await getModelsApi()
-      const all = res.data?.models ?? []
-      const models = {
-        text: all.filter((m) => m.type === 'text'),
-        image: all.filter((m) => m.type === 'image'),
-        video: all.filter((m) => m.type === 'video'),
-        voice: all.filter((m) => m.type === 'voice'),
-      }
-      setModels(models)
-      setOption('textModel', pickDefault(models.text))
-      setOption('imageModel', pickDefault(models.image))
-      setOption('videoModel', pickDefault(models.video))
+      // 项目创建后拉取模型注册表并为空模型字段补默认值
+      await usePilotStore.getState().ensureModelsLoaded()
       message.success('项目创建成功')
-      markStepDone(currentStep)
-      gotoStep(currentStep + 1)
+      await nextStep()
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       console.error('[pilot-step-0] 创建项目失败:', msg)
@@ -68,8 +49,7 @@ export default function StepProject() {
   }
 
   const handleNext = () => {
-    markStepDone(currentStep)
-    gotoStep(currentStep + 1)
+    nextStep().catch((e) => message.error(`保存失败：${e instanceof Error ? e.message : String(e)}`))
   }
 
   return (

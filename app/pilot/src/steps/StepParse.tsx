@@ -13,9 +13,9 @@ import type { Character, Prop, Scene } from '@/contracts/types'
  */
 export default function StepParse() {
   const {
-    currentStep, gotoStep, markStepDone,
+    currentStep, gotoStep, nextStep,
     projectId, script, characters, scenes, props, era, relationshipNetwork, textModel, agentType, subStyle, artStyle,
-    setParseResult, saveAssets, saveProjectData, setOption,
+    setParseResult, setOption,
   } = usePilotStore()
 
   const [parsing, setParsing] = useState(false)
@@ -84,10 +84,8 @@ export default function StepParse() {
     setSaving(true)
     try {
       console.log('[pilot-step-5] 确认分解结果, 开始落库')
-      await saveAssets()
-      await saveProjectData()
-      markStepDone(currentStep)
-      gotoStep(currentStep + 1)
+      // 落库由 nextStep → persistForStep(5)=saveAssets+saveProjectData 统一完成
+      await nextStep()
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       console.error('[pilot-step-5] 保存分解结果失败:', msg)

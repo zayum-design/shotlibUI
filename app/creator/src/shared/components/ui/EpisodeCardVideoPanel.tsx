@@ -9,6 +9,73 @@ import type { Episode, ModelConfig } from '../../types';
 import { getVideoResolutionOptions } from '@/shared/utils/videoResolution';
 import { parseVideoNamingFromUrl } from '@/modules/create/drama/workflow/stores/workflowStore.episode.video-naming';
 
+/**
+ * 视频真实像素 → 标准分辨率标签:与本平台生成侧尺寸表(comfyui-shared.ts 的
+ * RESOLUTION_BASE + ASPECT_SIZE,resolveSize 同款缩放/32 对齐算法)做二维最近邻匹配。
+ *
+ * 为什么不能用"按高度就近分档":该平台 480p/720p 档位按自家尺寸表定义
+ * (16:9 的 480p=832×480,9:16 的 480p=480×864/544×960 档),竖屏视频高度
+ * 是长边,按高度分档会把 480p 竖屏(高 864~960)错归到 720p/1080p。
+ * 旧代码生成的 9:16 视频常是画幅表默认值 544×960,二维匹配下距 480×864 最近 → 480p,符合用户认知。
+ */
+const RESOLUTION_LEVELS = [240, 480, 540, 720, 1080] as const;
+/** 与 backend comfyui-shared.ts 保持一致(厂商隔离:此处是 comfyui 厂商尺寸表的展示侧镜像) */
+const RESOLUTION_BASE: Record<number, readonly [number, number]> = {
+  240: [416, 224],
+  480: [832, 480],
+  540: [960, 544],
+  720: [1248, 704],
+  1080: [1920, 1088],
+};
+const ASPECT_SIZES: readonly (readonly [number, number])[] = [
+  [960, 544],   // 16:9
+  [544, 960],   // 9:16
+  [832, 832],   // 1:1
+  [992, 736],   // 4:3
+  [736, 992],   // 3:4
+];
+const snap32 = (n: number) => Math.max(32, Math.round(n / 32) * 32);
+
+/** 各档位全部候选尺寸(基准 + 横竖翻转 + 各画幅按 level/540 缩放),模块级构建一次 */
+const RESOLUTION_CANDIDATES: readonly { level: number; w: number; h: number }[] = (() => {
+  const list: { level: number; w: number; h: number }[] = [];
+  for (const level of RESOLUTION_LEVELS) {
+    const push = (w: number, h: number) => list.push({ level, w, h });
+    const [bw, bh] = RESOLUTION_BASE[level];
+    push(bw, bh);
+    push(bh, bw); // 竖屏翻转
+    for (const [aw, ah] of ASPECT_SIZES) {
+      const scale = level / 540;
+      push(snap32(aw * scale), snap32(ah * scale));
+      push(snap32(ah * scale), snap32(aw * scale));
+    }
+  }
+  return list;
+})();
+
+/** 视频真实宽高 → 标准分辨率标签。allowedLevels 限定档位集合(如当前模型仅支持 480p/720p)
+ *  时只在其中匹配——旧代码产出的 544×960/576×1024 等画幅表默认尺寸即归入 480p 而非 540p。
+ *  先按横竖屏过滤候选,再二维最近邻。 */
+function formatVideoResolutionLabel(width: number, height: number, allowedLevels?: readonly number[]): string {
+  const levels = allowedLevels && allowedLevels.length > 0 ? allowedLevels : RESOLUTION_LEVELS;
+  const portrait = height > width;
+  // 优先在同朝向候选中匹配;限定档位下无同朝向候选时(理论上不存在)再全量匹配
+  const pool = RESOLUTION_CANDIDATES.filter(
+    (c) => (levels as readonly number[]).includes(c.level) && (portrait ? c.h > c.w : c.w >= c.h),
+  );
+  const candidates = pool.length > 0 ? pool : RESOLUTION_CANDIDATES.filter((c) => (levels as readonly number[]).includes(c.level));
+  let best = candidates[0];
+  let bestDist = Infinity;
+  for (const c of candidates) {
+    const d = (c.w - width) ** 2 + (c.h - height) ** 2;
+    if (d < bestDist) {
+      bestDist = d;
+      best = c;
+    }
+  }
+  return `${best.level}p`;
+}
+
 interface EpisodeCardVideoPanelProps {
   episode: Episode;
   aspectRatioClass: string;
@@ -73,14 +140,34 @@ export const EpisodeCardVideoPanel: React.FC<EpisodeCardVideoPanelProps> = ({
     }
   };
 
-  // 当前显示视频自身的分辨率（用于右上角徽标，如 "480p 最新"）：
-  // 优先取历史快照记录的 resolution；当前视频无快照字段则从规范 URL 解析；
-  // 旧资产 URL 解析不到时回退到片段当前分辨率设置
-  const currentVideoResolution = useMemo(() => {
+  // 当前显示视频自身的分辨率（用于右上角徽标，如 "480p 最新"）。
+  // 可信优先级：视频文件真实尺寸(intrinsic) > 历史快照记录 > 规范 URL 解析 > 片段当前设置。
+  // 快照 resolution 与 URL 命名规范均为 2026-11-01 才引入，更早生成的视频两者皆空，
+  // 若回退到「片段当前设置」会把历史上 480p 的视频错标成现在选中的 720p——
+  // 因此一旦 <video> 元数据加载完成，一律以文件真实高度为准（旧数据免迁移）。
+  const storedVideoResolution = useMemo(() => {
     const item = allVideos[currentVideoIndex];
     if (!item) return undefined;
     return item.resolution ?? parseVideoNamingFromUrl(item.url)?.resolution ?? episode.videoResolution ?? undefined;
   }, [allVideos, currentVideoIndex, episode.videoResolution]);
+
+  // <video> 元数据加载出的真实尺寸（与 URL 成对存放：切换视频时若新视频元数据
+  // 尚未加载，旧值因 url 不匹配自动失效，不存在残留窗口，无需额外清空 effect）
+  const [intrinsic, setIntrinsic] = useState<{ url: string; width: number; height: number } | null>(null);
+  const intrinsicWidth = intrinsic && intrinsic.url === currentVideo?.url ? intrinsic.width : null;
+  const intrinsicHeight = intrinsic && intrinsic.url === currentVideo?.url ? intrinsic.height : null;
+
+  // 当前模型可选档位(如 ['480p','720p']):像素反推分辨率时只在可选档位内匹配,
+  // 避免把旧代码产出的画幅表默认尺寸(544×960)标成用户从未选过的 540p
+  const allowedResolutionLevels = useMemo(
+    () => resolutionOptions.map((o) => parseInt(o.value, 10)).filter((n) => Number.isFinite(n) && n > 0),
+    [resolutionOptions],
+  );
+
+  const currentVideoResolution = useMemo(() => {
+    if (intrinsicWidth && intrinsicHeight) return formatVideoResolutionLabel(intrinsicWidth, intrinsicHeight, allowedResolutionLevels);
+    return storedVideoResolution;
+  }, [intrinsicWidth, intrinsicHeight, allowedResolutionLevels, storedVideoResolution]);
 
   // 检查 taskQueueStore 中是否有同一片段的活跃视频任务
   const hasRunningTask = useTaskQueueStore((state) =>
@@ -194,6 +281,16 @@ export const EpisodeCardVideoPanel: React.FC<EpisodeCardVideoPanelProps> = ({
               controls
               className="w-full h-full object-contain"
               poster=""
+              onLoadedMetadata={(e) => {
+                const w = e.currentTarget.videoWidth;
+                const h = e.currentTarget.videoHeight;
+                if (!w || !h) return;
+                setIntrinsic({ url: currentVideo.url, width: w, height: h });
+                const actual = formatVideoResolutionLabel(w, h, allowedResolutionLevels);
+                console.log(
+                  `[EpisodeCard] 分辨率徽标 actual=${actual} (${w}x${h}) stored=${storedVideoResolution ?? '(无)'} url=${currentVideo.url.split('/').pop()}`,
+                );
+              }}
             />
             {/* 历史视频切换按钮 */}
             {allVideos.length > 1 && (
