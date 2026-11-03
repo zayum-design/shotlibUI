@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Button, Modal } from 'antd';
 import { Download, Film, ListVideo, Play, Sparkles, Video } from 'lucide-react';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
@@ -16,6 +16,64 @@ const previewWidthClass = (r: string) =>
 
 /** 弹窗宽度：竖屏用小宽度弹窗，横屏才用宽弹窗 */
 const seqModalWidth = (r: string) => (r === '9:16' ? 480 : r === '1:1' ? 768 : 1248);
+
+/**
+ * 逐个加载视频元数据，累计所有片段时长（秒）。
+ * 返回 null 表示仍在计算；全部加载完成（或全部失败）后返回累计秒数。
+ * 串行加载避免同时拉取大量视频头；失败片段按 0 计入，不阻塞整体统计。
+ */
+const useTotalDurationSeconds = (urls: string[]): number | null => {
+  const [total, setTotal] = useState<number | null>(null);
+  useEffect(() => {
+    if (urls.length === 0) {
+      setTotal(null);
+      return;
+    }
+    let cancelled = false;
+    let sum = 0;
+    setTotal(null);
+    const load = (i: number) => {
+      if (cancelled) return;
+      if (i >= urls.length) {
+        setTotal(sum);
+        return;
+      }
+      const v = document.createElement('video');
+      v.preload = 'metadata';
+      v.muted = true;
+      v.src = urls[i];
+      const next = () => {
+        v.removeAttribute('src');
+        v.load();
+        load(i + 1);
+      };
+      v.onloadedmetadata = () => {
+        if (!cancelled && Number.isFinite(v.duration)) sum += v.duration;
+        next();
+      };
+      v.onerror = next;
+    };
+    load(0);
+    return () => {
+      cancelled = true;
+    };
+    // urls 由 readySegments 派生，以拼接串作为依赖避免数组引用抖动触发重算
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [urls.join('\n')]);
+  return total;
+};
+
+/** 秒数格式化为「1小时20分钟15秒 / 40分钟6秒 / 6秒」 */
+const formatDuration = (totalSeconds: number): string => {
+  let s = Math.round(totalSeconds);
+  const h = Math.floor(s / 3600);
+  s %= 3600;
+  const m = Math.floor(s / 60);
+  const sec = s % 60;
+  if (h > 0) return `${h}小时${m}分钟${sec}秒`;
+  if (m > 0) return `${m}分钟${sec}秒`;
+  return `${sec}秒`;
+};
 
 /**
  * Step 5：视频合成。
@@ -59,6 +117,10 @@ export const VideoCompose: React.FC = () => {
     setSeqOpen(true);
   };
 
+  // 已就绪片段时长合计（逐个加载元数据求和，null = 计算中）
+  const readyUrls = useMemo(() => readySegments.map((s) => s.url as string), [readySegments]);
+  const totalDuration = useTotalDurationSeconds(readyUrls);
+
   // 成片结果弹窗：合并成功后自动弹出，也可点击「查看成片」再次打开
   const [resultOpen, setResultOpen] = useState(false);
   const handleCompose = async () => {
@@ -81,7 +143,11 @@ export const VideoCompose: React.FC = () => {
             <div className="flex items-center gap-2 text-text-primary">
               <Film size={18} className="text-accent-primary" />
               <span className="text-sm font-medium">
-                片段时间线（共 {episodes.length} 个片段，已就绪 {readyIndexes.length} 个）
+                片段时间线（共 {episodes.length} 个片段，已就绪 {readyIndexes.length} 个
+                {totalDuration != null && readyIndexes.length > 0
+                  ? `，合计时长 ${formatDuration(totalDuration)}`
+                  : ''}
+                ）
               </span>
             </div>
             <div className="flex items-center gap-2">
