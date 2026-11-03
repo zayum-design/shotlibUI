@@ -116,60 +116,83 @@ export class EpisodesController {
   }
 
   /**
-   * 检查同一片段是否已有 running/polling 的视频生成任务。
-   * 防陈旧行误拦:llm_tasks 的 running 行由前端回写终态,前端中断/刷新会留下永久
-   * running 的陈旧行,把后续所有提交 429 拦死——故行存在时交叉核验 Bull 队列里
-   * 是否真有该片段的在途 job(active/waiting/delayed);没有则判定陈旧,自愈置
-   * cancelled 并放行本次提交。
+   * 检查同一片段是否已有在途的视频生成任务，有则 429 拦截。
+   *
+   * 防重事实源 = Bull 在途 job（active/waiting/delayed），不是 llm_tasks 行。
+   *
+   * 历史教训（2026-11-03 行#3586 实锤）：旧实现「先查 running 行 → 再交叉核验 Bull，
+   * 无 job 则判陈旧行置 cancelled 放行」必然误杀——前端提交时序是
+   * 「先 POST /llm-tasks 建 running 行，再调本接口」（workflowStore.episode.video.ts
+   * addTask → 提交 API），行创建时 Bull 必然还没有 job，于是每次新提交都把
+   * **自己刚创建的行**判为陈旧行取消（实测创建后 54ms 被自杀）。后果：
+   * ① 刷新后历史水合显示「已取消（陈旧行自愈）」，任务实际仍在跑；
+   * ② 行被误杀后，第二次提交查不到 running 行，连 Bull 核验都跳过，
+   *    防重形同虚设 → 同片段重复入队 → ComfyUI 双任务。
+   *
+   * Bull job 才是任务真实载体：有在途 job 则任务必在排队/生成，终态（完成/失败/
+   * 取消移除）后自然允许重新生成；delayed 自轮询 job 跨重启存活，重启后防重仍有效。
+   * llm_tasks 行仅是展示载体（前端回写终态，刷新/中断会留下永久 running 行），
+   * 不再参与防重，「陈旧行自愈」逻辑随之整体删除（它治的是"行拦死提交"，
+   * 行不再拦提交后该问题不复存在，前端恢复链对遗留 running 行有 markUnrecoverable 兜底）。
    */
   private async checkDuplicateVideoTask(
     memberId: number,
     episodeId: string,
   ): Promise<void> {
+    if (this.aiQueue) {
+      try {
+        const jobs = await this.aiQueue.getJobs([
+          'active',
+          'waiting',
+          'delayed',
+        ]);
+        const liveJob = jobs.find(
+          (j) =>
+            j?.data?.episodeId === episodeId &&
+            Number(j?.data?.memberId) === Number(memberId) &&
+            String(j?.name || '').startsWith('generate-video'),
+        );
+        if (liveJob) {
+          console.log(
+            `[checkDuplicateVideoTask] episode=${episodeId} 命中在途 Bull job=${liveJob.id} name=${liveJob.name} → 429 拦截重复提交`,
+          );
+          throw new HttpException(
+            '该片段已有视频生成任务在运行，请等待完成后再试',
+            HttpStatus.TOO_MANY_REQUESTS,
+          );
+        }
+      } catch (e) {
+        if (e instanceof HttpException) throw e;
+        // Bull 查询失败（Redis 瞬态抖动）：放行。此时 aiQueue.add 同样会失败，
+        // 不会产生双任务；拦截只会用 429 误导用户（旧逻辑仅在存在 running 行时
+        // 才查 Bull，失败保守拦截影响面小；现在每次提交都查，失败必须放行）
+        console.warn(
+          `[checkDuplicateVideoTask] Bull 在途核验失败,放行(入队失败会自然报错) episode=${episodeId}: ${e?.message}`,
+        );
+      }
+      return;
+    }
+
+    // 无队列环境（REDIS_ENABLED=false，CLIENT_SIDE 同步提交）：保留行防重，
+    // 但豁免 120s 内刚创建的行——那正是本次提交自己刚建的行（同自杀根因），
+    // 不拦截也不取消。超过窗口的 running/polling 行才可能是他在途/遗留行，维持 429。
     const existingTask = await this.llmTaskService.findRunningTaskBySubId(
       memberId,
       episodeId,
       'episode-video',
     );
-    if (existingTask) {
-      let hasLiveJob = true;
-      if (this.aiQueue) {
-        try {
-          const jobs = await this.aiQueue.getJobs([
-            'active',
-            'waiting',
-            'delayed',
-          ]);
-          hasLiveJob = jobs.some(
-            (j) =>
-              j?.data?.episodeId === episodeId &&
-              Number(j?.data?.memberId) === Number(memberId) &&
-              String(j?.name || '').startsWith('generate-video'),
-          );
-        } catch (e) {
-          // Bull 查询失败:保守起见维持拦截(下次提交再核验)
-          console.warn(
-            `[checkDuplicateVideoTask] Bull 交叉核验失败,保守拦截 episode=${episodeId}: ${e?.message}`,
-          );
-        }
-      }
-      if (!hasLiveJob) {
-        console.log(
-          `[checkDuplicateVideoTask] episode=${episodeId} 行#${existingTask.id} running 但 Bull 无在途 job → 判定陈旧行,自愈置 cancelled 并放行提交`,
-        );
-        await this.llmTaskService
-          .update(memberId, existingTask.id, {
-            status: 'cancelled',
-            error_message: '陈旧行自愈（Bull 无在途任务，自动放行）',
-          } as any)
-          .catch(() => {});
-        return;
-      }
-      throw new HttpException(
-        '该片段已有视频生成任务在运行，请等待完成后再试',
-        HttpStatus.TOO_MANY_REQUESTS,
+    if (!existingTask) return;
+    const ageMs = Date.now() - new Date(existingTask.created_at).getTime();
+    if (ageMs < 120_000) {
+      console.log(
+        `[checkDuplicateVideoTask] 无队列模式: 行#${existingTask.id} 创建仅 ${Math.round(ageMs / 1000)}s,视为本次提交自己的行,放行 episode=${episodeId}`,
       );
+      return;
     }
+    throw new HttpException(
+      '该片段已有视频生成任务在运行，请等待完成后再试',
+      HttpStatus.TOO_MANY_REQUESTS,
+    );
   }
 
   @Post('generate')
