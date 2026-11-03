@@ -9,6 +9,8 @@ import {
 } from '@/modules/create/drama/workflow/api/workflowApi';
 import { getEpisodeDataKey, getEpisodeAssetsKey, getScriptAssetKey } from '@/modules/create/drama/workflow/utils/workflowUtils';
 import { userStorage } from '@/shared/utils/userScopedStorage';
+import { idbStorage } from '@/shared/utils/indexedDbStorage';
+import { loadEpisodeDataFromStorage } from '@/modules/create/drama/workflow/stores/workflowStore.storage';
 import { extractDramaAssets, saveGeneratedAssets } from '@/shared/utils/generatedAssetsHistory';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { buildUrl } from '@/shared/config/api';
@@ -389,11 +391,12 @@ export function useWorkflowSync(projectId: string | undefined) {
 
       const episodesData: Record<number, unknown> = {};
       for (const epNum of episodeList) {
-        const epKey = getEpisodeDataKey(projectId!, epNum);
         try {
-          const raw = userStorage.getItem(epKey);
-          if (raw) {
-            episodesData[epNum] = JSON.parse(raw);
+          // 走 idb 优先的统一读取入口：缓存双写后 localStorage 可能因配额满未写入，
+          // 直接读 userStorage 会导致该集导出空白
+          const cached = await loadEpisodeDataFromStorage(projectId!, epNum);
+          if (cached) {
+            episodesData[epNum] = cached;
           }
         } catch (e) {
           console.warn(`[buildCompleteProjectData] 读取第${epNum}集数据失败:`, e);
@@ -550,9 +553,18 @@ export function useWorkflowSync(projectId: string | undefined) {
             if (!isNaN(epNum) && epData) {
               try {
                 const epKey = getEpisodeDataKey(projectId!, epNum);
-                userStorage.setItem(epKey, JSON.stringify(epData));
+                // 双写：idb 主缓存 + localStorage 降级（localStorage 配额满不视为失败）
+                // 本回调保持同步签名，idb 写用 .catch 兜住，避免浮起 unhandled rejection
+                idbStorage.setItem(epKey, epData).catch((e) => {
+                  console.warn(`[云端同步] 恢复第${epNum}集数据到 IndexedDB 失败:`, e);
+                });
+                try {
+                  userStorage.setItem(epKey, JSON.stringify(epData));
+                } catch (e) {
+                  console.warn(`[云端同步] 恢复第${epNum}集数据到 localStorage 失败(配额):`, e);
+                }
               } catch (e) {
-                console.warn(`[云端同步] 恢复第${epNum}集数据到 localStorage 失败:`, e);
+                console.warn(`[云端同步] 恢复第${epNum}集数据到缓存失败:`, e);
               }
             }
           }

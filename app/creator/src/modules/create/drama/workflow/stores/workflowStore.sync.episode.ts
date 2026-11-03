@@ -3,6 +3,7 @@
  */
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { userStorage } from '@/shared/utils/userScopedStorage';
+import { idbStorage } from '@/shared/utils/indexedDbStorage';
 import { getEpisodeDataKey } from '../utils/workflowUtils';
 
 /** 自动创建后端分集（如果不存在） */
@@ -72,8 +73,28 @@ export async function loadAllEpisodesFromServer(projectId: string): Promise<numb
         const epData = await loadDramaEpisodeFromServer(epId);
         if (epData && Object.keys(epData).length > 0) {
           const epKey = getEpisodeDataKey(projectId, epNumber);
-          userStorage.setItem(epKey, JSON.stringify(epData));
-          loadedCount++;
+          const serialized = JSON.stringify(epData);
+          // 与 saveEpisodeDataToStorage 同模式：IndexedDB 主写（配额大），
+          // localStorage 仅作降级备份。此前只写 localStorage，单集数据超过
+          // 剩余配额时 QuotaExceededError 导致该集缓存整体缺失，导出空白。
+          let persisted = false;
+          try {
+            await idbStorage.setItem(epKey, epData);
+            persisted = true;
+          } catch (e) {
+            console.warn(`[workflowStore] 第${epNumber}集 IndexedDB 缓存写入失败:`, e);
+          }
+          try {
+            userStorage.setItem(epKey, serialized);
+            persisted = true;
+          } catch (e) {
+            // 配额满只是降级备份失效，idb 主缓存仍在，不视为加载失败
+            console.warn(
+              `[workflowStore] 第${epNumber}集 localStorage 缓存写入失败(配额，${Math.round(serialized.length / 1024)}KB):`,
+              e,
+            );
+          }
+          if (persisted) loadedCount++;
         }
       } catch (e) {
         console.warn(`[workflowStore] 加载第${epNumber}集数据失败:`, e);
