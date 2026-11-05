@@ -116,7 +116,7 @@ describe('MinimaxH3IrService v4 缓存懒失效', () => {
     await expect(Promise.all([p1, p2])).resolves.toEqual(['新优化结果', '新优化结果']);
   });
 
-  it('direct 使用独立 v5-direct 签名,旧 direct 缓存懒失效且 official/skill 公式不变', () => {
+  it('direct 使用独立 v6-direct 签名,旧 direct 缓存懒失效且 official/skill 公式不变', () => {
     const assembled = assembleInputs({
       isFl2v: false,
       isR2v: true,
@@ -129,7 +129,7 @@ describe('MinimaxH3IrService v4 缓存懒失效', () => {
       .digest('hex');
     const directSig = require('crypto')
       .createHash('sha1')
-      .update('v5-direct\nhttps://oss/ref.pngreference_image')
+      .update('v6-direct\nhttps://oss/ref.pngreference_image')
       .digest('hex');
     expect(assembled.imagesSig).toBe(directSig);
     expect(assembled.imagesSig).not.toBe(officialSig);

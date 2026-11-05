@@ -24,6 +24,7 @@ import {
   extractOpenH3BriefMeta,
   extractOpenH3ShotCount,
   extractOpenH3CharacterPictures,
+  extractOpenH3CharacterPictureRoles,
   enrichOpenH3DialogueSpeakers,
   rescueOpenH3RejectedWritten,
   resolveOpenH3AssetRole,
@@ -203,9 +204,13 @@ const MAX_IR_REFERENCE_IMAGES = 9;
  * v5-direct(2026-11-02):仅 openh3 direct 缓存签名升级——新增 Subject/speaker 对齐、
  * 源色彩与牌面视觉事实质量门;旧 direct 坏稿缓存下次使用时一次性懒重算。official/skill
  * 缓存签名保持 v4,不做无谓整体失效。
+ * v6-direct(2026-11-04):新增角色→参考图绑定一致性闸门(角色面部图错位/丢失即拒收)、
+ * 牌面点数花色漂移闸门、牌面提前露出补词;direct 输入侧注入「角色→参考图」硬绑定块。
+ * 本次改的是 direct 的**消息内容**(不在 inputs.prompt 里),imagesSig 不变 → 必须靠
+ * 版本号强制失效,否则命中的旧 direct 错乱稿会被直接复用(命中缓存不重新校验)。
  */
 const IR_INPUT_SCHEMA_VERSION = 'v4';
-const IR_DIRECT_SCHEMA_VERSION = 'v5-direct';
+const IR_DIRECT_SCHEMA_VERSION = 'v6-direct';
 
 /**
  * 组装 IR 输入(单一来源):与 comfyui-video.adapter.ts submit() 的
@@ -1127,6 +1132,10 @@ export class MinimaxH3IrService {
         '原因:本地改写后端产出的提示词未通过质量校验(台词丢失/格式不符等)|建议:重试(每次会重新生成),多次失败请联系管理员检查 IR 后端'],
       [/openh3 direct 输出校验失败/,
         '原因:IR 改写模型产出的提示词未通过台词逐字/格式校验|建议:重试(每次重新采样),多次失败请联系管理员检查 IR 后端'],
+      [/角色参考图绑定错误/,
+        '原因:IR 改写模型把角色的参考图编号绑定错了(面部/服装图错位或丢失,出片人物会不像本人)|建议:点『重新 IR 优化』重采样(每次会重新生成);多次失败请联系管理员检查 IR 后端'],
+      [/牌面事实漂移|源视觉语义冲突/,
+        '原因:IR 改写模型改动了源提示词里的画面事实(牌面点数/花色,或提前露出牌面)|建议:点『重新 IR 优化』重采样(每次会重新生成)'],
       [/openh3 后端未配置/,
         '原因:IR 后端环境变量未配置|建议:联系管理员配置 MINIMAXH3_IR_OPENH3_URL 后重试'],
       [/首尾帧上传失败|参考图全部上传失败/,
@@ -1642,6 +1651,20 @@ export class MinimaxH3IrService {
         .map((u, i) => `#${i + 1} ${u.slice(0, 80)}${notes[i] ? ` note=${notes[i]!.slice(0, 60)}` : ''}`)
         .join(' | ') || '(无)'}`,
     );
+    // 角色→参考图绑定(2026-11-04 错位根治):打印源提示词里的权威分工,
+    // 事后可与产物 subject_definitions 逐条比对,定位是哪一张图被模型丢掉/错配
+    const roleBindings = extractOpenH3CharacterPictureRoles(
+      inputs.prompt,
+      inputs.imageUrls.length,
+    );
+    this.dbg(
+      `[IR绑定](openh3-direct) episode=${episodeId || '(无)'} ${roleBindings
+        .map(
+          (r) =>
+            `${r.name}:face<${r.faces.join(',') || '-'}>,outfit<${r.outfits.join(',') || '-'}>`,
+        )
+        .join(' | ') || '(源提示词未解析出角色绑定)'}`,
+    );
     const resp = await postOpenH3DirectWrite(
       IR_OPENH3_URL,
       {
@@ -1674,6 +1697,9 @@ export class MinimaxH3IrService {
         `musicConflict=${metrics.musicContradictionCount} subjectBad=${metrics.subjectInvalidCount} ` +
         `speakerBad=${metrics.speakerInvalidCount} semanticBad=${metrics.semanticInvalidCount} ` +
         `semanticSkip=${metrics.semanticSkipCount} ` +
+        `pictureBad=${metrics.pictureBindingInvalidCount} cardBad=${metrics.cardFactInvalidCount} ` +
+        `aliasSubjects=${metrics.aliasSubjectCount} tagMissing=${metrics.subjectTagMissingCount} ` +
+        `aliasSkip=${metrics.aliasSkipCount} ` +
         (skipReasons.length ? `skip=${skipReasons.join(' / ')} ` : '') +
         `finishReason=${resp.finishReason || '(none)'} accepted=${invalid === null}`,
     );

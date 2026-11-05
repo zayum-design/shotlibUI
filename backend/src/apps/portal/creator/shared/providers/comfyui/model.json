@@ -146,6 +146,38 @@
    "concurrent_limit": 1
   },
   {
+   "id": "minimax-h3-r2v-accel",
+   "name": "[ShotLib] MiniMax H3 参考生视频 加速版(稀疏注意力+INT8)",
+   "type": "video",
+   "baseUrl": "",
+   "workflow": "h3-r2v-accel",
+   "description": "ComfyUI 0.43 内置 BlockSparseAttention(sol-attn)+ comfy kitchen INT8 attention,步数/分辨率/参考图数量与标准版完全一致,只换注意力实现(需服务器 ComfyUI ≥ 0.43)",
+   "enabled": true,
+   "async": true,
+   "duration": {
+    "min": 4,
+    "max": 15,
+    "default": 5,
+    "allowAuto": false
+   },
+   "supports": {
+    "text_to_video": true,
+    "reference_image": true,
+    "reference_image_max_count": 9,
+    "reference_video": true,
+    "reference_video_max_count": 3,
+    "seed": true,
+    "size_preset": false,
+    "size_custom": true,
+    "max_resolution": "1920x1088",
+    "context_ir": true,
+    "resolutions": ["480p", "720p"],
+    "requires_compliance": false
+   },
+   "priceType": "free",
+   "concurrent_limit": 1
+  },
+  {
    "id": "minimax-h3-r2v-turbo",
    "name": "[ShotLib] MiniMax H3 参考生视频 加速版",
    "type": "video",

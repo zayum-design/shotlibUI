@@ -12,6 +12,7 @@ import {
   extractOpenH3BriefMeta,
   extractOpenH3ShotCount,
   extractOpenH3CharacterPictures,
+  extractOpenH3CharacterPictureRoles,
   enrichOpenH3DialogueSpeakers,
   rescueOpenH3RejectedWritten,
   mapOpenH3Role,
@@ -888,6 +889,55 @@ describe('extractOpenH3CharacterPictures + enrichOpenH3DialogueSpeakers(台词�
     );
     expect(out[0].speaker).toBeUndefined();
     expect(out[1].speaker).toBe('路人甲');
+  });
+});
+
+describe('extractOpenH3CharacterPictureRoles(角色→参考图分工解析)', () => {
+  // 生产源提示词形态:一行一个角色,面部图与服装图用分号隔开,发型图与服装图同号
+  const SOURCE = [
+    '- 荷一官（男）：专属面部五官长相全程锁定完美复刻 <Picture 4>，绝对不能改动；穿衣穿搭造型、装束样式严格遵守 <Picture 1>；角色发型完全参考 <Picture 1>，全程保持一致不得改动；利落油滑的青年男声，中音。',
+    '- 林一宸（男）：专属面部五官长相全程锁定完美复树 <Picture 5>，绝对不能改动；穿衣穿搭造型、装束样式严格遵守 <Picture 2>；角色发型完全参考 <Picture 2>，全程保持一致不得改动；中低音男声。',
+    '- 苏一福（男）：专属面部五官长相全程锁定完美复树 <Picture 6>，绝对不能改动；穿衣穿搭造型、装束样式严格遵守 <Picture 3>；角色发型完全参考 <Picture 3>，全程保持一致不得改动；略尖利的中年男声。',
+    '- 场景：参考 <Picture 7>（现代澳门赌场），图片仅做风格参考，实际场景要按剧情描述和需要进行调整',
+  ].join('\n');
+
+  it('按角色分出面部桶与服装桶(场景行不进角色表)', () => {
+    const roles = extractOpenH3CharacterPictureRoles(SOURCE, 7);
+    expect(roles.map((r) => r.name)).toEqual(['荷一官', '林一宸', '苏一福']);
+    const [he, lin, su] = roles;
+    expect(he.faces).toEqual([4]);
+    expect(he.outfits).toEqual([1]);
+    expect(he.pictures).toEqual([1, 4]);
+    expect(lin.faces).toEqual([5]);
+    expect(lin.outfits).toEqual([2]);
+    expect(su.faces).toEqual([6]);
+    expect(su.outfits).toEqual([3]);
+    // 场景行无 (男/女) 标记 → 不属任何角色
+    expect(roles.some((r) => r.pictures.includes(7))).toBe(false);
+  });
+
+  it('逗号分隔的「面部 <Picture 4>,服装 <Picture 1>」也各自判准', () => {
+    const roles = extractOpenH3CharacterPictureRoles(
+      '- 张三（男）：面部 <Picture 2>，服装 <Picture 1>。',
+      2,
+    );
+    expect(roles[0].faces).toEqual([2]);
+    expect(roles[0].outfits).toEqual([1]);
+  });
+
+  it('超出参考图数量的编号不计入(与提交侧附件数一致)', () => {
+    const roles = extractOpenH3CharacterPictureRoles(
+      '- 张三（男）：面部 <Picture 4>，服装 <Picture 1>。',
+      2,
+    );
+    expect(roles[0].pictures).toEqual([1]);
+    expect(roles[0].faces).toEqual([]);
+  });
+
+  it('无角色行 → 空数组(上层据此不注入绑定块)', () => {
+    expect(
+      extractOpenH3CharacterPictureRoles('- 场景：参考 <Picture 1>。', 1),
+    ).toEqual([]);
   });
 });
 

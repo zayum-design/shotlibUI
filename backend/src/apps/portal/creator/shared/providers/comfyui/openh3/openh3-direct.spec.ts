@@ -52,9 +52,56 @@ describe('buildOpenH3DirectMessages(多模态消息组装)', () => {
   it('system 附带 direct 语义护栏,skill 原始模板零变化', () => {
     const { system } = buildOpenH3DirectMessages(OPTS);
     expect(system).toContain('Subject 与 speaker 是两套编号');
-    expect(system).toContain('He Yiguan');
     expect(system).toContain('(S5)');
     expect(system).toContain('点数已经可见');
+  });
+
+  it('角色→参考图硬绑定块注入 system 与 user(面部/服装分工不可错位)', () => {
+    const prompt = [
+      '- 荷一官（男）：专属面部五官长相全程锁定完美复树 <Picture 4>；穿衣穿搭造型、装束样式严格遵守 <Picture 1>。',
+      '- 林一宸（男）：专属面部五官长相全程锁定完美复树 <Picture 5>；穿衣穿搭造型、装束样式严格遵守 <Picture 2>。',
+    ].join('\n');
+    const { system, user } = buildOpenH3DirectMessages({
+      ...OPTS,
+      prompt,
+      // 参考图数量需覆盖提示词里的编号(Picture 1~5),否则越界编号会被剔除
+      imageUrls: [
+        'http://oss/a.png',
+        'http://oss/b.png',
+        'http://oss/c.png',
+        'http://oss/d.png',
+        'http://oss/e.png',
+      ],
+      imageRoles: [
+        'reference_image',
+        'reference_image',
+        'reference_image',
+        'reference_image',
+        'reference_image',
+      ],
+    });
+    // system(规则位)与 user(近因位)各一份
+    expect(system).toContain('【角色参考图绑定');
+    expect(system).toContain('荷一官: 面部/五官=<Picture 4>;服装/造型/发型=<Picture 1>');
+    const parts = user as Array<{ type: string; text?: string }>;
+    const bindingPart = parts.find((p) => p.text?.includes('【角色参考图绑定'));
+    expect(bindingPart).toBeDefined();
+    expect(bindingPart!.text).toContain('林一宸: 面部/五官=<Picture 5>');
+    // 绑定块必须排在【原始提示词】之前(近因位)
+    const bindingIdx = parts.findIndex((p) => p.text?.includes('【角色参考图绑定'));
+    const taskIdx = parts.findIndex((p) => p.text?.includes('【原始提示词】'));
+    expect(bindingIdx).toBeGreaterThanOrEqual(0);
+    expect(bindingIdx).toBeLessThan(taskIdx);
+  });
+
+  it('源提示词解析不出角色 → 不注入绑定块(零影响)', () => {
+    const { system, user } = buildOpenH3DirectMessages({
+      ...OPTS,
+      prompt: '一个没有角色定义行的提示词',
+    });
+    expect(system).not.toContain('【角色参考图绑定');
+    const parts = user as Array<{ type: string; text?: string }>;
+    expect(parts.some((p) => p.text?.includes('【角色参考图绑定'))).toBe(false);
   });
 
   it('sourcePrompt 透传后启用语义质量门,缺省时兼容旧行为', () => {
@@ -189,6 +236,11 @@ describe('validateOpenH3DirectOutput(输出校验)', () => {
       speakerInvalidCount: 0,
       semanticInvalidCount: 0,
       semanticSkipCount: 0,
+      pictureBindingInvalidCount: 0,
+      cardFactInvalidCount: 0,
+      aliasSubjectCount: 0,
+      subjectTagMissingCount: 0,
+      aliasSkipCount: 0,
     });
   });
 

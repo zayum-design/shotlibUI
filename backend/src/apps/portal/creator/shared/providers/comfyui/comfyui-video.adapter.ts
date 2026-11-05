@@ -65,6 +65,49 @@ import { MinimaxH3IrService } from './minimaxh3-ir.service';
 const STAGE_IR_BUDGET_MS = 180_000;
 const STAGE_FETCH_UPLOAD_BUDGET_MS = 300_000;
 
+/**
+ * H3 采样加速参数(2026-11-04 耗时核查后新增,厂商层专用)
+ *
+ * 背景:720p/15s/9 参考图的 H3 参考生视频,ComfyUI 端实测 40.1 分钟,
+ * 其中采样占 92%(76.6 s/it),后端提交/轮询/上传链路零损耗——
+ * 瓶颈 100% 在 ComfyUI 采样端,只能从注意力实现下手。
+ * 下列两个节点都是 ComfyUI core 内置(comfy_extras),**不装插件、不改服务器启动参数、
+ * 改模板即可回退**,比装 SageAttention(需装包+改启动脚本+重启)轻得多:
+ *
+ * 1) BlockSparseAttention(selection="sol-attn"):training-free 稀疏注意力,任意 H3 权重可用。
+ *    节点内置 sink_conditioning 档位且明确标注 "MiniMax-H3 only"——
+ *    打包的 text/audio/**reference** 行做精确 attend(约 3% 成本),
+ *    参考图(角色一致性)不被稀疏化伤到。
+ *    ⚠️ API 格式坑:selection 是「带子输入的动态 COMBO」,子输入必须用**点分键**
+ *    (`selection.tau`),与 ref_images.ref_image_N 同一套 autogrow 机制。
+ *    漏传会在 ComfyUI 校验期报 `required_input_missing: selection.tau`。
+ *
+ * 2) ModelAttentionBackend(attention="comfy kitchen attention"):ComfyUI 官方 INT8 attention
+ *    (comfy-kitchen 0.2.40 随 0.43 附带),与 SageAttention 同类但零安装。
+ *    ⚠️ 已知风险:H3 上有「后段帧 morphing / 文字崩坏」的社区报告;
+ *    且 int8_convrot 权重 + CK attention 有 ComfyUI issue #15529 的报错面——
+ *    本项目权重正是 minimax_h3_ref2va_pruned_int8_convrot,首次 A/B 必须盯这两项。
+ *    出现任一异常,把 attentionBackend 改回 'pytorch attention' 重启即完成 P1 回退。
+ *
+ * 取值全部取 ComfyUI 官方默认值(最保守)。调参改这里即可:
+ * 改本文件重启即生效,改 workflow JSON 需要 rebuild(模板经 nest-cli assets 拷入 dist)。
+ */
+const H3_ACCEL_PARAMS = {
+  /** sol-attn 稀疏阈值:1.0 保留约 16% key blocks 精确计算,越大越稀疏(2.0 约 2.7%) */
+  sparseTau: 1.3,
+  /** 稀疏生效的采样进度窗口(窗口之前保持 dense) */
+  sparseStart: 0.2,
+  sparseEnd: 1.0,
+  /** 低于该 token 数保持 dense(短片段本来就不受益) */
+  sparseMinTokens: 12288,
+  /** 每个 query block 额外精确 attend 的 token 数(256 最接近 dense,0 最快) */
+  sparseExtraTokens: 256,
+  /** H3 专用:packed text/audio/reference 行精确 attend */
+  sinkConditioning: 'exact_kv_and_rows',
+  /** ComfyUI 官方 INT8 attention;改 'pytorch attention' 即回退 P1 */
+  attentionBackend: 'comfy kitchen attention',
+} as const;
+
 /** Promise race 预算:超时拒绝,原始 promise 的迟到 settle 由调用方兜底消费 */
 function raceWithBudget<T>(
   promise: Promise<T>,
@@ -454,6 +497,46 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     }
 
     const workflow = injectWorkflow(template, params);
+
+    // H3 采样加速节点参数覆盖:仅 accel 变体模板含 sparse/backend 两节点;
+    // 标准版模板不含 → 本分支零改动,非目标路径零影响。
+    if (workflow['sparse'] || workflow['backend']) {
+      // 服务器版本兜底:这两个节点是 ComfyUI 0.43 才内置的,老版本直接提交会得到
+      // 难懂的 missing_node_type,这里提前探测并给出可操作的提示
+      const hasSparse = await hasClassNode(fetcher, baseUrl, 'BlockSparseAttention');
+      const hasBackend = await hasClassNode(fetcher, baseUrl, 'ModelAttentionBackend');
+      if (!hasSparse || !hasBackend) {
+        throw new ModelException(
+          `当前 ComfyUI 服务器缺少加速节点(BlockSparseAttention=${hasSparse ? '有' : '无'}, ` +
+            `ModelAttentionBackend=${hasBackend ? '有' : '无'}),加速版需 ComfyUI ≥ 0.43,请改用标准版 minimax-h3-r2v`,
+          'COMFYUI_NO_ACCEL_NODE',
+          400,
+          false,
+        );
+      }
+      const sparse = workflow['sparse'];
+      if (sparse) {
+        // selection 是带子输入的动态 COMBO,子输入必须用点分键(selection.tau),
+        // 与 ref_images.ref_image_N 同一套 autogrow 机制
+        sparse.inputs['selection'] = 'sol-attn';
+        sparse.inputs['selection.tau'] = H3_ACCEL_PARAMS.sparseTau;
+        sparse.inputs['start_percent'] = H3_ACCEL_PARAMS.sparseStart;
+        sparse.inputs['end_percent'] = H3_ACCEL_PARAMS.sparseEnd;
+        sparse.inputs['min_tokens'] = H3_ACCEL_PARAMS.sparseMinTokens;
+        sparse.inputs['extra_tokens'] = H3_ACCEL_PARAMS.sparseExtraTokens;
+        sparse.inputs['sink_conditioning'] = H3_ACCEL_PARAMS.sinkConditioning;
+      }
+      const backend = workflow['backend'];
+      if (backend) {
+        backend.inputs['attention'] = H3_ACCEL_PARAMS.attentionBackend;
+      }
+      logger.log(
+        `[ComfyUI] H3 加速节点已启用 variant=${request.modelId} ` +
+          `sparse=sol-attn(tau=${H3_ACCEL_PARAMS.sparseTau}, window=${H3_ACCEL_PARAMS.sparseStart}~${H3_ACCEL_PARAMS.sparseEnd}, ` +
+          `minTokens=${H3_ACCEL_PARAMS.sparseMinTokens}, extraTokens=${H3_ACCEL_PARAMS.sparseExtraTokens}, ` +
+          `sink=${H3_ACCEL_PARAMS.sinkConditioning}) attention=${H3_ACCEL_PARAMS.attentionBackend}`,
+      );
+    }
 
     // 参考生视频(r2v):把取料成功的参考图注入 ref_images autogrow 槽位。
     // COMFY_AUTOGROW_V3 在 API 格式中必须用点分键(每个槽位一个 key):

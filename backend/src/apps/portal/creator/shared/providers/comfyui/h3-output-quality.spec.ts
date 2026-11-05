@@ -302,3 +302,296 @@ describe('h3-output-quality direct 语义质量门(赌场真实坏稿回放)', (
   });
 });
 
+/**
+ * 2026-11-04 参考图错位根治:direct 产物把角色的面部图整个丢掉(只剩服装图),
+ * 出片人物不锁脸。本组用例覆盖「错稿必被拒 / 正确稿不误杀 / 四条免杀口径」。
+ */
+describe('h3-output-quality 角色→参考图绑定闸门(2026-11-04)', () => {
+  const BOUND_SOURCE = [
+    '- 荷一官（男）：专属面部五官长相全程锁定完美复树 <Picture 4>；穿衣穿搭造型、装束样式严格遵守 <Picture 1>。',
+    '- 林一宸（男）：专属面部五官长相全程锁定完美复树 <Picture 5>；穿衣穿搭造型、装束样式严格遵守 <Picture 2>。',
+    '- 苏一福（男）：专属面部五官长相全程锁定完美复树 <Picture 6>；穿衣穿搭造型、装束样式严格遵守 <Picture 3>。',
+    '- 场景：参考 <Picture 7>（现代澳门赌场），图片仅做风格参考。',
+    '【分镜1】荷一官报牌,红桃K朝上。',
+    '【分镜4】牌面将露未露,点数未露,牌面不出现可辨认文字数字。',
+  ].join('\n');
+
+  const BOUND_DIALOGUE: OpenH3DialogueLine[] = [
+    { text: '最后一张，红桃K。', language: 'Chinese' },
+    { text: '开牌。', language: 'Chinese' },
+  ];
+
+  // 真实 direct 错稿(2026-11-04 dev 日志):每个角色只剩服装图,面部图全丢
+  const BAD_DEFINITIONS = [
+    'subject_definitions:',
+    '<Subject 1> is He Yiguan, the male character in <Picture 1>, wearing a white dress shirt and black trousers, and a black bow tie, with a sleek hairstyle.',
+    '<Subject 2> is Lin Yichen, the male character in <Picture 2>, dressed in a classic black tuxedo.',
+    '<Subject 3> is Su Yifu, the male character in <Picture 3>, wearing an ornate, colorful patterned suit.',
+    '<Subject 4> is the modern Macau casino setting in <Picture 7>, featuring a luxurious VIP gambling hall.',
+    'summary:',
+    '[reference generation + video editing] A poker game.',
+    'retention_analysis:',
+    '<Subject 1>: fully_preserved.',
+    'detailed_description:',
+    '[Shot 1] A wide shot. He Yiguan (S1) draws the last card, flipping it over to reveal a red king of hearts, and says <d>[Chinese] 最后一张，红桃K。</d>',
+    '[Shot 4] The cards are slowly lifted, revealing their contents just as <Subject 2> (S2) says <d>[Chinese] 开牌。</d>',
+    'overall_soundscape:',
+    'Casino ambience with clinking chips.',
+    'non_diegetic_music:',
+    'N/A',
+  ].join('\n');
+
+  // 正确稿:每个角色同一条定义内同时写出面部图与服装图
+  const GOOD_DEFINITIONS = [
+    'subject_definitions:',
+    '<Subject 1> is He Yiguan, the dealer, whose facial features are locked exactly to <Picture 4>, and whose clothing, outfit style, and hairstyle are locked exactly to <Picture 1>.',
+    '<Subject 2> is Lin Yichen, the player, whose facial features are locked exactly to <Picture 5>, and whose clothing, outfit style, and hairstyle are locked exactly to <Picture 2>.',
+    '<Subject 3> is Su Yifu, the player, whose facial features are locked exactly to <Picture 6>, and whose clothing, outfit style, and hairstyle are locked exactly to <Picture 3>.',
+    '<Subject 4> is the modern Macau casino environment based on <Picture 7>, used as a style reference only.',
+    'summary:',
+    '[reference generation] A poker game.',
+    'retention_analysis:',
+    '<Subject 1>: fully_preserved.',
+    'detailed_description:',
+    '[Shot 1] A wide shot. <Subject 1> (S1) draws the last card, flipping it over with the red king of hearts facing up, and says <d>[Chinese] 最后一张，红桃K。</d>',
+    '[Shot 4] The card corners rise and freeze before the faces are revealed, leaving the card values unrevealed, as <Subject 2> (S2) says <d>[Chinese] 开牌。</d>',
+    'overall_soundscape:',
+    'Casino ambience with clinking chips.',
+    'non_diegetic_music:',
+    'N/A',
+  ].join('\n');
+
+  it('真实错稿:面部图全丢 → 拒收,指标如实计数', () => {
+    const result = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: BAD_DEFINITIONS,
+      dialogue: BOUND_DIALOGUE,
+      pictureCount: 7,
+      sourcePrompt: BOUND_SOURCE,
+    });
+    expect(result.invalid).toContain('角色参考图绑定错误');
+    expect(result.metrics.pictureBindingInvalidCount).toBe(3);
+  });
+
+  it('正确稿:面部与服装同条 → 全绿', () => {
+    const result = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: GOOD_DEFINITIONS,
+      dialogue: BOUND_DIALOGUE,
+      pictureCount: 7,
+      sourcePrompt: BOUND_SOURCE,
+    });
+    expect(result.invalid).toBeNull();
+    expect(result.metrics.pictureBindingInvalidCount).toBe(0);
+  });
+
+  it('一个角色被拆到两条 Subject → 拒收', () => {
+    const split = GOOD_DEFINITIONS.replace(
+      '<Subject 1> is He Yiguan, the dealer, whose facial features are locked exactly to <Picture 4>, and whose clothing, outfit style, and hairstyle are locked exactly to <Picture 1>.',
+      '<Subject 1> is He Yiguan, the dealer, whose facial features are locked exactly to <Picture 4>.\n<Subject 5> is He Yiguan\'s clothing and hairstyle in <Picture 1>.',
+    );
+    const result = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: split,
+      dialogue: BOUND_DIALOGUE,
+      pictureCount: 7,
+      sourcePrompt: BOUND_SOURCE,
+    });
+    expect(result.invalid).toContain('角色参考图绑定错误');
+  });
+
+  it('一条 Subject 混入别人的参考图 → 拒收', () => {
+    const mixed = GOOD_DEFINITIONS.replace(
+      'whose clothing, outfit style, and hairstyle are locked exactly to <Picture 1>.',
+      'whose clothing, outfit style, and hairstyle are locked exactly to <Picture 1> and <Picture 2>.',
+    );
+    const result = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: mixed,
+      dialogue: BOUND_DIALOGUE,
+      pictureCount: 7,
+      sourcePrompt: BOUND_SOURCE,
+    });
+    expect(result.invalid).toContain('角色参考图绑定错误');
+    expect(result.invalid).toContain('混入了其他角色');
+  });
+
+  it('免杀:场景图只在环境 Subject、源无角色行、单图角色 → 通过', () => {
+    // 场景图归环境 Subject(不属于任何角色)不触发归属要求
+    const sceneOnly = GOOD_DEFINITIONS.replace(
+      '<Subject 4> is the modern Macau casino environment based on <Picture 7>, used as a style reference only.',
+      '<Subject 4> is the modern Macau casino environment based on <Picture 7>, featuring a roulette wheel.',
+    );
+    const ok = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: sceneOnly,
+      dialogue: BOUND_DIALOGUE,
+      pictureCount: 7,
+      sourcePrompt: BOUND_SOURCE,
+    });
+    expect(ok.invalid).toBeNull();
+
+    // 源提示词无角色行 → 整组跳过并记原因
+    const noRoleSource = '【分镜1】一个人站在桌前。';
+    const skipped = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: BAD_DEFINITIONS,
+      dialogue: BOUND_DIALOGUE,
+      pictureCount: 7,
+      sourcePrompt: noRoleSource,
+    });
+    expect(skipped.metrics.pictureBindingInvalidCount).toBe(0);
+    expect(skipped.skipReasons.join(' ')).toContain('参考图绑定');
+
+    // 源角色只有一张图 → 只要求出现过,不要求同条
+    const singleSource = '- 张三（男）：参考 <Picture 1>。';
+    const single = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: GOOD_DEFINITIONS.replace(
+        '<Subject 1> is He Yiguan, the dealer, whose facial features are locked exactly to <Picture 4>, and whose clothing, outfit style, and hairstyle are locked exactly to <Picture 1>.',
+        '<Subject 1> is Zhang San in <Picture 1>.',
+      ),
+      dialogue: BOUND_DIALOGUE,
+      pictureCount: 7,
+      sourcePrompt: singleSource,
+    });
+    expect(single.metrics.pictureBindingInvalidCount).toBe(0);
+  });
+});
+
+describe('h3-output-quality 牌面事实闸门(2026-11-04)', () => {
+  const CARD_SOURCE = [
+    '- 荷一官（男）：专属面部五官长相全程锁定完美复树 <Picture 4>；穿衣穿搭造型严格遵守 <Picture 1>。',
+    '【分镜1】荷一官报牌,红桃K朝上。',
+    '【分镜4】牌面将露未露,点数未露,牌面不出现可辨认文字数字。',
+  ].join('\n');
+
+  const makeCardOutput = (shot1: string, shot4: string) =>
+    [
+      'subject_definitions:',
+      '<Subject 1> is He Yiguan, the dealer, whose facial features are locked exactly to <Picture 4>, and whose clothing is locked exactly to <Picture 1>.',
+      'summary:',
+      '[reference generation] A poker game.',
+      'retention_analysis:',
+      '<Subject 1>: fully_preserved.',
+      'detailed_description:',
+      `[Shot 1] ${shot1}`,
+      `[Shot 4] ${shot4}`,
+      'overall_soundscape:',
+      'Casino ambience.',
+      'non_diegetic_music:',
+      'N/A',
+    ].join('\n');
+
+  const DIALOGUE: OpenH3DialogueLine[] = [
+    { text: '最后一张，红桃K。', language: 'Chinese' },
+  ];
+
+  it('源「红桃K」稿写 queen of hearts → 判漂移', () => {
+    const result = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: makeCardOutput(
+        'A wide shot. <Subject 1> (S1) draws the last card, flipping it over to reveal a red queen of hearts, and says <d>[Chinese] 最后一张，红桃K。</d>',
+        'The cards stay unrevealed.',
+      ),
+      dialogue: DIALOGUE,
+      pictureCount: 7,
+      sourcePrompt: CARD_SOURCE,
+    });
+    expect(result.invalid).toContain('牌面事实漂移');
+    expect(result.metrics.cardFactInvalidCount).toBe(1);
+  });
+
+  it('源「红桃K」稿写 king of hearts → 通过', () => {
+    const result = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: makeCardOutput(
+        'A wide shot. <Subject 1> (S1) draws the last card, flipping it over to reveal the red king of hearts, and says <d>[Chinese] 最后一张，红桃K。</d>',
+        'The cards stay unrevealed.',
+      ),
+      dialogue: DIALOGUE,
+      pictureCount: 7,
+      sourcePrompt: CARD_SOURCE,
+    });
+    expect(result.metrics.cardFactInvalidCount).toBe(0);
+    expect(result.invalid).toBeNull();
+  });
+
+  it('源有多张牌 → 跳过并记原因,不误判', () => {
+    const result = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: makeCardOutput(
+        'A wide shot. <Subject 1> (S1) draws the last card, flipping it over to reveal a red queen of hearts, and says <d>[Chinese] 最后一张，红桃K。</d>',
+        'The cards stay unrevealed.',
+      ),
+      dialogue: DIALOGUE,
+      pictureCount: 7,
+      sourcePrompt: `${CARD_SOURCE}\n另一张是黑桃Q。`,
+    });
+    expect(result.metrics.cardFactInvalidCount).toBe(0);
+    expect(result.skipReasons.join(' ')).toContain('牌面');
+  });
+
+  it('牌面提前露出:revealing their contents → 拒收;unrevealed 不误杀', () => {
+    const revealed = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: makeCardOutput(
+        'A wide shot. <Subject 1> (S1) draws the last card, flipping it over to reveal the red king of hearts, and says <d>[Chinese] 最后一张，红桃K。</d>',
+        'The cards are slowly lifted, revealing their contents just as the characters exclaim.',
+      ),
+      dialogue: DIALOGUE,
+      pictureCount: 7,
+      sourcePrompt: CARD_SOURCE,
+    });
+    expect(revealed.invalid).toContain('点数/牌面可见');
+
+    const safe = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: makeCardOutput(
+        'A wide shot. <Subject 1> (S1) draws the last card, flipping it over to reveal the red king of hearts, and says <d>[Chinese] 最后一张，红桃K。</d>',
+        'The cards stop at the narrow gap, leaving the card values unrevealed.',
+      ),
+      dialogue: DIALOGUE,
+      pictureCount: 7,
+      sourcePrompt: CARD_SOURCE,
+    });
+    expect(safe.invalid).toBeNull();
+  });
+});
+
+describe('h3-output-quality 宽口径别名报数(2026-11-04,只报数不拒收)', () => {
+  it('英文名主体行:别名数与缺 <Subject N> 数如实反映', () => {
+    const source = [
+      '- 荷一官（男）：专属面部五官长相全程锁定完美复树 <Picture 4>；穿衣穿搭造型严格遵守 <Picture 1>。',
+    ].join('\n');
+    const text = [
+      'subject_definitions:',
+      '<Subject 1> is He Yiguan, the male character in <Picture 1>, wearing a white dress shirt.',
+      'summary:',
+      '[reference generation] A poker game.',
+      'retention_analysis:',
+      '<Subject 1>: fully_preserved.',
+      'detailed_description:',
+      '[Shot 1] He Yiguan (S1) stands at the table and says <d>[Chinese] 最后一张，红桃K。</d>',
+      'overall_soundscape:',
+      'Casino ambience.',
+      'non_diegetic_music:',
+      'N/A',
+    ].join('\n');
+    const result = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text,
+      dialogue: [{ text: '最后一张，红桃K。', language: 'Chinese' }],
+      pictureCount: 7,
+      sourcePrompt: source,
+    });
+    // 报数:能解析出角色,也能看出正文缺 <Subject N> 绑定
+    expect(result.metrics.aliasSubjectCount).toBe(1);
+    expect(result.metrics.subjectTagMissingCount).toBe(1);
+    // 但拒收口径不变:宽口径别名不参与主体/说话人检查,本题仍因绑定错位被拒,
+    // 而非因「缺 <Subject N>」被拒
+    expect(result.invalid).toContain('角色参考图绑定错误');
+    expect(result.invalid).not.toContain('角色 Subject 绑定错误');
+  });
+});
+

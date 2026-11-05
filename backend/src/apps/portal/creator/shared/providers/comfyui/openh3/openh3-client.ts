@@ -499,6 +499,110 @@ export function extractOpenH3CharacterPictures(
 }
 
 /**
+ * 角色 → 参考图的「角色分工」解析(2026-11-04,direct 参考图错位根治项)。
+ *
+ * 病理:源提示词里每个角色的参考图是分工明确的(面部图 / 服装造型图 / 场景图),
+ * 但 direct 写作模型只拿到「<Picture N> + note」,官方 guide 的范式又是「一图一 Subject」
+ * → 模型面对「一个角色两张图」只能挑一张当主体,挑了服装图、把面部图降级成属性,
+ * 于是 subject_definitions 里角色只剩服装图,面部图整个消失 → 出片人物不锁脸。
+ *
+ * 本函数把源提示词里的分工抽出来(面部桶 / 服装桶),供:
+ * - 输入侧:direct 消息里注入「角色→参考图」硬绑定块(见 openh3-direct.ts);
+ * - 出口侧:校验产物 subject_definitions 的绑定与源一致(见 h3-output-quality.ts)。
+ *
+ * 与 extractOpenH3CharacterPictures 的区别:后者只给「名字 → 图片编号集合」(且保留
+ * 出现顺序,被 notes 与 speaker 富化依赖,不动);本函数额外判定每张图是面部还是服装。
+ */
+export interface OpenH3CharacterPictureRoles {
+  /** 角色名(源提示词里的中文名) */
+  name: string;
+  /** 该角色引用的全部参考图编号(升序去重) */
+  pictures: number[];
+  /** 面部/五官参考图编号(升序) */
+  faces: number[];
+  /** 服装/造型/发型参考图编号(升序) */
+  outfits: number[];
+  /** 语义不明的参考图编号(升序):仍属该角色,只是没写清是脸还是装 */
+  others: number[];
+}
+
+/** 角色行头:「- 名字(男/女):」;场景行/道具行无性别标记,天然不进角色表 */
+const OPENH3_CHARACTER_LINE_RE =
+  /^\s*[-—–*·]?\s*([一-龥]{2,5})[（(](?:男|女)[)）]/;
+/** 面部语义关键词 */
+const OPENH3_FACE_KEYWORDS = /面部|五官|长相|脸/;
+/** 服装语义关键词(发型/发式同属造型类) */
+const OPENH3_OUTFIT_KEYWORDS = /服装|穿搭|造型|装束|服饰|发型|头发|发式/;
+/** 语义取词窗口:就近取,避免跨越到别的角色的绑定描述 */
+const OPENH3_ROLE_CONTEXT_WINDOW = 60;
+
+export function extractOpenH3CharacterPictureRoles(
+  prompt: string,
+  pictureCount: number,
+): OpenH3CharacterPictureRoles[] {
+  const byName = new Map<
+    string,
+    { faces: Set<number>; outfits: Set<number>; others: Set<number> }
+  >();
+  for (const line of prompt.split('\n')) {
+    const head = line.match(OPENH3_CHARACTER_LINE_RE);
+    if (!head) continue;
+    const entry = byName.get(head[1]) ?? {
+      faces: new Set(),
+      outfits: new Set(),
+      others: new Set(),
+    };
+    // 逐个引用点判定语义:取该引用点「就近」的文字(前一个引用点之后 → 下一个引用点之前),
+    // 这样「面部 <Picture 4>,服装 <Picture 1>」这种逗号分隔也能各自判准。
+    // 越界的引用仍参与切分(只是不计语义):否则它的「面部/服装」字样会串到下一个引用的窗口里
+    const refs = [...line.matchAll(/<Picture (\d+)>/g)];
+    for (let i = 0; i < refs.length; i++) {
+      const n = Number(refs[i][1]);
+      const before = line.slice(
+        i === 0 ? 0 : refs[i - 1].index! + refs[i - 1][0].length,
+        refs[i].index!,
+      );
+      const after = line.slice(
+        refs[i].index! + refs[i][0].length,
+        i + 1 < refs.length ? refs[i + 1].index! : line.length,
+      );
+      const beforeTail = before.slice(-OPENH3_ROLE_CONTEXT_WINDOW);
+      const afterHead = after.slice(0, OPENH3_ROLE_CONTEXT_WINDOW);
+      if (n < 1 || n > pictureCount) continue;
+      if (
+        OPENH3_FACE_KEYWORDS.test(beforeTail) ||
+        OPENH3_FACE_KEYWORDS.test(afterHead)
+      ) {
+        entry.faces.add(n);
+      } else if (
+        OPENH3_OUTFIT_KEYWORDS.test(beforeTail) ||
+        OPENH3_OUTFIT_KEYWORDS.test(afterHead)
+      ) {
+        entry.outfits.add(n);
+      } else {
+        entry.others.add(n);
+      }
+    }
+    if (!entry.faces.size && !entry.outfits.size && !entry.others.size) continue;
+    byName.set(head[1], entry);
+  }
+  const result: OpenH3CharacterPictureRoles[] = [];
+  for (const [name, entry] of byName) {
+    const faces = [...entry.faces].sort((a, b) => a - b);
+    const outfits = [...entry.outfits].sort((a, b) => a - b);
+    const others = [...entry.others].sort((a, b) => a - b);
+    result.push({
+      name,
+      pictures: [...new Set([...faces, ...outfits, ...others])].sort((a, b) => a - b),
+      faces,
+      outfits,
+      others,
+    });
+  }
+  return result;
+}
+
+/**
  * 台词 speaker 富化(round-09 实测:仅有中文名时 32B 把庄家台词安到玩家头上——
  * 名字到 Subject 的映射要靠猜;补上参考图锚点后「spoken by 苏一福(参考图 <Picture 3>、
  * <Picture 6>)」让写作模型把台词钉到正确的脸/服装图)。

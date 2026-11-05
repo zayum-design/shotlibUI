@@ -21,7 +21,10 @@ import {
   buildH3SkillSystemPrompt,
   type H3SkillMode,
 } from '../h3-skill/prompt-builder';
-import type { OpenH3DialogueLine } from './openh3-client';
+import {
+  extractOpenH3CharacterPictureRoles,
+  type OpenH3DialogueLine,
+} from './openh3-client';
 
 /** direct 写作请求(对应 sidecar POST /v1/ir-write) */
 export interface OpenH3DirectRequest {
@@ -39,6 +42,46 @@ export interface OpenH3DirectResponse {
   model?: string;
   wallS?: number;
   finishReason?: string;
+}
+
+/**
+ * 生成「角色 → 参考图」硬绑定块(2026-11-04,direct 参考图错位根治项)。
+ *
+ * 病理:官方 guide 的范式是「一图一 Subject」,而真实生产里一个角色有「面部图 + 服装图」
+ * 两张参考图;模型在 subject_definitions 里只能给一个 Subject 一张图 → 它挑了服装图,
+ * 面部图整个丢失 → H3 只锁住装束照,出片人物不锁脸。
+ *
+ * 本块把源提示词里的权威分工原样交给模型,并明确要求「同一角色的全部参考图写在同一条
+ * Subject 定义里」,让绑定从「模型自觉」变成「写死的输入约束」。
+ * 源提示词解析不出角色时返回空串(零影响)。
+ */
+export function buildOpenH3CharacterBindingBlock(
+  prompt: string,
+  pictureCount: number,
+): string {
+  const roles = extractOpenH3CharacterPictureRoles(prompt, pictureCount);
+  if (!roles.length) return '';
+  const lines = roles.map((role) => {
+    const parts: string[] = [];
+    if (role.faces.length) {
+      parts.push(`面部/五官=${role.faces.map((n) => `<Picture ${n}>`).join('、')}`);
+    }
+    if (role.outfits.length) {
+      parts.push(
+        `服装/造型/发型=${role.outfits.map((n) => `<Picture ${n}>`).join('、')}`,
+      );
+    }
+    if (role.others.length) {
+      parts.push(`其他参考=${role.others.map((n) => `<Picture ${n}>`).join('、')}`);
+    }
+    return `${role.name}: ${parts.join(';')}`;
+  });
+  return (
+    '【角色参考图绑定(源提示词权威,编号必须原样沿用,不得按图片顺序推断)】\n' +
+    lines.join('\n') +
+    '\n(同一角色的全部参考图必须写在同一条 <Subject N> 定义里,' +
+    '不得只保留其中一张,也不得拆成两个 Subject;每个 <Subject N> 只对应一个角色。)'
+  );
 }
 
 /**
@@ -68,11 +111,16 @@ export function buildOpenH3DirectMessages(opts: {
       return `<Picture ${i + 1}> role=${role}(${roleDesc})${note}`;
     })
     .join('\n');
+  // 角色→参考图硬绑定块:system(规则位)与 user(近因位)各放一份
+  const bindingBlock = buildOpenH3CharacterBindingBlock(
+    opts.prompt,
+    opts.imageUrls.length,
+  );
   const system = buildH3SkillSystemPrompt(
     opts.mode,
     opts.duration,
     opts.ratio,
-    refList,
+    bindingBlock ? `${refList}\n\n${bindingBlock}` : refList,
     'overlay-direct-semantics.md',
   );
   const parts: unknown[] = [];
@@ -86,6 +134,9 @@ export function buildOpenH3DirectMessages(opts: {
       parts.push({ type: 'text', text: `<Picture ${i + 1}>${note}` });
       parts.push({ type: 'image_url', image_url: { url } });
     });
+  }
+  if (bindingBlock) {
+    parts.push({ type: 'text', text: bindingBlock });
   }
   parts.push({
     type: 'text',
