@@ -245,3 +245,45 @@ Claude Code **只自动发现 `<项目>/.claude/skills/<name>/SKILL.md`**（用�
 `references/` 子目录）。本次未动它——如也要一并迁入 `drama/skill/`，同样用
 `git mv .claude/skills/drama-autopilot-dev app/creator/src/modules/create/drama/skill/`
 + 留指针即可，说一声我来做。
+
+---
+
+## 追加 2（11-06）：drama-autopilot-dev 一并迁入 drama 模块
+
+### 改动
+
+1. **整目录迁入**（`git mv`，保留历史）：
+   `.claude/skills/drama-autopilot-dev/`（SKILL.md + references/api-contract.md +
+   references/persistence-contract.md）
+   → `app/creator/src/modules/create/drama/skill/drama-autopilot-dev/`
+2. **原位置留指针**（26 行）：`.claude/skills/drama-autopilot-dev/SKILL.md`
+   —— frontmatter 与权威文件逐字一致；正文写明权威文件 + 两份 references 的**完整路径**，
+   并注明「skill 正文里的 `references/api-contract.md` 是相对该目录的路径，不要按 cwd 找」。
+3. **顺带修正**：pilot-auto-run 指针文件的 frontmatter 与权威文件有一个字符差异
+   （`→整集合成）` 处桩文件是全角 `）`、权威文件是半角 `)`）——改为**用权威文件的
+   frontmatter 直接覆盖生成**，杜绝手抄漂移。
+
+### 二次核查
+
+| 项 | 结果 |
+|---|---|
+| references 可达性 | 两份 references 随目录整体迁移，SKILL.md 里的 `references/xxx.md` 是相对该目录的路径 → 迁移后仍可达（逐个文件存在性验证通过） |
+| frontmatter 一致性 | 两个指针文件与各自权威文件 `diff <(sed -n '1,4p')` **逐字一致**（pilot-auto-run 的半/全角差异已修） |
+| 发现链路 | 迁移后**两个 skill 都仍在可用技能列表**（自动发现与触发未断） |
+| 前端构建 | `npx tsc -b`（app/creator）退出码 **0**——`.md` 不参与 TS 编译，也不进 vite 产物 |
+| 影响面 | 纯文件位置迁移 + 指针新增，无任何 `.ts/.tsx` 改动 |
+
+### 迁入后的最终结构
+
+```
+app/creator/src/modules/create/drama/skill/
+├── drama-autopilot-dev/            ← 开发型 skill 权威文件
+│   ├── SKILL.md
+│   └── references/{api-contract,persistence-contract}.md
+└── pilot-auto-run/                  ← 执行型 skill 权威文件
+    └── SKILL.md
+
+.claude/skills/                      ← 仅留指针（保证 Claude Code 自动发现）
+├── drama-autopilot-dev/SKILL.md
+└── pilot-auto-run/SKILL.md
+```
