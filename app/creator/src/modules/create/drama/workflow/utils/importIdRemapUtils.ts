@@ -28,6 +28,19 @@ function remapPromptIds(prompt: string, charIdMap: Map<string, string>, sceneIdM
     return newId ? `${prefix}<scene scene-id="${newId}">` : _match;
   });
 
+  // 替换 @<portrait character-id="old" ...> 为新 id（2026-11-06 修复）
+  //
+  // 为什么必须补这一条：形象照标签里的 character-id 指的是**这张形象照属于哪个角色**，
+  // 视频提交端（buildUniversalReferenceRequest）按它去角色列表里取 fullBodyImages[portrait-index]。
+  // 漏重映射 → 导入后该 id 指向旧项目的角色 → 在新项目里查不到 →
+  // **这张形象照压根不会作为参考图提交** → 画面里的角色装束与提示词写的不一致。
+  // 实测：真人版项目（从 3D 动漫版导入）的分镜提示词里，角色标签是新项目的 id，
+  // 形象照标签却还是旧项目的 id。
+  result = result.replace(/@<portrait\s+character-id="([^"]+)"/g, (_match, oldId) => {
+    const newId = charIdMap.get(oldId);
+    return newId ? `@<portrait character-id="${newId}"` : _match;
+  });
+
   return result;
 }
 
@@ -104,10 +117,17 @@ export function remapEpisodeIds(
       // 记录旧→新映射(2026-11-06):IR 优化内容按**片段 id** 索引
       // (后端 minimaxh3_prompt_cache.episode_id 即此 id),导入时片段 id 换新,
       // 必须靠此映射把导出的 IR 行迁到新片段 id 上,否则 IR 行全部成孤儿。
+      //
+      // ⚠️ 已存在则不覆盖(2026-11-06 审阅修复):currentEpisodeData 是
+      // episodesData[currentEpisode] 的深拷贝(片段 id 相同),remapImportedIds 里
+      // episodesData 与 currentEpisodeData 各调一次 remapEpisodeIds,两次都 set
+      // 同一 oldId → 后写覆盖 → 映射指向 currentEpisodeData 那份的新 id,
+      // 而 IR 迁移是在 episodesData 那份里找片段 → 永远找不到 → IR 行全丢。
+      // 这里"先到先得",保证映射始终指向 episodesData(IR 查找的那一份)。
       if (newEpisode.id) {
         const oldId = newEpisode.id;
         newEpisode.id = generateId();
-        shotIdMap?.set(oldId, newEpisode.id);
+        if (!shotIdMap?.has(oldId)) shotIdMap?.set(oldId, newEpisode.id);
       }
 
       // 重映射 shots

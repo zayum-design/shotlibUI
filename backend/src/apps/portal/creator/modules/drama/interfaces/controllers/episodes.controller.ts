@@ -1609,20 +1609,20 @@ export class EpisodesController {
     return { success: true, data: detail };
   }
 
-  @Get('minimaxh3-ir/export')
+  @Post('minimaxh3-ir/export')
   @ApiOperation({
     summary: '批量导出片段 IR 优化内容(工作流导出携带 IR 用)',
     description:
       '按前端片段 id 批量查 minimaxh3_prompt_cache 行(含参考图 URL 序列,' +
-      '供导入侧按新 URL 重算签名,使导入的 IR 行真正可命中缓存)',
+      '供导入侧按新 URL 重算签名,使导入的 IR 行真正可命中缓存)。' +
+      '用 POST+body 而非 GET query:片段多时 query string 会超 nginx 请求行上限(8k)→ 414',
   })
   async exportMinimaxH3Ir(
-    @Query('episodeIds') episodeIds?: string,
+    @Body() body: { episodeIds?: string[] },
   ): Promise<any> {
-    const ids = (episodeIds || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const ids = Array.isArray(body?.episodeIds)
+      ? body.episodeIds.filter(Boolean).slice(0, 2000)
+      : [];
     const rows = await this.minimaxH3Ir.exportRowsByEpisodeIds(ids);
     return { success: true, data: rows };
   }
@@ -1638,6 +1638,10 @@ export class EpisodesController {
   async importMinimaxH3Ir(
     @Body() body: { rows?: IrImportRow[] },
   ): Promise<any> {
+    // rows 非数组 → 400(而不是让 service 内部 TypeError → 500)
+    if (body?.rows !== undefined && !Array.isArray(body.rows)) {
+      throw new HttpException('rows 必须是数组', HttpStatus.BAD_REQUEST);
+    }
     const rows = body?.rows || [];
     console.log(
       `[API] POST /api/creator/episode/minimaxh3-ir/import rows=${rows.length}`,

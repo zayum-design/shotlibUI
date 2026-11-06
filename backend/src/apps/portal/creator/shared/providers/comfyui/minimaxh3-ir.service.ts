@@ -156,13 +156,25 @@ export interface IrImportRow {
   ratio: string;
   imagesSig?: string;
   irBackend: string;
-  /** 导入后的新参考图 URL 序列(用于重算 images_sig) */
+  /**
+   * 导入后的新参考图 URL 序列(r2v 用)
+   *
+   * 与 firstFrameUrl/lastFrameUrl 一起喂给 assembleMinimaxH3IrInputs 权威重算——
+   * r2v 的 roles 恒为 reference_image,fl2v 的 roles 是 first_frame/last_frame,
+   * 两者签名口径不同,故必须由权威函数按模板判定,不可手写拼接。
+   */
   referenceImageUrls: string[];
+  /** 导入后的首帧 URL(fl2v 用) */
+  firstFrameUrl?: string;
+  /** 导入后的尾帧 URL(fl2v 用) */
+  lastFrameUrl?: string;
+  /** 导入后的兜底图 URL(fl2v 的 imageUrl 兜底,与提交路径同口径) */
+  imageUrl?: string;
   /**
    * 导入后的片段提示词(原始,未加反AI后缀)
    *
-   * 后端据此用**权威的反AI后缀模板**现算 prompt_snapshot ——前端复现会与提交路径
-   * 漂移(反AI后缀是后端 prompt 模板,前端无权威副本)。
+   * 后端据此用**权威的反AI后缀模板 + 标签转换**现算 prompt_snapshot ——
+   * 前端复现会与提交路径漂移(反AI后缀是后端 prompt 模板,前端无权威副本)。
    */
   videoPrompt?: string;
 }
@@ -1066,66 +1078,97 @@ export class MinimaxH3IrService {
    * 导入 IR 行(2026-11-06)
    *
    * 写入前按**导入后的新状态**重算行可用性所需的两个快照:
-   * - images_sig:依赖参考图 URL(导入时图片被转存 → URL 变 → 哈希必变),
-   *   按新 URL 序列重算(口径与 assembleMinimaxH3IrInputs 完全一致);
+   * - images_sig:依赖参考图 URL(导入时图片被转存 → URL 变 → 哈希必变);
    * - prompt_snapshot:依赖片段提示词(导入时角色/场景 id 被重映射 → prompt 变),
-   *   由**后端**用权威的反AI后缀模板现算(前端复现会与提交路径漂移)。
+   *   且含反AI后缀与标签转换([图片N]→<Picture N>)。
+   *
+   * ⚠️ 重算**必须复用 assembleMinimaxH3IrInputs**(唯一权威口径):
+   * 手写重算极易漂移——2026-11-06 初版即踩两坑:
+   *   ① role 硬编码 'reference_image' → fl2v 变体(roles=first_frame/last_frame)签名必错;
+   *   ② 漏了标签转换 → prompt 快照与生成时不一致。
+   * 故此处按模板判定 isFl2v/isR2v 后直接调权威函数,不做任何手写拼接。
    *
    * 优雅降级(方案 C):重算所需数据缺失(参考图 URL 未随行带出/后端不同/
-   * 变体缺失)时,行以 ir_processed=false 落库并保留 processed_prompt 供查看,
-   * 不抛错、不阻断导入;下次生成自动重跑 IR。
+   * 变体缺失/片段提示词缺失)时,行以 ir_processed=false 落库并保留 processed_prompt
+   * 供查看,不抛错、不阻断导入;下次生成自动重跑 IR。
    */
   async importRows(rows: IrImportRow[]): Promise<{ imported: number; degraded: number }> {
-    const list = (rows || []).filter((r) => !!r?.episodeId);
+    // 入参防御:非数组直接当空(避免 controller 传对象/字符串时 TypeError → 500)
+    const arr = Array.isArray(rows) ? rows : [];
+    // 条数上限:单项目片段数有限,防超大 body 打爆内存/DB(与 export 的 2000 上限对齐)
+    const list = arr.filter((r) => !!r?.episodeId).slice(0, 2000);
     if (list.length === 0) return { imported: 0, degraded: 0 };
     let imported = 0;
     let degraded = 0;
     for (const r of list) {
-      const urls = (r.referenceImageUrls || []).filter(Boolean);
-      // 重算 sig:口径与 assembleMinimaxH3IrInputs 完全一致(r2v 的 roles 恒 reference_image)
       const backendOk = (r.irBackend || 'official') === IR_BACKEND;
-      const canRecompute =
-        urls.length > 0 && !!r.modelVariant && backendOk && !!r.videoPrompt;
-      // prompt 快照:后端用权威反AI后缀模板现算(与提交路径逐比特一致)
       let promptSnapshot = '';
-      if (canRecompute) {
+      let imagesSig = '';
+      let urls: string[] = [];
+      let duration = Number(r.duration) || 5;
+      let ratio = r.ratio || '';
+      let canRecompute = false;
+      // 权威重算:与生成路径同一函数(buildInputs 的等价调用)
+      if (backendOk && !!r.modelVariant && !!r.videoPrompt) {
         try {
-          promptSnapshot = this.videoProcessing.appendVideoPromptDirectives(
-            r.videoPrompt || '',
+          const variant = this.modelConfig.findVariant(r.modelVariant);
+          const template = variant?.workflow
+            ? loadWorkflowTemplate(variant.workflow)
+            : undefined;
+          if (template) {
+            const isFl2v = !!template['load_first'];
+            const isR2v = !!template['r2v'];
+            const inputs = assembleMinimaxH3IrInputs({
+              isFl2v,
+              isR2v,
+              prompt: this.videoProcessing.appendVideoPromptDirectives(
+                r.videoPrompt || '',
+              ),
+              duration: r.duration,
+              ratio: r.ratio,
+              firstFrameUrl: r.firstFrameUrl,
+              lastFrameUrl: r.lastFrameUrl,
+              referenceImageUrls: r.referenceImageUrls,
+              imageUrl: r.imageUrl,
+            });
+            promptSnapshot = inputs.prompt;
+            imagesSig = inputs.imagesSig;
+            urls = inputs.imageUrls;
+            // duration/ratio 也用权威重算值(与生成路径 upsertRow 落库口径一致):
+            // 生成时落库的是 inputs.duration/inputs.ratio(已夹取/已按画幅决策),
+            // 导入若落客户端传来的原值,可能与生成时的现算值不同 → 行不可用。
+            duration = inputs.duration;
+            ratio = inputs.ratio || '';
+            canRecompute = true;
+          }
+        } catch (e) {
+          this.emit(
+            'warn',
+            `[IR导入] 权威重算失败(该行降级): episode=${r.episodeId} ${e?.message || e}`,
           );
-        } catch {
-          promptSnapshot = r.videoPrompt || '';
         }
       }
-      const imagesSig = canRecompute
-        ? createHash('sha1')
-            .update(
-              `${
-                IR_BACKEND === 'openh3' && IR_OPENH3_MODE === 'direct'
-                  ? IR_DIRECT_SCHEMA_VERSION
-                  : IR_INPUT_SCHEMA_VERSION
-              }\n` +
-                urls.map((u) => `${u}reference_image`).join('\n'),
-            )
-            .digest('hex')
-        : r.imagesSig || '';
-      const existing = await this.repo.findOne({
-        where: { episode_id: r.episodeId },
-      });
-      const row = existing || this.repo.create({ episode_id: r.episodeId });
-      row.model_variant = r.modelVariant || row.model_variant || '';
-      row.ir_backend = r.irBackend || IR_BACKEND;
-      row.prompt_snapshot = promptSnapshot || r.promptSnapshot || '';
-      row.processed_prompt = r.processedPrompt || null;
-      row.duration = Number(r.duration) || row.duration || 5;
-      row.ratio = r.ratio || '';
-      row.images_sig = imagesSig;
-      // 参考图 URL 序列随行落库:下次再导出/导入时据此按新 URL 重算 sig
-      row.reference_image_urls = JSON.stringify(urls);
-      // 重算成功 → 真正可用(命中缓存,省一次 IR 调用);否则降级为失效态(保留产物供查看)
-      row.ir_processed = canRecompute;
-      row.pending_task_id = null;
-      await this.repo.save(row);
+      // 原子 upsert(2026-11-06 审阅修复):先 findOne 再 save 在并发导入同一
+      // episodeId 时会双双 create → 撞唯一索引 idx_minimaxh3_prompt_cache_episode
+      // → Postgres 23505 → 整个请求 500。改用 repo.upsert(冲突走 ON CONFLICT 更新)。
+      const row = {
+        episode_id: r.episodeId,
+        model_variant: r.modelVariant || '',
+        ir_backend: r.irBackend || IR_BACKEND,
+        prompt_snapshot: promptSnapshot || r.promptSnapshot || '',
+        processed_prompt: r.processedPrompt || null,
+        duration,
+        ratio,
+        images_sig: imagesSig || r.imagesSig || '',
+        // 参考图 URL 序列随行落库:下次再导出/导入时据此按新 URL 重算 sig
+        reference_image_urls: JSON.stringify(
+          urls.length > 0 ? urls : (r.referenceImageUrls || []).filter(Boolean),
+        ),
+        // 重算成功 → 真正可用(命中缓存,省一次 IR 调用);否则降级为失效态(保留产物供查看)
+        ir_processed: canRecompute,
+        pending_task_id: null,
+      };
+      await this.repo.upsert(row, ['episode_id']);
       if (canRecompute) imported += 1;
       else degraded += 1;
     }

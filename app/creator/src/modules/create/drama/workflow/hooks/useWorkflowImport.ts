@@ -21,6 +21,13 @@ import {
   type IrImportRow,
 } from '@/modules/create/drama/workflow/api/episodeApi';
 import { buildUniversalReferenceRequest } from '@/modules/create/drama/workflow/stores/workflowStore.episode.utils';
+import {
+  buildActingPrefix,
+  withDerivativeGuidance,
+  withVideoPromptSuffix,
+  withVisualStyleSuffix,
+} from '@/modules/create/drama/workflow/stores/workflowStore.episode.utils';
+import { isDerivativeVideoRefMode } from '@/modules/create/drama/workflow/stores/workflowStore.episode.video';
 import { getVideoPromptFormatter } from '@/modules/create/drama/workflow/providers/video-prompt-factory';
 import { filterCharacterPortraitsByEpisode } from '@/modules/create/drama/workflow/utils/workflowUtils';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
@@ -549,11 +556,16 @@ async function importIrRows(
       const newShotId = shotIdMap.get(oldShotId);
       if (!newShotId || !irRow?.processedPrompt) continue;
       // 按新片段 id 找到该片段（IR 索引的是片段 id，不是分集号）
+      // ⚠️ 必须同时记住**该片段所属的分集号**：生成路径的参考装配用
+      // 「片段所属分集号」过滤形象照（filterCharacterPortraitsByEpisode 会清空
+      // 非本集形象照 URL）→ 用错分集号会算出不同的参考图序列 → 签名必不匹配。
       let shot: any = null;
-      for (const epData of Object.values(cleanedEpisodesData)) {
+      let shotEpisodeNumber = 1;
+      for (const [epNumStr, epData] of Object.entries(cleanedEpisodesData)) {
         const found = (epData as any)?.episodes?.find((e: any) => e?.id === newShotId);
         if (found) {
           shot = found;
+          shotEpisodeNumber = Number(epNumStr) || 1;
           break;
         }
       }
@@ -563,28 +575,70 @@ async function importIrRows(
       // 单个片段对象本身即该结构（分集数据里的 episodes[] 元素就是片段）。
       let referenceImageUrls: string[] = [];
       let videoPrompt = '';
+      let firstFrameUrl = '';
+      let lastFrameUrl = '';
       try {
+        // 形象照按**该片段所属分集**过滤（与生成路径同口径）
         const episodeCharacters = filterCharacterPortraitsByEpisode(
           characters,
-          currentEpisodeNumber ?? 1,
+          shotEpisodeNumber,
         );
-        const refData = buildUniversalReferenceRequest(
-          shot,
-          episodeCharacters,
-          scenes,
-          videoModels,
-          getVideoPromptFormatter,
-          undefined,
-          characters,
-          episodeMaxDuration,
-          props,
-          '',
-          currentEpisodeNumber ?? 1,
-          styleHints,
-          true,
-        );
-        referenceImageUrls = refData.referenceImages || [];
-        videoPrompt = refData.processedPrompt || '';
+        // 场景/道具取**分集级**副本（生成路径用 store 的分集级数据），
+        // 项目级与分集级不一致时参考图集合会不同 → 签名不匹配
+        const epData = cleanedEpisodesData[shotEpisodeNumber] as any;
+        const epScenes = Array.isArray(epData?.scenes) ? epData.scenes : scenes;
+        const epProps = Array.isArray(epData?.props) ? epData.props : props;
+        // ⚠️ 首尾帧(fl2v)片段走**完全独立**的提交分支(生成路径
+        // workflowStore.episode.video.ts:435 first_last_frame 分支):
+        // 提示词取 firstLastFrameVideoPrompt 并剥离标签,参考媒体只有首/尾帧,
+        // **不调** buildUniversalReferenceRequest。统一走通用装配会算出
+        // 完全不同的参考图集合与提示词 → 签名/快照必不匹配 → 行永不命中。
+        const isFirstLastFrame = shot.videoGenerationMode === 'first_last_frame';
+        if (isFirstLastFrame) {
+          const rawPrompt = (shot.firstLastFrameVideoPrompt || shot.videoPrompt || '')
+            .replace(/@<role\s+character-id="[^"]+">([^<]*)<img[^>]*><\/role>/g, '$1')
+            .replace(/@<role\s+character-id="[^"]+">([^<]*)<\/role>/g, '$1')
+            .replace(/#<scene\s+scene-id="[^"]+">([^<]*)<img[^>]*><\/scene>/g, '$1')
+            .replace(/#<scene\s+scene-id="[^"]+">([^<]*)<\/scene>/g, '$1')
+            .replace(/<img[^>]*>/g, '')
+            .replace(/\[图\d+\]/g, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const actingPrefix = buildActingPrefix(characters, shot);
+          videoPrompt = withVisualStyleSuffix(
+            withVideoPromptSuffix(`${actingPrefix}\n\n${rawPrompt}`),
+            styleHints,
+          );
+          firstFrameUrl = shot.firstFrameImageUrl || '';
+          lastFrameUrl = shot.lastFrameImageUrl || '';
+        } else {
+          const refData = buildUniversalReferenceRequest(
+            shot,
+            episodeCharacters,
+            epScenes,
+            videoModels,
+            getVideoPromptFormatter,
+            undefined,
+            characters,
+            episodeMaxDuration,
+            epProps,
+            '',
+            shotEpisodeNumber,
+            styleHints,
+            true,
+          );
+          referenceImageUrls = refData.referenceImages || [];
+          // 衍生片段（参考视频=视频延长方式）注入与生成路径**同款**引导语
+          // （生成路径 workflowStore.episode.video.ts:540 用 withDerivativeGuidance）——
+          // 漏掉会导致提示词快照与生成时不一致 → 行永不命中缓存。
+          const derivativeGuidance = isDerivativeVideoRefMode(shot)
+            ? '向后延续<Video 1>，画面无缝延续，'
+            : '';
+          videoPrompt = withDerivativeGuidance(
+            refData.processedPrompt || '',
+            derivativeGuidance,
+          );
+        }
       } catch (e) {
         console.warn('[导入] IR 参考图现算失败(该行将降级):', e);
       }
@@ -593,12 +647,31 @@ async function importIrRows(
         modelVariant: irRow.modelVariant,
         promptSnapshot: irRow.promptSnapshot || '',
         processedPrompt: irRow.processedPrompt,
-        duration: Number(irRow.duration) || 5,
+        // duration 必须与生成时一致(行可用性校验项之一):生成时取
+        // refData.totalDuration = min(本片段 shot 时长和, episodeMaxDuration);
+        // 导出/导入都不带 episodeMaxDuration → 导入后恒为当前项目默认 15,
+        // 故此处按**导入后状态**现算(分集内该片段的 shot 时长和,受 episodeMaxDuration 夹取),
+        // 而不是直接搬导出的原值(episodeMaxDuration 不同则必不匹配)。
+        duration: (() => {
+          const shotSum = Math.round(
+            (shot.shots || []).reduce(
+              (sum: number, s: any) => sum + (Number(s?.duration) || 0),
+              0,
+            ),
+          );
+          if (shotSum > 0) {
+            return Math.min(episodeMaxDuration || 15, Math.max(4, shotSum));
+          }
+          return Number(irRow.duration) || 5;
+        })(),
         ratio: irRow.ratio || '',
         imagesSig: irRow.imagesSig,
         irBackend: irRow.irBackend || 'official',
         referenceImageUrls,
         videoPrompt,
+        // fl2v(首尾帧)片段：参考媒体是首/尾帧,不是角色/场景参考图
+        firstFrameUrl,
+        lastFrameUrl,
       });
     }
     if (rows.length === 0) {

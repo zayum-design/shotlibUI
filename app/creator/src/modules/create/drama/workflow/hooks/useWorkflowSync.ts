@@ -492,18 +492,28 @@ export function useWorkflowSync(projectId: string | undefined) {
       // 导出片段 IR 优化内容(2026-11-06):IR 存在后端专用表 minimaxh3_prompt_cache,
       // 不在前端 store 里,导出 JSON 原本完全不含 IR(导入后每次生成都要重跑 IR,
       // 一次 ¥5-7/片段)。这里按片段 id 批量取回,随导出一并带走。
-      // 失败无害:导出仍照常进行,只是本次不含 IR。
+      // 失败无害:导出仍照常进行,只是本次不含 IR(但会提示用户,避免静默丢数据)。
       const irData: Record<string, IrExportRow> = {};
       try {
         const shotIds: string[] = [];
+        const seenShotIds = new Set<string>();
+        const collectShotIds = (eps: Array<{ id?: string }> | undefined) => {
+          for (const ep of eps || []) {
+            if (ep?.id && !seenShotIds.has(ep.id)) {
+              seenShotIds.add(ep.id);
+              shotIds.push(ep.id);
+            }
+          }
+        };
         for (const epNum of episodeList) {
           const epData = episodesData[epNum] as
             | { episodes?: Array<{ id?: string }> }
             | undefined;
-          for (const ep of epData?.episodes || []) {
-            if (ep?.id) shotIds.push(ep.id);
-          }
+          collectShotIds(epData?.episodes);
         }
+        // 当前分集片段也可能在 currentEpisodeData 里(缓存缺失/防抖未落盘时
+        // episodesData 未必含它)——漏扫会让这些片段的 IR 导不出来(审阅 R1)
+        collectShotIds(currentEpisodeData?.episodes as Array<{ id?: string }>);
         if (shotIds.length > 0) {
           const irRes = await exportMinimaxH3IrApi(shotIds);
           if (irRes?.success && Array.isArray(irRes.data)) {
@@ -513,10 +523,21 @@ export function useWorkflowSync(projectId: string | undefined) {
             console.log(
               `[导出诊断] IR 行 ${irRes.data.length}/${shotIds.length} 已随导出携带`,
             );
+            if (irRes.data.length === 0 && shotIds.length > 0) {
+              message.warning(
+                '本次导出未包含 IR 优化内容（片段均无 IR 缓存）。导入后这些片段会重新跑一次 IR 优化。',
+              );
+            }
+          } else {
+            console.warn(
+              `[buildCompleteProjectData] IR 导出未成功(success=${irRes?.success}),本次不含 IR`,
+            );
+            message.warning('本次导出未包含 IR 优化内容，导入后需重新跑 IR 优化。');
           }
         }
       } catch (e) {
         console.warn('[buildCompleteProjectData] 导出 IR 内容失败(不影响本次导出):', e);
+        message.warning('本次导出未包含 IR 优化内容（导出 IR 失败），导入后需重新跑 IR 优化。');
       }
 
       const projectData = {

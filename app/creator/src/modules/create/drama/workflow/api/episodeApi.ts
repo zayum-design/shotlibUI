@@ -673,17 +673,18 @@ export interface IrExportRow {
 }
 
 /**
- * GET /api/creator/episode/minimaxh3-ir/export?episodeIds=a,b,c
+ * POST /api/creator/episode/minimaxh3-ir/export
  * 批量导出片段 IR 优化内容(工作流导出用)
+ *
+ * 用 POST+body 而非 GET query:片段多时 query string 会超 nginx 请求行上限(8k)→ 414。
  */
 export async function exportMinimaxH3IrApi(
   episodeIds: string[],
 ): Promise<ApiResponse<IrExportRow[]>> {
-  const ids = episodeIds.filter(Boolean).join(',');
-  return apiRequest<ApiResponse<IrExportRow[]>>(
-    `${API_ENDPOINTS.MINIMAXH3_IR_EXPORT}?episodeIds=${encodeURIComponent(ids)}`,
-    { method: 'GET' },
-  );
+  return apiRequest<ApiResponse<IrExportRow[]>>(API_ENDPOINTS.MINIMAXH3_IR_EXPORT, {
+    method: 'POST',
+    body: { episodeIds: episodeIds.filter(Boolean) },
+  });
 }
 
 /**
@@ -705,10 +706,20 @@ export interface IrImportRow {
   /** 导入后的新参考图 URL 序列(用于重算签名) */
   referenceImageUrls: string[];
   /**
+   * 导入后的首帧 URL(fl2v 用)
+   *
+   * 首尾帧(fl2v)片段的参考媒体是首/尾帧,不是角色/场景参考图 ——
+   * 与 r2v 的签名口径完全不同(roles 是 first_frame/last_frame),
+   * 必须由后端按模板判定后用权威函数组装,不可手写拼接。
+   */
+  firstFrameUrl?: string;
+  /** 导入后的尾帧 URL(fl2v 用) */
+  lastFrameUrl?: string;
+  /**
    * 导入后的片段提示词(原始,未加反AI后缀)
    *
-   * 后端据此用**权威的反AI后缀模板**现算 prompt_snapshot ——前端复现会与提交路径
-   * 漂移(反AI后缀是后端 prompt 模板,前端无权威副本)。
+   * 后端据此用**权威的反AI后缀模板 + 标签转换**现算 prompt_snapshot ——
+   * 前端复现会与提交路径漂移(反AI后缀是后端 prompt 模板,前端无权威副本)。
    */
   videoPrompt?: string;
 }
