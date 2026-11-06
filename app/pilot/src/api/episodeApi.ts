@@ -30,6 +30,9 @@ export interface GenerateEpisodesBody {
   agentType?: string;
   subStyle?: string;
   artStyle?: string;
+  /** 项目画幅（9:16 / 16:9 / 1:1 / 21:9）：后端按画幅注入画幅镜头合同。
+   *  必须与提交视频用的 aspectRatio 同源，否则分镜与成片画幅不一致 */
+  aspectRatio?: string;
   projectId?: string;
   async?: boolean;
   preview?: boolean;

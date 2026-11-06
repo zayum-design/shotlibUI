@@ -17,7 +17,7 @@ export default function StepEpisodes() {
   const {
     currentStep, gotoStep, nextStep,
     script, characters, scenes, props, textModel, episodeMaxDuration, currentEpisodeNumber,
-    creationMode, agentType, subStyle, artStyle, projectId, models,
+    creationMode, agentType, subStyle, artStyle, projectId, models, aspectRatio,
     episodes, setEpisodes, setOption,
   } = usePilotStore()
   const [generating, setGenerating] = useState(false)
@@ -49,6 +49,8 @@ export default function StepEpisodes() {
             agentType,
             subStyle,
             artStyle,
+            // 项目画幅：与 StepVideo 提交视频用的是同一个 store 值 → 分镜与成片画幅必然一致
+            aspectRatio,
             projectId: projectId ?? undefined,
             async: true,
           }),

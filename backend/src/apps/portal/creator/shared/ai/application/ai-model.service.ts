@@ -1521,6 +1521,9 @@ export class AIModelService {
       episodeModeGuide,
       // 视觉风格契约（step1 电影风格/子风格/画风）：空串时 {{#if}} 条件块自动移除
       styleGuide: options.styleGuide || '',
+      // 画幅镜头合同（2026-11-06）：按项目画幅抽对应那一节注入；
+      // 缺省画幅 → 空串 → 条件块整体移除（行为退化为改动前）
+      aspectRatioGuide: this.promptLoader.loadAspectRatioGuide(options.aspectRatio),
     });
 
     // 片段时长规则叠加层：以请求注入的上限为准（15s 或 30s,30s 仅长片段模型如 seedance2.5 支持），
@@ -1604,6 +1607,8 @@ export class AIModelService {
       episodeModeGuide,
       // 可选段：空串时 {{#if}} 条件块自动移除（与整集生成同机制）
       styleGuide: options.styleGuide || '',
+      // 画幅镜头合同（2026-11-06）：与整集生成同机制——按画幅抽一节注入，缺省则不注入
+      aspectRatioGuide: this.promptLoader.loadAspectRatioGuide(options.aspectRatio),
       eventBuckets: options.eventBuckets || '',
       anchorPrevious: options.anchorPrevious || '',
       anchorNext: options.anchorNext || '',

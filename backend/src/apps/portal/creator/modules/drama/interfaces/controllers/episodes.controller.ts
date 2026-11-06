@@ -298,6 +298,9 @@ export class EpisodesController {
             body.subStyle,
             body.artStyle,
           ),
+          // 项目画幅（2026-11-06 画幅镜头合同）：与真实生成同源，
+          // 否则预览里的分镜运镜与真实生成会不一致
+          aspectRatio: body.aspectRatio,
         },
         modelId,
       );

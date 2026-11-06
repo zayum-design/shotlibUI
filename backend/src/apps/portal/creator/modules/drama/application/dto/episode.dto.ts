@@ -428,6 +428,17 @@ export class GenerateEpisodeRequest {
   @IsOptional()
   @IsString()
   artStyle?: string;
+
+  @ApiProperty({
+    example: '9:16',
+    description:
+      '项目画幅（9:16 / 16:9 / 1:1 / 21:9）：注入画幅镜头合同，让分镜的构图/运镜符合该画幅；' +
+      '必须与视频提交用的 ratio 同源，否则分镜与成片画幅不一致。缺省则不注入（行为同改动前）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  aspectRatio?: string;
 }
 
 export class RegenerateEpisodeShotsRequest {
@@ -540,6 +551,17 @@ export class RegenerateEpisodeShotsRequest {
   @IsOptional()
   @IsString()
   artStyle?: string;
+
+  @ApiProperty({
+    example: '9:16',
+    description:
+      '项目画幅（9:16 / 16:9 / 1:1 / 21:9）：注入画幅镜头合同，让分镜的构图/运镜符合该画幅；' +
+      '必须与视频提交用的 ratio 同源。缺省则不注入（行为同改动前）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  aspectRatio?: string;
 
   @ApiProperty({
     example: 'a1b2c3d4',

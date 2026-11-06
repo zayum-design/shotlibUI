@@ -9,7 +9,7 @@ import type { StoreApi } from 'zustand';
 import * as workflowApi from '../api/workflowApi';
 import { resetMinimaxH3IrApi } from '../api/episodeApi';
 import { invalidateIrPrewarm } from './workflowStore.irEntry';
-import { saveWorkflowStateToLocal } from '../utils/workflowUtils';
+import { saveWorkflowStateToLocal, getCurrentProjectAspectRatio } from '../utils/workflowUtils';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { useLoadingStore } from '@/shared/stores/useLoadingStore';
@@ -724,6 +724,9 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
           agentType: state.agentType || undefined,
           subStyle: state.subStyle || undefined,
           artStyle: state.artStyle || undefined,
+          // 项目画幅（2026-11-06 画幅镜头合同）：与整集生成同源，
+          // 且与视频提交用的 ratio 同源（同一个 getCurrentProjectAspectRatio()）
+          aspectRatio: getCurrentProjectAspectRatio(),
           anchorPrevious: prevEp?.lastFramePrompt || undefined,
           anchorNext: nextEp?.firstFramePrompt || undefined,
         };

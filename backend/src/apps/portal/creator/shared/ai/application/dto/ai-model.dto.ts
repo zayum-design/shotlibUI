@@ -87,6 +87,10 @@ export interface EpisodeGenerationOptions {
   /** 视觉风格契约（step1 电影风格/子风格/画风解析文本，模板 {{#if styleGuide}} 注入；
    *  缺省为空串时条件块整体移除，存量行为不变） */
   styleGuide?: string;
+  /** 项目画幅（9:16 / 16:9 / 1:1 / 21:9）。模板 {{#if aspectRatioGuide}} 注入画幅镜头合同；
+   *  缺省 → 不注入（行为退化为改动前）。前端传的值必须与视频提交用的 ratio 同源，
+   *  否则「分镜怎么写」与「视频怎么出」会不一致（2026-11-06 画幅镜头合同） */
+  aspectRatio?: string;
 }
 
 /**
@@ -115,6 +119,8 @@ export interface EpisodeShotsRegenerationOptions {
   creationMode?: string;
   /** 视觉风格契约（可选） */
   styleGuide?: string;
+  /** 项目画幅（9:16 / 16:9 / 1:1 / 21:9），注入画幅镜头合同；缺省 → 不注入 */
+  aspectRatio?: string;
 }
 
 /**

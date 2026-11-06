@@ -86,7 +86,7 @@ export function useInstantShotManager({
         convertPortraitAnnotations(stripPromptTags(raw || ''), characters);
 
       try {
-        const res = await workflowApi.generateSceneShotsApi(sceneName, prompt, sceneCharsReq, model, undefined, true, maxDuration);
+        const res = await workflowApi.generateSceneShotsApi(sceneName, prompt, sceneCharsReq, model, undefined, true, maxDuration, currentProjectAspectRatio);
         const jobData = res.data as any;
 
         if (jobData?.jobId) {
@@ -296,7 +296,7 @@ export function useInstantShotManager({
       if (videoApiPreviewMode) {
         showApiPreview(
           '分镜生成请求预览',
-          workflowApi.generateSceneShotsApi(scene.name, prompt, requestData.characters, requestData.model, true, undefined, requestData.maxDuration),
+          workflowApi.generateSceneShotsApi(scene.name, prompt, requestData.characters, requestData.model, true, undefined, requestData.maxDuration, currentProjectAspectRatio),
           requestData,
           () => executeGenerateShots(itemId, requestData)
         );
@@ -305,7 +305,7 @@ export function useInstantShotManager({
 
       await executeGenerateShots(itemId, requestData);
     },
-    [canvasItems, projectId, scenes, characters, activeSegmentId, videoApiPreviewMode, showApiPreview, executeGenerateShots]
+    [canvasItems, projectId, scenes, characters, activeSegmentId, videoApiPreviewMode, showApiPreview, executeGenerateShots, currentProjectAspectRatio]
   );
 
 

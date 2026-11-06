@@ -234,6 +234,9 @@ export async function generateSceneShotsApi(
   preview?: boolean,
   async?: boolean,
   maxDuration?: number,
+  /** 项目画幅（9:16 / 16:9 / 1:1 / 21:9）：后端按画幅注入画幅镜头合同。
+   *  缺省 → 不注入（行为同改动前）。后端会把它从发给模型的参数里剔除，只用于模板渲染。 */
+  aspectRatio?: string,
 ): Promise<GenerateSceneShotsResponse> {
   const url = buildUrl('/api/creator/text-processing/process');
 
@@ -265,6 +268,9 @@ ${characterInfo || '无特定角色'}
       promptType: 'drama/scene-shots-generation',
       parameters: {
         temperature: 0.8,
+        // 画幅（2026-11-06 画幅镜头合同）：本链路（通用 text-processing）的模板变量来源
+        // 就是 parameters；后端渲染提示词后会把它从发给模型的参数里剔除
+        ...(aspectRatio ? { aspectRatio } : {}),
         // 推理型模型（如 deepseek-v4-pro）的推理过程也占用 max_tokens 额度，
         // 8000 会被推理耗尽导致 JSON 正文截断，留出余量
         maxTokens: 16000,

@@ -249,6 +249,9 @@ export class EpisodesService {
             body.subStyle,
             body.artStyle,
           ),
+          // 项目画幅（2026-11-06 画幅镜头合同）：与视频提交用的 ratio 同源，
+          // 保证「分镜怎么写」与「视频怎么出」一致；缺省 → 不注入
+          aspectRatio: body.aspectRatio,
         },
       );
 
@@ -320,6 +323,8 @@ export class EpisodesService {
           body.subStyle,
           body.artStyle,
         ),
+        // 项目画幅（2026-11-06 画幅镜头合同），与整集生成同源
+        aspectRatio: body.aspectRatio,
       });
 
     console.log(

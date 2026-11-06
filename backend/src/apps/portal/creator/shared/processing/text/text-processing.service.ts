@@ -52,7 +52,7 @@ export class TextProcessingService {
           //（条件块变量缺失时整块移除，避免占位符残留在最终提示词中）
           template = this.promptLoaderService.renderTemplate(
             template,
-            parameters,
+            this.buildTemplateVars(parameters),
           );
           return template;
         }
@@ -64,6 +64,24 @@ export class TextProcessingService {
       }
     }
     return '';
+  }
+
+  /**
+   * 模板渲染变量（`parameters` 一物二用：既当模板变量、又被原样塞进 sdkRequest.parameters）。
+   *
+   * 这里把「画幅」换算成画幅镜头合同（aspectRatioGuide）并入模板变量：
+   * 模板里写 `{{#if aspectRatioGuide}}…{{aspectRatioGuide}}{{/if}}`，
+   * 没有画幅 → 空串 → 条件块整体移除（行为退化为未接画幅合同前）。
+   */
+  private buildTemplateVars(
+    parameters?: Record<string, any>,
+  ): Record<string, any> {
+    const vars = { ...(parameters || {}) };
+    if (vars.aspectRatio && vars.aspectRatioGuide === undefined) {
+      vars.aspectRatioGuide =
+        this.promptLoaderService.loadAspectRatioGuide(vars.aspectRatio);
+    }
+    return vars;
   }
 
   async process(
@@ -84,13 +102,19 @@ export class TextProcessingService {
       }
     }
 
+    // 画幅只用于模板渲染，不发给模型厂商：
+    // `parameters` 会原样进 sdkRequest.parameters，而部分 adapter（如 moonshot）
+    // 用 `...restParams` 把未知参数原样透传进厂商请求体 → 必须在此剔除。
+    const llmParameters = { ...(parameters || {}) };
+    delete llmParameters.aspectRatio;
+
     const sdkRequest: UnifiedModelRequest = {
       modelId,
       taskType: 'text',
       operation: this.mapOperation(type),
       input: { text: input },
       systemPrompt: finalSystemPrompt,
-      parameters,
+      parameters: llmParameters,
     };
 
     const response = await this.modelSDK.process(sdkRequest);

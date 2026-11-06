@@ -124,6 +124,59 @@ export class PromptLoaderService {
   }
 
   /**
+   * 加载画幅镜头合同（按画幅抽节）。
+   *
+   * 合同文件：assets/prompts/drama/shared/ASPECT_RATIO_GUIDE.md，
+   * 内含 `## 画幅：9:16` / `16:9` / `1:1` / `21:9` / `通用` 五节；
+   * 本方法**只抽出与本片画幅对应的那一节**注入提示词——
+   * 一次只给一节 → token 最省、LLM 不会把别的画幅规则串进来。
+   *
+   * @param ratio 画幅（如 9:16 / 16:9 / 1:1 / 21:9）；缺省 → 返回 ''（**不注入**，
+   *                提示词行为退化为改动前，绝不注入错误画幅的规则）；
+   *                给了但未收录 → 抽「通用」节（保守写法）
+   */
+  loadAspectRatioGuide(ratio?: string): string {
+    if (!ratio) return '';
+    const normalized = this.normalizeAspectRatio(ratio);
+    if (!normalized) return '';
+    const content = this.loadSharedTemplate('drama/shared/ASPECT_RATIO_GUIDE');
+    if (!content) return '';
+
+    // 按 `## 画幅：<ratio>` 分节；取命中节（到下一节标题为止）
+    const sections = content.split(/^##\s*画幅[:：]/m);
+    // sections[0] 是标题前言，从 sections[1] 起才是各画幅节
+    const pick = (match: (title: string) => boolean): string => {
+      for (let i = 1; i < sections.length; i++) {
+        const raw = sections[i];
+        const titleMatch = raw.match(/^([^\n]*)\n/);
+        const title = titleMatch ? titleMatch[1].trim() : '';
+        if (!match(title)) continue;
+        const body = raw.slice(titleMatch ? titleMatch[0].length : 0).trim();
+        if (!body) return '';
+        return `\n**本片画幅：${title}**\n\n${body}\n`;
+      }
+      return '';
+    };
+
+    const hit = pick((title) => this.normalizeAspectRatio(title) === normalized);
+    if (hit) return hit;
+    // 未收录的画幅 → 通用节（保守写法）
+    return pick((title) => title === '通用');
+  }
+
+  /**
+   * 画幅归一化：去空白、统一全角冒号、`9x16`/`9X16` → `9:16`。
+   * 归一化后仍不是合法画幅（如 `4:3`）时返回原值（由调用方按未收录处理）。
+   */
+  private normalizeAspectRatio(ratio: string): string {
+    return (ratio || '')
+      .trim()
+      .replace(/\s+/g, '')
+      .replace(/[：]/g, ':')
+      .replace(/^(\d+)[xX](\d+)$/, '$1:$2');
+  }
+
+  /**
    * 将注册表声明的共享模板内联到主模板中（替换 {{变量名}} 占位符）
    */
   private inlineSharedVars(

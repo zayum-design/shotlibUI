@@ -5,7 +5,7 @@ import type { Character, Scene, Episode, Prop } from '@/shared/types/index';
 import { buildUrl, apiRequest, loggedFetch, API_ENDPOINTS } from '@/shared/config/api';
 import type { ApiResponse } from './types';
 import { consumeSseStream } from './scriptApi';
-import { filterCharacterPortraitsByEpisode } from '../utils/workflowUtils';
+import { filterCharacterPortraitsByEpisode, getCurrentProjectAspectRatio } from '../utils/workflowUtils';
 import { useWorkflowStore } from '../stores/workflowStore';
 import { useProjectStore } from '@/shared/stores/projectStore';
 
@@ -170,6 +170,10 @@ function buildGenerateEpisodesBody(
     agentType: useWorkflowStore.getState().agentType || undefined,
     subStyle: useWorkflowStore.getState().subStyle || undefined,
     artStyle: useWorkflowStore.getState().artStyle || undefined,
+    // 项目画幅（2026-11-06 画幅镜头合同）：后端按画幅注入画幅镜头合同，
+    // 让分镜的构图/运镜符合该画幅。**必须与视频提交用的 ratio 同源**
+    // （那边用的是同一个 getCurrentProjectAspectRatio()），否则分镜与成片画幅不一致
+    aspectRatio: getCurrentProjectAspectRatio(),
   };
 }
 
@@ -191,6 +195,8 @@ export interface RegenerateEpisodeShotsApiBody {
   agentType?: string;
   subStyle?: string;
   artStyle?: string;
+  /** 项目画幅（9:16 / 16:9 / 1:1 / 21:9）：后端按画幅注入画幅镜头合同 */
+  aspectRatio?: string;
   anchorPrevious?: string;
   anchorNext?: string;
 }
