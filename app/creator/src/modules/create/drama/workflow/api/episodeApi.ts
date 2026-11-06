@@ -133,8 +133,12 @@ export function buildEpisodeAssetPayloads(
 /**
  * 构建片段生成请求体（队列/同步与流式深度思考端点共用）：
  * 分集过滤形象照、字段过滤（对齐后端 DTO）、事件分桶、时长上限
+ *
+ * ⚠ 「请求预览」也必须复用本函数（2026-11-06）：预览此前手搓了一份最小字段集，
+ * 漏掉 artStyle/subStyle/agentType 与 aspectRatio → 预览渲染出的 systemPrompt
+ * 缺「视觉风格契约」「画幅镜头合同」两个条件块，用户看预览会误以为合同没生效。
  */
-function buildGenerateEpisodesBody(
+export function buildGenerateEpisodesBody(
   script: string,
   characters: Character[],
   scenes: Scene[],

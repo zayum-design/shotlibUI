@@ -7,7 +7,7 @@
 import { Modal } from 'antd';
 import type { StoreApi } from 'zustand';
 import * as workflowApi from '../api/workflowApi';
-import { resetMinimaxH3IrApi } from '../api/episodeApi';
+import { resetMinimaxH3IrApi, buildGenerateEpisodesBody } from '../api/episodeApi';
 import { invalidateIrPrewarm } from './workflowStore.irEntry';
 import { saveWorkflowStateToLocal, getCurrentProjectAspectRatio } from '../utils/workflowUtils';
 import { userStorage } from '@/shared/utils/userScopedStorage';
@@ -495,22 +495,25 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
       };
 
       if (shouldPreview()) {
-        // 预览模式只发送必要字段，避免请求体过大
-        const filteredCharacters = characters.map((c) => ({
-          id: c.id, name: c.name, description: c.description,
-          avatarUrl: c.avatarImages?.[c.currentAvatarIndex || 0]?.imageUrl,
-          fullBodyUrl: c.multiViewImages?.[0]?.imageUrl,
-        }));
-        const filteredScenes = scenes.map((s) => ({
-          id: s.id, name: s.name, description: s.description, imageUrl: s.imageUrls?.[0],
-        }));
+        // 预览与真实生成**必须用同一个请求体构造器**（2026-11-06 修复）：
+        // 此前这里手搓了一份「最小字段集」，漏了 artStyle/subStyle/agentType（→ 预览里
+        // 视觉风格契约块消失）与 aspectRatio（→ 预览里画幅镜头合同块消失），
+        // 用户看预览会误以为「合同没生效」。字段清单手抄必然漂移 —— 直接复用。
         triggerPreview(
           {
             endpoint: '/api/creator/episode/generate',
-            // creationMode 必须带：它决定后端注入哪个片段分解模式叠加层，缺了预览与真实生成的
-            // systemPrompt 结构不一致（episodeOutline/maxEpisodeDuration 同理，但 preview 定位是
-            // 最小字段集，这里只补会影响提示词结构的 creationMode）
-            body: { script, characters: filteredCharacters, scenes: filteredScenes, model: textModel, creationMode: get().creationMode },
+            body: buildGenerateEpisodesBody(
+              script,
+              characters,
+              scenes,
+              textModel,
+              undefined,
+              undefined,
+              episodeNumberAtStart,
+              get().episodeMaxDuration || 15,
+              props,
+              get().creationMode,
+            ),
           },
           doGenerate
         ).catch(() => {
