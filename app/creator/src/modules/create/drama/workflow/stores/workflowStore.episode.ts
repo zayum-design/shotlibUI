@@ -70,13 +70,23 @@ function processGeneratedEpisode(
   // 首末帧/referencePrompt 是独立图片生成任务（标记必须完整取参考图），不参与去重；
   // rawPrompt 保留 LLM 原样作存档与首末帧回退。
   const dedupeHtmlMarkers = createDedupeHtmlMarkers();
+  // 片段内已出现过形象照标记的角色（2026-11-06 修复「后续分镜重复挂形象照」）：
+  // injectPortraitMarkers 是逐 shot 调用的，不带这个集合的话每个分镜都会给该角色
+  // 再挂一次形象照（且注入的可能是另一张，与首次出现处不一致）。
+  // 集合从**已转换**的分镜提示词里扫 @<portrait character-id> 维护
+  // （文本形态【形象照:名】在 convert 后也已变成标签形态，能被扫到）。
+  const charactersWithPortrait = new Set<string>();
   const processedShots = (ep.shots || []).map((shot: any) => {
-    const rawPromptWithPortrait = injectPortraitMarkers(shot.prompt || '', characters, episodeNumber);
+    const rawPromptWithPortrait = injectPortraitMarkers(shot.prompt || '', characters, episodeNumber, charactersWithPortrait);
     const rawRefWithPortrait = shot.referencePrompt ? injectPortraitMarkers(shot.referencePrompt, characters, episodeNumber) : '';
+    const shotHtml = convertPromptToHtml(rawPromptWithPortrait, characters, scenes, props, episodeNumber);
+    for (const m of shotHtml.matchAll(/@<portrait\s[^>]*character-id="([^"]+)"/g)) {
+      charactersWithPortrait.add(m[1]);
+    }
     return {
       ...shot,
       duration: Math.min(shot.duration || 1, maxShotDuration),
-      prompt: dedupeHtmlMarkers(convertPromptToHtml(rawPromptWithPortrait, characters, scenes, props, episodeNumber)),
+      prompt: dedupeHtmlMarkers(shotHtml),
       rawPrompt: rawPromptWithPortrait, // 保留原始提示词（未去重），供首尾帧回退等下游使用
       referencePrompt: rawRefWithPortrait ? convertPromptToHtml(rawRefWithPortrait, characters, scenes, props, episodeNumber) : '',
       rawReferencePrompt: rawRefWithPortrait,

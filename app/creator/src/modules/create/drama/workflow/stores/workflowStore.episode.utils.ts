@@ -707,11 +707,19 @@ function replaceOutsideTags(html: string, search: string, replacement: string): 
  * 重复注入守卫：LLM 已按修改模板补了 `@<portrait character-id="...">` 时跳过——
  * 旧实现只查【角色:】括号内的"形象照"字样，识别不到 HTML 标签形态，会再加一份文本
  * 标注，convertPromptToHtml 转换后同一角色出现两个 @<portrait> 标签（双形象照）
+ *
+ * @param charactersWithPortrait 片段内**已出现过形象照标记**的角色 id 集合
+ *   （2026-11-06 新增，跨 shot 共享）。本函数是逐 shot 调用的，
+ *   之前每个 shot 都独立注入 → 同一角色在后续分镜里被反复挂上形象照标记
+ *   （且注入的可能是**另一张**形象照，与首次出现处不一致）。
+ *   调用方（processGeneratedEpisode）扫描已处理分镜的标签维护该集合，
+ *   本函数对集合内角色直接跳过兜底注入。
  */
 export function injectPortraitMarkers(
   text: string,
   characters: Character[],
   currentEpisodeNumber: number,
+  charactersWithPortrait?: Set<string>,
 ): string {
   if (!text) return text;
   let result = text;
@@ -760,6 +768,13 @@ export function injectPortraitMarkers(
     // 不能用形象照名做全局判定：多个角色的自动命名形象照常重名（都叫"形象照 1"），
     // 甲已标注会误拦乙的补标
     if (new RegExp(`@<portrait\\s[^>]*character-id="${escapeRe(char.id)}"`).test(result)) {
+      continue;
+    }
+    // 守卫2（2026-11-06 新增）：该角色在**本片段前面的分镜里**已经带过形象照标记 →
+    // 跳过兜底注入。本函数逐 shot 调用，不带这个集合的话每个分镜都会再挂一次
+    // （且注入的可能是另一张形象照，与首次出现处不一致）。
+    // 显式写出的形象照标记不受影响（由去重层按「角色id+下标」判重）。
+    if (charactersWithPortrait?.has(char.id)) {
       continue;
     }
     // 形象照在 fullBodyImages 中的下标（视频提交端按 portrait-index 取图）；
@@ -818,6 +833,28 @@ export function injectPortraitMarkers(
 }
 
 /**
+ * 形象照去重 key（2026-11-06 修复「同一片段后续分镜重复挂形象照」）。
+ *
+ * 键 = **所属角色 id + 形象照名**，不是下标：
+ * - 用下标不可靠——同一角色的形象照列表里可能有**多张同名照**（如「张茜茜-富家女出行照」
+ *   存了两张），名字→下标的映射在不同分镜里会落到不同下标（实测 shot1 解析成 index=1、
+ *   shot2 是 index=0），按 (id,index) 判重仍然对不上；
+ * - 用「角色 id + 照名」既能跨形态对齐（文本形态【形象照:名】与标签形态），
+ *   又能区分不同角色（避免「形象照 1」这种自动命名照跨角色互杀），
+ *   同一角色换装（照名不同）也不会被误剥。
+ *
+ * @param attrs 标签属性串（如 `character-id="x" portrait-index="0" multi-view="1"`）
+ * @param name 形象照名（标签内文字 / 文本形态的照名）
+ */
+function portraitDedupeKey(attrs: string, name: string): string {
+  const charId = (attrs.match(/character-id="([^"]+)"/) || [])[1] || '';
+  const pname = (name || '').trim();
+  if (charId && pname) return `p:${charId}:${pname}`;
+  if (charId) return `p:${charId}`;
+  return pname ? `pt:${pname}` : '';
+}
+
+/**
  * 创建「片段内标记去重」函数（convert 产物层硬保证）。
  *
  * 同一个片段内，场景/角色/形象照的替换标记只在该片段**首次出现处**保留完整形式：
@@ -860,10 +897,28 @@ export function createDedupeHtmlMarkers(): (text: string) => string {
         }
         htmlSeen.add(key);
         if (!paren) return protect(m);
-        // 括号内形象照按"角色::照名"判重（同名照不同角色互不干扰）+ 残尾逗号清理
+        // 括号内形象照判重 + 残尾逗号清理
+        //
+        // ⚠ 关键（2026-11-06 修复「同一片段后续分镜重复挂形象照」）：
+        // 括号里的形象照此刻**已经是标签形态**（convertPromptToHtml 第 4 步把
+        // 【形象照:名】 解析成了 @<portrait …>），旧实现只匹配文本形态
+        // 【形象照:…】 → 永远匹配不到 → 形象照**从未登记进 htmlSeen**；
+        // 而后续分镜里的裸 @<portrait> 标签由规则⑤比对，key 查不到记录 →
+        // 重复的形象照剥不掉（表现为「角色头像标记后面又跟一个形象照标记」）。
+        // 现在两种形态都用**同一把 key**：标签形态用「角色id + 形象照下标」
+        // （图片的真实身份，渲染层按 (character-id, portrait-index) 取图），
+        // 文本形态用「照名」（未解析成功时的残留形态）。
         const newParen = paren
+          .replace(/@<portrait\s([^>]*)>([^<]*)<\/portrait>/g, (pm, attrs: string, pname: string) => {
+            const pkey = portraitDedupeKey(attrs, pname);
+            if (!pkey) return pm;
+            if (htmlSeen.has(pkey)) return '';
+            htmlSeen.add(pkey);
+            return pm;
+          })
           .replace(/【形象照:([^】]+)】/g, (pm, pname: string) => {
-            const pkey = charId ? `p:${charId}` : `p:${trimmed}::${pname.trim()}`;
+            // 文本形态：用**所属角色 id**（① 分支的 charId）+ 照名，与标签形态同一把 key
+            const pkey = charId ? `p:${charId}:${pname.trim()}` : `pt:${pname.trim()}`;
             if (htmlSeen.has(pkey)) return '';
             htmlSeen.add(pkey);
             return pm;
@@ -904,10 +959,12 @@ export function createDedupeHtmlMarkers(): (text: string) => string {
       },
     );
     // ⑤ 形象照（裸标签形态，injectPortraitMarkers 产物）：重复 → 整个剥除
+    //    key 与规则① 的标签形态保持一致（角色id + 形象照下标）→ 跨形态也能剥掉
     r = r.replace(
-      /@<portrait\s[^>]*character-id="([^"]+)"[^>]*>([^<]*)<\/portrait>/g,
-      (m, charId: string) => {
-        const key = `p:${charId}`;
+      /@<portrait\s([^>]*)>([^<]*)<\/portrait>/g,
+      (m, attrs: string, pname: string) => {
+        const key = portraitDedupeKey(attrs, pname);
+        if (!key) return m;
         if (htmlSeen.has(key)) return '';
         htmlSeen.add(key);
         return m;
