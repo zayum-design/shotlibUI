@@ -698,6 +698,13 @@ export interface IrImportRow {
   irBackend: string;
   /** 导入后的新参考图 URL 序列(用于重算签名) */
   referenceImageUrls: string[];
+  /**
+   * 导入后的片段提示词(原始,未加反AI后缀)
+   *
+   * 后端据此用**权威的反AI后缀模板**现算 prompt_snapshot ——前端复现会与提交路径
+   * 漂移(反AI后缀是后端 prompt 模板,前端无权威副本)。
+   */
+  videoPrompt?: string;
 }
 
 /**
