@@ -356,6 +356,14 @@ export class EpisodesController {
       const job = await this.aiQueue.add(
         'generate-episode',
         {
+          // 整包透传 DTO（2026-11-06 结构性修复）：
+          // processor 会**重建请求体**再调 episodesService，此前这里是手挑字段，
+          // 已经连续丢过三个（creationMode → 异步静默回退 drama 叠加层；
+          // agentType/subStyle/artStyle → 异步丢失视觉风格契约；
+          // aspectRatio → 异步拿不到画幅镜头合同，实测请求带了 21:9、
+          // 提示词里却没有画幅规则，分镜全写成近景+固定镜头）。
+          // 改成整包透传后，DTO 里新增的字段不再需要在这里手工登记一遍。
+          ...body,
           memberId,
           credits: {
             provider: this.resolveModelProvider(modelId),
@@ -363,21 +371,6 @@ export class EpisodesController {
             taskType: 'drama-episode',
           },
           projectType: 'drama',
-          projectId: body.projectId,
-          episodeNumber: body.episodeNumber,
-          episodeOutline: body.episodeOutline,
-          script: body.script,
-          characters: body.characters,
-          scenes: body.scenes,
-          props: body.props,
-          model: body.model,
-          maxEpisodeDuration: body.maxEpisodeDuration,
-          // 创作模式必须随任务入队透传（processor 重建请求体），否则异步生成静默回退 drama 叠加层
-          creationMode: body.creationMode,
-          // 风格三字段同样必须透传（processor 重建 styleGuide），否则异步生成丢失视觉风格契约
-          agentType: body.agentType,
-          subStyle: body.subStyle,
-          artStyle: body.artStyle,
         },
         { jobId: randomUUID() },
       );
@@ -484,6 +477,9 @@ export class EpisodesController {
       const job = await this.aiQueue.add(
         'regenerate-episode-shots',
         {
+          // 整包透传 DTO（2026-11-06 结构性修复，理由同 generate-episode）：
+          // processor 重建请求体时不再靠手工挑字段，新增字段不会被漏掉
+          ...body,
           memberId,
           credits: {
             provider: this.resolveModelProvider(modelId),
@@ -491,23 +487,6 @@ export class EpisodesController {
             taskType: 'drama-episode',
           },
           projectType: 'drama',
-          projectId: body.projectId,
-          episodeNumber: body.episodeNumber,
-          episodeOutline: body.episodeOutline,
-          title: body.title,
-          description: body.description,
-          episodeIndex: body.episodeIndex,
-          characters: body.characters,
-          scenes: body.scenes,
-          props: body.props,
-          model: body.model,
-          maxEpisodeDuration: body.maxEpisodeDuration,
-          creationMode: body.creationMode,
-          agentType: body.agentType,
-          subStyle: body.subStyle,
-          artStyle: body.artStyle,
-          anchorPrevious: body.anchorPrevious,
-          anchorNext: body.anchorNext,
         },
         { jobId: randomUUID() },
       );
@@ -611,6 +590,8 @@ export class EpisodesController {
           body.subStyle,
           body.artStyle,
         ),
+        // 画幅镜头合同（2026-11-06）：流式路径同样要带画幅
+        aspectRatio: body.aspectRatio,
       };
       const systemPrompt = this.aiModelService.buildEpisodeShotsRegenerationPrompt(
         modelId,
@@ -746,6 +727,8 @@ export class EpisodesController {
             body.subStyle,
             body.artStyle,
           ),
+          // 画幅镜头合同（2026-11-06）：流式路径同样要带画幅，否则深度思考模式丢画幅规则
+          aspectRatio: body.aspectRatio,
         },
       );
       // 深度思考引导仅对推理模型的流式调用附加

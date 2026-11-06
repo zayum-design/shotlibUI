@@ -150,6 +150,8 @@ interface RegenerateEpisodeShotsJobData {
   agentType?: string;
   subStyle?: string;
   artStyle?: string;
+  /** 项目画幅（画幅镜头合同）：必须随任务入队透传，漏传=异步生成丢失画幅规则 */
+  aspectRatio?: string;
   anchorPrevious?: string;
   anchorNext?: string;
   memberId?: number;
@@ -200,6 +202,10 @@ interface GenerateEpisodeJobData {
   agentType?: string;
   subStyle?: string;
   artStyle?: string;
+  /** 项目画幅（画幅镜头合同），队列链路必须透传：
+   *  丢字段会导致异步生成拿不到画幅规则（2026-11-06 实测：请求带了 21:9，
+   *  异步链路丢失 → 提示词里没有画幅合同 → 分镜全是近景+固定镜头） */
+  aspectRatio?: string;
 }
 
 interface GenerateVideoJobData {
@@ -780,6 +786,7 @@ export class AiJobProcessor {
       agentType,
       subStyle,
       artStyle,
+      aspectRatio,
       anchorPrevious,
       anchorNext,
       memberId,
@@ -804,6 +811,8 @@ export class AiJobProcessor {
           agentType,
           subStyle,
           artStyle,
+          // 画幅透传（画幅镜头合同），漏传=异步重生成丢失画幅规则
+          aspectRatio,
           anchorPrevious,
           anchorNext,
         } as any,
@@ -958,6 +967,7 @@ export class AiJobProcessor {
       agentType,
       subStyle,
       artStyle,
+      aspectRatio,
     } = job.data;
     this.logger.log(`[Job ${job.id}] Starting generate-episode`);
     const startTime = Date.now();
@@ -978,6 +988,8 @@ export class AiJobProcessor {
           agentType,
           subStyle,
           artStyle,
+          // 画幅透传（画幅镜头合同），漏传=异步生成丢失画幅规则
+          aspectRatio,
         },
         memberId,
       );
