@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Alert, Button, Card, Empty, message, Radio, Select, Space, Switch, Tag, Tooltip, Typography } from 'antd'
 import { GitBranch } from 'lucide-react'
 import type { Episode } from '@/modules/create/drama/pilot/contracts/types'
@@ -97,6 +97,27 @@ export default function StepVideo() {
 
   /** 全局分辨率（顶部一次选择）：取全片段同步值，缺省 480p */
   const globalResolution = episodes[0]?.videoResolution || '480p'
+
+  /**
+   * 分辨率下拉选项：按当前所选视频模型的 supports.resolutions 生成（PC 同款口径），
+   * 不再硬编码 480p/720p/1080p——否则会给不支持 1080p 的模型（如 H3 蒸馏档）
+   * 递出选不上的档位，后端回退到 720p，用户侧却显示 1080p（口径不一致）。
+   * 模型未声明 resolutions 时回退到 720p/1080p（与 getVideoResolutionOptions 一致）。
+   */
+  const resolutionOptions = useMemo(() => {
+    const m = models.video.find((x) => x.id === (videoModel || ep?.model || ''))
+    const list = m?.supports?.resolutions
+    if (Array.isArray(list) && list.length > 0) {
+      return list.map((r: unknown) => {
+        const value = String(r)
+        return { value, label: value }
+      })
+    }
+    return [
+      { value: '720p', label: '720p' },
+      { value: '1080p', label: '1080p' },
+    ]
+  }, [models.video, videoModel, ep?.model])
 
   // ===== MiniMax H3 IR 优化标识（PC 版同款：✅ backend / ⚠️ 未优化） =====
   /** 片段 IR 状态缓存：episodeId → { irProcessed, backend }；null=无记录(未优化) */
@@ -475,11 +496,7 @@ export default function StepVideo() {
             value={globalResolution}
             onChange={(v) => syncAllEpisodes({ videoResolution: v })}
             disabled={phase === 'generating'}
-            options={[
-              { value: '480p', label: '480p' },
-              { value: '720p', label: '720p' },
-              { value: '1080p', label: '1080p' },
-            ]}
+            options={resolutionOptions}
           />
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
             模型与分辨率对本集全部片段生效（context_ir 模型生成时自动执行 IR 优化，进度见任务中心）

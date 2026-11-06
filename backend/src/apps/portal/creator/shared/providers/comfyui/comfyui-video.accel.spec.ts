@@ -44,8 +44,19 @@ describe('H3 加速变体工作流模板', () => {
     expect(sparse.class_type).toBe('BlockSparseAttention');
     expect(sparse.inputs['selection']).toBe('sol-attn');
     // 点分键是硬要求:传成 selection.tau 的嵌套对象或漏传,服务端都会拒
-    expect(sparse.inputs['selection.tau']).toBe(1.3);
+    expect(sparse.inputs['selection.tau']).toBe(1.0);
     expect(sparse.inputs['sink_conditioning']).toBe('exact_kv_and_rows');
+  });
+
+  it('末段精化不稀疏(end_percent<1):远景人脸细节靠最后几步定形', () => {
+    const wf = injectWorkflow(loadWorkflowTemplate('h3-r2v-accel'), params);
+    const sparse = wf['sparse'];
+    // 2026-11-06 画质实测:end_percent=1.0 时末段也在稀疏 → 远景人脸发糊;
+    // 封顶 0.8 让最后 20% 回到 dense(此值同时是 adapter 运行时覆盖的默认值)
+    expect(sparse.inputs['end_percent']).toBe(0.8);
+    // 更密的稀疏阈值 + 更多额外精确 attend token
+    expect(sparse.inputs['selection.tau']).toBe(1.0);
+    expect(sparse.inputs['extra_tokens']).toBe(512);
   });
 
   it('INT8 attention 后端节点正确串在 guider/scheduler 的 model 链路上', () => {

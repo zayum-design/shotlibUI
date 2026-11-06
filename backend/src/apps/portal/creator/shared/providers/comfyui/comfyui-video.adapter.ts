@@ -66,7 +66,34 @@ const STAGE_IR_BUDGET_MS = 180_000;
 const STAGE_FETCH_UPLOAD_BUDGET_MS = 300_000;
 
 /**
- * H3 采样加速参数(2026-11-04 耗时核查后新增,厂商层专用)
+ * H3 参考图槽位分配(2026-11-06,厂商层专用)
+ *
+ * H3 节点 ref_images 硬上限 9(服务器 /object_info 实测 max:9)。
+ * 衍生尾帧(片段承接的命门)与基础图(角色脸/服装/场景/道具)抢同一批槽位,
+ * 基础图占满 9 张时尾帧被整张挤掉 → 「首帧严格参考 <Picture N>」引导语从未注入
+ * → 衍生片段画面承接完全失效(2026-11-06 日志实证)。
+ *
+ * 规则:基础图占前 (9 - 衍生帧数) 槽,尾部让位给衍生帧;
+ * 被让位基础图的原始序号区间 [keptBase+1, baseTotal] 需从提示词里移除标记,
+ * 否则其 <Picture N> 会与衍生帧占用的新序号相撞(角色/场景引用错位)。
+ *
+ * 抽成纯函数便于回归锁定(见 comfyui-video.derivative-slots.spec.ts)。
+ */
+export function allocateRefSlots(
+  baseCount: number,
+  derivCount: number,
+  maxSlots = 9,
+): { keptBase: number; effectiveDeriv: number } {
+  const reserveForDeriv = Math.min(derivCount, maxSlots);
+  const baseAllowed = Math.max(0, maxSlots - reserveForDeriv);
+  return {
+    keptBase: Math.min(baseCount, baseAllowed),
+    effectiveDeriv: reserveForDeriv,
+  };
+}
+
+/**
+ * H3 采样加速参数(2026-11-04 耗时核查后新增,2026-11-06 按画质实测反馈调优,厂商层专用)
  *
  * 背景:720p/15s/9 参考图的 H3 参考生视频,ComfyUI 端实测 40.1 分钟,
  * 其中采样占 92%(76.6 s/it),后端提交/轮询/上传链路零损耗——
@@ -89,24 +116,65 @@ const STAGE_FETCH_UPLOAD_BUDGET_MS = 300_000;
  *    本项目权重正是 minimax_h3_ref2va_pruned_int8_convrot,首次 A/B 必须盯这两项。
  *    出现任一异常,把 attentionBackend 改回 'pytorch attention' 重启即完成 P1 回退。
  *
- * 取值全部取 ComfyUI 官方默认值(最保守)。调参改这里即可:
- * 改本文件重启即生效,改 workflow JSON 需要 rebuild(模板经 nest-cli assets 拷入 dist)。
+ * ── 2026-11-06 画质调优(用户实测反馈「远景人脸模糊」) ──────────────────────────
+ * 症状:加速版出片远景人脸发糊(近景正常)。机理:sol-attn 按 score 分布挑 key blocks
+ * 做精确 attention,远景人脸在 latent 里只占极少数 token、score 低 → 最容易被挑掉,
+ * 于是「身份」还在(sink_conditioning 保证 reference 行精确 attend),
+ * 但「画面里那张脸的细节」被稀疏掉了。三个参数可直接对症:
+ *   - sparseEnd 1.0 → 0.8:原来稀疏一直持续到采样结束,**最后的精化步骤(远景人脸
+ *     细节正是在最后几步定形)也在稀疏**;封顶 0.8 让末 20% 回到 dense。
+ *     (与 11-04 实测的 EasyCache 结论同源:H3 对「跳过末段步数」敏感,需封顶 end_percent)
+ *   - sparseTau 1.3 → 1.0:1.0 保留约 16% key blocks 精确计算(1.3 约 10%、2.0 只剩 2.7%)。
+ *   - sparseExtraTokens 256 → 512:每 query block 额外精确 attend 的 token 数,
+ *     给小区域(远景脸)更足的精确上下文。
+ * 三项都是「更保守」方向,代价是提速幅度略降(仍远快于标准版)。
+ *
+ * 全部支持 env 覆盖(改 .env + 重启后端即可 A/B,不必 rebuild):
+ *   COMFYUI_H3_ACCEL_TAU / _START / _END / _EXTRA_TOKENS / _ATTENTION
+ * 不设 env 时用下方默认值。
  */
-const H3_ACCEL_PARAMS = {
+const H3_ACCEL_DEFAULTS = {
   /** sol-attn 稀疏阈值:1.0 保留约 16% key blocks 精确计算,越大越稀疏(2.0 约 2.7%) */
-  sparseTau: 1.3,
+  sparseTau: 1.0,
   /** 稀疏生效的采样进度窗口(窗口之前保持 dense) */
   sparseStart: 0.2,
-  sparseEnd: 1.0,
+  /** 稀疏结束点:超过该进度回到 dense(末段精化不稀疏 → 远景人脸细节保住) */
+  sparseEnd: 0.8,
   /** 低于该 token 数保持 dense(短片段本来就不受益) */
   sparseMinTokens: 12288,
   /** 每个 query block 额外精确 attend 的 token 数(256 最接近 dense,0 最快) */
-  sparseExtraTokens: 256,
+  sparseExtraTokens: 512,
   /** H3 专用:packed text/audio/reference 行精确 attend */
   sinkConditioning: 'exact_kv_and_rows',
   /** ComfyUI 官方 INT8 attention;改 'pytorch attention' 即回退 P1 */
   attentionBackend: 'comfy kitchen attention',
 } as const;
+
+/** env 覆盖:数值非法/未设时回落默认值 */
+const h3AccelNum = (envKey: string, fallback: number): number => {
+  const raw = (process.env[envKey] || '').trim();
+  if (!raw) return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+};
+
+const H3_ACCEL_PARAMS = {
+  sparseTau: h3AccelNum('COMFYUI_H3_ACCEL_TAU', H3_ACCEL_DEFAULTS.sparseTau),
+  sparseStart: h3AccelNum('COMFYUI_H3_ACCEL_START', H3_ACCEL_DEFAULTS.sparseStart),
+  sparseEnd: h3AccelNum('COMFYUI_H3_ACCEL_END', H3_ACCEL_DEFAULTS.sparseEnd),
+  sparseMinTokens: h3AccelNum(
+    'COMFYUI_H3_ACCEL_MIN_TOKENS',
+    H3_ACCEL_DEFAULTS.sparseMinTokens,
+  ),
+  sparseExtraTokens: h3AccelNum(
+    'COMFYUI_H3_ACCEL_EXTRA_TOKENS',
+    H3_ACCEL_DEFAULTS.sparseExtraTokens,
+  ),
+  sinkConditioning: H3_ACCEL_DEFAULTS.sinkConditioning,
+  attentionBackend:
+    (process.env.COMFYUI_H3_ACCEL_ATTENTION || '').trim() ||
+    H3_ACCEL_DEFAULTS.attentionBackend,
+};
 
 /** Promise race 预算:超时拒绝,原始 promise 的迟到 settle 由调用方兜底消费 */
 function raceWithBudget<T>(
@@ -343,18 +411,46 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     const derivFrameOrigIdxByPicNum = new Map<number, number>();
     if (template['r2v'] && derivFramesRaw.length > 0) {
       const baseUrls = (request.input.referenceImageUrls || []).filter((u) => !!u);
-      // 9 槽统一名单:基础图优先,放不下的衍生帧跳过(旧契约是尾帧置顶挤掉基础图,新契约更合理);
-      // effective 同时驱动引导语注入与数组追加,保证「注几张就传几张」无半截状态
-      const effective = derivFramesRaw.slice(0, Math.max(0, 9 - baseUrls.length));
+      // 9 槽统一名单(H3 节点 ref_images 硬上限=9,object_info 实测 max:9):
+      // 基础图优先,放不下的衍生帧跳过(旧契约是尾帧置顶挤掉基础图,新契约更合理);
+      // effective 同时驱动引导语注入与数组追加,保证「注几张就传几张」无半截状态。
+      //
+      // 2026-11-06 修正(首帧参考失效根因):基础图占满 9 槽时,衍生尾帧被整张挤掉
+      // (日志实证「1 张超 9 槽上限跳过(base=9)」→ frames=0),于是
+      // 「首帧严格参考 <Picture N>」引导语从未注入 → 衍生片段的画面承接完全失效。
+      // 尾帧是「片段承接」的命门(后一片段首帧要接上一片尾帧),优先级高于第 9 张基础图;
+      // 故基础图超限时**从尾部让位**给衍生帧(尾部是最不重要的场景图/附件图),
+      // 让出的基础图对应的 <Picture N> 标记同步移除,避免悬空引用(见下方重编号逻辑)。
+      const MAX_REF_SLOTS = 9;
+      const { keptBase, effectiveDeriv } = allocateRefSlots(
+        baseUrls.length,
+        derivFramesRaw.length,
+        MAX_REF_SLOTS,
+      );
+      const keptBaseUrls = baseUrls.slice(0, keptBase);
+      if (keptBaseUrls.length < baseUrls.length) {
+        logger.warn(
+          `[ComfyUI] 衍生尾帧后置拼接: 基础图 ${baseUrls.length} 张超 ${MAX_REF_SLOTS} 槽上限,` +
+            `尾部让位 ${baseUrls.length - keptBaseUrls.length} 张给衍生尾帧(承接优先)`,
+        );
+        // IR 产物里的 <Picture N> 是按「让位前」的原始基础图序号写的;
+        // 被让位的那几张已不在最终参考数组里,若不清理,它的 <Picture N> 会
+        // 与衍生帧占用的新序号相撞(两者都指向同一号 → 角色/场景引用错位)。
+        // 故按原始序号移除这些标记(尾部连续几张,不影响保留图的前缀编号)。
+        for (let n = keptBaseUrls.length + 1; n <= baseUrls.length; n++) {
+          prompt = prompt.replace(new RegExp(`<Picture ${n}>`, 'g'), '');
+        }
+      }
+      const effective = derivFramesRaw.slice(0, effectiveDeriv);
       if (effective.length < derivFramesRaw.length) {
         logger.warn(
-          `[ComfyUI] 衍生尾帧后置拼接: ${derivFramesRaw.length - effective.length} 张超 9 槽上限跳过(base=${baseUrls.length})`,
+          `[ComfyUI] 衍生尾帧后置拼接: ${derivFramesRaw.length - effective.length} 张超 ${MAX_REF_SLOTS} 槽上限跳过`,
         );
       }
       const missedGuidances: string[] = [];
       effective.forEach((f, i) => {
-        const picNum = baseUrls.length + i + 1;
-        derivFrameOrigIdxByPicNum.set(picNum, baseUrls.length + i);
+        const picNum = keptBaseUrls.length + i + 1;
+        derivFrameOrigIdxByPicNum.set(picNum, keptBaseUrls.length + i);
         const guidance = `首帧严格参考 <Picture ${picNum}>，`;
         const shotNo = f.shotIndex + 1;
         const zhAnchor = new RegExp(`【分镜${shotNo}\\s*\\|`, 'i');
@@ -384,11 +480,11 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
         prompt = missedGuidances.join('') + prompt;
       }
       request.input.referenceImageUrls = [
-        ...baseUrls,
+        ...keptBaseUrls,
         ...effective.map((f) => f.imageUrl),
       ];
       logger.log(
-        `[ComfyUI] 衍生尾帧后置拼接完成 frames=${effective.length} base=${baseUrls.length} 总参考图=${request.input.referenceImageUrls.length}`,
+        `[ComfyUI] 衍生尾帧后置拼接完成 frames=${effective.length} base=${keptBaseUrls.length}/${baseUrls.length} 总参考图=${request.input.referenceImageUrls.length}`,
       );
     }
 

@@ -76,7 +76,7 @@
     "size_custom": true,
     "max_resolution": "1920x1088",
     "context_ir": true,
-    "resolutions": ["480p", "720p"],
+    "resolutions": ["480p", "720p", "1080p"],
     "requires_compliance": false
    },
    "priceType": "free",
@@ -107,7 +107,7 @@
     "size_custom": true,
     "max_resolution": "1920x1088",
     "context_ir": true,
-    "resolutions": ["480p", "720p"],
+    "resolutions": ["480p", "720p", "1080p"],
     "requires_compliance": false
    },
    "priceType": "free",
@@ -139,7 +139,7 @@
     "size_custom": true,
     "max_resolution": "1920x1088",
     "context_ir": true,
-    "resolutions": ["480p", "720p"],
+    "resolutions": ["480p", "720p", "1080p"],
     "requires_compliance": false
    },
    "priceType": "free",
@@ -171,7 +171,7 @@
     "size_custom": true,
     "max_resolution": "1920x1088",
     "context_ir": true,
-    "resolutions": ["480p", "720p"],
+    "resolutions": ["480p", "720p", "1080p"],
     "requires_compliance": false
    },
    "priceType": "free",
