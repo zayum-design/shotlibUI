@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { Button, Spin, Tabs, Checkbox, Popconfirm } from 'antd';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Button, Spin, Tabs, Checkbox, Popconfirm, Tooltip } from 'antd';
 import { Edit3, Plus, Trash2, Film, Image as ImageIcon, ZoomIn, Wand2 } from 'lucide-react';
 import type { Episode, Shot, Character, Scene } from '../../types';
 import { generateShotPrompt, renderVisualPrompt, filterCharacterPortraitsByEpisode } from '@/modules/create/drama/workflow/utils/workflowUtils';
@@ -102,6 +102,49 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
       active = false;
     };
   }, [episode.id, isH3IrModel, irInputsVersion, completedIrTaskAt]);
+
+  /**
+   * 当前片段的参考图数量(H3 硬上限 9,超出会挤掉参考图 → 角色/场景绑定错位)。
+   * 与 handleOpenIrDetail 同口径(复用 buildUniversalReferenceRequest,不复刻计数逻辑)。
+   * 装配失败(角色/场景数据未加载)时返回 0 —— 不因提示信息本身阻断或误报。
+   */
+  const refImageCount = useMemo(() => {
+    try {
+      const state = useWorkflowStore.getState();
+      const cnum = state.currentEpisodeNumber ?? 1;
+      const episodeCharacters = filterCharacterPortraitsByEpisode(characters, cnum);
+      const refData = buildUniversalReferenceRequest(
+        episode,
+        episodeCharacters,
+        scenes,
+        state.videoModels || [],
+        getVideoPromptFormatter,
+        undefined,
+        characters,
+        state.episodeMaxDuration || 15,
+        state.props,
+        '',
+        cnum,
+        [state.subStyleHint || undefined, state.artStylePromptHint || undefined],
+        // 预览用途：抑制装配诊断日志，避免每次渲染刷屏
+        true,
+      );
+      return (refData.referenceImages || []).length;
+    } catch {
+      return 0;
+    }
+  }, [episode, characters, scenes]);
+
+  /** 参考图上限(模型能力位 supports.reference_image_max_count,H3 = 9) */
+  const refImageLimit = useMemo(() => {
+    const state = useWorkflowStore.getState();
+    const m = (state.videoModels || []).find((x: any) => x.id === episode.model);
+    const max = Number(m?.supports?.reference_image_max_count);
+    return Number.isFinite(max) && max > 0 ? max : 9;
+  }, [episode.model]);
+
+  /** 参考图超限警告(H3 节点 ref_images 硬上限 9) */
+  const refImageOverflow = refImageCount > refImageLimit;
 
   /** 打开 IR 详情弹窗;现算 [图片N] 对照用的参考图列表(与提交侧 buildUniversalReferenceRequest 同口径) */
   const handleOpenIrDetail = () => {
@@ -222,6 +265,17 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
               {/* IR 优化详情入口:仅 MiniMax H3 模型片段有 IR 缓存(后端 isH3IrModel 同口径) */}
               {isH3IrModel && (
                 <>
+                  {/* 参考图超限警告:H3 节点 ref_images 硬上限 9,超出会挤掉参考图 →
+                      角色/场景与 <Picture N> 绑定错位(2026-11-06 实证 base=9 时尾帧被整张挤掉) */}
+                  {refImageOverflow && (
+                    <Tooltip
+                      title={`当前片段有 ${refImageCount} 张参考图，超出模型上限 ${refImageLimit} 张；提交时超出部分会被丢弃，可能导致角色/场景与参考图绑定错位。请减少参考图或拆分镜头。`}
+                    >
+                      <span className="text-[10px] whitespace-nowrap text-amber-500">
+                        ⚠️ 参考图 {refImageCount} 张超上限 {refImageLimit}
+                      </span>
+                    </Tooltip>
+                  )}
                   <Button
                     size="small"
                     type="text"

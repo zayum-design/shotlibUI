@@ -55,6 +55,12 @@ export interface UniversalReferenceParams {
   aspectRatio?: string;
   /** 可选:厂商视频提示词 formatter(仅 volcengine 在 creator 注册;pilot 默认不注入) */
   getFormatter?: (provider: string) => VideoPromptFormatter | undefined;
+  /**
+   * 静默模式(2026-11-06):抑制本函数的诊断日志。
+   * UI 侧「参考图数量预览」会复用本函数取真实装配结果(避免复刻计数逻辑漂移),
+   * 但预览不该刷 11 条装配日志——提交路径不传此参数,日志行为不变。
+   */
+  silent?: boolean;
 }
 
 export interface DerivativeFirstFrame {
@@ -709,6 +715,10 @@ export function buildUniversalReference(
     getFormatter,
   } = params;
   const maxTotalDuration = params.maxTotalDuration ?? 15;
+  // 静默模式(UI 预览复用本函数时):抑制诊断日志,提交路径行为不变
+  const silent = params.silent === true;
+  const log = (...args: unknown[]) => { if (!silent) console.log(...args); };
+  const warn = (...args: unknown[]) => { if (!silent) console.warn(...args); };
   // 与 creator prepareVideoSubmitDeps 同口径:先按当前分集过滤角色形象照再装配
   const characters = currentEpisodeNumber !== undefined
     ? filterCharacterPortraitsByEpisode(params.characters, currentEpisodeNumber)
@@ -749,7 +759,7 @@ export function buildUniversalReference(
     : models.find((m) => m.supports?.reference_image) ?? currentModelConfig;
   const supportsRefVideo = !!refTargetModelConfig?.supports?.reference_video;
   if (derivativePrevVideoUrl && !supportsRefVideo) {
-    console.warn(`[buildUniversalReference] 衍生片段需要视频延长能力,但模型 ${refTargetModelConfig?.id} 不支持 reference_video,接续将失效`);
+    warn(`[buildUniversalReference] 衍生片段需要视频延长能力,但模型 ${refTargetModelConfig?.id} 不支持 reference_video,接续将失效`);
   }
   const supportsRefAudio = !!(
     refTargetModelConfig?.supports?.reference_audio ||
@@ -769,7 +779,7 @@ export function buildUniversalReference(
       }
       if (type === 'video') {
         if (!supportsRefVideo) {
-          console.warn(`[buildUniversalReference] 模型 ${refTargetModelConfig?.id} 不支持视频参考,已忽略视频附件: ${trimmed}`);
+          warn(`[buildUniversalReference] 模型 ${refTargetModelConfig?.id} 不支持视频参考,已忽略视频附件: ${trimmed}`);
           return trimmed;
         }
         if (!referenceVideos.includes(url)) referenceVideos.push(url);
@@ -777,7 +787,7 @@ export function buildUniversalReference(
       }
       if (type === 'audio') {
         if (!supportsRefAudio) {
-          console.warn(`[buildUniversalReference] 模型 ${refTargetModelConfig?.id} 不支持音频参考,已忽略音频附件: ${trimmed}`);
+          warn(`[buildUniversalReference] 模型 ${refTargetModelConfig?.id} 不支持音频参考,已忽略音频附件: ${trimmed}`);
           return trimmed;
         }
         if (!referenceAudios.includes(url)) referenceAudios.push(url);
@@ -874,15 +884,15 @@ export function buildUniversalReference(
     const tailFrameUrl = episode.firstFrameImageUrl;
     if (useDerivativeDeferredSplice) {
       derivativeFirstFrames.push({ shotIndex: 0, imageUrl: tailFrameUrl });
-      console.log(`[buildUniversalReference] 衍生首帧参考(H3后置拼接): 尾帧不进IR输入, 交给adapter拼接: ${tailFrameUrl}`);
+      log(`[buildUniversalReference] 衍生首帧参考(H3后置拼接): 尾帧不进IR输入, 交给adapter拼接: ${tailFrameUrl}`);
     } else {
       const imgNum = addImageUrl(tailFrameUrl);
       shotFirstFrameMap.set(0, imgNum);
-      console.log(`[buildUniversalReference] 衍生首帧参考: 上一视频尾帧作图${imgNum}（图1 首帧软锚点）`);
+      log(`[buildUniversalReference] 衍生首帧参考: 上一视频尾帧作图${imgNum}（图1 首帧软锚点）`);
     }
   }
   // 首帧参考图收集字段状态诊断
-  console.log('[buildUniversalReference] 首帧参考图诊断:', {
+  log('[buildUniversalReference] 首帧参考图诊断:', {
     episodeId: episode.id, title: episode.title, model: episode.model,
     videoGenerationMode: episode.videoGenerationMode, needsCompliance,
     shots: (episode.shots || []).map((s, i) => ({
@@ -900,14 +910,14 @@ export function buildUniversalReference(
         // 衍生「首帧参考」方式(旧契约):分镜1首帧以衍生尾帧为准(已作图1),跳过其自有首帧参照,
         // 否则 shotFirstFrameMap.set(0, ...) 会覆盖尾帧条目
         if (idx === 0 && isDerivativeFirstFrameMode && !useDerivativeDeferredSplice) {
-          console.log(`[buildUniversalReference] 衍生首帧参考模式: 跳过 shot[0] 自有首帧参照（尾帧已作图1）: ${shot.referenceImageUrl}`);
+          log(`[buildUniversalReference] 衍生首帧参考模式: 跳过 shot[0] 自有首帧参照（尾帧已作图1）: ${shot.referenceImageUrl}`);
           return;
         }
         // pilot:恒为公网 URL(creator 此处有合规 asset:// 替换,已裁剪)
         const refUrl = shot.referenceImageUrl;
         const imgNum = addImageUrl(refUrl);
         shotFirstFrameMap.set(idx, imgNum);
-        console.log(`[buildUniversalReference] 普通分镜首帧参考图 shot[${idx}] -> 图${imgNum}: ${refUrl}`);
+        log(`[buildUniversalReference] 普通分镜首帧参考图 shot[${idx}] -> 图${imgNum}: ${refUrl}`);
       }
     });
 
@@ -1053,7 +1063,7 @@ export function buildUniversalReference(
     // 提交链与渲染层同口径:旧标签名字为空/零宽/漂移时按 ID 回源 canonical name
     const canonicalName = (char?.name || name).replace(/[​‌‍﻿]/g, '').trim();
     if (char && canonicalName !== name) {
-      console.warn(`[buildUniversalReference] 角色名按ID回源 id=${charId} 原=${JSON.stringify(name)} 新=${canonicalName}`);
+      warn(`[buildUniversalReference] 角色名按ID回源 id=${charId} 原=${JSON.stringify(name)} 新=${canonicalName}`);
     }
     // 音色提示词只要存在就输出(纯文本描述,不依赖是否选择音色);
     // [音频N] 引用仍要求已选择音色且模型支持音频参考
@@ -1111,7 +1121,7 @@ export function buildUniversalReference(
   const effectiveModel = referenceModel || episode.model || '';
   const effectiveModelConfig = models.find((m) => m.id === effectiveModel);
   const formatter = getFormatter?.(effectiveModelConfig?.provider || '');
-  console.log('[buildUniversalReference] 最终结果:', {
+  log('[buildUniversalReference] 最终结果:', {
     referenceImages: imageUrls,
     shotFirstFrameMap: Array.from(shotFirstFrameMap.entries()),
     referenceModel,
@@ -1122,7 +1132,7 @@ export function buildUniversalReference(
    *  角色/场景列表为空但提示词残留标记 = 数据未加载的坏状态,拒绝提交 */
   const residualRoleMarkers = (processedPrompt.match(/【角色:[^】]*】/g) || []);
   const residualSceneMarkers = (processedPrompt.match(/【场景:[^】]*】/g) || []);
-  console.log(
+  log(
     `[buildUniversalReference] 装配校验 chars=${characters.length} scenes=${scenes.length} ` +
     `refImages=${imageUrls.length} 残留角色标记=${residualRoleMarkers.length} 残留场景标记=${residualSceneMarkers.length}`,
   );
