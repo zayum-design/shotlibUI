@@ -11,6 +11,10 @@ import { getEpisodeDataKey, getEpisodeAssetsKey, getScriptAssetKey } from '@/mod
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import { idbStorage } from '@/shared/utils/indexedDbStorage';
 import { loadEpisodeDataFromStorage } from '@/modules/create/drama/workflow/stores/workflowStore.storage';
+import {
+  exportMinimaxH3IrApi,
+  type IrExportRow,
+} from '@/modules/create/drama/workflow/api/episodeApi';
 import { extractDramaAssets, saveGeneratedAssets } from '@/shared/utils/generatedAssetsHistory';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { buildUrl } from '@/shared/config/api';
@@ -485,6 +489,36 @@ export function useWorkflowSync(projectId: string | undefined) {
         episodes: state.episodes,
       };
 
+      // 导出片段 IR 优化内容(2026-11-06):IR 存在后端专用表 minimaxh3_prompt_cache,
+      // 不在前端 store 里,导出 JSON 原本完全不含 IR(导入后每次生成都要重跑 IR,
+      // 一次 ¥5-7/片段)。这里按片段 id 批量取回,随导出一并带走。
+      // 失败无害:导出仍照常进行,只是本次不含 IR。
+      const irData: Record<string, IrExportRow> = {};
+      try {
+        const shotIds: string[] = [];
+        for (const epNum of episodeList) {
+          const epData = episodesData[epNum] as
+            | { episodes?: Array<{ id?: string }> }
+            | undefined;
+          for (const ep of epData?.episodes || []) {
+            if (ep?.id) shotIds.push(ep.id);
+          }
+        }
+        if (shotIds.length > 0) {
+          const irRes = await exportMinimaxH3IrApi(shotIds);
+          if (irRes?.success && Array.isArray(irRes.data)) {
+            for (const row of irRes.data) {
+              if (row?.episodeId) irData[row.episodeId] = row;
+            }
+            console.log(
+              `[导出诊断] IR 行 ${irRes.data.length}/${shotIds.length} 已随导出携带`,
+            );
+          }
+        }
+      } catch (e) {
+        console.warn('[buildCompleteProjectData] 导出 IR 内容失败(不影响本次导出):', e);
+      }
+
       const projectData = {
         version: 2,
         category: 'workflow',
@@ -495,6 +529,8 @@ export function useWorkflowSync(projectId: string | undefined) {
         episodeList,
         episodeIdMap,
         currentEpisodeData,
+        // 片段 IR 优化内容(键=片段 id;导入时经 shotIdMap 重映射到新片段 id)
+        irData,
         exportedAt: Date.now(),
       };
 

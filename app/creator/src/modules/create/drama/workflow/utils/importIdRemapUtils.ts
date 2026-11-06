@@ -88,6 +88,7 @@ export function remapEpisodeIds(
   charIdMap: Map<string, string>,
   sceneIdMap: Map<string, string>,
   propIdMap?: Map<string, string>,
+  shotIdMap?: Map<string, string>,
 ): any {
   if (!episodeData || typeof episodeData !== 'object') return episodeData;
 
@@ -100,8 +101,13 @@ export function remapEpisodeIds(
       const newEpisode = { ...episode };
 
       // 为 episode 本身生成新 id
+      // 记录旧→新映射(2026-11-06):IR 优化内容按**片段 id** 索引
+      // (后端 minimaxh3_prompt_cache.episode_id 即此 id),导入时片段 id 换新,
+      // 必须靠此映射把导出的 IR 行迁到新片段 id 上,否则 IR 行全部成孤儿。
       if (newEpisode.id) {
+        const oldId = newEpisode.id;
         newEpisode.id = generateId();
+        shotIdMap?.set(oldId, newEpisode.id);
       }
 
       // 重映射 shots
@@ -193,6 +199,13 @@ export interface RemappedImportData {
   charIdMap: Map<string, string>;
   sceneIdMap: Map<string, string>;
   propIdMap: Map<string, string>;
+  /**
+   * 片段 id 重映射(旧 id → 新 id,2026-11-06 新增)
+   *
+   * IR 优化内容按片段 id 索引(后端 minimaxh3_prompt_cache.episode_id 即片段 id),
+   * 导入时片段 id 被重新生成 → 靠此映射把导出的 IR 行迁到新片段 id 上。
+   */
+  shotIdMap: Map<string, string>;
 }
 
 /**
@@ -212,6 +225,8 @@ export function remapImportedIds(
 ): RemappedImportData {
   const charIdMap = new Map<string, string>();
   const sceneIdMap = new Map<string, string>();
+  /** 片段 id 映射(旧→新):IR 优化内容按片段 id 索引,导入时据此迁移(2026-11-06) */
+  const shotIdMap = new Map<string, string>();
 
   // 1. 为 characters 生成新 ID
   const newAssets = JSON.parse(JSON.stringify(assets || {}));
@@ -266,14 +281,15 @@ export function remapImportedIds(
   }
 
   // 4. 重映射所有分集数据中的 shots 和 prompt
+  // shotIdMap 一并累积:IR 优化内容按片段 id 索引,导入时靠它把 IR 行迁到新片段 id
   const newEpisodesData: Record<number, any> = {};
   for (const [epNum, epData] of Object.entries(episodesData || {})) {
-    newEpisodesData[Number(epNum)] = remapEpisodeIds(epData, charIdMap, sceneIdMap, propIdMap);
+    newEpisodesData[Number(epNum)] = remapEpisodeIds(epData, charIdMap, sceneIdMap, propIdMap, shotIdMap);
   }
 
   // 4.1 重映射 currentEpisodeData（与 episodesData 使用同一套 charIdMap/sceneIdMap，确保回退路径 ID 一致）
   const newCurrentEpisodeData = currentEpisodeData
-    ? remapEpisodeIds(currentEpisodeData, charIdMap, sceneIdMap, propIdMap)
+    ? remapEpisodeIds(currentEpisodeData, charIdMap, sceneIdMap, propIdMap, shotIdMap)
     : {};
 
   // 5. 清空 episodeIdMap（后端 episode 需重新创建），但保留当前用户已有的映射
@@ -287,5 +303,6 @@ export function remapImportedIds(
     charIdMap,
     sceneIdMap,
     propIdMap,
+    shotIdMap,
   };
 }

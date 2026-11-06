@@ -15,6 +15,14 @@ import { getEpisodeDataKey, getProjectAssetsKey } from '@/modules/create/drama/w
 import { saveGuard } from '@/modules/create/drama/workflow/utils/workflowSaveGuard';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import { remapImportedIds } from '@/modules/create/drama/workflow/utils/importIdRemapUtils';
+import {
+  importMinimaxH3IrApi,
+  type IrExportRow,
+  type IrImportRow,
+} from '@/modules/create/drama/workflow/api/episodeApi';
+import { buildUniversalReferenceRequest } from '@/modules/create/drama/workflow/stores/workflowStore.episode.utils';
+import { getVideoPromptFormatter } from '@/modules/create/drama/workflow/providers/video-prompt-factory';
+import { filterCharacterPortraitsByEpisode } from '@/modules/create/drama/workflow/utils/workflowUtils';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import {
   extractScriptText,
@@ -506,6 +514,103 @@ async function ensureCharacterImageAssets(
     }
   } catch (e) {
     console.error('[ensureCharacterImageAssets] 异常:', e);
+  }
+}
+
+/**
+ * 导入片段 IR 优化内容（2026-11-06）
+ *
+ * IR 优化结果存在后端专用表（按**前端片段 id** 索引），导出 JSON 原本不含 IR，
+ * 导入后每次生成都要重跑 IR（一次 ¥5-7/片段）。本函数把导出的 IR 行迁到
+ * 导入后的新片段 id，并按**导入后的新状态**重算行可用性所需的两项快照：
+ * - 参考图 URL 序列（图片已转存 → URL 变 → 签名必变）
+ * - 片段提示词（角色/场景 id 已重映射 → prompt 变；反AI后缀由后端权威模板补）
+ *
+ * 降级：数据不全时以失效态落库并保留产物供查看，不抛错、不阻断导入，
+ * 下次生成自动重跑 IR（与原行为一致，只是产物不丢）。
+ */
+async function importIrRows(
+  rawIrData: Record<string, IrExportRow> | undefined,
+  shotIdMap: Map<string, string>,
+  cleanedEpisodesData: Record<number, any>,
+  characters: any[],
+  scenes: any[],
+  props: any[],
+  videoModels: any[],
+  currentEpisodeNumber: number | undefined,
+  episodeMaxDuration: number,
+  styleHints: Array<string | undefined>,
+): Promise<void> {
+  const entries = Object.entries(rawIrData || {});
+  if (entries.length === 0) return;
+  try {
+    const rows: IrImportRow[] = [];
+    for (const [oldShotId, irRow] of entries) {
+      const newShotId = shotIdMap.get(oldShotId);
+      if (!newShotId || !irRow?.processedPrompt) continue;
+      // 按新片段 id 找到该片段（IR 索引的是片段 id，不是分集号）
+      let shot: any = null;
+      for (const epData of Object.values(cleanedEpisodesData)) {
+        const found = (epData as any)?.episodes?.find((e: any) => e?.id === newShotId);
+        if (found) {
+          shot = found;
+          break;
+        }
+      }
+      if (!shot) continue;
+      // 片段级参考装配（与视频提交路径同口径）：拿到导入后的新参考图 URL 序列。
+      // 装配函数的入参是「片段(episode)」结构：含 shots[]/videoPrompt/model ——
+      // 单个片段对象本身即该结构（分集数据里的 episodes[] 元素就是片段）。
+      let referenceImageUrls: string[] = [];
+      let videoPrompt = '';
+      try {
+        const episodeCharacters = filterCharacterPortraitsByEpisode(
+          characters,
+          currentEpisodeNumber ?? 1,
+        );
+        const refData = buildUniversalReferenceRequest(
+          shot,
+          episodeCharacters,
+          scenes,
+          videoModels,
+          getVideoPromptFormatter,
+          undefined,
+          characters,
+          episodeMaxDuration,
+          props,
+          '',
+          currentEpisodeNumber ?? 1,
+          styleHints,
+          true,
+        );
+        referenceImageUrls = refData.referenceImages || [];
+        videoPrompt = refData.processedPrompt || '';
+      } catch (e) {
+        console.warn('[导入] IR 参考图现算失败(该行将降级):', e);
+      }
+      rows.push({
+        episodeId: newShotId,
+        modelVariant: irRow.modelVariant,
+        promptSnapshot: irRow.promptSnapshot || '',
+        processedPrompt: irRow.processedPrompt,
+        duration: Number(irRow.duration) || 5,
+        ratio: irRow.ratio || '',
+        imagesSig: irRow.imagesSig,
+        irBackend: irRow.irBackend || 'official',
+        referenceImageUrls,
+        videoPrompt,
+      });
+    }
+    if (rows.length === 0) {
+      console.log('[导入] 无可迁移的 IR 行');
+      return;
+    }
+    const res = await importMinimaxH3IrApi(rows);
+    console.log(
+      `[导入] IR 内容导入完成:提交 ${rows.length} 行,后端回报可用 ${res?.data?.imported ?? 0} / 降级 ${res?.data?.degraded ?? 0}`,
+    );
+  } catch (e) {
+    console.warn('[导入] IR 内容导入失败(不影响其余导入):', e);
   }
 }
 
@@ -1074,6 +1179,7 @@ async function applyV2ProjectData(
     episodesData: remappedEpisodesData,
     episodeIdMap: remappedEpisodeIdMap,
     currentEpisodeData: remappedCurrentEpisodeDataRaw,
+    shotIdMap,
   } = remapImportedIds(rawAssets, rawEpisodesData, undefined, currentEpisodeData);
 
   // 关键修复：导入的数据中 assetId 指向原项目，需清除，避免写入新项目后解析失败
@@ -1454,6 +1560,27 @@ async function applyV2ProjectData(
       }
       syncDone += 1;
       reportSyncProgress();
+    }
+
+    // 导入片段 IR 优化内容（2026-11-06）：必须在**所有分集保存到后端之后**——
+    // 参考图 URL 转存完成后才算得出最终值（签名依赖 URL），
+    // 否则导入的 IR 行签名不匹配 → 行看似已优化实则失效（等于没导入）。
+    try {
+      const st = useWorkflowStore.getState();
+      await importIrRows(
+        data.irData,
+        shotIdMap,
+        cleanedEpisodesData,
+        (cleanedAssets?.characters || []) as any[],
+        (cleanedAssets?.scenes || []) as any[],
+        (cleanedAssets?.props || []) as any[],
+        (cleanedAssets?.videoModels || st.videoModels || []) as any[],
+        st.currentEpisodeNumber,
+        st.episodeMaxDuration || 15,
+        [st.subStyleHint || undefined, st.artStylePromptHint || undefined],
+      );
+    } catch (e) {
+      console.warn('[导入] IR 内容导入失败(不影响其余导入):', e);
     }
     return failedEpisodes;
   } finally {

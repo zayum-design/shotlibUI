@@ -50,6 +50,8 @@ export const API_ENDPOINTS = {
   EPISODE_MINIMAXH3_IR_PREPROCESS: "/api/creator/episode/{id}/minimaxh3-ir-preprocess",
   MINIMAXH3_IR_LOGS: "/api/creator/episode/minimaxh3-ir/logs",
   MINIMAXH3_IR_STATUS: "/api/creator/episode/minimaxh3-ir/status",
+  MINIMAXH3_IR_EXPORT: "/api/creator/episode/minimaxh3-ir/export",
+  MINIMAXH3_IR_IMPORT: "/api/creator/episode/minimaxh3-ir/import",
   EPISODE_FIRST_FRAME: "/api/creator/episode/{id}/first-frame",
   EPISODE_LAST_FRAME: "/api/creator/episode/{id}/last-frame",
   EPISODE_COMPOSE: "/api/creator/episode/compose",

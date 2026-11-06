@@ -46,6 +46,17 @@ export class MinimaxH3PromptCacheEntity {
   @Column({ type: 'varchar', length: 64, name: 'images_sig', default: '' })
   images_sig: string;
 
+  /**
+   * 参考图 URL 序列(JSON 数组字符串,2026-11-06 新增)
+   *
+   * 用途:工作流导出/导入携带 IR 优化内容。images_sig 是哈希,单靠它无法在导入后
+   * 重建签名(导入时图片被转存 → URL 变 → 哈希必变)。存下 URL 序列,导入侧才能
+   * 按**新 URL** 重算 sig,使导入的 IR 行真正可命中缓存(省一次 MiniMax IR 调用)。
+   * 旧行为空数组(不影响行可用性判定,仅影响导入重建能力)。
+   */
+  @Column({ type: 'text', name: 'reference_image_urls', nullable: true })
+  reference_image_urls: string | null;
+
   /** 在途 MiniMax IR 任务 ID(轮询被一键清空/片段取消中止时保留,重启后续查复用,终态清空) */
   @Column({ type: 'varchar', length: 64, name: 'pending_task_id', nullable: true })
   pending_task_id: string | null;

@@ -142,8 +142,14 @@ const H3_ACCEL_DEFAULTS = {
   sparseEnd: 0.8,
   /** 低于该 token 数保持 dense(短片段本来就不受益) */
   sparseMinTokens: 12288,
-  /** 每个 query block 额外精确 attend 的 token 数(256 最接近 dense,0 最快) */
-  sparseExtraTokens: 512,
+  /**
+   * 每个 query block 额外精确 attend 的 token 数
+   *
+   * ⚠️ 服务端硬上限 **256**(服务器 object_info 实测 min:0/max:256/step:64;
+   * 提交 512 会被 ComfyUI 以 `sparse: extra_tokens` 拒绝——节点ID:字段名 形式)。
+   * 取 max 值 256(tooltip 原文 "256 recommended",0=最快但质量降)。
+   */
+  sparseExtraTokens: 256,
   /** H3 专用:packed text/audio/reference 行精确 attend */
   sinkConditioning: 'exact_kv_and_rows',
   /** ComfyUI 官方 INT8 attention;改 'pytorch attention' 即回退 P1 */

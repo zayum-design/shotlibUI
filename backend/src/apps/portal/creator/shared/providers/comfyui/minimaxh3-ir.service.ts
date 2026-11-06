@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { Repository, In } from 'typeorm';
 import { createHash } from 'crypto';
 import { MinimaxH3PromptCacheEntity } from './entities/minimaxh3-prompt-cache.entity';
 import { ModelConfigService } from '../model-config.service';
@@ -116,6 +116,66 @@ export interface MinimaxH3IrInputs {
   imageRoles: string[];
   /** 参考媒体签名:换首/尾帧/参考图同样视为失效(与 prompt 修改同等语义) */
   imagesSig: string;
+}
+
+/**
+ * 导出的 IR 行(2026-11-06,供工作流导出 JSON 携带 IR 优化内容)
+ *
+ * 除产物外含**重建 IR 输入所需的全部要素**:参考图 URL 序列(导入时按新 URL
+ * 重算 images_sig)、提示词快照(导入时角色/场景 id 重映射 → prompt 变 → 须重算)、
+ * 时长/画幅/变体/后端(行可用性校验的其余维度)。
+ */
+export interface IrExportRow {
+  /** 前端片段 id(IR 表 episode_id 即此 id) */
+  episodeId: string;
+  modelVariant: string;
+  promptSnapshot: string;
+  processedPrompt: string | null;
+  irProcessed: boolean;
+  duration: number;
+  ratio: string;
+  imagesSig: string;
+  irBackend: string;
+  /** 参考图 URL 序列:导入侧据此按新 URL 重算 images_sig */
+  referenceImageUrls: string[];
+}
+
+/**
+ * 导入的 IR 行(2026-11-06)
+ *
+ * referenceImageUrls / promptSnapshot 由**导入侧**按导入后的新状态提供
+ * (URL 转存后已变、角色/场景 id 重映射后 prompt 已变)——
+ * 后端据此重算 images_sig 与快照,使导入的 IR 行真正可命中缓存。
+ */
+export interface IrImportRow {
+  episodeId: string;
+  modelVariant: string;
+  promptSnapshot: string;
+  processedPrompt: string | null;
+  duration: number;
+  ratio: string;
+  imagesSig?: string;
+  irBackend: string;
+  /** 导入后的新参考图 URL 序列(用于重算 images_sig) */
+  referenceImageUrls: string[];
+  /**
+   * 导入后的片段提示词(原始,未加反AI后缀)
+   *
+   * 后端据此用**权威的反AI后缀模板**现算 prompt_snapshot ——前端复现会与提交路径
+   * 漂移(反AI后缀是后端 prompt 模板,前端无权威副本)。
+   */
+  videoPrompt?: string;
+}
+
+/** 解析行内参考图 URL 序列(实体存 JSON 数组字符串;旧行为空) */
+function parseRefImageUrls(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((u) => typeof u === 'string' && !!u) : [];
+  } catch {
+    return [];
+  }
 }
 
 // 单次 HTTP 超时与轮询参数(与 Python 节点一致:IR 通常 20~40s,高峰留足 10 分钟)
@@ -973,6 +1033,109 @@ export class MinimaxH3IrService {
     return { modelId: raw.modelId, inputs };
   }
 
+  /**
+   * 导出指定片段的 IR 行(2026-11-06,供工作流导出/导入携带 IR 优化内容)
+   *
+   * 导出内容不只含 processed_prompt,还含**重建 IR 输入所需的全部要素**:
+   * 参考图 URL 序列(转存后 URL 会变,须由导入侧按新 URL 重算 images_sig)、
+   * 提示词快照(导入时角色/场景 id 被重映射 → prompt 变 → 快照须重算)、
+   * 时长/画幅/变体/后端(行可用性校验的其余维度)。
+   *
+   * @param episodeIds 前端片段 id 列表(IR 表 episode_id 即前端片段 id)
+   */
+  async exportRowsByEpisodeIds(episodeIds: string[]): Promise<IrExportRow[]> {
+    const ids = (episodeIds || []).filter(Boolean).slice(0, 500);
+    if (ids.length === 0) return [];
+    const rows = await this.repo.find({ where: { episode_id: In(ids) } });
+    return rows.map((row) => ({
+      episodeId: row.episode_id,
+      modelVariant: row.model_variant,
+      promptSnapshot: row.prompt_snapshot,
+      processedPrompt: row.processed_prompt,
+      irProcessed: row.ir_processed,
+      duration: row.duration,
+      ratio: row.ratio || '',
+      imagesSig: row.images_sig,
+      irBackend: row.ir_backend || 'official',
+      // 参考图 URL 序列:导入侧据此按新 URL 重算 images_sig
+      referenceImageUrls: parseRefImageUrls(row.reference_image_urls),
+    }));
+  }
+
+  /**
+   * 导入 IR 行(2026-11-06)
+   *
+   * 写入前按**导入后的新状态**重算行可用性所需的两个快照:
+   * - images_sig:依赖参考图 URL(导入时图片被转存 → URL 变 → 哈希必变),
+   *   按新 URL 序列重算(口径与 assembleMinimaxH3IrInputs 完全一致);
+   * - prompt_snapshot:依赖片段提示词(导入时角色/场景 id 被重映射 → prompt 变),
+   *   由**后端**用权威的反AI后缀模板现算(前端复现会与提交路径漂移)。
+   *
+   * 优雅降级(方案 C):重算所需数据缺失(参考图 URL 未随行带出/后端不同/
+   * 变体缺失)时,行以 ir_processed=false 落库并保留 processed_prompt 供查看,
+   * 不抛错、不阻断导入;下次生成自动重跑 IR。
+   */
+  async importRows(rows: IrImportRow[]): Promise<{ imported: number; degraded: number }> {
+    const list = (rows || []).filter((r) => !!r?.episodeId);
+    if (list.length === 0) return { imported: 0, degraded: 0 };
+    let imported = 0;
+    let degraded = 0;
+    for (const r of list) {
+      const urls = (r.referenceImageUrls || []).filter(Boolean);
+      // 重算 sig:口径与 assembleMinimaxH3IrInputs 完全一致(r2v 的 roles 恒 reference_image)
+      const backendOk = (r.irBackend || 'official') === IR_BACKEND;
+      const canRecompute =
+        urls.length > 0 && !!r.modelVariant && backendOk && !!r.videoPrompt;
+      // prompt 快照:后端用权威反AI后缀模板现算(与提交路径逐比特一致)
+      let promptSnapshot = '';
+      if (canRecompute) {
+        try {
+          promptSnapshot = this.videoProcessing.appendVideoPromptDirectives(
+            r.videoPrompt || '',
+          );
+        } catch {
+          promptSnapshot = r.videoPrompt || '';
+        }
+      }
+      const imagesSig = canRecompute
+        ? createHash('sha1')
+            .update(
+              `${
+                IR_BACKEND === 'openh3' && IR_OPENH3_MODE === 'direct'
+                  ? IR_DIRECT_SCHEMA_VERSION
+                  : IR_INPUT_SCHEMA_VERSION
+              }\n` +
+                urls.map((u) => `${u}reference_image`).join('\n'),
+            )
+            .digest('hex')
+        : r.imagesSig || '';
+      const existing = await this.repo.findOne({
+        where: { episode_id: r.episodeId },
+      });
+      const row = existing || this.repo.create({ episode_id: r.episodeId });
+      row.model_variant = r.modelVariant || row.model_variant || '';
+      row.ir_backend = r.irBackend || IR_BACKEND;
+      row.prompt_snapshot = promptSnapshot || r.promptSnapshot || '';
+      row.processed_prompt = r.processedPrompt || null;
+      row.duration = Number(r.duration) || row.duration || 5;
+      row.ratio = r.ratio || '';
+      row.images_sig = imagesSig;
+      // 参考图 URL 序列随行落库:下次再导出/导入时据此按新 URL 重算 sig
+      row.reference_image_urls = JSON.stringify(urls);
+      // 重算成功 → 真正可用(命中缓存,省一次 IR 调用);否则降级为失效态(保留产物供查看)
+      row.ir_processed = canRecompute;
+      row.pending_task_id = null;
+      await this.repo.save(row);
+      if (canRecompute) imported += 1;
+      else degraded += 1;
+    }
+    this.emit(
+      'log',
+      `[IR导入] 写入 ${list.length} 行:可用 ${imported} / 降级(保留产物待重跑) ${degraded}`,
+    );
+    return { imported, degraded };
+  }
+
   /** 优化成功后 upsert 专用表(episode_id 唯一,重复写覆盖) */
   private async upsertRow(
     episodeId: string,
@@ -987,6 +1150,9 @@ export class MinimaxH3IrService {
     row.prompt_snapshot = inputs.prompt;
     row.processed_prompt = optimized;
     row.ir_processed = true;
+    // 参考图 URL 序列随行落库(2026-11-06):导出/导入时据此按新 URL 重算 images_sig,
+    // 使导入的 IR 行真正可命中缓存(否则哈希不匹配 → 行看似已优化实则失效)
+    row.reference_image_urls = JSON.stringify(inputs.imageUrls || []);
     row.duration = inputs.duration;
     row.ratio = inputs.ratio || '';
     row.images_sig = inputs.imagesSig;

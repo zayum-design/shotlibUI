@@ -48,6 +48,7 @@ import { VIDEO_JOB_MAX_POLL_WAKES } from '@/shared/ai/processors/ai-job.processo
 import { AiGenerationUtilsService } from '@/shared/application/services/ai-generation-utils.service';
 import { CreatorLlmTaskService } from '@/shared/task-history/creator-llm-task.service';
 import { MinimaxH3IrService } from '@/shared/providers/comfyui/minimaxh3-ir.service';
+import type { IrImportRow } from '@/shared/providers/comfyui/minimaxh3-ir.service';
 import { PromptLoaderService } from '@/shared/ai/application/services/prompt-loader.service';
 import { StylePresetService } from '@/shared/application/services/style-preset.service';
 
@@ -1603,6 +1604,43 @@ export class EpisodesController {
   async getMinimaxH3IrDetail(@Param('id') id: string): Promise<any> {
     const detail = await this.minimaxH3Ir.getIrDetail(id);
     return { success: true, data: detail };
+  }
+
+  @Get('minimaxh3-ir/export')
+  @ApiOperation({
+    summary: '批量导出片段 IR 优化内容(工作流导出携带 IR 用)',
+    description:
+      '按前端片段 id 批量查 minimaxh3_prompt_cache 行(含参考图 URL 序列,' +
+      '供导入侧按新 URL 重算签名,使导入的 IR 行真正可命中缓存)',
+  })
+  async exportMinimaxH3Ir(
+    @Query('episodeIds') episodeIds?: string,
+  ): Promise<any> {
+    const ids = (episodeIds || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const rows = await this.minimaxH3Ir.exportRowsByEpisodeIds(ids);
+    return { success: true, data: rows };
+  }
+
+  @Post('minimaxh3-ir/import')
+  @ApiOperation({
+    summary: '导入片段 IR 优化内容(工作流导入恢复 IR 用)',
+    description:
+      '按导入后的新状态(参考图 URL 已转存、角色/场景 id 已重映射)写入 IR 行:' +
+      '后端据此重算签名与快照 → 行真正可用(命中缓存,省一次 IR 调用);' +
+      '数据不足时优雅降级(保留产物供查看,下次生成自动重跑)',
+  })
+  async importMinimaxH3Ir(
+    @Body() body: { rows?: IrImportRow[] },
+  ): Promise<any> {
+    const rows = body?.rows || [];
+    console.log(
+      `[API] POST /api/creator/episode/minimaxh3-ir/import rows=${rows.length}`,
+    );
+    const result = await this.minimaxH3Ir.importRows(rows);
+    return { success: true, data: result };
   }
 
   @Post(':id/minimaxh3-ir-preprocess')

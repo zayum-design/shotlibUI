@@ -644,6 +644,75 @@ export async function fetchEpisodeIrDetailApi(
   );
 }
 
+/**
+ * 导出的 IR 行(2026-11-06,工作流导出携带 IR 优化内容)
+ *
+ * 除产物外含**重建 IR 输入所需的全部要素**:参考图 URL 序列(导入时图片被转存
+ * → URL 变 → 签名必变,须按新 URL 重算)、提示词快照(导入时角色/场景 id 被
+ * 重映射 → prompt 变 → 快照须重算)、时长/画幅/变体/后端。
+ */
+export interface IrExportRow {
+  /** 前端片段 id(IR 表 episode_id 即此 id) */
+  episodeId: string;
+  modelVariant: string;
+  promptSnapshot: string;
+  processedPrompt: string | null;
+  irProcessed: boolean;
+  duration: number;
+  ratio: string;
+  imagesSig: string;
+  irBackend: string;
+  /** 参考图 URL 序列:导入侧据此按新 URL 重算签名 */
+  referenceImageUrls: string[];
+}
+
+/**
+ * GET /api/creator/episode/minimaxh3-ir/export?episodeIds=a,b,c
+ * 批量导出片段 IR 优化内容(工作流导出用)
+ */
+export async function exportMinimaxH3IrApi(
+  episodeIds: string[],
+): Promise<ApiResponse<IrExportRow[]>> {
+  const ids = episodeIds.filter(Boolean).join(',');
+  return apiRequest<ApiResponse<IrExportRow[]>>(
+    `${API_ENDPOINTS.MINIMAXH3_IR_EXPORT}?episodeIds=${encodeURIComponent(ids)}`,
+    { method: 'GET' },
+  );
+}
+
+/**
+ * 导入的 IR 行(2026-11-06)
+ *
+ * referenceImageUrls / promptSnapshot 由**导入侧**按导入后的新状态提供
+ * (URL 已转存、角色/场景 id 已重映射)——后端据此重算签名与快照,
+ * 使导入的 IR 行真正可命中缓存(省一次 MiniMax IR 调用)。
+ */
+export interface IrImportRow {
+  episodeId: string;
+  modelVariant: string;
+  promptSnapshot: string;
+  processedPrompt: string | null;
+  duration: number;
+  ratio: string;
+  imagesSig?: string;
+  irBackend: string;
+  /** 导入后的新参考图 URL 序列(用于重算签名) */
+  referenceImageUrls: string[];
+}
+
+/**
+ * POST /api/creator/episode/minimaxh3-ir/import
+ * 导入片段 IR 优化内容(工作流导入恢复 IR 用)
+ */
+export async function importMinimaxH3IrApi(
+  rows: IrImportRow[],
+): Promise<ApiResponse<{ imported: number; degraded: number }>> {
+  return apiRequest<ApiResponse<{ imported: number; degraded: number }>>(
+    API_ENDPOINTS.MINIMAXH3_IR_IMPORT,
+    { method: 'POST', body: { rows } },
+  );
+}
+
 export interface QueryVideoTaskResponse {
   videoUrl: string;
   videoUrls?: string[];

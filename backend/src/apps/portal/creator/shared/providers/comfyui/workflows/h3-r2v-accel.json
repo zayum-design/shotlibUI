@@ -50,7 +50,7 @@
    "end_percent": 0.8,
    "dense_blocks": "",
    "min_tokens": 12288,
-   "extra_tokens": 512,
+   "extra_tokens": 256,
    "sink_conditioning": "exact_kv_and_rows",
    "verbose": true
   }

@@ -54,9 +54,26 @@ describe('H3 加速变体工作流模板', () => {
     // 2026-11-06 画质实测:end_percent=1.0 时末段也在稀疏 → 远景人脸发糊;
     // 封顶 0.8 让最后 20% 回到 dense(此值同时是 adapter 运行时覆盖的默认值)
     expect(sparse.inputs['end_percent']).toBe(0.8);
-    // 更密的稀疏阈值 + 更多额外精确 attend token
+    // 更密的稀疏阈值
     expect(sparse.inputs['selection.tau']).toBe(1.0);
-    expect(sparse.inputs['extra_tokens']).toBe(512);
+    // extra_tokens 服务端硬上限 256(提交 512 会被 ComfyUI 以 `sparse: extra_tokens` 拒绝)
+    expect(sparse.inputs['extra_tokens']).toBe(256);
+  });
+
+  it('稀疏参数全部落在服务端合法区间内(防超限被拒:2026-11-06 实测 extra_tokens=512 被拒)', () => {
+    const wf = injectWorkflow(loadWorkflowTemplate('h3-r2v-accel'), params);
+    const sparse = wf['sparse'];
+    const inputs = sparse.inputs as Record<string, unknown>;
+    // 服务端 object_info 实测边界(BlockSparseAttention):
+    // start_percent/end_percent ∈ [0,1]; min_tokens ∈ [0,1048576]; extra_tokens ∈ [0,256]
+    const inRange = (v: unknown, min: number, max: number) =>
+      typeof v === 'number' && v >= min && v <= max;
+    expect(inRange(inputs['start_percent'], 0, 1)).toBe(true);
+    expect(inRange(inputs['end_percent'], 0, 1)).toBe(true);
+    expect(inRange(inputs['min_tokens'], 0, 1048576)).toBe(true);
+    expect(inRange(inputs['extra_tokens'], 0, 256)).toBe(true);
+    // 稀疏窗口必须留出末段 dense(远景人脸细节在最后几步定形)
+    expect(Number(inputs['end_percent'])).toBeLessThan(1);
   });
 
   it('INT8 attention 后端节点正确串在 guider/scheduler 的 model 链路上', () => {
