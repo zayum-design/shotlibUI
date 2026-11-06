@@ -1486,8 +1486,19 @@ applyEpisodePromptChanges: async (items: EpisodePromptChangeItem[]) => {
       const prevEpisodeRaw = [...(state.episodes || [])].filter(
         (e: any) => !e.deleted && !itemDeletes.has(e.id),
       ).pop();
-      const castOf = (text: string): string[] =>
-        Array.from(text.matchAll(/【\s*角色\s*[:：]\s*([^】（]+)/g)).map((m) => m[1].trim());
+      const castOf = (text: string): string[] => {
+        // 出镜角色提取：兼容两种标记形态
+        // ① 老格式 `【角色:名】` ② 新契约令牌 `@角色:名(年龄,形象照名)@`
+        // 缺 continuity 时的机械兜底靠它判断首末镜角色交集——新契约下 LLM 不再输出【角色:】，
+        // 不补令牌识别会让交集恒空、兜底退化成「只看同场景」（2026-11-06 契约升级）
+        const names = Array.from(
+          text.matchAll(/【\s*角色\s*[:：]\s*([^】（]+)/g),
+        ).map((m) => m[1].trim());
+        names.push(
+          ...Array.from(text.matchAll(/@角色[:：]([^@（()）]+)/g)).map((m) => m[1].trim()),
+        );
+        return Array.from(new Set(names.filter(Boolean)));
+      };
       const prevEpisodeShots = (prevEpisodeRaw?.shots || []).map((s: any) => s?.rawPrompt || s?.prompt || '');
       const prevEpisodeCast = castOf(prevEpisodeShots[prevEpisodeShots.length - 1] || '');
       const curCast = castOf(rawShots.map((s: any) => s?.prompt || '')[0] || '');

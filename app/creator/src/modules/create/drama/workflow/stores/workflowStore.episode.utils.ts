@@ -5,6 +5,13 @@ import type { Character, Scene, Episode, ModelConfig } from '@/shared/types/inde
 import { getComplianceHelpers, readAnyCompliance } from '../providers/compliance-factory';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { buildUrl } from '@/shared/config/api';
+import {
+  convertCharacterTokens,
+  parseCharacterTokenBody,
+  protectDialogueSegments,
+  restoreDialogueSegments,
+  stripMarkersInDialogue,
+} from '@/shared/utils/characterTokenUtils';
 
 // ========== 视频提示词统一约束后缀 ==========
 // 提交视频生成时统一追加到提示词末尾，不再要求 LLM 写在 prompt 里、
@@ -213,7 +220,15 @@ export function withDerivativeGuidance(prompt: string, guidance: string): string
  */
 export function stripPromptToText(prompt: string): string {
   if (!prompt) return prompt;
-  return prompt
+  // 角色令牌（2026-11-06 契约升级）先剥成纯文本：首尾帧视频提示词里不应出现角色标记，
+  // 万一 LLM 写了令牌也不能原样送到视频模型（与 @<role> 的处理口径一致 → 只留角色名）
+  const tokenStripped = prompt.includes('@角色')
+    ? prompt.replace(/@角色[:：]([^@]{1,200}?)@/g, (_m, body: string) => {
+        const parsed = parseCharacterTokenBody(body);
+        return parsed ? parsed.name : '';
+      })
+    : prompt;
+  return tokenStripped
     .replace(/@<role\s+[^>]*>([^<]*)(?:<img[^>]*>)?<\/role>/g, '$1')
     .replace(/[@#]<scene\s+[^>]*>([^<]*)(?:<img[^>]*>)?<\/scene>/g, '$1')
     .replace(/@<portrait\s+[^>]*>([^<]*)(?:<img[^>]*>)?<\/portrait>/g, '$1')
@@ -252,6 +267,17 @@ export function normalizePortraitLookupName(name: string): string {
 export function convertPromptToHtml(prompt: string, characters: Character[], scenes: Scene[], props?: { id: string; name: string; imageUrls?: string[]; resolvedImageUrls?: string[] }[], currentEpisodeNumber?: number): string {
   if (!prompt) return prompt;
 
+  // 0. 对白区域处理（自愈 + 保护）——必须最先：
+  //    0.1 自愈：把 {…} 里已被注入的标签剥回纯文本
+  //         （存量脏数据：修复前生成的片段，台词里被塞进了 @<role>/【角色:】；
+  //           台词是配音/字幕原文，混入标签就是脏数据）
+  //    0.2 保护：{…} 整段占位，后续第 4/5/5a/6/6b 步的替换链一律不进入
+  //    ——后端已 protect 过一次，但前端是最后一公里，必须再 protect 一次，
+  //      否则后端的保护会被前端第 6 步（裸角色名替换）抵消。
+  const dialogueHealed = stripMarkersInDialogue(prompt);
+  const { text: dialogueProtected, segments: dialogueSegments } =
+    protectDialogueSegments(dialogueHealed);
+
   // 1. 已有的 role/scene/portrait/ref 标签用占位符保护（归一化、剔除内部 <img>），
   //    而不是剥离成纯文本再走名称重匹配。原因：
   //    - 衍生场景标签不再使用；尾帧图已不作为参考图提交，衍生关系由 episode.isDerivative 标记
@@ -264,7 +290,7 @@ export function convertPromptToHtml(prompt: string, characters: Character[], sce
     protectedTags.set(placeholder, tag);
     return placeholder;
   };
-  let htmlPrompt = prompt
+  let htmlPrompt = dialogueProtected
     .replace(/@<role(\s+[^>]*)?>([^<]*)(?:<img[^>]*>)?<\/role>/g, (_m, attrs: string, name: string) =>
       protect(`@<role${attrs || ''}>${name}</role>`))
     .replace(/[@#]<scene(\s+[^>]*)?>([^<]*)(?:<img[^>]*>)?<\/scene>/g, (_m, attrs: string, name: string) =>
@@ -285,6 +311,21 @@ export function convertPromptToHtml(prompt: string, characters: Character[], sce
   const sceneMap = new Map<string, string>();
   for (const scene of scenes) {
     if (scene.name) sceneMap.set(scene.name, scene.id);
+  }
+
+  // 2b. 角色令牌还原（2026-11-06 契约升级）：
+  //     新契约下 LLM 在角色首次出现时输出 `@角色:名(年龄,形象照名)@`，
+  //     这里**先转成老格式** `【角色:@<role character-id>名</role>】（年龄，【形象照:照名】）`，
+  //     再交给第 4 步的既有解析链处理 —— 单一解析链，老数据行为完全不变。
+  //     （老格式 `【角色:名】（…）` 无令牌时本步是 no-op）
+  if (htmlPrompt.includes('@角色')) {
+    const converted = convertCharacterTokens(htmlPrompt, characters);
+    if (converted.unresolved.length > 0) {
+      console.warn(
+        `[convertPromptToHtml] 角色令牌未匹配到清单角色，已降级为纯文本: ${converted.unresolved.join(' | ')}`,
+      );
+    }
+    htmlPrompt = converted.text;
   }
 
   // 道具名 -> 图片URL 映射（【道具:名】→ !<ref> 标签，下游管线自动收集为参考图）
@@ -413,6 +454,9 @@ export function convertPromptToHtml(prompt: string, characters: Character[], sce
   for (const [placeholder, tag] of protectedTags) {
     htmlPrompt = htmlPrompt.replace(placeholder, tag);
   }
+
+  // 7b. 还原对白区域（最后一步：台词原文必须逐字回到原位，一个标记都不许有）
+  htmlPrompt = restoreDialogueSegments(htmlPrompt, dialogueSegments);
 
   // 8. 清理多余空白
   return htmlPrompt.replace(/\s+/g, ' ').trim();
@@ -671,6 +715,23 @@ export function injectPortraitMarkers(
 ): string {
   if (!text) return text;
   let result = text;
+
+  // 角色令牌先规范化（2026-11-06 契约升级）：
+  // 新契约下 LLM 输出 `@角色:名(年龄,形象照名)@`，本函数的兜底注入只认
+  // `【角色:名】` 与裸 `@<role>` 两种形态 —— 不先规范化就识别不到令牌，
+  // 「LLM 漏标形象照」的兜底会整个失效。
+  // 规范化后是 `【角色:@<role character-id>名</role>】（年龄，【形象照:照名】）`，
+  // 与老格式同构 → 下面的注入/去重逻辑一行不改。
+  if (result.includes('@角色')) {
+    const converted = convertCharacterTokens(result, characters);
+    if (converted.unresolved.length > 0) {
+      console.warn(
+        `[injectPortraitMarkers] 角色令牌未匹配到清单角色，已降级为纯文本: ${converted.unresolved.join(' | ')}`,
+      );
+    }
+    result = converted.text;
+  }
+
   const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   for (const char of characters) {
     if (!char.name) continue;
@@ -754,6 +815,119 @@ export function injectPortraitMarkers(
     }
   }
   return result;
+}
+
+/**
+ * 创建「片段内标记去重」函数（convert 产物层硬保证）。
+ *
+ * 同一个片段内，场景/角色/形象照的替换标记只在该片段**首次出现处**保留完整形式：
+ * - 角色：首次 = 头像标记 + 括号注释（年龄+形象照）；**后续 = 保留头像标记、剥掉括号注释**
+ *   （2026-11-06 契约升级：用户预期「角色名字依然替换成角色头像」，此前是降级为纯文本）
+ * - 形象照：只保留首次（后续整个剥除）
+ * - 场景：首次保留，后续降级为纯名（场景图是全局前缀/全局收集，后续重复纯属冗余）
+ *
+ * 形态说明（convertPromptToHtml 输出两种形态）：
+ * ① 方括号包裹【角色:@<role…>名</role>】（注释，含【形象照:名】/【场景:#<scene…>】）
+ * ② 裸标签 @<role …>名</role> / #<scene …>名</scene> / @<portrait …>名</portrait>
+ *
+ * 包裹形态先占位保护再处理裸标签（防内嵌标签被二次命中把首镜拆坏）；
+ * 判重优先 character-id / scene-id。
+ *
+ * @returns 去重函数（同一个实例共享判重集合 → 跨 shot 生效）
+ */
+export function createDedupeHtmlMarkers(): (text: string) => string {
+  const htmlSeen = new Set<string>();
+  return (text: string): string => {
+    if (!text) return text;
+    let r = text;
+    const protectedSpans: { placeholder: string; content: string }[] = [];
+    let protectCounter = 0;
+    const protect = (content: string): string => {
+      const placeholder = `__EPDEDUP_${protectCounter++}__`;
+      protectedSpans.push({ placeholder, content });
+      return placeholder;
+    };
+
+    // ① 角色（方括号包裹形态）：重复 → 保留头像标记、剥掉括号注释（形象照只留首次）；首次 → 占位保护
+    r = r.replace(
+      /【角色:(?:@<role\s[^>]*character-id="([^"]+)"[^>]*>)?([^】（]*?)(?:<\/role>)?】(（[^）]*）)?/g,
+      (m, charId: string | undefined, name: string, paren?: string) => {
+        const trimmed = name.replace(/^>/, '').trim();
+        const key = charId ? `c:${charId}` : `ct:${trimmed}`;
+        if (htmlSeen.has(key)) {
+          if (!charId) return trimmed; // 无 character-id（名字未匹配到清单）→ 维持降级纯名
+          return paren ? m.replace(paren, () => '') : m;
+        }
+        htmlSeen.add(key);
+        if (!paren) return protect(m);
+        // 括号内形象照按"角色::照名"判重（同名照不同角色互不干扰）+ 残尾逗号清理
+        const newParen = paren
+          .replace(/【形象照:([^】]+)】/g, (pm, pname: string) => {
+            const pkey = charId ? `p:${charId}` : `p:${trimmed}::${pname.trim()}`;
+            if (htmlSeen.has(pkey)) return '';
+            htmlSeen.add(pkey);
+            return pm;
+          })
+          .replace(/([,，、])\s*）$/, '）');
+        return protect(m.replace(paren, newParen));
+      },
+    );
+    // ② 场景（方括号包裹形态）：重复 → 纯名；首次 → 占位保护
+    r = r.replace(
+      /【场景:(?:#<scene\s[^>]*scene-id="([^"]+)"[^>]*>)?([^】]*?)(?:<\/scene>)?】/g,
+      (m, sceneId: string | undefined, name: string) => {
+        const trimmed = name.replace(/^>/, '').trim();
+        const key = sceneId ? `s:${sceneId}` : `st:${trimmed}`;
+        if (htmlSeen.has(key)) return trimmed;
+        htmlSeen.add(key);
+        return protect(m);
+      },
+    );
+    // ③ 角色（裸标签形态）：重复 → 保留头像标记（2026-11-06 契约升级）
+    r = r.replace(
+      /@<role\s[^>]*character-id="([^"]+)"[^>]*>([^<]*)(?:<img[^>]*>)?<\/role>/g,
+      (m, charId: string, name: string) => {
+        const key = `c:${charId}`;
+        if (htmlSeen.has(key)) return m;
+        htmlSeen.add(key);
+        return m;
+      },
+    );
+    // ④ 场景（裸标签形态）：重复 → 纯名
+    r = r.replace(
+      /#<scene\s[^>]*scene-id="([^"]+)"[^>]*>([^<]*)<\/scene>/g,
+      (m, sceneId: string, name: string) => {
+        const key = `s:${sceneId}`;
+        if (htmlSeen.has(key)) return name;
+        htmlSeen.add(key);
+        return m;
+      },
+    );
+    // ⑤ 形象照（裸标签形态，injectPortraitMarkers 产物）：重复 → 整个剥除
+    r = r.replace(
+      /@<portrait\s[^>]*character-id="([^"]+)"[^>]*>([^<]*)<\/portrait>/g,
+      (m, charId: string) => {
+        const key = `p:${charId}`;
+        if (htmlSeen.has(key)) return '';
+        htmlSeen.add(key);
+        return m;
+      },
+    );
+    // ⑥ 形象照（文本标记形态）：按名判重，重复剥除
+    r = r.replace(/【形象照:([^】]+)】/g, (m, pname: string) => {
+      const key = `pt:${pname.trim()}`;
+      if (htmlSeen.has(key)) return '';
+      htmlSeen.add(key);
+      return m;
+    });
+    // 恢复占位（函数回调防 $ 替换符误解析）
+    for (const { placeholder, content } of protectedSpans) {
+      r = r.replace(placeholder, () => content);
+    }
+    // ⑦ 形象照剥除后的空括号/残尾逗号清理："（28岁，）"→""，"（28岁，"→"（28岁）"
+    r = r.replace(/（(\d+岁)?[,，、]）/g, '').replace(/([,，、])）/g, '）');
+    return r;
+  };
 }
 
 /**

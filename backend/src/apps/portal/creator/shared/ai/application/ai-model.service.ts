@@ -33,6 +33,12 @@ import {
 } from '../../core/utils/shot-translation.utils';
 import { PromptLoaderService } from './services/prompt-loader.service';
 import { LyricsGenerationService } from './services/lyrics-generation.service';
+import {
+  convertCharacterTokens,
+  protectDialogueSegments,
+  restoreDialogueSegments,
+  stripMarkersInDialogue,
+} from '../utils/character-token.util';
 
 
 /**
@@ -2224,8 +2230,21 @@ export class AIModelService {
             const list = (e?.shots || []).map((s: any) => s?.prompt || '');
             return which === 'first' ? (list[0] || '') : (list[list.length - 1] || '');
           };
-          const castOf = (text: string): string[] =>
-            Array.from(text.matchAll(/【\s*角色\s*[:：]\s*([^】（]+)/g)).map((m) => m[1].trim());
+          const castOf = (text: string): string[] => {
+            // 出镜角色提取：兼容两种标记形态
+            // ① 老格式 `【角色:名】` ② 新契约令牌 `@角色:名(年龄,形象照名)@`
+            // 缺 continuity 时的机械兜底靠它判断首末镜角色交集——新契约下 LLM 不再输出【角色:】，
+            // 不补令牌识别会让交集恒空、兜底退化成「只看同场景」（2026-11-06 契约升级）
+            const names = Array.from(
+              text.matchAll(/【\s*角色\s*[:：]\s*([^】（]+)/g),
+            ).map((m) => m[1].trim());
+            names.push(
+              ...Array.from(text.matchAll(/@角色[:：]([^@（()）]+)/g)).map((m) =>
+                m[1].trim(),
+              ),
+            );
+            return Array.from(new Set(names.filter(Boolean)));
+          };
           const prevScene = extractSceneMarker(
             `${prevEp?.description || ''}\n` +
               (prevEp?.shots || [])
@@ -2302,6 +2321,31 @@ export class AIModelService {
     sceneMap: Map<string, SceneInfo>,
   ): string {
     let result = text;
+
+    // ① 对白区域保护：{对白} 是台词原文（送配音/字幕），任何标记都不得注入其中。
+    //    必须最先做——否则下面的令牌还原与裸名替换都会把标签打进台词。
+    const { text: dialogueProtected, segments: dialogueSegments } =
+      protectDialogueSegments(result);
+    result = dialogueProtected;
+
+    // ② 角色令牌 → 老格式（单一解析链：还原后与历史数据形态完全一致，老数据行为不变）
+    if (result.includes('@角色')) {
+      // 角色清单按 id 去重（characterMap 同时存了 name/name.trim 两个键）
+      const tokenCharacters = Array.from(
+        new Map(
+          Array.from(characterMap.values())
+            .filter((c) => c && c.id && c.name)
+            .map((c) => [c.id, { id: c.id, name: c.name }]),
+        ).values(),
+      );
+      const converted = convertCharacterTokens(result, tokenCharacters);
+      if (converted.unresolved.length > 0) {
+        console.warn(
+          `[AIModelService] 角色令牌未匹配到清单角色，已降级为纯文本: ${converted.unresolved.join(' | ')}`,
+        );
+      }
+      result = converted.text;
+    }
 
     // 标记内替换（双保险）：把 【场景:原名】/【角色:原名】 中的原名包裹为带 ID 的图片标签，
     // 让未被前端 convertPromptToHtml 重算的字段（videoPrompt/首尾帧/referencePrompt）
@@ -2423,12 +2467,13 @@ export class AIModelService {
 
     if (sceneAliases.length > 0) {
       // 保护已有的完整标签，避免别名在其内部误匹配导致嵌套/损坏；
-      // 同时保护 【...】 占位符（__BRACKET_N__），避免别名子串在标记恢复后错位
+      // 同时保护 【...】 占位符（__BRACKET_N__）与对白占位符（__DLG_N__），
+      // 避免别名子串在标记恢复后错位
       // （历史提交 8495a8e/2ca3f26/bb89e42 反复出现的标签错位/残留字符根因）
       const aliasProtectedTags = new Map<string, string>();
       let aliasProtectCounter = 0;
       let aliasProtectedText = result.replace(
-        /[@#]<(?:scene|role)(?:\s+[^>]*)?>[\s\S]*?<\/(?:scene|role)>|__BRACKET_\d+__/g,
+        /[@#]<(?:scene|role)(?:\s+[^>]*)?>[\s\S]*?<\/(?:scene|role)>|__BRACKET_\d+__|__※\d+※__/g,
         (match) => {
           const key = `__ALIAS_PROTECT_${aliasProtectCounter++}__`;
           aliasProtectedTags.set(key, match);
@@ -2465,6 +2510,10 @@ export class AIModelService {
     for (const { placeholder, content } of protectedPlaceholders) {
       result = result.replace(placeholder, () => content);
     }
+
+    // ③ 还原对白区域（最后一步：台词原文必须逐字回到原位）
+    //    顺带剥掉台词里被 LLM 误写的标记（契约要求台词纯文本）
+    result = stripMarkersInDialogue(restoreDialogueSegments(result, dialogueSegments));
 
     return result;
   }

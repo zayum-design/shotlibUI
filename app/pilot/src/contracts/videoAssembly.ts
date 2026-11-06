@@ -502,6 +502,54 @@ function replaceOutsideTags(html: string, search: string, replacement: string): 
 }
 
 /**
+ * 对白区域 `{…}` 的占位保护与还原(2026-11-06 角色令牌契约升级)。
+ *
+ * 对白是台词原文(送配音/字幕),任何标记都不得注入其中。
+ * 本文件是 creator 侧同名能力的裁剪副本(creator 版:
+ * app/creator/src/shared/utils/characterTokenUtils.ts)——
+ * 独立 pilot 应用不跨应用引用 creator 源码,故此处内联一份最小实现。
+ *
+ * 说明:本应用不实现角色令牌(@角色:名(年龄,形象照名)@)还原 ——
+ * 片段生成走 /api/creator/episode/generate,后端 enrich 已把令牌还原成老格式,
+ * 前端拿到的永远是老形态,无需再解析。
+ */
+
+/** 把 {…} 里已被注入(或 LLM 误写)的标记剥回纯文本(存量脏数据自愈) */
+function stripMarkersInDialogue(text: string): string {
+  if (!text || !text.includes('{')) return text;
+  return text.replace(/\{[^{}\n]*\}/g, (seg) =>
+    seg
+      .replace(/@<role(?:\s+[^>]*)?>([^<]*)(?:<img[^>]*>)?<\/role>/g, '$1')
+      .replace(/[@#]<scene(?:\s+[^>]*)?>([^<]*)(?:<img[^>]*>)?<\/scene>/g, '$1')
+      .replace(/@<portrait(?:\s+[^>]*)?>([^<]*)(?:<img[^>]*>)?<\/portrait>/g, '$1')
+      .replace(/【角色[:：]([^】]*)】/g, '$1')
+      .replace(/【场景[:：]([^】]*)】/g, '$1')
+      .replace(/【形象照[:：]([^】]*)】/g, '$1')
+      .replace(/【道具[:：]([^】]*)】/g, '$1'),
+  );
+}
+
+/** {…} 整段占位保护(替换链跑完后原样还原) */
+function protectDialogueSegments(text: string): { text: string; segments: string[] } {
+  const segments: string[] = [];
+  if (!text) return { text: text || '', segments };
+  const out = text.replace(/\{[^{}\n]*\}/g, (m) => {
+    segments.push(m);
+    return `__※${segments.length - 1}※__`;
+  });
+  return { text: out, segments };
+}
+
+/** 还原对白占位符 */
+function restoreDialogueSegments(text: string, segments: string[]): string {
+  if (!text || !segments?.length) return text;
+  return text.replace(/__※(\d+)※__/g, (m, idx: string) => {
+    const seg = segments[Number(idx)];
+    return seg !== undefined ? seg : m;
+  });
+}
+
+/**
  * 将角色名、场景名、形象照名、道具名替换为 HTML 格式的标记。
  * 设计原则:显式标记优先 → 标签保护 → 场景/角色/形象照名从长到短替换(只在标签外部)。
  * currentEpisodeNumber:形象照映射只收录本集与未标记分集的形象照(未来分集照不收)。
@@ -516,6 +564,13 @@ export function convertPromptToHtml(
 ): string {
   if (!prompt) return prompt;
 
+  // 0. 对白区域处理(自愈 + 保护)——必须最先:
+  //    后端已 protect 过一次,但前端是最后一公里,必须再 protect 一次,
+  //    否则后端的保护会被本函数第 6 步(裸角色名替换)抵消。
+  const dialogueHealed = stripMarkersInDialogue(prompt);
+  const { text: dialogueProtected, segments: dialogueSegments } =
+    protectDialogueSegments(dialogueHealed);
+
   // 1. 已有的 role/scene/portrait/ref 标签用占位符保护(归一化、剔除内部 <img>)
   const protectedTags = new Map<string, string>();
   let protectIdx = 0;
@@ -524,7 +579,7 @@ export function convertPromptToHtml(
     protectedTags.set(placeholder, tag);
     return placeholder;
   };
-  let htmlPrompt = prompt
+  let htmlPrompt = dialogueProtected
     .replace(/@<role(\s+[^>]*)?>([^<]*)(?:<img[^>]*>)?<\/role>/g, (_m, attrs: string, name: string) =>
       protect(`@<role${attrs || ''}>${name}</role>`))
     .replace(/[@#]<scene(\s+[^>]*)?>([^<]*)(?:<img[^>]*>)?<\/scene>/g, (_m, attrs: string, name: string) =>
@@ -656,6 +711,9 @@ export function convertPromptToHtml(
   for (const [placeholder, tag] of protectedTags) {
     htmlPrompt = htmlPrompt.replace(placeholder, tag);
   }
+
+  // 7b. 还原对白区域(最后一步:台词原文必须逐字回到原位,一个标记都不许有)
+  htmlPrompt = restoreDialogueSegments(htmlPrompt, dialogueSegments);
 
   // 8. 清理多余空白
   return htmlPrompt.replace(/\s+/g, ' ').trim();

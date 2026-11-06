@@ -20,6 +20,12 @@
  * 纯函数、无副作用(仅 console 日志),可单测。
  */
 import type { Character, Scene, Episode, Prop } from '@/modules/create/drama/pilot/contracts/types';
+import {
+  convertCharacterTokens,
+  protectDialogueSegments,
+  restoreDialogueSegments,
+  stripMarkersInDialogue,
+} from '@/shared/utils/characterTokenUtils';
 
 // ========== 模型描述(pilot 侧最小口径) ==========
 /** 视频模型最小描述:与 creator ModelConfig 的已用字段保持结构兼容 */
@@ -522,6 +528,15 @@ export function convertPromptToHtml(
 ): string {
   if (!prompt) return prompt;
 
+  // 0. 对白区域处理(自愈 + 保护)——必须最先:
+  //    0.1 自愈:把 {…} 里已被注入的标签剥回纯文本(存量脏数据)
+  //    0.2 保护:{…} 整段占位,后续替换链一律不进入
+  //    ——后端已 protect 过一次,但前端是最后一公里,必须再 protect 一次,
+  //      否则后端的保护会被本函数第 6 步(裸角色名替换)抵消。
+  const dialogueHealed = stripMarkersInDialogue(prompt);
+  const { text: dialogueProtected, segments: dialogueSegments } =
+    protectDialogueSegments(dialogueHealed);
+
   // 1. 已有的 role/scene/portrait/ref 标签用占位符保护(归一化、剔除内部 <img>)
   const protectedTags = new Map<string, string>();
   let protectIdx = 0;
@@ -530,7 +545,7 @@ export function convertPromptToHtml(
     protectedTags.set(placeholder, tag);
     return placeholder;
   };
-  let htmlPrompt = prompt
+  let htmlPrompt = dialogueProtected
     .replace(/@<role(\s+[^>]*)?>([^<]*)(?:<img[^>]*>)?<\/role>/g, (_m, attrs: string, name: string) =>
       protect(`@<role${attrs || ''}>${name}</role>`))
     .replace(/[@#]<scene(\s+[^>]*)?>([^<]*)(?:<img[^>]*>)?<\/scene>/g, (_m, attrs: string, name: string) =>
@@ -551,6 +566,21 @@ export function convertPromptToHtml(
   const sceneMap = new Map<string, string>();
   for (const scene of scenes) {
     if (scene.name) sceneMap.set(scene.name, scene.id);
+  }
+
+  // 2b. 角色令牌还原(2026-11-06 契约升级):
+  //     新契约下 LLM 在角色首次出现时输出 `@角色:名(年龄,形象照名)@`,
+  //     这里**先转成老格式** `【角色:@<role character-id>名</role>】（年龄，【形象照:照名】）`,
+  //     再交给第 4 步的既有解析链处理 —— 单一解析链,老数据行为完全不变。
+  //     (正常生成路径由后端 enrich 先还原过,本步是兜底)
+  if (htmlPrompt.includes('@角色')) {
+    const converted = convertCharacterTokens(htmlPrompt, characters);
+    if (converted.unresolved.length > 0) {
+      console.warn(
+        `[pilot-videoAssembly] 角色令牌未匹配到清单角色,已降级为纯文本: ${converted.unresolved.join(' | ')}`,
+      );
+    }
+    htmlPrompt = converted.text;
   }
 
   // 道具名 -> 图片URL 映射(【道具:名】→ !<ref> 标签);仅收录有图片的道具
@@ -662,6 +692,9 @@ export function convertPromptToHtml(
   for (const [placeholder, tag] of protectedTags) {
     htmlPrompt = htmlPrompt.replace(placeholder, tag);
   }
+
+  // 7b. 还原对白区域(最后一步:台词原文必须逐字回到原位,一个标记都不许有)
+  htmlPrompt = restoreDialogueSegments(htmlPrompt, dialogueSegments);
 
   // 8. 清理多余空白
   return htmlPrompt.replace(/\s+/g, ' ').trim();
