@@ -299,6 +299,19 @@ async function ensureCharacterImageAssets(
     visitScenes(ep?.scenes);
   }
 
+  // 片段首/尾帧图(fl2v 首尾帧视频的参考媒体):此前**不参与转存**,
+  // 导入后仍指向旧项目 URL → ①fl2v 片段生成时取到旧项目首尾帧(既有缺陷);
+  // ②IR 行签名按旧 URL 算,与生成时的新 URL 不一致 → 行永不命中(审阅发现)。
+  // 这里一并纳入转存,并在转存后回写片段的 firstFrameImageUrl/lastFrameImageUrl。
+  const frameHolders: Array<{ holder: any; key: string }> = [];
+  for (const epData of Object.values(cleanedEpisodesData || {})) {
+    const ep = epData as any;
+    for (const shot of ep?.episodes || []) {
+      if (shot?.firstFrameImageUrl) frameHolders.push({ holder: shot, key: 'firstFrameImageUrl' });
+      if (shot?.lastFrameImageUrl) frameHolders.push({ holder: shot, key: 'lastFrameImageUrl' });
+    }
+  }
+
   // 进度统计：转存批次 + 道具图片批次 + 角色图片批次 + 合规数据写入
   let progressDone = 0;
   let progressTotal = 1 + propsWithImages.length + pending.filter((p) => p.complianceData).length;
@@ -318,6 +331,11 @@ async function ensureCharacterImageAssets(
     }
     for (const scene of allSceneHolders) {
       (scene.imageUrls || []).filter(Boolean).forEach((u: string) => urls.add(u));
+    }
+    // 片段首/尾帧图(fl2v 参考媒体)
+    for (const f of frameHolders) {
+      const u = f.holder?.[f.key];
+      if (u) urls.add(u);
     }
     return Array.from(urls);
   };
@@ -359,6 +377,19 @@ async function ensureCharacterImageAssets(
                 metadata: { sceneId: scene.id, sceneName: scene.name, kind: 'scene' },
               })),
             ),
+            // 片段首/尾帧图(fl2v 参考媒体):转存后回写片段字段,
+            // 否则导入后仍指向旧项目 URL(既有缺陷 + IR 签名不匹配)
+            ...frameHolders.flatMap((f) => {
+              const u = f.holder?.[f.key];
+              return u && urlSet.has(u)
+                ? [{
+                    url: u,
+                    assetType: f.key === 'firstFrameImageUrl' ? 'episode_first_frame' : 'episode_last_frame',
+                    episodeNumber: 0,
+                    metadata: { episodeTitle: f.holder?.title, kind: 'frame' },
+                  }]
+                : [];
+            }),
           ],
         });
         if (res.success && Array.isArray(res.data)) {
@@ -400,6 +431,12 @@ async function ensureCharacterImageAssets(
       for (const scene of allSceneHolders) {
         if (Array.isArray(scene.imageUrls) && scene.imageUrls.includes(oldUrl)) {
           scene.imageUrls = scene.imageUrls.map((u: string) => (u === oldUrl ? t.url : u));
+        }
+      }
+      // 片段首/尾帧：回写新 URL（fl2v 参考媒体 + IR 签名口径）
+      for (const f of frameHolders) {
+        if (f.holder?.[f.key] === oldUrl) {
+          f.holder[f.key] = t.url;
         }
       }
     }

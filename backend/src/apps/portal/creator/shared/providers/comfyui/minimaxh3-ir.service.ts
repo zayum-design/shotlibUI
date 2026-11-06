@@ -190,6 +190,23 @@ function parseRefImageUrls(raw: string | null | undefined): string[] {
   }
 }
 
+/**
+ * 唯一约束冲突判定(2026-11-06)
+ *
+ * 并发导入同一 episodeId 时会撞唯一索引 idx_minimaxh3_prompt_cache_episode →
+ * Postgres 23505 → 整个导入请求 500。识别后重查再更新即可,不中断整批导入。
+ * 口径与仓库既有 ai-asset-proxy.service.ts 的 isUniqueConstraintError 一致。
+ */
+function isUniqueConstraintError(error: any): boolean {
+  return (
+    error?.code === '23505' ||
+    error?.code === 'SQLITE_CONSTRAINT' ||
+    error?.code === 'ER_DUP_ENTRY' ||
+    error?.errno === 19 ||
+    error?.errno === 1062
+  );
+}
+
 // 单次 HTTP 超时与轮询参数(与 Python 节点一致:IR 通常 20~40s,高峰留足 10 分钟)
 const HTTP_TIMEOUT_MS = 60_000;
 const POLL_INTERVAL_MS = 3_000;
@@ -1148,9 +1165,10 @@ export class MinimaxH3IrService {
           );
         }
       }
-      // 原子 upsert(2026-11-06 审阅修复):先 findOne 再 save 在并发导入同一
-      // episodeId 时会双双 create → 撞唯一索引 idx_minimaxh3_prompt_cache_episode
-      // → Postgres 23505 → 整个请求 500。改用 repo.upsert(冲突走 ON CONFLICT 更新)。
+      // 写入(2026-11-06 审阅修复):并发导入同一 episodeId 时,先 findOne 再 save
+      // 会双双 create → 撞唯一索引 idx_minimaxh3_prompt_cache_episode → 23505 → 整个请求 500。
+      // 这里捕获唯一冲突后**重查再更新**(保留既有行的 id/created_at 语义;
+      // repo.upsert 在冲突时会重新分配 id,虽无害但与既有 findOne+save 行为不一致)。
       const row = {
         episode_id: r.episodeId,
         model_variant: r.modelVariant || '',
@@ -1168,7 +1186,23 @@ export class MinimaxH3IrService {
         ir_processed: canRecompute,
         pending_task_id: null,
       };
-      await this.repo.upsert(row, ['episode_id']);
+      try {
+        const existing = await this.repo.findOne({
+          where: { episode_id: r.episodeId },
+        });
+        const entity = existing || this.repo.create({ episode_id: r.episodeId });
+        Object.assign(entity, row);
+        await this.repo.save(entity);
+      } catch (e) {
+        if (!isUniqueConstraintError(e)) throw e;
+        // 并发撞唯一索引:重查后更新(对方已建行)
+        const existing = await this.repo.findOne({
+          where: { episode_id: r.episodeId },
+        });
+        if (!existing) throw e;
+        Object.assign(existing, row);
+        await this.repo.save(existing);
+      }
       if (canRecompute) imported += 1;
       else degraded += 1;
     }

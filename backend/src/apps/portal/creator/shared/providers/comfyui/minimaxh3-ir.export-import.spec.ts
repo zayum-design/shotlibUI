@@ -23,7 +23,7 @@ import { assembleMinimaxH3IrInputs } from './minimaxh3-ir.service';
 
 type Row = Record<string, any>;
 
-/** mock repo:捕获 findOne/create/save/upsert 的落库行 */
+/** mock repo:捕获 findOne/create/save 的落库行 */
 function makeRepo(existing: Row | null = null) {
   const saved: Row[] = [];
   return {
@@ -32,11 +32,6 @@ function makeRepo(existing: Row | null = null) {
     find: async () => (existing ? [existing] : []),
     create: (init: Row) => ({ ...init }),
     save: async (row: Row) => {
-      saved.push({ ...row });
-      return row;
-    },
-    // 生产用 repo.upsert(唯一索引冲突走 ON CONFLICT 更新),mock 需同签名
-    upsert: async (row: Row) => {
       saved.push({ ...row });
       return row;
     },
@@ -232,5 +227,49 @@ describe('IR 行导入:重算口径必须与生成路径逐比特一致', () => 
     ]);
     expect(res.degraded).toBe(1);
     expect(repo.saved[0].ir_processed).toBe(false);
+  });
+
+  it('并发撞唯一索引(23505)时重查更新,不抛错中断整批导入', async () => {
+    // 模拟:第一次 findOne 返回 null(对方还没建行)→ create → save 撞唯一索引
+    const saved: Row[] = [];
+    let findOneCalls = 0;
+    const repo = {
+      saved,
+      findOne: async () => {
+        findOneCalls += 1;
+        // 第一次查不到(并发另一方刚建行),第二次能查到
+        return findOneCalls === 1 ? null : { episode_id: 'shot-race', id: 7 };
+      },
+      find: async () => [],
+      create: (init: Row) => ({ ...init }),
+      save: async (row: Row) => {
+        if (findOneCalls === 1) {
+          const err: any = new Error('duplicate key value violates unique constraint');
+          err.code = '23505';
+          throw err;
+        }
+        saved.push({ ...row });
+        return row;
+      },
+    };
+    const svc = makeService(repo, [R2V_VARIANT]);
+    const res = await svc.importRows([
+      {
+        episodeId: 'shot-race',
+        modelVariant: 'minimax-h3-r2v',
+        promptSnapshot: '旧',
+        processedPrompt: '产物',
+        duration: 5,
+        ratio: '16:9',
+        imagesSig: 'oldsig',
+        irBackend: 'official',
+        referenceImageUrls: ['https://oss/a.png'],
+        videoPrompt: 'p',
+      },
+    ]);
+    // 不抛错,且行最终写入成功
+    expect(res.imported).toBe(1);
+    expect(saved).toHaveLength(1);
+    expect(saved[0].episode_id).toBe('shot-race');
   });
 });

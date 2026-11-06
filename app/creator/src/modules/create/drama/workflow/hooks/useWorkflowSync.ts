@@ -523,11 +523,8 @@ export function useWorkflowSync(projectId: string | undefined) {
             console.log(
               `[导出诊断] IR 行 ${irRes.data.length}/${shotIds.length} 已随导出携带`,
             );
-            if (irRes.data.length === 0 && shotIds.length > 0) {
-              message.warning(
-                '本次导出未包含 IR 优化内容（片段均无 IR 缓存）。导入后这些片段会重新跑一次 IR 优化。',
-              );
-            }
+            // 注:「片段均无 IR 缓存」是常态(IR 只在生成时才跑)→ 不提示,避免每次导出都打扰;
+            // 只有接口失败(网络/服务端异常)才提示——那种情况才是真丢数据。
           } else {
             console.warn(
               `[buildCompleteProjectData] IR 导出未成功(success=${irRes?.success}),本次不含 IR`,
