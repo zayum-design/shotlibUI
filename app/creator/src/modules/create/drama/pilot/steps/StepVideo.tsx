@@ -165,10 +165,12 @@ export default function StepVideo() {
    * 当前片段的参考图数量（H3 硬上限 9，超出会挤掉参考图 → 角色/场景绑定错位）。
    * 复用 buildUniversalReference 取真实装配结果——不复刻一份计数逻辑（7 类来源 + 去重 +
    * 分镜转换，复制必然与提交路径漂移）；它是纯函数，用 useMemo 缓存避免每次渲染重算。
-   * 计数失败（如角色数据未加载被装配器拦截）时不显示警告——不因提示信息本身阻断操作。
+   *
+   * 返回 null = 计数未知（装配失败，如角色数据未加载被装配器拦截）→ 不显示任何标识，
+   * 避免把「算不出来」误报成「0 张」或「正常」；返回 0 = 确实没有参考图（纯文生视频）。
    */
-  const refImageCount = useMemo(() => {
-    if (!ep) return 0
+  const refImageCount = useMemo<number | null>(() => {
+    if (!ep) return null
     try {
       const visible = episodes.filter((e) => !e.deleted)
       const prev = visible[visible.findIndex((e) => e.id === ep.id) - 1]
@@ -193,7 +195,7 @@ export default function StepVideo() {
       )
       return asm.referenceImageUrls.length
     } catch {
-      return 0
+      return null
     }
   }, [
     ep,
@@ -217,7 +219,7 @@ export default function StepVideo() {
   }, [models.video, videoModel, ep?.model])
 
   /** 参考图超限警告（H3 节点 ref_images 硬上限 9，超出会挤掉参考图导致绑定错位） */
-  const refImageOverflow = refImageCount > refImageLimit
+  const refImageOverflow = refImageCount !== null && refImageCount > refImageLimit
   /** IR 手动优化进行中的片段（防重入） */
   const [irBusy, setIrBusy] = useState<Record<string, boolean>>({})
   /** IR 详情弹窗（已优化点击查看，对齐 creator IrDetailDialog） */
@@ -567,14 +569,25 @@ export default function StepVideo() {
           title={ep.title}
           extra={
             <Space size={8}>
-              {/* 参考图超限警告：H3 节点 ref_images 硬上限 9，超出会挤掉参考图 →
-                  角色/场景与 <Picture N> 绑定错位（2026-11-06 实证 base=9 时尾帧被整张挤掉） */}
-              {refImageOverflow && (
+              {/* 参考图数量：显示实际张数（未超限=绿色 ✔️；超限=橙色 ⚠️ 警告）。
+                  计数未知（装配失败，如数据未加载）→ 不显示，避免误报。
+                  H3 节点 ref_images 硬上限 9，超出会挤掉参考图 → 角色/场景与 <Picture N>
+                  绑定错位（2026-11-06 实证 base=9 时尾帧被整张挤掉）。 */}
+              {refImageCount !== null && (
                 <Tooltip
-                  title={`当前片段有 ${refImageCount} 张参考图，超出模型上限 ${refImageLimit} 张；提交时超出部分会被丢弃，可能导致角色/场景与参考图绑定错位。请减少参考图或拆分镜头。`}
+                  title={
+                    refImageOverflow
+                      ? `当前片段有 ${refImageCount} 张参考图，超出模型上限 ${refImageLimit} 张；提交时超出部分会被丢弃，可能导致角色/场景与参考图绑定错位。请减少参考图或拆分镜头。`
+                      : `当前片段有 ${refImageCount} 张参考图（模型上限 ${refImageLimit} 张）`
+                  }
                 >
-                  <Tag color="warning" style={{ whiteSpace: 'nowrap' }}>
-                    ⚠️ 参考图 {refImageCount} 张超上限 {refImageLimit}
+                  <Tag
+                    color={refImageOverflow ? 'warning' : 'success'}
+                    style={{ whiteSpace: 'nowrap' }}
+                  >
+                    {refImageOverflow
+                      ? `⚠️ 参考图 ${refImageCount} 张超上限 ${refImageLimit}`
+                      : `✔️ 参考图 ${refImageCount} 张`}
                   </Tag>
                 </Tooltip>
               )}

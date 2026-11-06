@@ -106,9 +106,11 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
   /**
    * 当前片段的参考图数量(H3 硬上限 9,超出会挤掉参考图 → 角色/场景绑定错位)。
    * 与 handleOpenIrDetail 同口径(复用 buildUniversalReferenceRequest,不复刻计数逻辑)。
-   * 装配失败(角色/场景数据未加载)时返回 0 —— 不因提示信息本身阻断或误报。
+   * 装配失败(角色/场景数据未加载)时返回 null —— 不因提示信息本身阻断或误报。
+   * null = 计数未知(不显示任何标识,避免把「算不出来」误报成「0 张」或「正常」);
+   * 0 = 确实没有参考图(纯文生视频),此时显示绿色 ✔️ 是有效信息。
    */
-  const refImageCount = useMemo(() => {
+  const refImageCount = useMemo<number | null>(() => {
     try {
       const state = useWorkflowStore.getState();
       const cnum = state.currentEpisodeNumber ?? 1;
@@ -131,7 +133,7 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
       );
       return (refData.referenceImages || []).length;
     } catch {
-      return 0;
+      return null;
     }
   }, [episode, characters, scenes]);
 
@@ -144,7 +146,7 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
   }, [episode.model]);
 
   /** 参考图超限警告(H3 节点 ref_images 硬上限 9) */
-  const refImageOverflow = refImageCount > refImageLimit;
+  const refImageOverflow = refImageCount !== null && refImageCount > refImageLimit;
 
   /** 打开 IR 详情弹窗;现算 [图片N] 对照用的参考图列表(与提交侧 buildUniversalReferenceRequest 同口径) */
   const handleOpenIrDetail = () => {
@@ -265,14 +267,24 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
               {/* IR 优化详情入口:仅 MiniMax H3 模型片段有 IR 缓存(后端 isH3IrModel 同口径) */}
               {isH3IrModel && (
                 <>
-                  {/* 参考图超限警告:H3 节点 ref_images 硬上限 9,超出会挤掉参考图 →
-                      角色/场景与 <Picture N> 绑定错位(2026-11-06 实证 base=9 时尾帧被整张挤掉) */}
-                  {refImageOverflow && (
+                  {/* 参考图数量:显示实际张数(未超限=绿色 ✔️;超限=橙色 ⚠️ 警告)。
+                      计数未知(装配失败,如数据未加载)→ 不显示,避免误报。
+                      H3 节点 ref_images 硬上限 9,超出会挤掉参考图 → 角色/场景与 <Picture N>
+                      绑定错位(2026-11-06 实证 base=9 时尾帧被整张挤掉)。 */}
+                  {refImageCount !== null && (
                     <Tooltip
-                      title={`当前片段有 ${refImageCount} 张参考图，超出模型上限 ${refImageLimit} 张；提交时超出部分会被丢弃，可能导致角色/场景与参考图绑定错位。请减少参考图或拆分镜头。`}
+                      title={
+                        refImageOverflow
+                          ? `当前片段有 ${refImageCount} 张参考图，超出模型上限 ${refImageLimit} 张；提交时超出部分会被丢弃，可能导致角色/场景与参考图绑定错位。请减少参考图或拆分镜头。`
+                          : `当前片段有 ${refImageCount} 张参考图（模型上限 ${refImageLimit} 张）`
+                      }
                     >
-                      <span className="text-[10px] whitespace-nowrap text-amber-500">
-                        ⚠️ 参考图 {refImageCount} 张超上限 {refImageLimit}
+                      <span
+                        className={`text-[10px] whitespace-nowrap ${refImageOverflow ? 'text-amber-500' : 'text-green-500'}`}
+                      >
+                        {refImageOverflow
+                          ? `⚠️ 参考图 ${refImageCount} 张超上限 ${refImageLimit}`
+                          : `✔️ 参考图 ${refImageCount} 张`}
                       </span>
                     </Tooltip>
                   )}
