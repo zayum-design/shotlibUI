@@ -144,7 +144,10 @@ export class PromptLoaderService {
 
     // 按 `## 画幅：<ratio>` 分节；取命中节（到下一节标题为止）
     const sections = content.split(/^##\s*画幅[:：]/m);
-    // sections[0] 是标题前言，从 sections[1] 起才是各画幅节
+    // sections[0] 是**通用前言**（优先级语义 / 通用底线 / 别照抄范文的警告）——
+    // 它对每个画幅都适用，必须与画幅节一起注入（漏掉前言 = LLM 看不到语义，只看到规则清单，
+    // 2026-11-06 实测因此效果打折）
+    const preamble = sections[0].trim();
     const pick = (match: (title: string) => boolean): string => {
       for (let i = 1; i < sections.length; i++) {
         const raw = sections[i];
@@ -153,7 +156,7 @@ export class PromptLoaderService {
         if (!match(title)) continue;
         const body = raw.slice(titleMatch ? titleMatch[0].length : 0).trim();
         if (!body) return '';
-        return `\n**本片画幅：${title}**\n\n${body}\n`;
+        return `${preamble}\n\n---\n\n**本片画幅：${title}**\n\n${body}\n`;
       }
       return '';
     };

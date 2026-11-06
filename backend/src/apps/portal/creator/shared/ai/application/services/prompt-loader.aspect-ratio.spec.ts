@@ -37,9 +37,18 @@ describe('PromptLoaderService.loadAspectRatioGuide', () => {
 
   it('只注入一节：9:16 的合同里不含 16:9/21:9 的规则', () => {
     const guide = loader.loadAspectRatioGuide('9:16');
-    expect(guide).not.toContain('左右站位成立');
-    expect(guide).not.toContain('宽银幕');
+    // 用**各画幅专有**的特征串判定（通用前言对所有画幅都注入，不参与判定）
+    expect(guide).not.toContain('左右站位成立'); // 16:9 专有
+    expect(guide).not.toContain('横向关系是主角'); // 21:9 专有
+    expect(guide).not.toContain('方形（社交平台方图）'); // 1:1 专有
     expect(guide).not.toContain('本片画幅：16:9');
+  });
+
+  it('通用前言（优先级语义）与画幅节一起注入', () => {
+    const guide = loader.loadAspectRatioGuide('21:9');
+    expect(guide).toContain('优先级声明');
+    expect(guide).toContain('不得因为画幅不同就废止');
+    expect(guide).toContain('别照抄基座范文');
   });
 
   it('16:9 拿到的是横屏规则', () => {
