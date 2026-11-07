@@ -164,6 +164,73 @@ describe('AIModelService 剧本分解提示词注入创作模式 + 题材', () =
   });
 });
 
+describe('题材块不得压过「场景标记」义务（2026-11-07 回归）', () => {
+  /**
+   * 背景：题材块初版写了「优先级高于基座正文中与其冲突的一切条款」——
+   * 而命名契约/标记格式**就是基座正文**，等于明示 LLM 可以不标【场景:】。
+   * 实测该批 15 个片段有 4 个（证件大特写/追车跟拍）整集漏标场景标记 →
+   * 这些片段提交视频时一张场景参考图都没有。
+   * 现在题材块必须显式让位给命名契约，模板另有 2.2 硬约束 + 6.2 自检兜底。
+   */
+  const baseOptions = {
+    script: '测试剧本',
+    characters: [{ id: 'c1', name: '程晨', description: '测试角色' }],
+    scenes: [{ id: 's1', name: '林家客厅（深夜暖灯）' }],
+  };
+
+  const buildWithGenre = () =>
+    service.buildEpisodeGenerationPrompt('deepseek', {
+      ...baseOptions,
+      genre: 'counterattack',
+    } as any);
+
+  /**
+   * 只截取「〇.五 剧本类型指引」这一块来断言。
+   * ⚠ 不能对整段提示词断言「优先级高于基座正文…」——**创作模式叠加层（〇.〇）里本来就有
+   * 这句**（那是既有的、正确的模式优先级声明），整段断言会误伤。
+   */
+  const genreBlock = (prompt: string) => {
+    const start = prompt.indexOf('## 〇.五、剧本类型指引');
+    expect(start).toBeGreaterThan(-1);
+    const rest = prompt.slice(start);
+    const nextHeading = rest.indexOf('\n## ', 3);
+    return nextHeading === -1 ? rest : rest.slice(0, nextHeading);
+  };
+
+  it('题材块不得出现无限定版的「优先级高于基座正文一切条款」表述', () => {
+    const block = genreBlock(buildWithGenre());
+    expect(block).not.toContain('优先级高于基座正文中与其冲突的一切条款');
+  });
+
+  it('题材块必须显式声明不改变命名契约与标记格式', () => {
+    const block = genreBlock(buildWithGenre());
+    expect(block).toContain('不改变');
+    expect(block).toContain('命名契约');
+    expect(block).toContain('标记格式');
+    expect(block).toContain('以命名契约为准');
+  });
+
+  it('模板带「每个 episode 至少一个场景标记」硬约束与输出前自检项', () => {
+    const prompt = buildWithGenre();
+    expect(prompt).toContain('每个 episode 至少要有一个场景标记');
+    expect(prompt).toContain('场景标记覆盖自检');
+    // 标记规则本体仍在（不能被题材块挤掉）
+    expect(prompt).toContain('场景与道具标记');
+    expect(prompt).toContain('【场景:场景名】');
+  });
+
+  it('单片段重生成模板同样带场景标记硬约束', () => {
+    const prompt = service.buildEpisodeShotsRegenerationPrompt('deepseek', {
+      ...baseOptions,
+      description: '一段描述',
+      episodeIndex: 0,
+      genre: 'counterattack',
+    } as any);
+    expect(prompt).toContain('命名契约');
+    expect(prompt).toContain('以命名契约为准');
+  });
+});
+
 describe('片段分解「请求预览」与真实生成同源', () => {
   /**
    * 预览走 TextProcessingService.loadPromptTemplate（自带 buildTemplateVars 换算

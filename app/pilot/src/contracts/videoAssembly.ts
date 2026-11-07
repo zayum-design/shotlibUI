@@ -1063,22 +1063,65 @@ export function buildUniversalReference(
     });
   }
 
-  // 兜底:shots 为空或 shots prompt 中未命中场景时,从 episode.videoPrompt 中再次扫描场景图
-  const videoPromptForScan = episode.videoPrompt || '';
-  if (videoPromptForScan) {
-    const videoPromptHtml = convertPromptToHtml(videoPromptForScan, characters, scenes, props, currentEpisodeNumber);
-    for (const match of videoPromptHtml.matchAll(/#<scene\s+scene-id="([^"]+)">/g)) {
-      const sId = match[1]; if (sceneIdToImageNum.has(sId)) continue;
-      const scene = scenes.find((s) => s.id === sId);
-      if (scene && !scene.isDerived && scene.imageUrls?.[0]) { const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]); const imgNum = addImageUrl(finalUrl); sceneIdToImageNum.set(sId, imgNum); }
+  // 兜底:shots 为空或 shots prompt 中未命中场景时,从 episode 的各文本字段再次扫描场景图
+  //
+  // ⚠ 2026-11-07 扩展(修「参考场景图没了」):此前这里**只扫 videoPrompt**,
+  // 而实测存在整集都没写【场景:】标记的片段:场景名只出现在 firstFramePrompt /
+  // lastFramePrompt 里 → 兜底扫不到 → 该片段提交视频时**一张场景参考图都没有**。
+  // 现在把 firstFramePrompt / lastFramePrompt / description / shots[].referencePrompt 一并纳入扫描。
+  const episodeLevelTexts: string[] = [];
+  const pushEpisodeText = (raw?: string) => {
+    if (!raw) return;
+    episodeLevelTexts.push(
+      convertPromptToHtml(raw, characters, scenes, props, currentEpisodeNumber),
+    );
+  };
+  pushEpisodeText(episode.videoPrompt);
+  pushEpisodeText(episode.firstFramePrompt);
+  pushEpisodeText(episode.lastFramePrompt);
+  pushEpisodeText(episode.description);
+  for (const shot of episode.shots || []) pushEpisodeText(shot.referencePrompt);
+
+  if (episodeLevelTexts.length > 0) {
+    // ① 标记形态(含 scene-id):【场景:#<scene scene-id="...">】→ 按 id 取图
+    for (const text of episodeLevelTexts) {
+      for (const match of text.matchAll(/#<scene\s+scene-id="([^"]+)">/g)) {
+        const sId = match[1]; if (sceneIdToImageNum.has(sId)) continue;
+        const scene = scenes.find((s) => s.id === sId);
+        if (scene && !scene.isDerived && scene.imageUrls?.[0]) { const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]); const imgNum = addImageUrl(finalUrl); sceneIdToImageNum.set(sId, imgNum); }
+      }
     }
-    const sortedScenesForVideoPrompt = [...scenes].filter((s) => !s.isDerived).sort((a, b) => b.name.length - a.name.length);
-    for (const scene of sortedScenesForVideoPrompt) {
+    // ② 标记形态(无 id 的 <scene>名称</scene>)→ 按名取图
+    for (const text of episodeLevelTexts) {
+      for (const match of text.matchAll(/[@#]<scene>([^<]*?)<\/scene>/g)) {
+        const name = match[1].trim(); if (!name) continue;
+        const scene = scenes.find((s) => s.name === name && !s.isDerived);
+        if (scene && !sceneIdToImageNum.has(scene.id) && scene.imageUrls?.[0]) {
+          const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]); const imgNum = addImageUrl(finalUrl); sceneIdToImageNum.set(scene.id, imgNum);
+        }
+      }
+    }
+    // ③ **纯场景名**(整段文字里直接出现场景名,无任何标记)→ 按名取图。
+    //    模板明确允许「该 episode 后续 shot 直接写场景名」,且实测有整集漏标【场景:】的片段,
+    //    这类片段只能靠纯名兜底,否则该片段**一张场景图都没有**。
+    //    长名优先 + 命中后把该名字从检索文本里挖空,避免「李艾艾家客厅」命中后
+    //    「客厅」又对同一处文字重复命中(多挂一张错场景图)。
+    const sortedScenesForEpisodeText = [...scenes].filter((s) => !s.isDerived).sort((a, b) => b.name.length - a.name.length);
+    const workingTexts = episodeLevelTexts.map((t) => t);
+    for (const scene of sortedScenesForEpisodeText) {
       if (sceneIdToImageNum.has(scene.id) || !scene.name || !scene.imageUrls?.[0]) continue;
       const escapedName = scene.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      if (new RegExp(`[@#]${escapedName}(?![^<]*>)`, 'g').test(videoPromptHtml)) {
-        const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]); const imgNum = addImageUrl(finalUrl); sceneIdToImageNum.set(scene.id, imgNum);
+      const re = new RegExp(escapedName, 'g');
+      let hit = false;
+      for (let ti = 0; ti < workingTexts.length; ti++) {
+        const text = workingTexts[ti];
+        re.lastIndex = 0;
+        if (!re.test(text)) continue;
+        hit = true;
+        workingTexts[ti] = text.replace(re, (m) => ' '.repeat(m.length));
       }
+      if (!hit) continue;
+      const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]); const imgNum = addImageUrl(finalUrl); sceneIdToImageNum.set(scene.id, imgNum);
     }
   }
 
