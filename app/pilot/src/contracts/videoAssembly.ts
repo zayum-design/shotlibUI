@@ -1237,6 +1237,19 @@ export function buildUniversalReference(
       `场景数据未加载(提示词含 ${residualSceneMarkers.length} 个场景引用但场景列表为空),已拦截本次提交——请刷新页面后重试`,
     );
   }
+  // 场景参考图缺失告警(2026-11-07 增强校验,不拦截):
+  // 场景列表非空却一个场景参考图都没解析出来 = 该片段提示词里既没有【场景:】标记、
+  // 也没提到任何场景名(LLM 整集漏标)。此时提交的视频**没有场景参考图**,
+  // 画面与项目场景设定脱节。这里强告警让它可见(此前完全静默),但不拦截:
+  // 拦截会中断批量生成,且个别纯空镜/字幕片段本就不需要场景图。
+  // 正常路径由两道兜底保证:后端 enrich 按场景名回捞补标记 + 前端扫描范围扩展。
+  if (scenes.length > 0 && sceneIdToImageNum.size === 0) {
+    console.error(
+      `[buildUniversalReference] ⚠️ 片段无场景参考图 场景数=${scenes.length} ` +
+        `残留场景标记=${residualSceneMarkers.length} —— 该片段提交的视频将没有场景参考图` +
+        `(LLM 整集漏标【场景:】且未提场景名)。建议重新生成分镜。`,
+    );
+  }
 
   const baseResult = {
     referenceImageUrls: imageUrls,

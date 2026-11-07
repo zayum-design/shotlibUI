@@ -1571,7 +1571,7 @@ export function buildUniversalReferenceRequest(
   });
   if (formatter) {
     // formatter 输出的最终视频提示词同样统一追加约束后缀（剥离旧后缀防重复）
-    return { processedPrompt: withVisualStyleSuffix(withVideoPromptSuffix(`${actingPrefix}\n\n${formatter(shots, characters, scenes, charIdToFaceImageNum, charIdToCostumeImageNum, charIdToAudioNum, sceneIdToImageNum, shotFirstFrameMap, charIdToPortraitImageNum)}`), styleHints), referenceImages: imageUrls, referenceVideos, referenceAudios, referenceAudioMap, referenceModel, originalModel: episode.model || '', totalDuration, firstShotReferenceImageUrl: shots[0]?.referenceImageUrl, lastShotReferenceImageUrl: shots[shots.length - 1]?.referenceImageUrl, derivativeFirstFrames };
+    return { processedPrompt: withVisualStyleSuffix(withVideoPromptSuffix(`${actingPrefix}\n\n${formatter(shots, characters, scenes, charIdToFaceImageNum, charIdToCostumeImageNum, charIdToAudioNum, sceneIdToImageNum, shotFirstFrameMap, charIdToPortraitImageNum)}`), styleHints), referenceImages: imageUrls, referenceVideos, referenceAudios, referenceAudioMap, referenceModel, originalModel: episode.model || '', totalDuration, sceneReferenceCount: sceneIdToImageNum.size, firstShotReferenceImageUrl: shots[0]?.referenceImageUrl, lastShotReferenceImageUrl: shots[shots.length - 1]?.referenceImageUrl, derivativeFirstFrames };
   }
   // 无 formatter 的兜底路径（minimaxi/aliyun/comfyui 等）：正文仍是内联 [图N] 引用风格，
   // 提交前仿 seedance formatter 前置「参考锁定」块——先声明角色/场景参考，再进入分镜正文，
@@ -1618,5 +1618,5 @@ export function buildUniversalReferenceRequest(
   const fallbackPrompt = refBlockLines.length > 0
     ? `${refBlockLines.join('\n')}\n\n${cleanedPrompt}`
     : cleanedPrompt;
-  return { processedPrompt: withVisualStyleSuffix(withVideoPromptSuffix(`${actingPrefix}\n\n${fallbackPrompt}`), styleHints), referenceImages: imageUrls, referenceVideos, referenceAudios, referenceAudioMap, referenceModel, originalModel: episode.model || '', totalDuration, firstShotReferenceImageUrl: shots[0]?.referenceImageUrl, lastShotReferenceImageUrl: shots[shots.length - 1]?.referenceImageUrl, derivativeFirstFrames };
+  return { processedPrompt: withVisualStyleSuffix(withVideoPromptSuffix(`${actingPrefix}\n\n${fallbackPrompt}`), styleHints), referenceImages: imageUrls, referenceVideos, referenceAudios, referenceAudioMap, referenceModel, originalModel: episode.model || '', totalDuration, sceneReferenceCount: sceneIdToImageNum.size, firstShotReferenceImageUrl: shots[0]?.referenceImageUrl, lastShotReferenceImageUrl: shots[shots.length - 1]?.referenceImageUrl, derivativeFirstFrames };
 }

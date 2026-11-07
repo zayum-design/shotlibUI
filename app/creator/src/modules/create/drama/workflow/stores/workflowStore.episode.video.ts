@@ -21,7 +21,12 @@ import { getVideoPromptFormatter } from '../providers/video-prompt-factory';
 import { getComplianceHelpers, readAnyCompliance } from '../providers/compliance-factory';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { calcSimulatedProgress, VIDEO_PROGRESS_TICK, VIDEO_PROGRESS_START } from '@/shared/utils/videoProgress';
-import { launchIrEntry, irPrewarmedThisSession } from './workflowStore.irEntry';
+import {
+  launchIrEntry,
+  irModelClassOf,
+  irPrewarmRegistry,
+  irPrewarmSignature,
+} from './workflowStore.irEntry';
 import { createGeneratedVideoSnapshot, resolveVideoTaskNamingContext } from './workflowStore.episode.video-naming';
 
 type SetFn = StoreApi<WorkflowState>['setState'];
@@ -315,7 +320,9 @@ export interface EpisodeVideoSubmitPlan {
  * 与真实提交共用 buildEpisodeVideoSubmitRequest 构造(plan.prewarm),参数字节级一致;
  * 后端 preprocessEpisode 有缓存判定(isRowUsable),重复预热命中 cached 零成本;
  * resolveForSubmit 进程内单飞,同片段并发只调一次 MiniMax。
- * irPrewarmedThisSession 登记防「批量预热+单片段生成」对同一片段双发。
+ * irPrewarmRegistry 登记防「批量预热+单片段生成」对同一片段双发;
+ * 登记带入参签名,预热按签名比对跳过「本会话已用同一份入参跑过 IR」的片段
+ * (含手动「重新 IR 优化」路径),避免重复建条目与重复计费。
  */
 export function prewarmH3IrItems(
   items: Array<{ episodeId: string; title: string }>,
@@ -324,7 +331,6 @@ export function prewarmH3IrItems(
 ) {
   const get = useWorkflowStore.getState;
   const h3PrewarmItems = items.filter((it) => {
-    if (irPrewarmedThisSession.has(it.episodeId)) return false;
     const ep = get().episodes.find((e: any) => e.id === it.episodeId);
     if (!ep) {
       console.warn(`[episode.video] ${tag}预热跳过 ${it.title}: 片段未加载(deps 不可构造,不占预热登记位)`);
@@ -334,8 +340,10 @@ export function prewarmH3IrItems(
     return model?.supports?.context_ir === true;
   });
   if (h3PrewarmItems.length === 0) return;
-  console.log(`[episode.video] H3 Context-IR ${tag}预热 ${h3PrewarmItems.length} 个片段(MiniMax 云端并发,含衍生片段,尾帧已在后端IR视角剥离): ${h3PrewarmItems.map((i) => i.title).join(' | ')}`);
+  console.log(`[episode.video] H3 Context-IR ${tag}预热候选 ${h3PrewarmItems.length} 个片段(MiniMax 云端并发,含衍生片段,尾帧已在后端IR视角剥离): ${h3PrewarmItems.map((i) => i.title).join(' | ')}`);
   const prewarmStartedAt = Date.now();
+  // 统计:签名一致被跳过的片段数(不建条目/不重复计费)——避免日志里"预热 N 个"与实际发起数不符
+  let skippedSame = 0;
   void Promise.allSettled(
     h3PrewarmItems.map(async (it) => {
       const deps = prepareVideoSubmitDeps(get, it.episodeId);
@@ -361,13 +369,39 @@ export function prewarmH3IrItems(
         ...plan.prewarm,
         duration: Number.isFinite(rawDur) && rawDur > 0 ? rawDur : undefined,
       };
-      // 提交前登记:同一片段并发路径只发一次。登记在真正可提交之后,上面两个 return 分支均未占坑。
-      irPrewarmedThisSession.add(it.episodeId);
-      await launchIrEntry(it.episodeId, it.title, body, projectId);
+      // IR 输入族(2026-11-07):模型维度按族判(同族变体 r2v/r2v-accel/… IR 输入相同,不该重跑);
+      // 族未知(模型不在列表)→ 空串 → 签名退回按精确 model id 比较(保守)
+      const irClass = irModelClassOf(body.model, get().videoModels);
+      // ★ 签名比对(2026-11-06):本会话已用同一份入参跑过 IR(手动「重新 IR 优化」也会登记)
+      //   → 跳过本次预热:不建面板条目、不重复调用 MiniMax。
+      //   - state='done'  : 后端缓存 ir_processed=true 且签名一致 → 复用零成本
+      //   - state='submitted': IR 仍在途 → 后端 resolveForSubmit 进程内单飞共享同一 Promise,不重复计费
+      //   - state='failed' : 上轮失败 → 不跳过,允许重新发起
+      //   签名不同(跨族换模型/改提示词/改时长画幅/换参考图)→ 必须重跑(后端缓存签名同样失配)
+      const sig = irPrewarmSignature(body, irClass);
+      const rec = irPrewarmRegistry.get(it.episodeId);
+      if (rec && rec.sig === sig && rec.state !== 'failed') {
+        skippedSame += 1;
+        console.log(`[episode.video] ${tag}预热跳过 ${it.title}: 本会话已用相同入参跑过 IR(签名一致,state=${rec.state},零重复计费)`);
+        return;
+      }
+      if (rec) {
+        console.log(
+          `[episode.video] ${tag}预热 ${it.title}: 入参与本会话上一轮 IR 不同` +
+            `(跨族换模型/改提示词/时长画幅/参考图),需重新 IR(state=${rec.state},族=${irClass || '未知'})`,
+        );
+      }
+      // 登记由 launchIrEntry 内部统一完成(条目建好即登记,受理后按状态修正)——
+      // 调用方不预登记:预登记会与「复用同片段在途条目」的提前返回分支打架
+      // (把在途条目的签名改写成新请求的签名,导致结算时误标 done)。
+      await launchIrEntry(it.episodeId, it.title, body, projectId, undefined, {
+        source: 'prewarm',
+        irClass,
+      });
     }),
   ).then((results) => {
     const failed = results.filter((r) => r.status === 'rejected').length;
-    console.log(`[episode.video] ${tag}预热请求全部受理完成 用时=${Date.now() - prewarmStartedAt}ms 失败=${failed}(提交即失败的条目已标失败可点重试;视频轮到该片段时 adapter 仍会兜底 IR)`);
+    console.log(`[episode.video] ${tag}预热请求全部受理完成 用时=${Date.now() - prewarmStartedAt}ms 候选=${h3PrewarmItems.length} 签名一致跳过=${skippedSame} 实际发起=${h3PrewarmItems.length - skippedSame} 失败=${failed}(提交即失败的条目已标失败可点重试;视频轮到该片段时 adapter 仍会兜底 IR)`);
   });
 }
 
@@ -482,6 +516,7 @@ export function buildEpisodeVideoSubmitRequest(
     console.log(
       `[buildEpisodeVideoSubmitRequest] 参考装配校验 episode=${episodeId} ` +
       `chars=${characters.length} scenes=${scenes.length} refImages=${refData.referenceImages.length} ` +
+      `场景参考图=${refData.sceneReferenceCount ?? 0} ` +
       `残留角色标记=${residualRoleMarkers.length}${residualRoleMarkers.length > 0 ? `(${residualRoleMarkers.slice(0, 5).join(',')}${residualRoleMarkers.length > 5 ? '…' : ''})` : ''} ` +
       `残留场景标记=${residualSceneMarkers.length}${residualSceneMarkers.length > 0 ? `(${residualSceneMarkers.slice(0, 3).join(',')}${residualSceneMarkers.length > 3 ? '…' : ''})` : ''}`,
     );
@@ -493,6 +528,20 @@ export function buildEpisodeVideoSubmitRequest(
     if (scenes.length === 0 && residualSceneMarkers.length > 0) {
       throw new Error(
         `场景数据未加载(提示词含 ${residualSceneMarkers.length} 个场景引用但场景列表为空),已拦截本次提交——请刷新页面后重试`,
+      );
+    }
+    // 场景参考图缺失告警（2026-11-07 增强校验，不拦截）：
+    // 场景列表非空却一个场景参考图都没解析出来 = 该片段的提示词里既没有【场景:】标记、
+    // 也没提到任何场景名（LLM 整集漏标）。此时提交的视频**没有场景参考图**，
+    // 画面与项目场景设定脱节。这里强告警让它可见（此前是完全静默的），
+    // 但**不拦截**：拦截会中断用户的批量生成，且个别纯空镜/字幕片段本就不需要场景图。
+    // 正常路径由两道兜底保证：后端 enrich 阶段按场景名回捞补标记 + 前端扫描范围扩展。
+    if (scenes.length > 0 && (refData.sceneReferenceCount ?? 0) === 0) {
+      console.error(
+        `[buildEpisodeVideoSubmitRequest] ⚠️ 片段无场景参考图 episode=${episodeId} ` +
+          `标题="${episode?.title || ''}" 场景数=${scenes.length} ` +
+          `残留场景标记=${residualSceneMarkers.length} —— 该片段提交的视频将没有场景参考图` +
+          `（LLM 整集漏标【场景:】且未提场景名）。建议重新生成分镜。`,
       );
     }
     const ratio = getCurrentProjectAspectRatio();
@@ -940,8 +989,9 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
       // 此前 IR 仅在服务端视频提交内静默执行,历史任务面板看不到——IR 耗 20~95s 期间
       // 面板只有「生成视频」一条,用户无法感知 IR 进度/失败。现与批量一样:
       // 面板出现「IR优化」条目 + 共享结算轮询(3s 一拍)在途/终态落条目。
-      // 防双发:irPrewarmedThisSession 登记——同片段若本轮批量已预热,此处自动跳过,
-      // 提交时 adapter 复用缓存/preprocess 单飞,不会重复调 MiniMax。后台 tab 不受
+      // 防双发:irPrewarmRegistry 登记(带入参签名)——同片段若本轮批量已用同一份入参
+      // 预热过(或手动「重新 IR 优化」刚跑完),此处自动跳过,不重复建条目/不重复调 MiniMax;
+      // 入参不同(换模型/改提示词)则照常预热。提交时 adapter 复用缓存/preprocess 单飞。后台 tab 不受
       // Chrome 节流影响(请求 await 由微任务驱动,轮询在 irEntry 模块独立 workerSleep 循环)。
       const projectIdForPrewarm = get().currentProjectId;
       if (projectIdForPrewarm) {
@@ -1325,11 +1375,22 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
       const interval = 10000; // 每10秒轮询一次
       const pollStartTime = Date.now();
 
-      const episode = get().episodes.find((e) => e.id === episodeId);
-      const { modelId, ...namingContext } = resolveVideoTaskNamingContext(episode, {
-        episodeNumber: get().currentEpisodeNumber ?? 1,
-        episodeIndex: get().episodes.findIndex((e) => e.id === episodeId),
-      });
+      // 命名上下文**每轮重算**（2026-11-07 修复）：
+      // 页面刷新后恢复轮询时，workflow 数据可能还没加载完 →
+      // get().episodes 为空 → findIndex 返回 -1 → 若把这个值当命名参数发出去，
+      // 后端会因「episodeIndex 必须 >= 0」直接抛错 → 状态查询失败 →
+      // 正在生成的任务被前端判成失败（实测请求 episodeNumber=1&episodeIndex=-1）。
+      // 每轮重算 → 数据加载完成后的下一轮自动用上正确的 index；
+      // 加载完成前 index 仍为 -1 时，API 层会**同时省略** episodeNumber/episodeIndex，
+      // 让后端退回旧随机命名（不再报错），任务继续正常轮询。
+      const resolveNaming = () => {
+        const episode = get().episodes.find((e) => e.id === episodeId);
+        const { modelId, ...namingContext } = resolveVideoTaskNamingContext(episode, {
+          episodeNumber: get().currentEpisodeNumber ?? 1,
+          episodeIndex: get().episodes.findIndex((e) => e.id === episodeId),
+        });
+        return { modelId, namingContext };
+      };
 
       // 恢复轮询场景（页面刷新后）也启动计时器；幂等，不会打断已在运行的计时器
       startVideoProgressTimer(episodeId);
@@ -1349,6 +1410,8 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
           ACTIVE_VIDEO_POLLS.delete(pollKey);
           return;
         }
+        // 每轮重算命名上下文（数据加载完成后自动纠正 index，见上方注释）
+        const { modelId, namingContext } = resolveNaming();
         console.log(`[pollVideoTaskStatus] 轮询任务状态: ${taskId}, 第${attempt}次, 模型: ${modelId || '默认'}`);
         if (taskQueueTaskId) {
           try { useTaskQueueStore.getState().incrementPollCount(taskQueueTaskId); } catch {}

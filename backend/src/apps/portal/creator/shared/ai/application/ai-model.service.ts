@@ -2308,6 +2308,18 @@ export class AIModelService {
         }
       }
 
+      // 场景引用兜底校验 + 确定性修复（2026-11-07）：shot 级一个场景引用都没有时，
+      // 从该片段的首尾帧/简介按场景名回捞并补进第一个分镜 —— 不依赖 LLM 自觉
+      this.ensureEpisodeSceneReference({
+        episodeTitle: ep.title || `片段${index + 1}`,
+        shots,
+        videoPromptLines,
+        firstFramePrompt,
+        lastFramePrompt,
+        description: ep.description || '',
+        sceneMap,
+      });
+
       return {
         id: episodeId,
         title: ep.title || `片段${index + 1}：剧情发展`,
@@ -2327,6 +2339,92 @@ export class AIModelService {
         isDerivative,
         continuity: continuityOut,
       };
+  }
+
+  /**
+   * 场景引用兜底校验 + 确定性修复（2026-11-07）
+   *
+   * 背景：实测存在**整集没有【场景:】标记**的片段（且 shot 里连场景名都没提），
+   * 而该片段的 firstFramePrompt / lastFramePrompt 里其实提到了场景 →
+   * 提交视频时它**一张场景参考图都没有**（画面与项目场景设定脱节）。
+   *
+   * 这里做程序化兜底，不再依赖 LLM 自觉：
+   * ① 检测 shot 级是否已有场景引用（【场景:…】/ #<scene …>）；
+   * ② 缺失则从该片段的首尾帧/简介里按**场景名**回捞一个（长名优先，
+   *    避免「客厅」先于「李艾艾家客厅」命中）；
+   * ③ 命中 → 注入到第一个 shot 的 prompt 开头，并同步 videoPrompt 的第一条分镜行
+   *    → 落库数据自带场景标记，前端按标记关联场景图；
+   * ④ 连场景名都回捞不到 → 打 warn 记录（片段标题 + 候选场景名），
+   *    交给前端兜底或人工重新生成，**不静默放过**。
+   */
+  private ensureEpisodeSceneReference(params: {
+    episodeTitle: string;
+    shots: any[];
+    videoPromptLines: string[];
+    firstFramePrompt?: string;
+    lastFramePrompt?: string;
+    description?: string;
+    sceneMap: Map<string, SceneInfo>;
+  }): void {
+    const {
+      episodeTitle,
+      shots,
+      videoPromptLines,
+      firstFramePrompt,
+      lastFramePrompt,
+      description,
+      sceneMap,
+    } = params;
+    if (!sceneMap.size || shots.length === 0) return;
+
+    // ① shot 级已有场景引用 → 不动
+    const hasSceneRef = shots.some((s) => {
+      const p: string = s?.prompt || '';
+      return /【场景[:：]/.test(p) || /#<scene\b/.test(p);
+    });
+    if (hasSceneRef) return;
+
+    // ② 从片段级文本按场景名回捞（长名优先）
+    const scenes = Array.from(sceneMap.values())
+      .filter((s) => s && s.id && s.name)
+      .sort((a, b) => b.name.length - a.name.length);
+    if (scenes.length === 0) return;
+    const candidates = [
+      firstFramePrompt || '',
+      lastFramePrompt || '',
+      description || '',
+    ];
+    let hit: SceneInfo | null = null;
+    for (const scene of scenes) {
+      if (candidates.some((t) => t.includes(scene.name))) {
+        hit = scene;
+        break;
+      }
+    }
+
+    // ④ 回捞不到 → 记录，不静默放过
+    if (!hit) {
+      console.warn(
+        `[AIModelService] 片段「${episodeTitle}」无任何场景引用，且从首尾帧/简介回捞不到场景名` +
+          `（候选场景：${scenes.map((s) => s.name).join('、')}）→ 需前端兜底或人工重新生成`,
+      );
+      return;
+    }
+
+    // ③ 注入第一个 shot + 同步 videoPrompt 首行
+    const marker = `【场景:#<scene scene-id="${hit.id}">${hit.name}</scene>】`;
+    const first = shots[0];
+    const before: string = first?.prompt || '';
+    if (first && !before.includes(marker)) {
+      first.prompt = `${marker}${before}`;
+    }
+    if (videoPromptLines[0] && !videoPromptLines[0].includes(marker)) {
+      videoPromptLines[0] = `${marker}${videoPromptLines[0]}`;
+    }
+    console.warn(
+      `[AIModelService] 片段「${episodeTitle}」缺场景标记 → 已自动补「${hit.name}」到第 1 个分镜` +
+        `（${before.length} 字 → ${(first?.prompt || '').length} 字）`,
+    );
   }
 
   /**
