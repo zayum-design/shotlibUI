@@ -734,6 +734,8 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
           episodeNumber,
           maxEpisodeDuration: state.episodeMaxDuration || 15,
           creationMode: state.creationMode,
+          // 剧本类型（项目级）：注入单片段重生成提示词的题材指引块，与整集生成同源
+          genre: state.genre || undefined,
           agentType: state.agentType || undefined,
           subStyle: state.subStyle || undefined,
           artStyle: state.artStyle || undefined,

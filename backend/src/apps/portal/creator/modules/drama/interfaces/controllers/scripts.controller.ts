@@ -839,15 +839,33 @@ export class ScriptsController {
       const apiKeyEnv = this.modelMetadataService.getApiKeyEnv(modelId);
       const apiKey = process.env[apiKeyEnv] || '';
 
-      // 构建 system prompt
-      const systemPrompt = `你是一位专业的剧本分析助手。请分析以下剧本，提取以下信息并以JSON格式返回：
-1. characters: 角色列表（包含id, name, description, personality, age, appearance等）
-2. scenes: 场景列表（包含id, name, description, location, atmosphere等）
-3. props: 道具列表（包含id, name, description, imagePrompt等；仅提取同一道具在剧本中出现2次及以上的道具，仅出现1次的不要输出）
-4. era: 故事背景（包含id, name, description, timePeriod, location, culturalContext等）
-5. relationshipNetwork: 人物关系网（包含id, name, description, relationships等）
+      // 构建 system prompt —— **必须与真实生成同源**（2026-11-07）：
+      // 此前这里手写了一段简版提示词，与真实解析所用的 SCRIPT_PARSING.md 模板
+      // 完全不同（缺年龄桶拆分规则/形象照契约/分集纲要/风格契约…），
+      // 用户看预览会误以为这些规则没生效；且新增的创作模式/剧本类型两块
+      // 在预览里完全看不见，无法用预览验证。改为直接复用真实构建函数。
+      const systemPrompt = this.aiModelService.buildScriptParsingPrompt(
+        modelId,
+        {
+          script: body.script,
+          previousCharacters: body.previousCharacters,
+          // 视觉风格契约（step1 电影风格/子风格/画风 → styleGuide）
+          styleGuide:
+            this.stylePreset.resolveStyleGuide(
+              body.agentType,
+              body.subStyle,
+              body.artStyle,
+            ) || undefined,
+          // 创作模式 + 剧本类型（项目级）：与真实生成同源
+          creationMode: body.creationMode,
+          genre: body.genre,
+        },
+      );
 
-请确保返回的是有效的JSON格式。`;
+      // 真实路径的输出预算（2026-11-07 由 12000 上调到 20000，预览同口径）
+      const maxTokens = 20000;
+      const isVolcEngineModel =
+        modelId.includes('volcengine') || modelId.includes('doubao');
 
       return {
         success: true,
@@ -874,8 +892,11 @@ export class ScriptsController {
                   { role: 'user', content: body.script },
                 ],
                 temperature: 0.3,
-                max_tokens: 4000,
-                response_format: { type: 'json_object' },
+                max_tokens: maxTokens,
+                // 火山引擎模型不支持 response_format（与真实路径一致）
+                ...(isVolcEngineModel
+                  ? {}
+                  : { response_format: { type: 'json_object' } }),
               },
             },
             apiDocUrl: this.modelMetadataService.getApiDocUrl(modelId),
@@ -899,6 +920,9 @@ export class ScriptsController {
             script: body.script,
             previousCharacters: body.previousCharacters,
             styleGuide: parseStyleGuide || undefined,
+            // 创作模式 + 剧本类型（项目级）：注入解析提示词的剧集结构/题材指引块
+            creationMode: body.creationMode,
+            genre: body.genre,
           },
         );
         return {
@@ -925,6 +949,10 @@ export class ScriptsController {
           agentType: body.agentType,
           subStyle: body.subStyle,
           artStyle: body.artStyle,
+          // 创作模式 + 剧本类型必须随任务入队透传（processor 重建请求体），
+          // 否则异步解析丢失剧集结构叠加层与题材指引块（与风格三字段同一类坑）
+          creationMode: body.creationMode,
+          genre: body.genre,
         },
         { jobId: randomUUID() },
       );
@@ -969,6 +997,9 @@ export class ScriptsController {
             body.subStyle,
             body.artStyle,
           ) || undefined,
+        // 创作模式 + 剧本类型（项目级）：注入解析提示词的剧集结构/题材指引块
+        creationMode: body.creationMode,
+        genre: body.genre,
       },
     );
 
@@ -1034,6 +1065,9 @@ export class ScriptsController {
               body.subStyle,
               body.artStyle,
             ) || undefined,
+          // 创作模式 + 剧本类型（项目级）：注入解析提示词的剧集结构/题材指引块
+          creationMode: body.creationMode,
+          genre: body.genre,
         },
       );
       const userText = `${body.script}\n${this.aiModelService.buildParseThinkingInstruction()}`;
@@ -1051,7 +1085,9 @@ export class ScriptsController {
         operation: 'generate',
         input: { text: userText },
         systemPrompt,
-        parameters: { temperature: 0.3, maxTokens: 12000 },
+        // maxTokens 20000（2026-11-07 由 12000 上调）：解析提示词新增「创作模式叠加层」
+        // +「剧本类型指引」两块指令，推理模型「思考+正文合计」口径下 12000 容易被吃穿 → JSON 截断
+        parameters: { temperature: 0.3, maxTokens: 20000 },
         // 总上限 40min：kimi-k3 大继承提示词深度思考实测可超 20min（正文+思考合计 4.8 万 token 输出预算）
         options: { timeout: 2400000, abortSignal: abortController.signal },
       })) {

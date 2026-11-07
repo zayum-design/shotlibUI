@@ -26,6 +26,8 @@ export interface GenerateEpisodesBody {
   /** 单片段时长上限（默认 15） */
   maxEpisodeDuration?: number;
   creationMode?: string;
+  /** 剧本类型 id（项目级）：注入片段分解题材指引块（不同题材 → 不同分镜） */
+  genre?: string;
   /** 风格三要素 */
   agentType?: string;
   subStyle?: string;

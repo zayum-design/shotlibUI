@@ -170,6 +170,9 @@ export function buildGenerateEpisodesBody(
     maxEpisodeDuration,
     // 创作模式（项目级，step1 选择）：后端据此注入片段分解的模式叠加层（drama/story/mood）
     creationMode,
+    // 剧本类型（项目级，step1 选择）：后端据此注入片段分解的题材指引块
+    // （不同题材 → 不同分镜：爽点/必备元素/节奏悬念/禁忌）。与创作模式同源取 store。
+    genre: useWorkflowStore.getState().genre || undefined,
     // 风格三要素（step1 选择，项目级）：后端解析为视觉风格契约 styleGuide 注入片段分解系统提示词
     agentType: useWorkflowStore.getState().agentType || undefined,
     subStyle: useWorkflowStore.getState().subStyle || undefined,
@@ -196,6 +199,8 @@ export interface RegenerateEpisodeShotsApiBody {
   episodeOutline?: string;
   maxEpisodeDuration?: number;
   creationMode?: string;
+  /** 剧本类型 id（项目级）：注入单片段重生成提示词的题材指引块，与整集生成同源 */
+  genre?: string;
   agentType?: string;
   subStyle?: string;
   artStyle?: string;

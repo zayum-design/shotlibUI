@@ -555,6 +555,10 @@ export interface ParseScriptRequest {
   agentType?: string;
   subStyle?: string;
   artStyle?: string;
+  /** 创作模式（项目级，step1 选择）：后端注入剧集结构叠加层，决定分集纲要的形态 */
+  creationMode?: string;
+  /** 剧本类型 id（项目级，step1 选择）：后端注入题材指引块（爽点/必备元素/节奏悬念/禁忌） */
+  genre?: string;
 }
 
 export interface ParseScriptResponse {
@@ -594,6 +598,10 @@ export async function parseScriptApi(
       agentType: styleState.agentType || undefined,
       subStyle: styleState.subStyle || undefined,
       artStyle: styleState.artStyle || undefined,
+      // 创作模式 + 剧本类型（项目级，step1 选择）：后端注入解析提示词的
+      // 剧集结构叠加层与题材指引块（与片段分解同源口径）
+      creationMode: styleState.creationMode || undefined,
+      genre: styleState.genre || undefined,
       projectId: getProjectId(),
     },
   });

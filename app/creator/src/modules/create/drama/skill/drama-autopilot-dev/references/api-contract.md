@@ -57,8 +57,10 @@
 
 ## 3. 剧本分解（步骤 5）
 
-- `POST /script/parse` ✅preview(简化prompt,有漂移) / `POST /script/parse-stream`（SSE）
-- body：`{script*, model?, previousCharacters?[](年龄基线), agentType?, subStyle?, artStyle?, projectId?, async, preview}`
+- `POST /script/parse` ✅preview(2026-11-07 起与真实生成同源：渲染真实 SCRIPT_PARSING.md 模板) / `POST /script/parse-stream`（SSE）
+- body：`{script*, model?, previousCharacters?[](年龄基线), agentType?, subStyle?, artStyle?, creationMode?, genre?, projectId?, async, preview}`
+  - `creationMode`：后端注入**剧集结构叠加层**（剧本生成侧 drama/story/mood），决定分集纲要 `episodeOutlines` 的 dramaticFunction/emotionalArc/cliffhanger 形态
+  - `genre`：后端注入**剧本类型题材指引块**（2026-11-07 新增）——影响角色/场景/道具提取口径与分集纲要的题材贴合度
 - 响应：`{characters[], scenes[], props[], era(故事背景{name,year,location,description,socialBackground,culturalFeatures,visualStyle,globalPrompt}), relationshipNetwork, episodeOutlines?}`
 - 源：`scripts.controller.ts:819`；前端 `scriptApi.ts:572`
 - 配套：`POST /script/complete-characters`（缺失角色补全，❌preview）；`POST /script/voice-prompts`（音色提示词，可选）
@@ -118,7 +120,9 @@
 ## 8. 片段分解（步骤 11）
 
 - `POST /episode/generate` ✅preview（真实模板渲染，不漂移）/ `POST /episode/generate-stream`（SSE）
-- body：`{script*, characters?[], scenes?[], props?[], model?, episodeNumber?, episodeOutline?, maxEpisodeDuration?(默认15), creationMode?, agentType?/subStyle?/artStyle?, projectId?, async, preview}`
+- body：`{script*, characters?[], scenes?[], props?[], model?, episodeNumber?, episodeOutline?, maxEpisodeDuration?(默认15), creationMode?, genre?, agentType?/subStyle?/artStyle?, projectId?, async, preview}`
+  - `creationMode`：后端注入片段分解的创作模式结构叠加层（drama/story/mood）
+  - `genre`：后端注入片段分解的**剧本类型题材指引块**（2026-11-07 新增）——不同题材 → 不同分镜（爽点/必备元素/节奏悬念/禁忌）；缺省 → 该块整块移除，提示词与改动前逐字一致
 - 响应：`{episodes: EpisodeDto[]}`（id/title/description/videoPrompt/shots[]/firstFramePrompt/lastFramePrompt/对白字段…）
 - 纯请求体驱动，不要求资产已入库；源：`episodes.controller.ts:175`
 - 可选审阅：`POST /script/review-episodes`（review 出报告 / modify 出 changes）❌preview，流式版 `review-episodes-stream`

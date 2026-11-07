@@ -16,7 +16,7 @@ export default function StepEpisodes() {
   const {
     currentStep, gotoStep, nextStep,
     script, characters, scenes, props, textModel, episodeMaxDuration, currentEpisodeNumber,
-    creationMode, agentType, subStyle, artStyle, projectId, models, aspectRatio,
+    creationMode, agentType, subStyle, artStyle, projectId, models, aspectRatio, genre,
     episodes, setEpisodes, setOption,
   } = usePilotStore()
   const [generating, setGenerating] = useState(false)
@@ -45,6 +45,8 @@ export default function StepEpisodes() {
             episodeNumber: currentEpisodeNumber,
             maxEpisodeDuration: episodeMaxDuration,
             creationMode,
+            // 剧本类型（项目级）：注入片段分解题材指引块，不同题材 → 不同分镜
+            genre,
             agentType,
             subStyle,
             artStyle,

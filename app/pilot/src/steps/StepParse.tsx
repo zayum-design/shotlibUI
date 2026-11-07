@@ -15,6 +15,7 @@ export default function StepParse() {
   const {
     currentStep, gotoStep, nextStep,
     projectId, script, characters, scenes, props, era, relationshipNetwork, textModel, agentType, subStyle, artStyle,
+    creationMode, genre,
     setParseResult, setOption,
   } = usePilotStore()
 
@@ -50,6 +51,9 @@ export default function StepParse() {
           agentType,
           subStyle,
           artStyle,
+          // 创作模式 + 剧本类型（项目级）：注入解析提示词的剧集结构叠加层与题材指引块
+          creationMode,
+          genre,
           projectId,
           async: true,
         }),

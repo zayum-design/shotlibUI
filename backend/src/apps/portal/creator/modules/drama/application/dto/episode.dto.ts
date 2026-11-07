@@ -402,6 +402,17 @@ export class GenerateEpisodeRequest {
   creationMode?: string;
 
   @ApiProperty({
+    example: 'urban-sweet',
+    description:
+      '剧本类型 id（项目级，step1 选择）：后端解析 genres.json 的题材指引，注入片段分解系统提示词的' +
+      '「剧本类型指引」块（爽点/必备元素/节奏悬念/禁忌），使不同题材生成的分镜提示词有差异',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  genre?: string;
+
+  @ApiProperty({
     example: 'realism',
     description:
       '电影风格 id（step1 选择，注入片段分解提示词的视觉风格契约 styleGuide）',
@@ -536,6 +547,16 @@ export class RegenerateEpisodeShotsRequest {
   @IsOptional()
   @IsString()
   creationMode?: string;
+
+  @ApiProperty({
+    example: 'urban-sweet',
+    description:
+      '剧本类型 id（项目级）：注入单片段重生成系统提示词的「剧本类型指引」块，与整集生成同源',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  genre?: string;
 
   @ApiProperty({ example: 'realism', description: '电影风格 id', required: false })
   @IsOptional()

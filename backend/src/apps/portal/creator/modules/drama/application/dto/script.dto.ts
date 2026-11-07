@@ -651,6 +651,28 @@ export class ParseScriptRequest {
   @IsOptional()
   @IsString()
   projectId?: string;
+
+  @ApiProperty({
+    example: 'story',
+    description:
+      '创作模式（项目级，决定剧本解析注入哪个剧集结构叠加层）:drama(付费短剧，默认) / story(故事短片) / mood(氛围情绪短片)。' +
+      '其剧集结构/幕标题/节拍功能口径决定分集纲要 episodeOutlines 的形态',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  creationMode?: string;
+
+  @ApiProperty({
+    example: 'urban-sweet',
+    description:
+      '剧本类型 id（项目级，step1 选择）：注入剧本解析提示词的「剧本类型指引」块，' +
+      '影响角色/场景/道具提取口径与分集纲要的题材贴合度',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  genre?: string;
 }
 
 /** 前面分集角色清单条目（年龄基线） */

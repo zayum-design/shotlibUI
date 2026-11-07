@@ -283,6 +283,14 @@ export class EpisodesController {
       // 加载并渲染片段生成提示词模板，使预览与真实请求一致
       // episodeModeGuide 必须渲染：该占位符不在 {{#if}} 块内，缺失时会字面残留在预览文本里，
       // 且 preview body 已带 creationMode，注入真实叠加层让预览与真实 systemPrompt 结构一致
+      // 连续性锚点（2026-11-07）：与真实生成同源——此前 preview 未传，
+      // 预览里「上集结尾状态」整块消失，用户看到的规则比真实生成少一块
+      const previousEndingState =
+        await this.episodesService.getPreviousEndingState(
+          memberId,
+          body.projectId,
+          body.episodeNumber,
+        );
       let systemPrompt = this.textProcessingService.loadPromptTemplate(
         'drama/episode-generation',
         {
@@ -292,6 +300,8 @@ export class EpisodesController {
           props: propsText,
           episodeModeGuide:
             this.promptLoader.loadEpisodeModeOverlay(body.creationMode),
+          // 剧本类型指引（题材）：与真实生成同源，空串时 {{#if}} 块整体移除
+          genreGuide: this.promptLoader.loadGenreGuide(body.genre),
           // 视觉风格契约（step1 电影风格/子风格/画风）：与真实生成同源解析，保证 preview 结构一致
           styleGuide: this.stylePreset.resolveStyleGuide(
             body.agentType,
@@ -301,6 +311,10 @@ export class EpisodesController {
           // 项目画幅（2026-11-06 画幅镜头合同）：与真实生成同源，
           // 否则预览里的分镜运镜与真实生成会不一致
           aspectRatio: body.aspectRatio,
+          // 上集结尾状态 + 事件分桶（2026-11-07）：与真实生成同源，
+          // 否则预览里「连续性锚点」「事件密度防火墙」两块规则整块消失
+          previousEndingState,
+          eventBuckets: body.episodeOutline || '',
         },
         modelId,
       );
@@ -585,6 +599,8 @@ export class EpisodesController {
         anchorNext: body.anchorNext || '',
         maxEpisodeDuration: body.maxEpisodeDuration,
         creationMode: body.creationMode,
+        // 剧本类型（项目级）：题材指引块，与整集生成同源
+        genre: body.genre,
         styleGuide: this.stylePreset.resolveStyleGuide(
           body.agentType,
           body.subStyle,
@@ -721,6 +737,8 @@ export class EpisodesController {
           maxEpisodeDuration: body.maxEpisodeDuration,
           // 创作模式（项目级）：决定片段分解的模式叠加层（drama 默认）
           creationMode: body.creationMode,
+          // 剧本类型（项目级）：题材指引块（不同题材 → 不同分镜）
+          genre: body.genre,
           // 视觉风格契约（step1 电影风格/子风格/画风 → styleGuide）
           styleGuide: this.stylePreset.resolveStyleGuide(
             body.agentType,

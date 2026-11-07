@@ -21,6 +21,9 @@ export class PromptLoaderService {
   // 缓存提示词模板
   private promptCache: Map<string, string> = new Map();
 
+  // 缓存剧本类型预设（genres.json）：进程生命周期内不变，与 StylePresetService 同策略
+  private cachedGenres: any[] | null = null;
+
   /**
    * 从模型目录读取提示词模板
    * @param _modelId 模型ID（保留用于未来按模型定制）
@@ -223,6 +226,81 @@ export class PromptLoaderService {
     const key = (mode || 'drama') as keyof typeof EPISODE_MODE_OVERLAYS;
     const rel = EPISODE_MODE_OVERLAYS[key] ?? EPISODE_MODE_OVERLAYS.drama;
     return this.loadSharedTemplate(rel);
+  }
+
+  /**
+   * 加载剧本类型（题材）专属指引（genres.json 中该题材的 promptGuide）。
+   *
+   * 与 loadEpisodeModeOverlay 同款用法：调用方只传 id，解析在本方法内完成，
+   * 返回值注入模板 `{{genreGuide}}`；缺省/未命中返回空串 → 模板 `{{#if}}` 块整体移除
+   * （存量项目行为逐字不变）。
+   *
+   * ⚠ 路径优先级：**dist 优先、src 回退**（与 StylePresetService / scripts.controller
+   * 的 getGenresFromCache 同一策略）→ 改 genres.json 后必须 rebuild 才生效，
+   * 与「主模板 src 优先、重启即生效」的规则相反，改 presets 时务必记住。
+   */
+  loadGenreGuide(genreId?: string): string {
+    if (!genreId) return '';
+    const genres = this.getGenresFromCache();
+    const hit = genres.find((g: any) => g?.id === genreId);
+    if (!hit) {
+      console.warn(
+        `[PromptLoaderService] 未找到剧本类型 id=${genreId}，genreGuide 返回空（题材块整块移除）`,
+      );
+      return '';
+    }
+    const guide = String(hit.promptGuide || '');
+    if (!guide) {
+      console.warn(
+        `[PromptLoaderService] 剧本类型 id=${genreId} 的 promptGuide 为空，genreGuide 返回空`,
+      );
+      return '';
+    }
+    // 护栏：注入文本里若含 {{ }}，会参与后续 renderTemplate 的条件块配对，
+    // 导致大段模板被静默吞掉 → 这里把花括号中和掉（题材文本本不该含模板语法）
+    const safe = guide.replace(/\{\{/g, '｛｛').replace(/\}\}/g, '｝｝');
+    console.log(
+      `[PromptLoaderService] genreGuide 解析完成: genre=${genreId} → ${safe.length}字`,
+    );
+    return safe;
+  }
+
+  /**
+   * 从内存缓存获取剧本类型 genres（首次加载后缓存，dist 优先、src 回退）
+   */
+  private getGenresFromCache(): any[] {
+    if (this.cachedGenres) return this.cachedGenres;
+    const distPath = path.join(
+      process.cwd(),
+      'dist',
+      'assets',
+      'presets',
+      'drama',
+      'workflow',
+      'genres.json',
+    );
+    const srcPath = path.join(
+      process.cwd(),
+      'src',
+      'assets',
+      'presets',
+      'drama',
+      'workflow',
+      'genres.json',
+    );
+    const assetsPath = fs.existsSync(distPath) ? distPath : srcPath;
+    try {
+      const fileContent = fs.readFileSync(assetsPath, 'utf-8');
+      const parsed = JSON.parse(fileContent);
+      this.cachedGenres = Array.isArray(parsed) ? parsed : [];
+    } catch (error) {
+      console.error(
+        '[PromptLoaderService] 读取剧本类型文件失败:',
+        error,
+      );
+      this.cachedGenres = [];
+    }
+    return this.cachedGenres!;
   }
 
   /**

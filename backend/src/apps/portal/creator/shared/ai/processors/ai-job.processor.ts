@@ -55,6 +55,10 @@ interface ParseScriptJobData {
   agentType?: string;
   subStyle?: string;
   artStyle?: string;
+  /** 创作模式（项目级）：队列链路必须透传，丢字段 → 异步解析丢失剧集结构叠加层 */
+  creationMode?: string;
+  /** 剧本类型 id（项目级）：队列链路必须透传，丢字段 → 异步解析丢失题材指引块 */
+  genre?: string;
 }
 
 interface ReviewScriptJobData {
@@ -147,6 +151,9 @@ interface RegenerateEpisodeShotsJobData {
   episodeOutline?: string;
   maxEpisodeDuration?: number;
   creationMode?: string;
+  /** 剧本类型 id（项目级）：决定片段分解的题材指引块。
+   *  队列链路必须透传：丢字段会导致异步重生成丢失题材指引（与整集生成口径不一致） */
+  genre?: string;
   agentType?: string;
   subStyle?: string;
   artStyle?: string;
@@ -197,6 +204,9 @@ interface GenerateEpisodeJobData {
   /** 创作模式（项目级）:drama(默认)/story/mood，决定片段分解的模式叠加层。
    *  队列链路必须透传：丢字段会导致异步生成静默回退 drama 叠加层（同步链路无此问题） */
   creationMode?: string;
+  /** 剧本类型 id（项目级）：决定片段分解的题材指引块。
+   *  队列链路必须透传：丢字段会导致异步生成丢失题材指引（不同题材分镜无差异） */
+  genre?: string;
   /** 电影风格/子风格/画风 id（step1 选择），队列链路必须透传：
    *  丢字段会导致异步生成丢失视觉风格契约 styleGuide（episodes.service 内解析） */
   agentType?: string;
@@ -481,7 +491,7 @@ export class AiJobProcessor {
 
   @Process('parse-script')
   async handleParseScript(job: Job<ParseScriptJobData>) {
-    const { modelId, script, previousCharacters, agentType, subStyle, artStyle } = job.data;
+    const { modelId, script, previousCharacters, agentType, subStyle, artStyle, creationMode, genre } = job.data;
     this.logger.log(`[Job ${job.id}] Starting parse-script`);
     const startTime = Date.now();
     try {
@@ -492,6 +502,9 @@ export class AiJobProcessor {
         styleGuide:
           this.stylePreset.resolveStyleGuide(agentType, subStyle, artStyle) ||
           undefined,
+        // 创作模式 + 剧本类型（队列透传），漏传=异步解析丢失剧集结构叠加层与题材指引块
+        creationMode,
+        genre,
       });
       const duration = Date.now() - startTime;
       this.logger.log(
@@ -783,6 +796,7 @@ export class AiJobProcessor {
       episodeOutline,
       maxEpisodeDuration,
       creationMode,
+      genre,
       agentType,
       subStyle,
       artStyle,
@@ -808,6 +822,8 @@ export class AiJobProcessor {
           episodeOutline,
           maxEpisodeDuration,
           creationMode,
+          // 剧本类型透传（题材指引块），漏传=异步重生成丢失题材指引
+          genre,
           agentType,
           subStyle,
           artStyle,
@@ -964,6 +980,7 @@ export class AiJobProcessor {
       episodeOutline,
       maxEpisodeDuration,
       creationMode,
+      genre,
       agentType,
       subStyle,
       artStyle,
@@ -984,6 +1001,8 @@ export class AiJobProcessor {
           episodeOutline,
           maxEpisodeDuration,
           creationMode,
+          // 剧本类型透传（题材指引块），漏传=异步生成丢失题材指引
+          genre,
           // 风格三字段透传（episodes.service 内解析 styleGuide），漏传=异步生成丢失视觉风格契约
           agentType,
           subStyle,

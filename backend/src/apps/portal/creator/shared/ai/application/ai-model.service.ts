@@ -325,7 +325,11 @@ export class AIModelService {
         modelId.includes('volcengine') || modelId.includes('doubao');
       const requestParameters: Record<string, any> = {
         temperature: 0.3,
-        maxTokens: 12000,
+        // maxTokens 20000（2026-11-07 由 12000 上调）：解析提示词新增「创作模式叠加层」
+        // （剧集结构/幕标题/节拍功能）+「剧本类型指引」（题材爽点/禁忌）两块指令，
+        // 推理模型是「思考+正文合计」口径，提示词变长 → 推理链变长 → 12000 更容易被吃穿，
+        // 表现为 JSON 被截断、解析结果缺字段。
+        maxTokens: 20000,
       };
       // 非火山引擎模型需要设置 responseFormat 以确保返回 JSON
       if (!isVolcEngineModel) {
@@ -419,6 +423,11 @@ export class AIModelService {
       previousCharacters,
       // 视觉风格契约（step1 电影风格/子风格/画风）：空串时 {{#if}} 条件块自动移除
       styleGuide: options?.styleGuide || '',
+      // 创作模式叠加层（剧本生成侧 drama/story/mood）：其剧集结构/幕标题/节拍功能
+      // 口径决定分集纲要 episodeOutlines 的 dramaticFunction/emotionalArc/cliffhanger 形态
+      modeGuide: this.promptLoader.loadScriptModeOverlay(options?.creationMode),
+      // 剧本类型指引（题材）：影响角色/场景/道具提取口径与分集纲要的题材贴合度
+      genreGuide: this.promptLoader.loadGenreGuide(options?.genre),
     });
   }
 
@@ -1509,6 +1518,9 @@ export class AIModelService {
       `[buildEpisodeGenerationPrompt] creationMode=${options.creationMode || '(缺省→drama)'} 叠加层=${episodeModeGuide.length}字`,
     );
 
+    // 剧本类型指引（题材）：不同题材 → 不同分镜（爽点/必备元素/节奏悬念/禁忌）
+    const genreGuide = this.promptLoader.loadGenreGuide(options.genre);
+
     // 渲染模板
     const rendered = this.promptLoader.renderTemplate(template, {
       script: script, // 完整剧本
@@ -1519,6 +1531,7 @@ export class AIModelService {
       previousEndingState: options.previousEndingState || '',
       eventBuckets: options.eventBuckets || '',
       episodeModeGuide,
+      genreGuide,
       // 视觉风格契约（step1 电影风格/子风格/画风）：空串时 {{#if}} 条件块自动移除
       styleGuide: options.styleGuide || '',
       // 画幅镜头合同（2026-11-06）：按项目画幅抽对应那一节注入；
@@ -1598,6 +1611,9 @@ export class AIModelService {
       options.creationMode,
     );
 
+    // 剧本类型指引（题材）：与整集生成同源，保证「整集生成」与「单片段重生成」口径一致
+    const genreGuide = this.promptLoader.loadGenreGuide(options.genre);
+
     const rendered = this.promptLoader.renderTemplate(template, {
       title: options.title || '',
       description: options.description,
@@ -1605,6 +1621,7 @@ export class AIModelService {
       scenes: scenesText,
       props: propsText,
       episodeModeGuide,
+      genreGuide,
       // 可选段：空串时 {{#if}} 条件块自动移除（与整集生成同机制）
       styleGuide: options.styleGuide || '',
       // 画幅镜头合同（2026-11-06）：与整集生成同机制——按画幅抽一节注入，缺省则不注入

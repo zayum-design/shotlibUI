@@ -1705,6 +1705,10 @@ parseScript: async (options?: { replace?: boolean; deepThinking?: boolean }) => 
             agentType: get().agentType || undefined,
             subStyle: get().subStyle || undefined,
             artStyle: get().artStyle || undefined,
+            // 创作模式 + 剧本类型（项目级）：后端注入解析提示词的
+            // 剧集结构叠加层与题材指引块（与片段分解同源口径）
+            creationMode: get().creationMode || undefined,
+            genre: get().genre || undefined,
           },
           {
             onEvent: (ev) => {

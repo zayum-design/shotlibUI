@@ -49,6 +49,13 @@ export interface ScriptParsingOptions {
   /** 视觉风格契约（step1 电影风格/子风格/画风解析文本）：注入剧本解析提示词，
    *  使产出的角色 avatarPrompt/imagePrompt/形象照 prompt/sceneStylePrompt 与全片风格一致 */
   styleGuide?: string;
+  /** 创作模式（项目级）:drama/story/mood —— 决定注入哪个「剧本生成侧」模式叠加层
+   *  （SCRIPT_MODE_OVERLAYS），其剧集结构/幕标题/节拍功能口径决定分集纲要
+   *  episodeOutlines 的 dramaticFunction / emotionalArc / cliffhanger 形态 */
+  creationMode?: string;
+  /** 剧本类型 id（项目级）：注入「剧本类型指引」块（题材爽点/必备元素/节奏悬念/禁忌），
+   *  影响角色场景道具的提取口径与分集纲要的题材贴合度 */
+  genre?: string;
 }
 
 /** 校验审阅产出的角色清单修订建议（缺失角色 + 跨桶改名） */
@@ -84,6 +91,10 @@ export interface EpisodeGenerationOptions {
   /** 创作模式（项目级）:drama(付费短剧，默认) / story(故事短片) / mood(氛围情绪短片)，
    * 决定片段分解提示词注入哪个模式叠加层（EPISODE_MODE_OVERLAYS） */
   creationMode?: string;
+  /** 剧本类型 id（项目级，step1 选择）：片段分解提示词按题材注入「剧本类型指引」
+   *  块（PromptLoaderService.loadGenreGuide 解析 genres.json 的 promptGuide）；
+   *  缺省/未命中 → 空串 → 模板 {{#if genreGuide}} 块整体移除（存量行为不变） */
+  genre?: string;
   /** 视觉风格契约（step1 电影风格/子风格/画风解析文本，模板 {{#if styleGuide}} 注入；
    *  缺省为空串时条件块整体移除，存量行为不变） */
   styleGuide?: string;
@@ -117,6 +128,8 @@ export interface EpisodeShotsRegenerationOptions {
   maxEpisodeDuration?: number;
   /** 创作模式叠加层（drama/story/mood，缺省 drama） */
   creationMode?: string;
+  /** 剧本类型 id（项目级）：单片段重生成与整集生成同源，注入「剧本类型指引」块 */
+  genre?: string;
   /** 视觉风格契约（可选） */
   styleGuide?: string;
   /** 项目画幅（9:16 / 16:9 / 1:1 / 21:9），注入画幅镜头合同；缺省 → 不注入 */

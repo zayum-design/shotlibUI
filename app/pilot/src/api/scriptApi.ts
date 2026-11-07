@@ -185,6 +185,10 @@ export interface ParseScriptBody {
   agentType?: string;
   subStyle?: string;
   artStyle?: string;
+  /** 创作模式（项目级）：后端注入剧集结构叠加层，决定分集纲要的形态 */
+  creationMode?: string;
+  /** 剧本类型 id（项目级）：后端注入题材指引块 */
+  genre?: string;
   projectId?: string;
   async?: boolean;
   preview?: boolean;

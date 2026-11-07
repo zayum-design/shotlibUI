@@ -243,6 +243,8 @@ export class EpisodesService {
           maxEpisodeDuration: body.maxEpisodeDuration,
           // 创作模式（项目级）：决定片段分解的模式叠加层（drama 默认）
           creationMode: body.creationMode,
+          // 剧本类型（项目级）：决定片段分解的题材指引块（不同题材 → 不同分镜）
+          genre: body.genre,
           // 视觉风格契约（step1 电影风格/子风格/画风 → styleGuide）
           styleGuide: this.stylePreset.resolveStyleGuide(
             body.agentType,
@@ -317,6 +319,8 @@ export class EpisodesService {
         anchorNext: body.anchorNext || '',
         maxEpisodeDuration: body.maxEpisodeDuration,
         creationMode: body.creationMode,
+        // 剧本类型（项目级）：题材指引块，与整集生成同源
+        genre: body.genre,
         // 视觉风格契约（step1 电影风格/子风格/画风 → styleGuide），与整集生成同源
         styleGuide: this.stylePreset.resolveStyleGuide(
           body.agentType,

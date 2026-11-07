@@ -111,8 +111,9 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
     ],
   },
   'drama/script-parsing': {
-    description: '剧本分解为结构化 JSON（角色/场景/时代/关系/形象照/分集纲要 + 视觉风格契约）',
-    requiredVars: ['previousCharacters', 'styleGuide'],
+    description:
+      '剧本分解为结构化 JSON（角色/场景/时代/关系/形象照/分集纲要 + 视觉风格契约 + 创作模式剧集结构口径 + 剧本类型题材口径）',
+    requiredVars: ['previousCharacters', 'styleGuide', 'modeGuide', 'genreGuide'],
   },
   'drama/script-review': {
     description: '剧本校验审阅（含 AI 味检测维度）',
@@ -142,7 +143,8 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
     requiredVars: ['characters', 'scenes', 'requirement'],
   },
   'drama/episode-generation': {
-    description: '短剧分镜/片段生成（镜头合同 + 上集状态 + 事件分桶 + 创作模式叠加层 + 视觉风格契约）',
+    description:
+      '短剧分镜/片段生成（镜头合同 + 上集状态 + 事件分桶 + 创作模式叠加层 + 视觉风格契约 + 剧本类型题材指引）',
     sharedVars: {
       directingCore: 'drama/shared/DIRECTING_CORE',
       shotLanguage: 'drama/shared/SHOT_LANGUAGE',
@@ -154,11 +156,13 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
       'previousEndingState',
       'eventBuckets',
       'episodeModeGuide',
+      'genreGuide',
       'styleGuide',
     ],
   },
   'drama/episode-shots-regeneration': {
-    description: '单片段按新简介重新生成分镜提示词（命名契约/镜头合同/风格契约与整集生成同源，输出单元素 episodes 数组）',
+    description:
+      '单片段按新简介重新生成分镜提示词（命名契约/镜头合同/风格契约/题材指引与整集生成同源，输出单元素 episodes 数组）',
     sharedVars: {
       directingCore: 'drama/shared/DIRECTING_CORE',
       shotLanguage: 'drama/shared/SHOT_LANGUAGE',
@@ -170,6 +174,7 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
       'scenes',
       'props',
       'episodeModeGuide',
+      'genreGuide',
     ],
   },
   'drama/episode-synopsis-generation': {
