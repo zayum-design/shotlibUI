@@ -29,7 +29,10 @@ import {
 } from '@/modules/create/drama/workflow/stores/workflowStore.episode.utils';
 import { isDerivativeVideoRefMode } from '@/modules/create/drama/workflow/stores/workflowStore.episode.video';
 import { getVideoPromptFormatter } from '@/modules/create/drama/workflow/providers/video-prompt-factory';
-import { filterCharacterPortraitsByEpisode } from '@/modules/create/drama/workflow/utils/workflowUtils';
+import {
+  filterCharacterPortraitsByEpisode,
+  getCurrentProjectAspectRatio,
+} from '@/modules/create/drama/workflow/utils/workflowUtils';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import {
   extractScriptText,
@@ -304,11 +307,23 @@ async function ensureCharacterImageAssets(
   // ②IR 行签名按旧 URL 算,与生成时的新 URL 不一致 → 行永不命中(审阅发现)。
   // 这里一并纳入转存,并在转存后回写片段的 firstFrameImageUrl/lastFrameImageUrl。
   const frameHolders: Array<{ holder: any; key: string }> = [];
+  // 分镜参考图 / 分镜参考附件图:此前**不参与转存** → 导入后仍指向旧项目路径(串图),
+  // 且 referenceImageAssetId / referenceAssets[].assetKey 仍指向**旧项目**的
+  // image_asset 行(合规检查按该行取状态 → 取到别的项目的资产行)。
+  const shotImageHolders: Array<{ holder: any; key: string }> = [];
+  const shotRefAssetHolders: Array<{ asset: any }> = [];
   for (const epData of Object.values(cleanedEpisodesData || {})) {
     const ep = epData as any;
-    for (const shot of ep?.episodes || []) {
-      if (shot?.firstFrameImageUrl) frameHolders.push({ holder: shot, key: 'firstFrameImageUrl' });
-      if (shot?.lastFrameImageUrl) frameHolders.push({ holder: shot, key: 'lastFrameImageUrl' });
+    for (const episode of ep?.episodes || []) {
+      if (episode?.firstFrameImageUrl) frameHolders.push({ holder: episode, key: 'firstFrameImageUrl' });
+      if (episode?.lastFrameImageUrl) frameHolders.push({ holder: episode, key: 'lastFrameImageUrl' });
+      for (const shot of episode?.shots || []) {
+        if (shot?.referenceImageUrl) shotImageHolders.push({ holder: shot, key: 'referenceImageUrl' });
+        for (const a of shot?.referenceAssets || []) {
+          // referenceAssets[].assetId 实为附件 URL；assetKey 是 image_asset 行 UUID
+          if (a?.type === 'image' && a?.assetId) shotRefAssetHolders.push({ asset: a });
+        }
+      }
     }
   }
 
@@ -319,94 +334,126 @@ async function ensureCharacterImageAssets(
     if (onProgress && progressTotal > 0) onProgress(progressDone, progressTotal);
   };
 
-  // ===== 跨用户转存：汇总全部附件 URL（角色/道具/场景），复制到当前用户项目路径 =====
+  // ===== 跨用户转存：汇总全部附件 URL（角色/道具/场景/首尾帧/分镜参考图），复制到当前用户项目路径 =====
   // sourceUrl -> { url: 新地址, assetId: 新资产ID }
   const transferred = new Map<string, { url: string; assetId: string }>();
 
-  const collectAllUrls = (): string[] => {
-    const urls = new Set<string>();
-    for (const p of pending) urls.add(p.url);
-    for (const prop of propsWithImages) {
-      (prop.imageUrls || []).filter(Boolean).forEach((u: string) => urls.add(u));
-    }
-    for (const scene of allSceneHolders) {
-      (scene.imageUrls || []).filter(Boolean).forEach((u: string) => urls.add(u));
-    }
-    // 片段首/尾帧图(fl2v 参考媒体)
-    for (const f of frameHolders) {
-      const u = f.holder?.[f.key];
-      if (u) urls.add(u);
-    }
-    return Array.from(urls);
+  type TransferItem = {
+    url: string;
+    assetType: string;
+    episodeNumber?: number;
+    metadata?: Record<string, any>;
   };
+  /**
+   * 待转存清单：**按 URL 去重**（一个 URL 只转存一次）。
+   *
+   * 同一个 URL 会被多个持有者引用（项目级角色/场景表 + 各分集副本 + 片段首尾帧 +
+   * 分镜参考图），实测一次导入 82 个唯一 URL 展开成 **250 条** → 超过后端 DTO
+   * 上限(原 200) → ValidationPipe 直接 400 → **整批附件一条都转存不了**
+   * （stable 2026-11-07 07:58 实测：250 条 → 400 → 图片资产零转存）。
+   * 去重后：同一张图只下载/上传一次、只在目标项目建一条 image_asset 行，
+   * 回写时按 URL 映射应用到所有持有者。
+   */
+  const transferItems = new Map<string, TransferItem>();
+  const addTransferItem = (url: any, item: Omit<TransferItem, 'url'>) => {
+    if (typeof url !== 'string' || !url) return;
+    // 只提交可下载地址（http(s) 或本站相对路径 /uploads/...）
+    if (!/^https?:\/\//i.test(url) && !url.startsWith('/uploads/')) return;
+    if (!transferItems.has(url)) transferItems.set(url, { url, ...item });
+  };
+  for (const p of pending) {
+    addTransferItem(p.url, {
+      assetType: 'character_image',
+      episodeNumber: p.episode_number,
+      metadata: p.metadata,
+    });
+  }
+  for (const prop of propsWithImages) {
+    ((prop.imageUrls || []) as string[]).filter(Boolean).forEach((u: string) =>
+      addTransferItem(u, {
+        assetType: 'prop_image',
+        episodeNumber: 0,
+        metadata: { propId: prop.id, propName: prop.name, kind: 'prop' },
+      }),
+    );
+  }
+  for (const scene of allSceneHolders) {
+    ((scene.imageUrls || []) as string[]).filter(Boolean).forEach((u: string) =>
+      addTransferItem(u, {
+        assetType: 'scene_image',
+        episodeNumber: 1,
+        metadata: { sceneId: scene.id, sceneName: scene.name, kind: 'scene' },
+      }),
+    );
+  }
+  // 片段首/尾帧图(fl2v 参考媒体):转存后回写片段字段,
+  // 否则导入后仍指向旧项目 URL(既有缺陷 + IR 签名不匹配)
+  for (const f of frameHolders) {
+    addTransferItem(f.holder?.[f.key], {
+      assetType:
+        f.key === 'firstFrameImageUrl' ? 'episode_first_frame' : 'episode_last_frame',
+      episodeNumber: 0,
+      metadata: { episodeTitle: f.holder?.title, kind: 'frame' },
+    });
+  }
+  for (const s of shotImageHolders) {
+    addTransferItem(s.holder?.[s.key], {
+      assetType: 'shot_reference_image',
+      episodeNumber: 0,
+      metadata: { kind: 'shot_reference_image' },
+    });
+  }
+  for (const s of shotRefAssetHolders) {
+    addTransferItem(s.asset?.assetId, {
+      assetType: 'shot_reference_asset',
+      episodeNumber: 0,
+      metadata: { kind: 'shot_reference_asset', name: s.asset?.name },
+    });
+  }
 
-  const allUrls = collectAllUrls();
-  if (allUrls.length > 0) {
-    // 分批转存（后端单次上限 200 条）
-    const BATCH = 100;
-    const transferTotal = Math.ceil(allUrls.length / BATCH);
+  const transferList = Array.from(transferItems.values());
+  // 转存失败清单（用于导入完成后的用户提示，避免"静默不转存"）
+  const transferFailures: Array<{ url: string; error: string }> = [];
+  if (transferList.length > 0) {
+    // 分批转存：**按条目数**切批（后端单次上限 500，留足余量）
+    const BATCH = 150;
+    const transferTotal = Math.ceil(transferList.length / BATCH);
     progressTotal += transferTotal;
-    for (let i = 0; i < allUrls.length; i += BATCH) {
-      const batchUrls = allUrls.slice(i, i + BATCH);
-      const urlSet = new Set(batchUrls);
+    for (let i = 0; i < transferList.length; i += BATCH) {
+      const batch = transferList.slice(i, i + BATCH);
       try {
         const res = await projectSyncApi.transferAssets(projectId, {
           projectType: 'drama',
-          assets: [
-            ...pending
-              .filter((p) => urlSet.has(p.url))
-              .map((p) => ({
-                url: p.url,
-                assetType: 'character_image',
-                episodeNumber: p.episode_number,
-                metadata: p.metadata,
-              })),
-            ...propsWithImages.flatMap((prop: any) =>
-              ((prop.imageUrls || []) as string[]).filter((u) => u && urlSet.has(u)).map((u) => ({
-                url: u,
-                assetType: 'prop_image',
-                episodeNumber: 0,
-                metadata: { propId: prop.id, propName: prop.name, kind: 'prop' },
-              })),
-            ),
-            ...allSceneHolders.flatMap((scene) =>
-              ((scene.imageUrls || []) as string[]).filter((u) => u && urlSet.has(u)).map((u) => ({
-                url: u,
-                assetType: 'scene_image',
-                episodeNumber: 1,
-                metadata: { sceneId: scene.id, sceneName: scene.name, kind: 'scene' },
-              })),
-            ),
-            // 片段首/尾帧图(fl2v 参考媒体):转存后回写片段字段,
-            // 否则导入后仍指向旧项目 URL(既有缺陷 + IR 签名不匹配)
-            ...frameHolders.flatMap((f) => {
-              const u = f.holder?.[f.key];
-              return u && urlSet.has(u)
-                ? [{
-                    url: u,
-                    assetType: f.key === 'firstFrameImageUrl' ? 'episode_first_frame' : 'episode_last_frame',
-                    episodeNumber: 0,
-                    metadata: { episodeTitle: f.holder?.title, kind: 'frame' },
-                  }]
-                : [];
-            }),
-          ],
+          assets: batch,
         });
         if (res.success && Array.isArray(res.data)) {
           for (const item of res.data) {
             if (item?.url && item?.assetId) {
               transferred.set(item.sourceUrl, { url: item.url, assetId: item.assetId });
+            } else if (item?.error) {
+              transferFailures.push({ url: item.sourceUrl, error: item.error });
             }
           }
+        } else {
+          console.warn('[ensureCharacterImageAssets] 转存批次返回异常:', res?.message);
         }
       } catch (e) {
         console.warn('[ensureCharacterImageAssets] 附件转存批次失败，保留原地址兜底:', e);
+        for (const item of batch) {
+          transferFailures.push({ url: item.url, error: String(e) });
+        }
       }
       progressDone += 1;
       reportProgress();
     }
     if (transferred.size > 0) {
-      console.log(`[ensureCharacterImageAssets] 已转存 ${transferred.size}/${allUrls.length} 个附件到当前用户项目路径`);
+      console.log(`[ensureCharacterImageAssets] 已转存 ${transferred.size}/${transferList.length} 个附件到当前用户项目路径`);
+    }
+    if (transferFailures.length > 0) {
+      console.warn(
+        `[ensureCharacterImageAssets] ${transferFailures.length} 个附件未能转存(仍指向原项目):`,
+        transferFailures.slice(0, 10),
+      );
     }
 
     // 应用 URL 重写：角色图片（imageUrl + assetId 一并写入）
@@ -437,6 +484,20 @@ async function ensureCharacterImageAssets(
       for (const f of frameHolders) {
         if (f.holder?.[f.key] === oldUrl) {
           f.holder[f.key] = t.url;
+        }
+      }
+      // 分镜参考图：回写新 URL + 新 assetId（合规检查按 assetId 取行）
+      for (const s of shotImageHolders) {
+        if (s.holder?.[s.key] === oldUrl) {
+          s.holder[s.key] = t.url;
+          s.holder.referenceImageAssetId = t.assetId;
+        }
+      }
+      // 分镜参考附件图：assetId 实为 URL → 换新 URL；assetKey 是资产行 UUID → 换新行
+      for (const s of shotRefAssetHolders) {
+        if (s.asset?.assetId === oldUrl) {
+          s.asset.assetId = t.url;
+          s.asset.assetKey = t.assetId;
         }
       }
     }
@@ -620,11 +681,12 @@ async function importIrRows(
           characters,
           shotEpisodeNumber,
         );
-        // 场景/道具取**分集级**副本（生成路径用 store 的分集级数据），
-        // 项目级与分集级不一致时参考图集合会不同 → 签名不匹配
-        const epData = cleanedEpisodesData[shotEpisodeNumber] as any;
-        const epScenes = Array.isArray(epData?.scenes) ? epData.scenes : scenes;
-        const epProps = Array.isArray(epData?.props) ? epData.props : props;
+        // 场景/道具一律用**项目级**（生成路径字面用的就是项目级 store：
+        // episode.video.ts:195 `const { episodes, characters, scenes } = get()` + `get().props`）。
+        // 此前用分集级副本，在旧格式导出文件（episodesData[n].scenes 非空且是子集）下
+        // 会与生成侧分叉 → 参考图集合不同 → 签名不匹配。
+        const epScenes = scenes;
+        const epProps = props;
         // ⚠️ 首尾帧(fl2v)片段走**完全独立**的提交分支(生成路径
         // workflowStore.episode.video.ts:435 first_last_frame 分支):
         // 提示词取 firstLastFrameVideoPrompt 并剥离标签,参考媒体只有首/尾帧,
@@ -649,6 +711,24 @@ async function importIrRows(
           firstFrameUrl = shot.firstFrameImageUrl || '';
           lastFrameUrl = shot.lastFrameImageUrl || '';
         } else {
+          // 衍生片段「参考视频=视频延长」方式：上一片段视频作视频1 参考
+          // （生成路径 episode.video.ts:279-280 同口径）——漏传会让
+          // 带 !<ref type="video"> 附件的分镜视频编号差 1（生成侧 [视频2] vs 导入侧 [视频1]）
+          // → 快照不匹配 → 行不命中。
+          // first_frame 方式不提交上一视频（尾帧由请求构建侧作图1收集）。
+          const isVideoRefMode =
+            !!shot.isDerivative && (shot.derivativeRefMode ?? 'first_frame') === 'video';
+          let derivativePrevVideoUrl = '';
+          if (isVideoRefMode) {
+            // 上一片段定位口径与生成路径一致(getPrevVisibleEpisode):
+            // **同一分集内**未删除列表序的前一个 —— 生成侧用的是 get().episodes(当前分集),
+            // 故这里必须用该片段所属分集的列表,不能用全项目拼接。
+            const epEpisodes = (cleanedEpisodesData[shotEpisodeNumber] as any)?.episodes || [];
+            const visible = epEpisodes.filter((e: any) => !e?.deleted);
+            const idx = visible.findIndex((e: any) => e?.id === shot.id);
+            const prev = idx > 0 ? visible[idx - 1] : undefined;
+            derivativePrevVideoUrl = prev?.generatedVideoUrl || '';
+          }
           const refData = buildUniversalReferenceRequest(
             shot,
             episodeCharacters,
@@ -659,7 +739,7 @@ async function importIrRows(
             characters,
             episodeMaxDuration,
             epProps,
-            '',
+            derivativePrevVideoUrl,
             shotEpisodeNumber,
             styleHints,
             true,
@@ -701,7 +781,13 @@ async function importIrRows(
           }
           return Number(irRow.duration) || 5;
         })(),
-        ratio: irRow.ratio || '',
+        // 画幅必须按**导入后状态**现算(与生成路径同源),不能搬导出值:
+        // 生成侧用的是 getCurrentProjectAspectRatio()(**目标项目**当前画幅),
+        // 而导出 JSON 不带 aspectRatio、导入也不设置 → 目标项目沿用自身画幅。
+        // 源项目画幅 ≠ 目标项目画幅时(最常见:9:16 项目导入到默认 16:9 项目),
+        // 搬导出值 → 画幅不同 → 全部 IR 行判失效 → 每次生成重跑 IR(¥5-7/片段),
+        // 整个「导入携带 IR」功能等于没做。
+        ratio: getCurrentProjectAspectRatio(),
         imagesSig: irRow.imagesSig,
         irBackend: irRow.irBackend || 'official',
         referenceImageUrls,

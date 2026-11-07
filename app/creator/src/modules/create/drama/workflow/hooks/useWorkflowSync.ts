@@ -420,6 +420,16 @@ export function useWorkflowSync(projectId: string | undefined) {
           }
         }
 
+        // 关键修复(2026-11-07 二次核查):把片段的**首/尾帧图 URL**补回导出数据。
+        // extractEpisodeData(storage.ts:73)显式剥离了 firstFrameImageUrl/lastFrameImageUrl
+        // (设计是"运行时由 hydrate 从 assetId 还原,不持久化")→ 导出数据里**没有**首尾帧 URL:
+        //   ① 首尾帧(fl2v)片段导入后**首尾帧彻底丢失** → 生成的视频失去首/尾帧约束;
+        //   ② IR 行按"空参考媒体"算签名 → 标记为已优化却是无意义的行。
+        // URL 的唯一来源:片段级 firstFrameImageAssetId/lastFrameImageAssetId
+        // (实测 dev 库 1736 片段中 1093 个有首帧 assetId、0 个有 URL)。
+        // 旧项目的 image_asset 行已被 clearProjectData 硬删 → assetId 在导入目标项目里失效,
+        // 故必须在**导出时**解析出 URL 随数据带走(下面统一解析)。
+
         // 关键修复：把每集的 characters/scenes 资产也合并到 episodesData，
         // 否则多集项目导出后其它分集缺少角色/场景，导致 step2 无法点击
         const epAssetsKey = getEpisodeAssetsKey(projectId!, epNum);
@@ -488,6 +498,52 @@ export function useWorkflowSync(projectId: string | undefined) {
         relationshipNetwork: state.relationshipNetwork,
         episodes: state.episodes,
       };
+
+      // 解析片段首/尾帧图 assetId → URL 并补回导出数据(2026-11-07 二次核查修复)。
+      // extractEpisodeData 剥离了这两个 URL(运行时才由 hydrate 还原),
+      // 而旧项目 image_asset 行已被 clearProjectData 硬删 → 导入时 assetId 失效,
+      // 首尾帧彻底丢失。必须在导出时把 URL 解析出来随数据带走。
+      try {
+        const frameAssetIds = new Set<string>();
+        for (const epNum of episodeList) {
+          const epData = episodesData[epNum] as any;
+          for (const ep of epData?.episodes || []) {
+            if (ep?.firstFrameImageAssetId) frameAssetIds.add(ep.firstFrameImageAssetId);
+            if (ep?.lastFrameImageAssetId) frameAssetIds.add(ep.lastFrameImageAssetId);
+          }
+        }
+        if (frameAssetIds.size > 0) {
+          const res = await projectSyncApi.resolveImageAssets(projectId!, {
+            asset_ids: Array.from(frameAssetIds),
+          });
+          const urlMap = (res?.data || {}) as Record<string, { url?: string }>;
+          let restored = 0;
+          for (const epNum of episodeList) {
+            const epData = episodesData[epNum] as any;
+            for (const ep of epData?.episodes || []) {
+              const first = ep?.firstFrameImageAssetId
+                ? urlMap[ep.firstFrameImageAssetId]?.url
+                : undefined;
+              const last = ep?.lastFrameImageAssetId
+                ? urlMap[ep.lastFrameImageAssetId]?.url
+                : undefined;
+              if (first && !ep.firstFrameImageUrl) {
+                ep.firstFrameImageUrl = first;
+                restored += 1;
+              }
+              if (last && !ep.lastFrameImageUrl) {
+                ep.lastFrameImageUrl = last;
+                restored += 1;
+              }
+            }
+          }
+          console.log(
+            `[导出诊断] 首/尾帧图 URL 还原 ${restored} 处(assetId ${frameAssetIds.size} 个)`,
+          );
+        }
+      } catch (e) {
+        console.warn('[buildCompleteProjectData] 首/尾帧图 URL 解析失败(不影响其余导出):', e);
+      }
 
       // 导出片段 IR 优化内容(2026-11-06):IR 存在后端专用表 minimaxh3_prompt_cache,
       // 不在前端 store 里,导出 JSON 原本完全不含 IR(导入后每次生成都要重跑 IR,
