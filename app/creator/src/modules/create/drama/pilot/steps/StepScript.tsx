@@ -53,7 +53,10 @@ export default function StepScript() {
       console.log('[pilot-step-4] 生成剧本, topic:', topic, 'model:', textModel)
       const data = await runTask<GenerateScriptData>({
         type: 'script-generate',
-        name: '生成剧本',
+        // 条目名/模型/提示词与 PC 同口径（任务面板两端长得一样，2026-11-07）
+        name: `生成剧本: ${topic.trim()}`,
+        modelVariant: textModel,
+        prompt: topic.trim(),
         submit: () => generateScriptApi({
           topic: topic.trim(),
           model: textModel,
@@ -89,7 +92,9 @@ export default function StepScript() {
       console.log('[pilot-step-4] AI 校验剧本')
       const data = await runTask<ReviewScriptData>({
         type: 'script-review',
-        name: '剧本校验',
+        name: '校验审阅剧本',
+        modelVariant: textModel,
+        prompt: summary?.substring(0, 200),
         submit: () => reviewScriptApi({
           mode: 'review',
           script,
@@ -123,7 +128,9 @@ export default function StepScript() {
       console.log('[pilot-step-4] 按意见修改剧本, requirement:', requirement)
       const data = await runTask<ReviewScriptData>({
         type: 'script-review',
-        name: '按意见修改剧本',
+        name: '修改剧本',
+        modelVariant: textModel,
+        prompt: requirement.trim(),
         submit: () => reviewScriptApi({
           mode: 'modify',
           script,

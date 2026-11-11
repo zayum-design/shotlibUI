@@ -286,6 +286,7 @@ export function createPropSlice(set: SetFn, get: GetFn) {
             undefined,
             undefined,
             true, // 异步:入队即返 jobId,轮询取图,根治 180s 超时判死
+            prop.imageAssetIds?.[index],
           );
 
           if (!response.success) {
@@ -376,6 +377,8 @@ export function createPropSlice(set: SetFn, get: GetFn) {
               propGlobalPrompt,
               aspectRatio,
               true,
+              undefined,
+              prop.imageAssetIds?.[index],
             ),
           },
           doGenerate

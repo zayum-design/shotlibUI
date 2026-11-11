@@ -277,7 +277,7 @@ export interface WorkflowState {
   generateAgeVariantAvatar: (characterId: string, targetAge: number, model?: string) => Promise<{ imageUrl: string; assetId?: string } | null>;
   generateCharacterViews: (characterId: string, avatarIndex?: number, model?: string) => Promise<void>;
   regenerateFullBody: (characterId: string, index: number, isMultiView?: boolean) => Promise<void>;
-  generatePortrait: (characterId: string, portraitPrompt: string, model?: string, name?: string) => Promise<{ imageUrl: string; assetId?: string } | null>;
+  generatePortrait: (characterId: string, portraitPrompt: string, model?: string, name?: string, overwriteAssetId?: string) => Promise<{ imageUrl: string; assetId?: string } | null>;
   addPortraitImages: (characterId: string, images: { imageUrl: string; prompt?: string; name?: string }[]) => void;
   removePortraitImage: (characterId: string, index: number) => void;
   removeCharacter: (id: string) => void;

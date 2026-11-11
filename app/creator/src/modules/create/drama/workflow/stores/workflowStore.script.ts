@@ -4,7 +4,7 @@ import { resetMinimaxH3IrApi } from '../api/episodeApi';
 import { invalidateIrPrewarm } from './workflowStore.irEntry';
 import type { AssetPromptChanges, AssetPromptChangeItem, EpisodePromptChanges, EpisodePromptChangeItem, MissingCharacterInput, ReviewScriptResponse, ReviewStreamEvent, ReviewEpisodesStreamEvent } from '../api/scriptApi';
 import { completeCharactersApi } from '../api/scriptApi';
-import { saveWorkflowStateToLocal } from '../utils/workflowUtils';
+import { saveWorkflowStateToLocal, generateShotPrompt } from '../utils/workflowUtils';
 import { convertPromptToHtml, injectPortraitMarkers, stripPromptToText } from './workflowStore.episode.utils';
 import { MAX_PORTRAITS_PER_CHARACTER } from '@/shared/types/index';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
@@ -1263,6 +1263,8 @@ reviewEpisodePrompts: async (mode: 'review' | 'modify', requirement?: string) =>
           mode,
           requirement,
           model: textModel,
+          // 创作模式：后端据此注入模式叠加层，审阅按本项目节奏核对秒数分配
+          creationMode: get().creationMode || undefined,
         },
         {
           onEvent: (ev) => {
@@ -1334,6 +1336,7 @@ reviewEpisodePrompts: async (mode: 'review' | 'modify', requirement?: string) =>
     // 使用异步模式，将任务放入队列
     const enqueueResponse = await workflowApi.reviewEpisodesApi(
       script, episodePayload, characterPayload, mode, requirement, textModel, true,
+      get().creationMode || undefined,
     );
 
     if (!enqueueResponse.success) {
@@ -1587,11 +1590,14 @@ applyEpisodePromptChanges: async (items: EpisodePromptChangeItem[]) => {
       if (!epFieldUpdates.length && !shotUpdates.length) return ep;
 
       const next = { ...ep };
+      // videoPrompt 是 shots 的派生值（IR/视频提交读 videoPrompt，页面分镜列表读 shots）。
+      // LLM 直接改 videoPrompt 字段时可能与 shots 分家（尤其分镜数/时长），故此处不直接采用
+      // LLM 返回值，改由下方统一从 shots 重建，保证二者永远同源。
+      const hasVideoPromptChange = epFieldUpdates.some((u) => u.field === 'videoPrompt');
       for (const u of epFieldUpdates) {
         if (u.field === 'videoPrompt') {
-          // 与生成路径一致：videoPrompt 保留原文，htmlPrompt 存标签化版本
-          next.videoPrompt = u.newValue;
-          next.htmlPrompt = toHtml(u.newValue);
+          // 跳过：videoPrompt 将在下方从 shots 重建（单一事实源），避免幽灵分镜
+          continue;
         } else if (u.field === 'firstFramePrompt' || u.field === 'lastFramePrompt') {
           // 首尾帧提示词存标签化版本（与生成路径一致）
           next[u.field] = toHtml(u.newValue);
@@ -1620,6 +1626,24 @@ applyEpisodePromptChanges: async (items: EpisodePromptChangeItem[]) => {
           }
           return nextShot;
         });
+      }
+      // 分镜或 videoPrompt 字段变更后，统一从 shots 重建 videoPrompt/rawVideoPrompt/htmlPrompt，
+      // 与 useShotEditor / regenerateEpisodeShotsByDescription 的重建方式对齐，让 videoPrompt
+      // 永远是 shots 的派生值，杜绝「LLM 改 videoPrompt 却不同步 shots」导致的 IR 幽灵分镜
+      if (hasVideoPromptChange || shotUpdates.length) {
+        if (next.shots?.length) {
+          next.videoPrompt = next.shots
+            .map((s: any, i: number) => `【分镜${i + 1} | ${s.duration}s】${generateShotPrompt(s)}`)
+            .join('\n\n');
+          next.rawVideoPrompt = next.shots
+            .map((s: any, i: number) => `【分镜${i + 1} | ${s.duration}s】${generateShotPrompt({ ...s, prompt: s.rawPrompt || s.prompt })}`)
+            .join('\n\n');
+          next.htmlPrompt = toHtml(next.videoPrompt);
+        } else {
+          next.videoPrompt = '';
+          next.rawVideoPrompt = '';
+          next.htmlPrompt = '';
+        }
       }
       return next;
     }),

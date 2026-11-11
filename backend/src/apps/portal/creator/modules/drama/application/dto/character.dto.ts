@@ -110,6 +110,16 @@ export class GenerateAvatarRequest {
   @IsString()
   @IsOptional()
   projectId?: string;
+
+  @ApiProperty({
+    example: 'a1b2c3d4-...',
+    description:
+      '要覆盖的旧图片资产 ID（重新生成头像时传入）：新图覆盖写回同一存储地址，复用旧 assetId',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  overwriteAssetId?: string;
 }
 
 export class GenerateAvatarResponse {
@@ -379,6 +389,16 @@ export class RegenerateViewRequest {
   @IsString()
   @IsOptional()
   projectId?: string;
+
+  @ApiProperty({
+    example: 'a1b2c3d4-...',
+    description:
+      '要覆盖的旧图片资产 ID（重新生成全身照/形象照时传入）：新图覆盖写回同一存储地址，复用旧 assetId',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  overwriteAssetId?: string;
 }
 
 export class RegenerateViewResponse {
@@ -587,6 +607,16 @@ export class GenerateCharacterPortraitRequest {
   @IsString()
   @IsOptional()
   projectId?: string;
+
+  @ApiProperty({
+    example: 'a1b2c3d4-...',
+    description:
+      '要覆盖的旧图片资产 ID（重新生成形象照时传入）：新图覆盖写回同一存储地址，复用旧 assetId',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  overwriteAssetId?: string;
 }
 
 export class GenerateCharacterPortraitResponse {

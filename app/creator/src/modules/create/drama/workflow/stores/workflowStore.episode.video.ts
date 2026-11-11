@@ -60,14 +60,193 @@ const ACTIVE_VIDEO_POLLS = new Set<string>();
 const CANCELLED_VIDEO_POLLS = new Set<string>();
 /** 已请求取消的生成流程（episodeId）：拦截瞬态重试的延迟重提交 */
 const CANCELLED_GENERATIONS = new Set<string>();
-const ACTIVE_BULL_POLLS = new Set<string>();
+/**
+ * Bull job 轮询重入守卫：jobId → { entryId: 正在轮询该 job 的任务条目 id, gen: 链世代号 }。
+ *
+ * 2026-11-07 由 Set 改为 Map：原来只知道「这个 job 有人在轮询」，
+ * 不知道「是谁在轮询」。同一 job 被第二条链接管时（429 防重接管路径、
+ * 恢复机制重复启动），若旧链条目的任务条目已被删（用户在任务面板点「清空历史」），
+ * 旧链其实已经死了，但 Set 仍让新链直接 return —— 新条目永远停在「生成中」，
+ * 没有任何轮询在跑，完成信号永远不会来（批量队列死等该片段 → 只生成一个就停住）。
+ * 存 Map 后可判定旧链是否还活着：旧条目已消失即允许新链接管。
+ *
+ * `gen`（世代号）：接管时递增，旧链每轮校验自己的世代号 —— 被顶替就退出，
+ * 避免新旧两条链同时对同一片段写回（后到的把先到的归档进历史 → 占位出现 2 个视频）。
+ */
+const ACTIVE_BULL_POLLS = new Map<string, { entryId: string; gen: number; lastTickAt: number }>();
+/** Bull 轮询链世代号自增源（接管即换代，旧链自行退出） */
+let bullPollGenSeq = 0;
+/**
+ * Bull 轮询链的「心跳过期」阈值（毫秒）：超过此时长没有拍 → 判定旧链已死，允许被接管。
+ * ⚠ 接管判据**不能**用「任务条目是否仍为 polling」——链因未捕获异常静默死亡后条目仍是 polling，
+ *  用它当判据会让这个 job 永远无法再被接管轮询（条目永远停在「生成中」）。
+ * 取 90s：链每 5s 一拍，单次查询最长 60s（超时保护），留足余量。
+ */
+const BULL_POLL_HEARTBEAT_STALE_MS = 90 * 1000;
+/** Bull 状态查询超时的哨兵错误文案（区分「查询超时」与「真异常」） */
+const BULL_QUERY_TIMEOUT_FLAG = '__bull_query_timeout__';
 /** 无ID视频反查重入锁：页面挂载/数据加载/任务订阅多入口共用，探测终态后释放 */
 const NO_ID_RECOVERY_PROBES = new Set<string>();
+
+/**
+ * 活跃视频轮询链登记表：episodeId → { count: 在跑链的条数, lastTickAt: 最近一次心跳 }。
+ *
+ * 为什么必须有这张表（2026-11-07 二次核查发现的关键回归）：
+ * 「完成信号还会不会来」**不能**用「任务面板里还有没有条目」来代理 ——
+ * - Phase1 链（resumeBullVideoPolling）以**条目存在**为存活条件，条目一删就退出；
+ * - Phase2 链（pollVideoTaskStatus）全程**不检查条目**，条目被删（用户点「清除历史」）
+ *   后它照常轮询并最终写回视频。
+ * 批量队列判「失联 → 判失败并继续后续片段」时若拿条目当代理，会把 Phase2 的健康链
+ * 误判成失联 → 队列提前推进 → **两个片段并发生成**（破坏队列的串行不变量）+ 假失败提示。
+ *
+ * ⚠⚠️ 为什么还必须带**心跳**（2026-11-08 实测回归）：
+ * 只看计数，**任何一次登记泄漏都会让批量队列永久相信「还有链在跑」** →
+ * 队列在 waitEpisodeVideoDone 里无限等待 → **批量生成视频只生成一个就停住**
+ * （11-08 实测：只改成「按链存活判定」的这一版，把 11-07 本可连续推进 6 个片段的批量
+ *   变成了每批只出 1 个就停 —— 正是登记泄漏的表现）。
+ * 心跳让「登记还在但链已死」可被识别：心跳过期即视为无链，队列得以判失败并推进。
+ *
+ * 用**计数**而非 Set：同一片段可能同时有两条链（队列链 + 恢复链 / 接管链），
+ * 先退出的那条不能把另一条的存在感一起抹掉。
+ */
+const ACTIVE_EPISODE_VIDEO_CHAINS = new Map<string, { count: number; lastTickAt: number }>();
+
+/**
+ * 轮询链心跳过期阈值（毫秒）：超过此时长没有心跳 → 视为链已死。
+ * 两条链的轮询间隔：Bul 链 5s、Phase2 链 10s；单次查询最长 60s（超时保护）。
+ * 取 90s：留足余量，又不至于让「链真的死了」拖太久（批量队列 20s 失联检测会接手）。
+ */
+const EPISODE_CHAIN_HEARTBEAT_STALE_MS = 90 * 1000;
+
+/** 该片段当前是否有**活着的**轮询链在跑（= 完成信号是否还会来） */
+export const isEpisodeVideoChainActive = (episodeId: string): boolean => {
+  const rec = ACTIVE_EPISODE_VIDEO_CHAINS.get(episodeId);
+  if (!rec || rec.count <= 0) return false;
+  // 心跳过期 → 链已死（登记泄漏也不会把批量队列永久骗住）
+  return Date.now() - rec.lastTickAt < EPISODE_CHAIN_HEARTBEAT_STALE_MS;
+};
+
+/** 登记一条轮询链 */
+const retainEpisodeChain = (episodeId: string): void => {
+  const rec = ACTIVE_EPISODE_VIDEO_CHAINS.get(episodeId);
+  ACTIVE_EPISODE_VIDEO_CHAINS.set(episodeId, {
+    count: (rec?.count || 0) + 1,
+    lastTickAt: Date.now(),
+  });
+};
+
+/** 释放一条轮询链（计数归零即视为无链） */
+const releaseEpisodeChain = (episodeId: string): void => {
+  const rec = ACTIVE_EPISODE_VIDEO_CHAINS.get(episodeId);
+  if (!rec) return;
+  const n = rec.count - 1;
+  if (n > 0) ACTIVE_EPISODE_VIDEO_CHAINS.set(episodeId, { ...rec, count: n });
+  else ACTIVE_EPISODE_VIDEO_CHAINS.delete(episodeId);
+};
+
+/** 心跳：链每轮自报存活（批量队列据此判断「链是不是还活着」） */
+const touchEpisodeChain = (episodeId: string): void => {
+  const rec = ACTIVE_EPISODE_VIDEO_CHAINS.get(episodeId);
+  if (rec) rec.lastTickAt = Date.now();
+};
+
+/** 释放 Bull 轮询登记位：只释放本链自己的登记（按世代号比对），避免误删新链接管的登记 */
+const releaseBullPoll = (jobId: string, gen: number): void => {
+  const cur = ACTIVE_BULL_POLLS.get(jobId);
+  if (cur && cur.gen === gen) {
+    ACTIVE_BULL_POLLS.delete(jobId);
+  }
+};
+
+/**
+ * 该片段是否属于正在运行的批量队列（内存队列 + 持久化队列双视角）。
+ *
+ * ⚠ 不能 import batchVideoQueue.ts（它依赖本文件，会形成循环引用）——
+ * 故此处内联一份与那边同口径的 localStorage 扫描（本文件本来就有同款先例）。
+ *
+ * 为什么必须双视角（2026-11-07 二次核查）：
+ * 刷新页面后、用户在「检测到未完成的批量生成」弹窗点「继续生成」之前，
+ * **内存队列是 null**（persist(q) 在 onOk 里才执行）→ 只查内存会在这段窗口
+ * 判定「不归队列管」→ 恢复机制把队列片段的陈旧标记清掉 → 队列等不到完成信号。
+ *
+ * 用途：checkPendingVideoTasks 的「陈旧生成中复位」「孤儿 videoTaskId 清理」
+ * 「用旧 taskId 覆盖活链 taskId」三处都可能改写批量队列正在处理的片段
+ * → 队列等不到完成信号 → 批次卡死。队列自有片段一律豁免。
+ */
+const isEpisodeOwnedByRunningQueue = (episodeId: string): boolean => {
+  const q = useWorkflowStore.getState().batchVideoQueue;
+  // 内存队列：只认「尚未处理」的条目（与 batchVideoQueue.ts 的 isEpisodeInRunningBatchQueue 同口径）
+  if (
+    q &&
+    q.status === 'running' &&
+    q.currentIndex < q.items.length &&
+    q.items.slice(q.currentIndex).some((i: { episodeId?: string }) => i.episodeId === episodeId)
+  ) {
+    return true;
+  }
+  // 持久化队列视角（与 batchVideoQueue.ts 的 isEpisodeInRunningBatchQueue 同口径：
+  // 只认「尚未处理」的条目——已完成的条目不再由队列管）
+  try {
+    const raw = localStorage.getItem(
+      `shotlib:batch-video-queue:${useWorkflowStore.getState().currentProjectId}:${useWorkflowStore.getState().currentEpisodeNumber ?? 1}`,
+    );
+    const pq = raw ? JSON.parse(raw) : null;
+    if (
+      pq?.v === 1 &&
+      pq.status === 'running' &&
+      Array.isArray(pq.items) &&
+      pq.currentIndex < pq.items.length &&
+      pq.items.slice(pq.currentIndex).some((i: { episodeId?: string }) => i.episodeId === episodeId)
+    ) {
+      return true;
+    }
+  } catch {
+    /* localStorage 不可用时保持 false（守卫全量生效） */
+  }
+  return false;
+};
+
+/**
+ * 轮询链已终止且该片段再无其它链在跑时，把片段复位为终态（失败）。
+ *
+ * 背景（2026-11-07 实测「批量生成视频只生成一个就停住」）：
+ * 轮询链因任务条目被删（用户点「清空历史」）而退出 → 片段永远停在 isGenerating=true
+ * → 批量队列的 waitEpisodeVideoDone 无限等它 → 后续片段一个都不再提交。
+ *
+ * 判据用**活链登记表**而不是「任务条目」：Phase2 链不依赖条目存在（条目被删也照常轮询
+ * 并写回视频），拿条目当代理会把健康的 Phase2 链误判成无主 → 队列提前推进 →
+ * 两个片段并发生成 + 假失败提示。
+ *
+ * @param reason 复位原因（写入片段的 videoTaskError，按调用场景给不同文案）
+ */
+const resetOrphanedEpisode = (episodeId: string, reason: string): void => {
+  // 还有别的链在跑这个片段（接管链/恢复链）→ 不动，它们会负责写回结果
+  if (isEpisodeVideoChainActive(episodeId)) return;
+  const ep = useWorkflowStore.getState().episodes.find((e) => e.id === episodeId);
+  if (!ep || !ep.isGenerating) return;
+  console.warn(
+    `[episode.video] 轮询链已终止且无其它链认领,片段复位为失败: episode=${episodeId} title=${ep.title} videoTaskId=${ep.videoTaskId || '(无)'} reason=${reason}`,
+  );
+  useWorkflowStore.setState((state) => ({
+    episodes: state.episodes.map((e) =>
+      e.id === episodeId
+        ? {
+            ...e,
+            isGenerating: false,
+            videoGenerationProgress: 0,
+            // 一并清掉陈旧的 videoTaskId：否则它会一直挂到整批跑完
+            // （队列自有片段豁免了「孤儿 videoTaskId 清理」，脏标记没有别的出口）
+            videoTaskId: undefined,
+            videoTaskStatus: 'failed' as const,
+            videoTaskError: reason,
+          }
+        : e
+    ),
+  }));
+};
 // 进度算法与常量复用自 @/shared/utils/videoProgress（与 generate 模块视频占位共用同一曲线）
 
-/** 提交遇瞬态错误时的自动重试上限与间隔 */
-const VIDEO_SUBMIT_MAX_RETRY = 2;
-const VIDEO_SUBMIT_RETRY_DELAY_MS = 30000;
+/** 提交遇瞬态错误时的判定（不再自动重试——旧重试因守卫恒被吞，从未真正执行过） */
 
 // 修复版本标记:验证浏览器加载的是最新代码(排查时请确认 Console 有本行)
 // 修复版本标记:验证浏览器加载的是最新代码(排查时请确认 Console 有本行)
@@ -1293,20 +1472,53 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
               );
               if (resp.ok) {
                 const json = await resp.json();
-                const foundJobId = (json?.data?.data || json?.data)?.jobId;
-                if (foundJobId) {
-                  console.warn(`[generateEpisodeVideo] 429 拦截但存在在途任务 jobId=${foundJobId}，转为接管轮询(不判失败)`);
+                const found = (json?.data?.data || json?.data) as
+                  | { jobId?: string; state?: string }
+                  | undefined;
+                const foundJobId = found?.jobId;
+                // 接管判定：除非该 job **已失败**，否则都接管。
+                // 后端 job-by-episode 的优先级是 active>waiting>delayed>completed>failed，
+                // 且不按任务名过滤 —— 可能返回一个已完成/已失败的**历史** job：
+                // - state='completed'：结果里可能已带着产出的视频（taskId/videoUrl）→ 仍须接管，
+                //   否则后端已花钱产出的视频没人收（接管后由 resumeBullVideoPolling 收集）。
+                //   万一结果里两者都没有，链会走「完成兜底」分支把片段复位为失败（2026-11-07 修复），
+                //   队列据此推进，不会再死等。
+                // - state='failed'：没有任何可收集的产物 → 不接管，直接按失败处理（可读原因）。
+                const foundState = found?.state;
+                if (foundJobId && foundState !== 'failed') {
+                  console.warn(`[generateEpisodeVideo] 429 拦截但存在可接管的 job jobId=${foundJobId} state=${foundState}，转为接管轮询(不判失败)`);
                   useTaskQueueStore.getState().updateTask(taskId, {
                     status: 'polling',
                     error: undefined,
                     metadata: { ...useTaskQueueStore.getState().tasks.find((t) => t.id === taskId)?.metadata, videoJobId: String(foundJobId) },
                   });
+                  // 接管的是**别人遗留的在途 job**，本次提交并没有真正落到后端 ——
+                  // 必须把 jobId 落进后端 llm_tasks.request_data，否则刷新/换设备后
+                  // 后端行里没有任何可恢复 ID → 接管链断掉 → 片段永远停在「生成中」
+                  // → 批量队列死等该片段（后端已花钱产出的视频没人收）。
+                  syncEpisodeVideoRemoteIds(taskId, { videoJobId: String(foundJobId) });
                   set((state) => ({
                     episodes: state.episodes.map((e) =>
                       e.id === episodeId ? { ...e, isGenerating: true, videoTaskError: undefined } : e
                     ),
                   }));
                   get().resumeBullVideoPolling(taskId, String(foundJobId), episodeId);
+                  return;
+                }
+                // 反查到的是**已失败**的历史 job → 没有任何可收集的产物，也不该接管。
+                // 明确按失败处理并给出可读原因（否则下游拿到的是「已有视频生成任务在运行」
+                // 这句与实情不符的文案），批量队列据此判该条目失败并继续后续片段。
+                if (foundJobId) {
+                  const reason = `该片段存在一个已失败的历史任务（state=${foundState}），无可接管的生成结果，请重新生成`;
+                  console.warn(`[generateEpisodeVideo] 429 拦截但反查到的 job 已结束,按失败处理: episode=${episodeId} jobId=${foundJobId} state=${foundState}`);
+                  useTaskQueueStore.getState().failTask(taskId, reason, Date.now() - taskStartTime);
+                  set((state) => ({
+                    episodes: state.episodes.map((e) =>
+                      e.id === episodeId
+                        ? { ...e, isGenerating: false, videoGenerationProgress: 0, videoTaskStatus: 'failed' as const, videoTaskError: reason }
+                        : e
+                    ),
+                  }));
                   return;
                 }
               }
@@ -1319,12 +1531,25 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
           // 延迟自动重试提交（有上限），而不是立即标失败；重试前把任务标记 polling，
           // 避免 finally 按 running 清理掉条目，重试时复用同一任务（抽屉条目不闪断）。
           // 代价：若首次请求实际已到达后端，重试会产生一个孤儿远端任务（无服务端索引可回收）。
-          if (submitAttempt < VIDEO_SUBMIT_MAX_RETRY && isTransientVideoSubmitError(errMsg)) {
-            console.warn(
-              `[generateEpisodeVideo] 提交遇瞬态错误（${errMsg}），${VIDEO_SUBMIT_RETRY_DELAY_MS / 1000}s 后自动重试（第 ${submitAttempt + 1}/${VIDEO_SUBMIT_MAX_RETRY} 次）`,
-            );
-            useTaskQueueStore.getState().updateTask(taskId, { status: 'polling' });
-            setTimeout(() => { void doGenerate(submitAttempt + 1); }, VIDEO_SUBMIT_RETRY_DELAY_MS);
+          if (isTransientVideoSubmitError(errMsg)) {
+            // 瞬态错误（网关/代理层丢响应）—— 2026-11-07 修正：
+            // 旧实现在这里排一个 30s 后的自动重试，但**该重试是死代码**：doGenerate 的
+            // 「重试反查」守卫判 `cur.isGenerating` 就跳过，而 isGenerating 恰恰是本函数
+            // 在提交前自己置上的 → 重试 100% 被吞 → 片段永远停在「生成中」，
+            // 批量队列的 waitEpisodeVideoDone 死等它 → 批次永远不再推进
+            // （实测「只生成一个就停住」的一种触发形态）。
+            // 现在直接判失败并给出可读原因：队列据此推进该条目、用户可在任务面板重试。
+            // （自动重试已移除 —— 它从未真正执行过；真要重试需要「远端是否已建任务」的判据。）
+            const reason = `提交遇瞬态错误（${errMsg}），请重试该片段`;
+            console.warn(`[generateEpisodeVideo] 提交遇瞬态错误（${errMsg}），判失败并交由用户重试`);
+            useTaskQueueStore.getState().failTask(taskId, reason, Date.now() - taskStartTime);
+            set((state) => ({
+              episodes: state.episodes.map((e) =>
+                e.id === episodeId
+                  ? { ...e, isGenerating: false, videoGenerationProgress: 0, videoTaskStatus: 'failed' as const, videoTaskError: reason }
+                  : e
+              ),
+            }));
             return;
           }
           if (errMsg.includes('输入图片可能包含真实人物') || errMsg.includes('敏感内容')) {
@@ -1402,7 +1627,11 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         return;
       }
       ACTIVE_VIDEO_POLLS.add(pollKey);
+      // 登记活链（2026-11-07）：批量队列靠这张表判断「完成信号还会不会来」。
+      // 本链（Phase2）不依赖任务条目存在，条目被删也照常轮询并写回视频。
+      retainEpisodeChain(episodeId);
 
+      try {
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         // 用户取消：静默退出（cancelEpisodeVideo 已清理片段状态与任务条目）
         if (CANCELLED_VIDEO_POLLS.has(pollKey)) {
@@ -1412,6 +1641,9 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         }
         // 每轮重算命名上下文（数据加载完成后自动纠正 index，见上方注释）
         const { modelId, namingContext } = resolveNaming();
+        // 心跳（2026-11-08）：本链还活着 —— 批量队列据此判断「完成信号还会不会来」。
+        // 登记泄漏时心跳会过期，队列便不会把一条死链当成活链永久等待。
+        touchEpisodeChain(episodeId);
         console.log(`[pollVideoTaskStatus] 轮询任务状态: ${taskId}, 第${attempt}次, 模型: ${modelId || '默认'}`);
         if (taskQueueTaskId) {
           try { useTaskQueueStore.getState().incrementPollCount(taskQueueTaskId); } catch {}
@@ -1646,6 +1878,11 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         ),
       }));
       ACTIVE_VIDEO_POLLS.delete(pollKey);
+      } finally {
+        // 活链登记的释放（2026-11-07）：无论正常完成/失败/取消/抛错，都必须释放，
+        // 否则批量队列会一直认为「还有链在跑」→ 永不判失联 → 卡死。
+        releaseEpisodeChain(episodeId);
+      }
     },
 
     /**
@@ -1694,6 +1931,11 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
       const staleGeneratingEpisodes = episodes.filter((e) => {
         if (!e.isGenerating) return false;
         if (e.videoTaskId) return false;
+        // 批量队列自有片段豁免（2026-11-07）：队列在提交前已建好条目，
+        // 若此刻条目尚在「pending」窗口（队列刚建条目、尚未转 running），
+        // 本判定会把片段 isGenerating 复位为 false → 队列的 waitEpisodeVideoDone
+        // 立刻读到「非生成中且无 URL」→ 误判失败并跳过该片段的真实结果。
+        if (isEpisodeOwnedByRunningQueue(e.id)) return false;
         const hasActiveTask = taskQueueState.tasks.some(
           (t) =>
             t.type === 'episode-video' &&
@@ -1799,33 +2041,27 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             // 导入复活保护不受影响：useWorkflowImport 导入即 stopBatchVideoQueue 并删除
             // shotlib:batch-video-queue: 前缀的全部持久化队列，此场景豁免两路判定均不成立。
             const ep = get().episodes.find((e) => e.id === episodeId);
-            const memQ = get().batchVideoQueue;
-            let inRunningQueue =
-              memQ?.status === 'running' &&
-              memQ.items.some((i) => i.episodeId === episodeId);
-            if (!inRunningQueue) {
-              // 刷新后到弹窗确认前，内存队列尚未恢复（persist(q) 在 onOk 才执行）——
-              // 直读持久化队列（key/校验与 readPersisted 一致）
-              try {
-                const raw = localStorage.getItem(
-                  `shotlib:batch-video-queue:${get().currentProjectId}:${get().currentEpisodeNumber ?? 1}`,
-                );
-                const pq = raw ? JSON.parse(raw) : null;
-                inRunningQueue =
-                  pq?.v === 1 &&
-                  pq.status === 'running' &&
-                  Array.isArray(pq.items) &&
-                  pq.items.some((i: { episodeId?: string }) => i.episodeId === episodeId);
-              } catch {
-                /* localStorage 不可用时保持 false（守卫全量生效） */
-              }
-            }
+            // 统一口径（2026-11-07）：内存队列 + 持久化队列双视角
+            //（刷新后到弹窗确认前内存队列尚未恢复，persist(q) 在 onOk 才执行）
+            const inRunningQueue = isEpisodeOwnedByRunningQueue(episodeId);
             if (ep && !inRunningQueue && !ep.isGenerating && !ep.videoTaskId && ep.videoTaskStatus !== 'processing') {
               console.warn(`[checkPendingVideoTasks] 丢弃无主的 polling 条目: episode=${episodeId} 片段无在途生成迹象 taskId=${videoTaskId}`);
               taskQueueState.updateTask(task.id, {
                 status: 'failed',
                 error: '任务已过期（后端无对应任务记录），请重新生成',
               });
+              continue;
+            }
+
+            // 批量队列自有片段的活链保护（2026-11-07）：
+            // 队列的活链持有片段当前的 videoTaskId；若此处用条目 metadata 里的
+            // 旧 taskId 覆盖它，活链完成时会命中 pollVideoTaskStatus 的
+            // 「过期轮询结果丢弃」→ 视频不写回 + 片段永远 isGenerating=true
+            // → 批量队列死等该片段 → 「只生成一个就停住」。
+            if (inRunningQueue && ep?.videoTaskId && ep.videoTaskId !== videoTaskId) {
+              console.log(
+                `[checkPendingVideoTasks] 片段 ${episodeId} 属于运行中的批量队列且已有活链 videoTaskId=${ep.videoTaskId}，跳过恢复链覆盖(条目旧值=${videoTaskId})`,
+              );
               continue;
             }
 
@@ -1870,6 +2106,19 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             }
 
             if (matchedEpisode && videoTaskId) {
+              // 批量队列自有片段的活链保护（2026-11-07）：同 pollingWithVideoTaskId 分支——
+              // 队列活链持有的 videoTaskId 不能被恢复链的旧值覆盖，否则活链完成时
+              // 命中「过期轮询结果丢弃」→ 视频丢失 + 队列死等该片段。
+              if (
+                isEpisodeOwnedByRunningQueue(matchedEpisode.id) &&
+                matchedEpisode.videoTaskId &&
+                matchedEpisode.videoTaskId !== videoTaskId
+              ) {
+                console.log(
+                  `[checkPendingVideoTasks] Phase2 跳过：片段 ${matchedEpisode.id} 属于运行中的批量队列且已有活链 videoTaskId=${matchedEpisode.videoTaskId}（条目旧值=${videoTaskId}）`,
+                );
+                continue;
+              }
               taskQueueState.updateTask(task.id, {
                 status: 'polling',
                 error: undefined,
@@ -2096,6 +2345,17 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
               (t.status === 'pending' || t.status === 'running' || t.status === 'polling'),
           );
           if (episode.videoTaskStatus !== 'processing' && !tqHasRef) {
+            // 批量队列自有片段豁免（2026-11-07）：videoTaskStatus 是运行期字段、不持久化，
+            // episodes 被服务端数据整体替换后它会变 undefined。此时若队列条目恰好不在
+            // 任务抽屉（清历史/条目被删），本分支会把仍在后端生成的片段的
+            // videoTaskId + isGenerating 一起抹掉 → 队列立刻读到「非生成中且无 URL」
+            // → 误判该片段失败（后端已花钱产出的视频没人收）。
+            if (isEpisodeOwnedByRunningQueue(episode.id)) {
+              console.log(
+                `[checkPendingVideoTasks] 片段 ${episode.id} 属于运行中的批量队列，跳过孤儿 videoTaskId 清理`,
+              );
+              continue;
+            }
             console.warn(`[checkPendingVideoTasks] 清除孤儿 videoTaskId: episode=${episode.id} title=${episode.title} taskId=${episode.videoTaskId}（非 processing 且无任务条目认领，判定为缓存残留）`);
             set((state) => ({
               episodes: state.episodes.map((e) =>
@@ -2136,15 +2396,48 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
     },
 
     resumeBullVideoPolling: async (taskQueueTaskId: string, jobId: string, episodeId: string) => {
-      // 重入守卫：同一 Bull job 的轮询只启动一次（恢复链路多入口可能重复触发）
-      if (ACTIVE_BULL_POLLS.has(jobId)) {
-        console.log(`[resumeBullVideoPolling] jobId=${jobId} 已在轮询中，跳过重复启动`);
-        return;
+      // 重入守卫：同一 Bull job 只允许一条活链在轮询（恢复链路多入口可能重复触发）。
+      // 2026-11-07：旧实现是 Set，只知「有人在轮询」不知「是谁」——
+      // 若旧链条目的任务条目已被删（用户点任务面板「清空历史」），旧链其实已死，
+      // 但 Set 仍让本次直接 return → 新条目永远停在「生成中」、无人轮询，
+      // 完成信号永远不会来（批量队列死等该片段 → 「只生成一个就停住」）。
+      // 现在记录「条目次 + 世代号 + 心跳」：
+      // - 旧链的心跳还新鲜（近 BULL_POLL_HEARTBEAT_STALE_MS 内有拍）→ 旧链确实在跑 → 跳过；
+      // - 否则（旧链已死：条目被删/被改状态，或链因异常静默死亡）→ 本次接管，
+      //   并递增世代号让**旧链自己退出**（否则新旧两条链同时对同一片段写回，
+      //   后到的会把先到的视频归档进历史 → 占位出现 2 个视频）。
+      // ⚠ 判据用**心跳**而不是「条目是否 polling」：链因未捕获异常静默死亡后，
+      //   条目仍停在 'polling'，用条目当判据会让这个 job 永远无法再被接管轮询。
+      const prev = ACTIVE_BULL_POLLS.get(jobId);
+      if (prev) {
+        const beatAge = Date.now() - (prev.lastTickAt || 0);
+        const prevTask = useTaskQueueStore.getState().tasks.find((t) => t.id === prev.entryId);
+        if (beatAge < BULL_POLL_HEARTBEAT_STALE_MS && prevTask && prevTask.status === 'polling') {
+          console.log(
+            `[resumeBullVideoPolling] jobId=${jobId} 已在轮询中(条目=${prev.entryId},心跳${Math.round(beatAge / 1000)}s前),跳过重复启动`,
+          );
+          return;
+        }
+        console.warn(
+          `[resumeBullVideoPolling] jobId=${jobId} 旧轮询链已失效(条目=${prev.entryId} status=${prevTask?.status ?? '已删除'} 心跳${Math.round(beatAge / 1000)}s前),本次接管(旧链将自行退出)`,
+        );
       }
-      ACTIVE_BULL_POLLS.add(jobId);
+      const myGen = ++bullPollGenSeq;
+      ACTIVE_BULL_POLLS.set(jobId, { entryId: taskQueueTaskId, gen: myGen, lastTickAt: Date.now() });
+      // 登记活链（2026-11-07）：批量队列靠这张表判断「完成信号还会不会来」
+      if (episodeId) retainEpisodeChain(episodeId);
 
       const startTime = Date.now();
       const maxWaitMs = 3 * 60 * 60 * 1000; // 3小时
+
+      // 链终止的统一出口：释放 Bull 登记位 + 释放活链登记（幂等，防重复释放冲掉别的链）
+      let chainEnded = false;
+      const endChain = () => {
+        if (chainEnded) return;
+        chainEnded = true;
+        releaseBullPoll(jobId, myGen);
+        if (episodeId) releaseEpisodeChain(episodeId);
+      };
 
       // Bull 队列阶段（后端排队/执行）也可能持续数分钟，启动模拟进度；幂等，跨阶段进度连续
       startVideoProgressTimer(episodeId);
@@ -2164,8 +2457,31 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
       };
 
       const poll = async () => {
+        try {
+        // 世代校验（2026-11-07）：本链已被新链接管 → 立即退出，避免双链写回同一片段
+        const cur = ACTIVE_BULL_POLLS.get(jobId);
+        if (!cur || cur.gen !== myGen) {
+          console.warn(
+            `[resumeBullVideoPolling] jobId=${jobId} 本链已被更新一代接管(当前gen=${cur?.gen ?? '无'})，退出以免双链写回`,
+          );
+          if (episodeId) releaseEpisodeChain(episodeId);
+          return;
+        }
+        // 心跳（2026-11-07）：本链还活着（接管判定用 —— 条目状态在链异常死亡后仍是 polling，
+        // 拿它当判据会让这个 job 永远无法被接管轮询）
+        cur.lastTickAt = Date.now();
+        // 心跳（2026-11-08）：同步到活链登记表 —— 批量队列据此判断「完成信号还会不会来」
+        touchEpisodeChain(episodeId);
         const task = useTaskQueueStore.getState().tasks.find(t => t.id === taskQueueTaskId);
-        if (!task || task.status !== 'polling') { ACTIVE_BULL_POLLS.delete(jobId); return; }
+        if (!task || task.status !== 'polling') {
+          // 本链终止（任务条目被删/被清空历史/被改状态）
+          endChain();
+          // 片段若已无主（没有别的链在跑）→ 复位为终态，
+          // 否则批量队列的 waitEpisodeVideoDone 会永远死等它 → 批次永远不再推进
+          // （实测：批量生成视频只生成一个就停住）。
+          resetOrphanedEpisode(episodeId, '生成任务的轮询已终止（任务条目被清除），请重新生成');
+          return;
+        }
 
         // 已查询次数实时可见：Bull 阶段（server-side 轮询期间全程在此）此前从不计数，
         // 任务抽屉「已查询 N 次」只在 phase2 才出现——现在与 phase2 一致每轮递增
@@ -2178,19 +2494,46 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         // 超时前这最后一次查询能拿到 taskId/视频结果，避免误报「轮询超时」
         let jobData: any;
         let jobNotFound = false;
+        let queryTimedOut = false;
         try {
           const url = buildUrl(`/api/creator/queue/job/${jobId}`);
           const token = document.cookie.match(/(?:^| )member_token=([^;]+)/)?.[1];
           const headers: Record<string, string> = {};
           if (token) headers['Authorization'] = `Bearer ${token}`;
 
-          const resp = await fetch(url, { headers });
+          // 超时保护（2026-11-07）：裸 fetch 没有超时，代理半开连接会让 fetch 永不 settle
+          // → 链停在 await 里、再也不会被调度 → 片段永远不出终态（而链还「活着」，
+          //   队列完全信任它 → 一直等到 5h 上限）。与 Phase2 同样用 Promise.race 兜超时。
+          const resp = await Promise.race([
+            fetch(url, { headers }),
+            workerSleep(60000).then(() => { throw new Error(BULL_QUERY_TIMEOUT_FLAG); }),
+          ]);
           // Bull 任务已被清理（完成的 job 有保留期）：永久失败，允许重新生成
           if (resp.status === 404) jobNotFound = true;
           const json = await resp.json();
           jobData = json?.data?.data || json?.data;
-        } catch {
+        } catch (e: any) {
+          if (e?.message === BULL_QUERY_TIMEOUT_FLAG) {
+            queryTimedOut = true;
+            console.warn(`[resumeBullVideoPolling] jobId=${jobId} 查询 Bull 任务状态超时(60s),下一拍重试`);
+          }
           jobData = undefined;
+        }
+
+        // await 之后再校验世代（2026-11-07）：fetch 期间本链可能已被新链接管，
+        // 不校验就会让旧链在新链之后写回 → 同一片段出现 2 个视频（占位错串）。
+        const after = ACTIVE_BULL_POLLS.get(jobId);
+        if (!after || after.gen !== myGen) {
+          console.warn(
+            `[resumeBullVideoPolling] jobId=${jobId} 查询期间本链已被接管，丢弃本次结果(避免双链写回)`,
+          );
+          if (episodeId) releaseEpisodeChain(episodeId);
+          return;
+        }
+        if (queryTimedOut && !jobData && !timedOut) {
+          // 本拍只是查询超时：不算失败，下一拍继续
+          void workerSleep(5000).then(poll);
+          return;
         }
 
         if (jobNotFound) {
@@ -2205,14 +2548,14 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
                 : e
             ),
           }));
-          ACTIVE_BULL_POLLS.delete(jobId);
+          endChain();
           return;
         }
 
         if (!jobData) {
           if (timedOut) {
             markPollTimeout();
-            ACTIVE_BULL_POLLS.delete(jobId);
+            endChain();
             return;
           }
           void workerSleep(5000).then(poll);
@@ -2227,7 +2570,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
           if (!completedEp?.isGenerating) {
             console.warn(`[resumeBullVideoPolling] 过期任务结果丢弃: episode=${episodeId} 已不在生成状态 jobId=${jobId}`);
             useTaskQueueStore.getState().completeTask(taskQueueTaskId, result);
-            ACTIVE_BULL_POLLS.delete(jobId);
+            endChain();
             return;
           }
           if (result?.taskId) {
@@ -2253,7 +2596,7 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
               console.warn(`[resumeBullVideoPolling] videoTaskId ${result.taskId} 持久化失败（非阻塞）:`, saveErr?.message);
             }
             console.log(`[resumeBullVideoPolling] Bull 任务完成，进入 Phase 2: taskId=${result.taskId}`);
-            ACTIVE_BULL_POLLS.delete(jobId);
+            endChain();
             get().pollVideoTaskStatus(episodeId, result.taskId, taskQueueTaskId);
             return;
           }
@@ -2282,11 +2625,22 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
               ),
             }));
             useTaskQueueStore.getState().completeTask(taskQueueTaskId, result);
-            ACTIVE_BULL_POLLS.delete(jobId);
+            endChain();
             return;
           }
+          // Bull 完成但结果里既无 taskId 也无 videoUrl（后端 returnvalue 为空 /
+          // 完成路径未回这两项）：只 completeTask 会让任务条目显示「已完成」，
+          // 片段却永远停在 isGenerating=true —— 批量队列的 waitEpisodeVideoDone
+          // 死等该片段 → 后续片段一个都不再提交（实测「只生成一个就停住」）。
+          // 此处必须把片段复位为终态，让队列能判失败并继续后续片段。
+          console.error(
+            `[resumeBullVideoPolling] Bull 任务完成但结果无 taskId/无 videoUrl,片段复位为失败: episode=${episodeId} jobId=${jobId}`,
+          );
           useTaskQueueStore.getState().completeTask(taskQueueTaskId, result);
-          ACTIVE_BULL_POLLS.delete(jobId);
+          // 先结束本链（释放活链登记）再复位片段：resetOrphanedEpisode 以「已无链在跑」
+          // 为复位前提，顺序反了会判成「还有别的链在管」→ 不复位 → 片段卡在生成中。
+          endChain();
+          resetOrphanedEpisode(episodeId, '生成任务已完成但未返回可用结果（无 taskId/无视频地址），请重新生成');
           return;
         }
 
@@ -2304,14 +2658,14 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
                 : e
             ),
           }));
-          ACTIVE_BULL_POLLS.delete(jobId);
+          endChain();
           return;
         }
 
         // 仍在排队/执行中：此时才判定超时（已经过上方真实状态查询）
         if (timedOut) {
           markPollTimeout();
-          ACTIVE_BULL_POLLS.delete(jobId);
+          endChain();
           return;
         }
 
@@ -2345,9 +2699,26 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         // 后台 tab 防节流:Bull job 轮询自调度移入 Worker timer——单片段提交与批量队列的
         // 状态写回(isGenerating/generatedVideoUrl)都依赖本循环,后台被节流会导致下一片段提交空窗分钟级
         void workerSleep(5000).then(poll);
+        } catch (e: any) {
+          // 异常兜底（2026-11-07）：本链此前**没有** try/catch —— poll() 内任何未捕获异常
+          // （set()/updateTask 的订阅回调抛错、createEpisodeVideoAssetRows 抛错…）都会让
+          // 自调度 promise 变成 unhandled rejection → 链**静默死亡**：
+          //   ① 活链登记表泄漏 → 队列认为「还有链在跑」→ 失联/停滞检测同时失效 → 只能等硬上限；
+          //   ② Bull 登记位残留 → 之后任何接管都被短路 → 该 job 永远无人轮询。
+          // 这里终止本链并把片段复位为终态，让队列能判失败并继续后续片段。
+          console.error('[resumeBullVideoPolling] 轮询异常,终止本链:', e);
+          endChain();
+          const reason = `生成轮询异常终止：${(e as Error)?.message || String(e)}`;
+          try { useTaskQueueStore.getState().failTask(taskQueueTaskId, reason, Date.now() - startTime); } catch {}
+          try { resetOrphanedEpisode(episodeId, reason); } catch {}
+        }
       };
 
-      void workerSleep(3000).then(poll);
+      void workerSleep(3000).then(poll).catch((e: any) => {
+        console.error('[resumeBullVideoPolling] 轮询启动失败:', e);
+        endChain();
+        resetOrphanedEpisode(episodeId, '生成轮询启动失败，请重新生成');
+      });
     },
   };
 }

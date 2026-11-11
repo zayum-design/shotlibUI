@@ -622,6 +622,7 @@ export class CharactersService {
           projectId,
           assetType: 'character_image',
           episodeNumber: body.episodeNumber,
+          overwriteAssetId: body.overwriteAssetId,
         };
 
         const result = await this.imageProcessingService.process(request);
@@ -761,6 +762,7 @@ export class CharactersService {
         projectId,
         assetType: 'character_image',
         episodeNumber: body.episodeNumber,
+        overwriteAssetId: body.overwriteAssetId,
       };
 
       const result = await this.imageProcessingService.process(request);
@@ -879,6 +881,7 @@ export class CharactersService {
         projectId,
         assetType: 'character_image',
         episodeNumber: body.episodeNumber,
+        overwriteAssetId: body.overwriteAssetId,
         // 关键修复：形象照必须创建 image_asset 行（createAssets 默认 true）。
         // 此前显式置 false 导致 assetId 为空，刷新后 hydrateCharacterImages 无法还原 URL，
         // 形象照全部丢失（多视图/头像均默认 true，故正常）。

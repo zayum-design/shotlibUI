@@ -4,6 +4,12 @@ import { CloudStorageService } from '../../modules/workspace/cloud-storage.servi
 import { ImageAssetService } from './image-asset.service';
 import { Repository } from 'typeorm';
 import { AiAssetNameAllocationEntity } from './ai-asset-name-allocation.entity';
+import { fetchAssetBuffer } from './asset-fetch.util';
+
+// 转存下载走网络：单测里 mock 掉，避免真实回源
+jest.mock('./asset-fetch.util', () => ({
+  fetchAssetBuffer: jest.fn(async () => Buffer.from('FAKE_IMAGE')),
+}));
 
 describe('AiAssetProxyService', () => {
   let service: AiAssetProxyService;
@@ -188,5 +194,153 @@ describe('AiAssetProxyService', () => {
 
     expect(result).toBe('ep_2_model_720p_v2.mp4');
     expect(allocationRepo.insert).toHaveBeenCalledTimes(2);
+  });
+
+  // ===== 导入转存白名单（2026-11-07 修复）=====
+  // 原口径「URL 前缀 + 固定路径 /uploads/ai-assets/」把本站自己的其它资产路径
+  // （用户上传的角色图、视频帧图）和跨 bucket 的旧数据全部拒掉 →
+  // 「数据导入把资产转存到新的项目 id」整批失效。
+  describe('导入转存白名单', () => {
+    const CUSTOM_DOMAIN = 'https://local-dev.shotlib.com';
+    const BUCKET = 'local-shotlib-test';
+
+    const buildService = (transferSourceOrigins: string[] = []) => {
+      const values: Record<string, any> = {
+        'upload.baseUrl': '',
+        'upload.ossProvider': 'aliyun',
+        'storage.ossSquare': undefined,
+      };
+      const configService = {
+        get: jest.fn((key: string) => values[key]),
+        getOSSConfig: jest.fn(() => ({
+          region: 'oss-cn-beijing',
+          bucket: BUCKET,
+          accessKeyId: 'ak',
+          accessKeySecret: 'sk',
+          endpoint: '',
+          customDomain: CUSTOM_DOMAIN,
+          transferSourceOrigins,
+          enabled: true,
+        })),
+        getS3Config: jest.fn(() => ({ region: '', bucket: '', endpoint: '' })),
+      } as unknown as AppConfigService;
+      return new AiAssetProxyService(
+        configService,
+        { objectExists: jest.fn() } as unknown as CloudStorageService,
+        { createFromUrl: jest.fn() } as unknown as ImageAssetService,
+        { findOne: jest.fn(), insert: jest.fn() } as unknown as Repository<AiAssetNameAllocationEntity>,
+      );
+    };
+
+    const isAllowed = (svc: AiAssetProxyService, url: string) =>
+      (svc as any).isPlatformAssetUrl(
+        url,
+        (svc as any).getPlatformAssetOrigins(),
+      );
+
+    it('本站自定义域名下的 ai-assets 应允许转存', () => {
+      const svc = buildService();
+      expect(
+        isAllowed(svc, `${CUSTOM_DOMAIN}/uploads/ai-assets/1/drama/p1/image/ai_x.png`),
+      ).toBe(true);
+    });
+
+    it('本站域名下的用户上传角色图(/uploads/{uid}/drama/*)应允许转存', () => {
+      const svc = buildService();
+      expect(
+        isAllowed(svc, `${CUSTOM_DOMAIN}/uploads/1/drama/portrait/1234-abcd.png`),
+      ).toBe(true);
+      expect(
+        isAllowed(svc, `${CUSTOM_DOMAIN}/uploads/1/drama/fullbody/1234-abcd.png`),
+      ).toBe(true);
+      expect(
+        isAllowed(svc, `${CUSTOM_DOMAIN}/uploads/1/drama/avatar/1234-abcd.png`),
+      ).toBe(true);
+    });
+
+    it('本站域名下的视频帧图(/uploads/{uid}/image-assets/video-frame/*)应允许转存', () => {
+      const svc = buildService();
+      expect(
+        isAllowed(svc, `${CUSTOM_DOMAIN}/uploads/1/image-assets/video-frame/1234-abcd.jpg`),
+      ).toBe(true);
+    });
+
+    it('非本站域名应拒绝(防止借导入转存 SSRF 任取外站资源)', () => {
+      const svc = buildService();
+      expect(isAllowed(svc, 'https://evil.example.com/uploads/ai-assets/1/a.png')).toBe(false);
+      expect(isAllowed(svc, 'https://cdn.example.com/uploads/x.png')).toBe(false);
+    });
+
+    it('后缀伪装域名应拒绝(cdn.example.com.evil.com 不等于 cdn.example.com)', () => {
+      const svc = buildService();
+      expect(
+        isAllowed(svc, 'https://local-dev.shotlib.com.evil.com/uploads/ai-assets/1/a.png'),
+      ).toBe(false);
+    });
+
+    it('本站域名下的非静态资源路径(/api/...)应拒绝', () => {
+      const svc = buildService();
+      expect(isAllowed(svc, `${CUSTOM_DOMAIN}/api/creator/projects/x`)).toBe(false);
+      expect(isAllowed(svc, `${CUSTOM_DOMAIN}/uploads/../api/secret`)).toBe(false);
+    });
+
+    it('官方 bucket 域名(跨 bucket 导入旧数据)应允许', () => {
+      const svc = buildService();
+      expect(
+        isAllowed(
+          svc,
+          'https://chuan-cool-0260708.oss-cn-beijing.aliyuncs.com/uploads/ai-assets/2/drama/p1/video/a.mp4',
+        ),
+      ).toBe(true);
+    });
+
+    it('管理员显式声明的额外来源 origin 应允许(未声明则拒绝)', () => {
+      const svc = buildService();
+      const svc2 = buildService(['https://old-server.example.com']);
+      expect(isAllowed(svc2, 'https://old-server.example.com/uploads/ai-assets/1/a.png')).toBe(true);
+      expect(isAllowed(svc, 'https://old-server.example.com/uploads/ai-assets/1/a.png')).toBe(false);
+    });
+
+    it('相对路径 /uploads/... (本地存储模式)应允许', () => {
+      const svc = buildService();
+      expect(isAllowed(svc, '/uploads/ai-assets/1/drama/p1/image/a.png')).toBe(true);
+    });
+
+    it('同一 URL 多次提交只转存一次(避免重复下载/重复建行)', async () => {
+      const svc = buildService();
+      (fetchAssetBuffer as jest.Mock).mockResolvedValue(Buffer.from('FAKE_IMAGE'));
+      const uploadSpy = jest
+        .spyOn(svc as any, 'uploadBufferToStorage')
+        .mockResolvedValue(`${CUSTOM_DOMAIN}/uploads/ai-assets/1/drama/new/image/a.png`);
+      const createSpy = jest
+        .spyOn((svc as any).imageAssetService, 'createFromUrl')
+        .mockResolvedValue({ id: 'asset-1' } as any);
+
+      const results = await svc.transferAssets(
+        [
+          { url: `${CUSTOM_DOMAIN}/uploads/ai-assets/1/drama/p1/image/a.png`, assetType: 'scene_image' },
+          { url: `${CUSTOM_DOMAIN}/uploads/ai-assets/1/drama/p1/image/a.png`, assetType: 'character_image' },
+        ],
+        { userId: 1, projectId: 'new-project' },
+      );
+
+      expect(uploadSpy).toHaveBeenCalledTimes(1);
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      // 对外契约：结果与入参顺序一致（两条都拿到同一份转存结果）
+      expect(results).toHaveLength(2);
+      expect(results[0].assetId).toBe('asset-1');
+      expect(results[1].assetId).toBe('asset-1');
+      expect(results[0].url).toBe(results[1].url);
+    });
+
+    it('非平台地址应返回错误而不是抛异常', async () => {
+      const svc = buildService();
+      const results = await svc.transferAssets(
+        [{ url: 'https://evil.example.com/uploads/ai-assets/1/a.png', assetType: 'character_image' }],
+        { userId: 1, projectId: 'new-project' },
+      );
+      expect(results).toHaveLength(1);
+      expect(results[0].error).toContain('非本平台资产地址');
+    });
   });
 });

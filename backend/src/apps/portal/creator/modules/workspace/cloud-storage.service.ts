@@ -3,10 +3,13 @@ import {
   S3Client,
   PutObjectCommand,
   HeadObjectCommand,
+  ListObjectsV2Command,
+  DeleteObjectsCommand,
 } from '@aws-sdk/client-s3';
 import OSS from 'ali-oss';
 import * as fs from 'fs/promises';
 import { AppConfigService } from '@/shared/config/config.service';
+import { buildOssPublicUrl } from '@/shared/storage/cloud-url';
 
 export type CloudProvider = 'amazon' | 'aliyun';
 
@@ -104,7 +107,7 @@ export class CloudStorageService {
     options: CloudUploadOptions,
   ): Promise<CloudUploadResult> {
     const config = this.configService.getOSSConfig();
-    if (!config || !config.enabled) {
+    if (!config.enabled) {
       throw new Error('OSS 未配置');
     }
 
@@ -184,7 +187,7 @@ export class CloudStorageService {
     }
 
     const config = this.configService.getOSSConfig();
-    if (!config || !config.enabled) throw new Error('OSS 未配置');
+    if (!config.enabled) throw new Error('OSS 未配置');
     const client = new OSS({
       region: config.region,
       bucket: config.bucket,
@@ -212,12 +215,165 @@ export class CloudStorageService {
     }
     if (provider === 'aliyun') {
       const config = this.configService.getOSSConfig();
-      if (config.endpoint) {
-        return `${config.endpoint.replace(/\/$/, '')}/${objectKey}`;
-      }
-      return `https://${config.bucket}.${config.region}.aliyuncs.com/${objectKey}`;
+      // 对外访问地址优先级：自定义域名 > endpoint > 默认 bucket 域名
+      // （写路径不变：上传仍走 OSS_ENDPOINT 官方 endpoint，签名基于官方域名）
+      return buildOssPublicUrl(config, objectKey);
     }
     return '';
+  }
+
+  /**
+   * 列举 prefix 下的对象 key（返回**不含 prefix** 的相对 key）
+   *
+   * 用途：导入后清理本项目已废弃的旧资产文件 —— 先列出本项目路径下的全部对象，
+   * 与「仍被库行引用」的存活集合比对，多出来的即为孤儿。
+   */
+  async listObjects(provider: CloudProvider, prefix: string): Promise<string[]> {
+    const keys: string[] = [];
+
+    if (provider === 'amazon') {
+      const config = this.configService.getS3Config();
+      if (!config || !config.enabled) throw new Error('S3 未配置');
+      const client = new S3Client({
+        region: config.region,
+        credentials: {
+          accessKeyId: config.accessKeyId,
+          secretAccessKey: config.secretAccessKey,
+        },
+        ...(config.endpoint
+          ? { endpoint: config.endpoint, forcePathStyle: true }
+          : {}),
+      });
+      let token: string | undefined;
+      do {
+        const res = await client.send(
+          new ListObjectsV2Command({
+            Bucket: config.bucket,
+            Prefix: prefix,
+            ContinuationToken: token,
+            MaxKeys: 1000,
+          }),
+        );
+        for (const obj of res.Contents || []) {
+          if (obj.Key && obj.Key.startsWith(prefix)) {
+            keys.push(obj.Key.slice(prefix.length));
+          }
+        }
+        token = res.IsTruncated ? res.NextContinuationToken : undefined;
+      } while (token);
+      return keys;
+    }
+
+    const config = this.configService.getOSSConfig();
+    if (!config.enabled) throw new Error('OSS 未配置');
+    const client = new OSS({
+      region: config.region,
+      bucket: config.bucket,
+      accessKeyId: config.accessKeyId,
+      accessKeySecret: config.accessKeySecret,
+      ...(config.endpoint ? { endpoint: config.endpoint } : {}),
+    });
+    let marker = '';
+    for (;;) {
+      const res: any = await client.listV2({
+        prefix,
+        'max-keys': 1000,
+        ...(marker ? { marker } : {}),
+      });
+      for (const obj of res?.objects || []) {
+        if (obj?.name && obj.name.startsWith(prefix)) {
+          keys.push(obj.name.slice(prefix.length));
+        }
+      }
+      if (!res?.isTruncated) break;
+      const next = res?.nextMarker || res?.objects?.[res.objects.length - 1]?.name;
+      if (!next || next === marker) break;
+      marker = next;
+    }
+    return keys;
+  }
+
+  /**
+   * 批量删除 prefix 下的对象（key 为不含 prefix 的相对 key），返回成功删除数
+   *
+   * 单条失败不影响其余（与 transfer-assets 的容错口径一致）。
+   */
+  async deleteObjects(
+    provider: CloudProvider,
+    prefix: string,
+    keys: string[],
+  ): Promise<number> {
+    if (!Array.isArray(keys) || keys.length === 0) return 0;
+    let deleted = 0;
+
+    if (provider === 'amazon') {
+      const config = this.configService.getS3Config();
+      if (!config || !config.enabled) throw new Error('S3 未配置');
+      const client = new S3Client({
+        region: config.region,
+        credentials: {
+          accessKeyId: config.accessKeyId,
+          secretAccessKey: config.secretAccessKey,
+        },
+        ...(config.endpoint
+          ? { endpoint: config.endpoint, forcePathStyle: true }
+          : {}),
+      });
+      // S3 单次 DeleteObjects 上限 1000
+      for (let i = 0; i < keys.length; i += 1000) {
+        const chunk = keys.slice(i, i + 1000);
+        try {
+          const res = await client.send(
+            new DeleteObjectsCommand({
+              Bucket: config.bucket,
+              Delete: {
+                Objects: chunk.map((k) => ({ Key: `${prefix}${k}` })),
+                Quiet: true,
+              },
+            }),
+          );
+          const errs = res.Errors || [];
+          deleted += chunk.length - errs.length;
+        } catch (error: any) {
+          console.error(
+            `[S3] 批量删除失败(${chunk.length} 个):`,
+            error?.message || error,
+          );
+        }
+      }
+      return deleted;
+    }
+
+    const config = this.configService.getOSSConfig();
+    if (!config.enabled) throw new Error('OSS 未配置');
+    const client = new OSS({
+      region: config.region,
+      bucket: config.bucket,
+      accessKeyId: config.accessKeyId,
+      accessKeySecret: config.accessKeySecret,
+      ...(config.endpoint ? { endpoint: config.endpoint } : {}),
+    });
+    // 逐个删除（ali-oss 的批量删除对部分失败的返回不直观，单条更可控）
+    const CONCURRENCY = 5;
+    for (let i = 0; i < keys.length; i += CONCURRENCY) {
+      const chunk = keys.slice(i, i + CONCURRENCY);
+      const results = await Promise.all(
+        chunk.map(async (k) => {
+          try {
+            await client.delete(`${prefix}${k}`);
+            return true;
+          } catch (error: any) {
+            console.error(
+              `[OSS] 删除失败 ${prefix}${k}:`,
+              error?.message || error,
+            );
+            return false;
+          }
+        }),
+      );
+      deleted += results.filter(Boolean).length;
+    }
+    return deleted;
   }
 
   private getContentType(key: string): string {

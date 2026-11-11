@@ -56,6 +56,7 @@ const taskTypeLabels: Record<string, string> = {
   'prop-image': '道具图像',
   'episode-generate': '片段生成',
   'episode-video': '片段视频',
+  'episode-compose': '整集合成',
   'minimaxh3-ir': 'IR提示词优化',
   'first-frame': '首帧生成',
   'last-frame': '尾帧生成',
@@ -83,6 +84,8 @@ const taskTypeLabels: Record<string, string> = {
 /** 根据任务类型推导媒体类别 */
 function getTaskMediaType(type: TaskType): 'text' | 'image' | 'video' | 'audio' {
   if (type.includes('video')) return 'video';
+  // 整集合成：产物是视频（类型名不含 video，需显式归类到视频筛选）
+  if (type === 'episode-compose') return 'video';
   if (type.includes('voice') || type.includes('audio')) return 'audio';
   if (
     type.includes('avatar') ||
@@ -256,6 +259,32 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
     : queueLabel
       ? 'processing'
       : null;
+
+  // IR 优化条目来源标记(2026-11-06):区分「手动重新优化 / 批量预热 / 复用已有结果」。
+  // 背景——同名「IR优化: 片段N」条目曾同时来自这两条路径,面板上无法分辨,
+  // 用户会误以为「刚优化完又被优化了一次」(实测参数变更时确实真实重复调用了 MiniMax)。
+  const irSourceTag: { label: string; color: string; title: string } | null =
+    task.type !== 'minimaxh3-ir'
+      ? null
+      : task.metadata?.irCached === true
+        ? {
+            label: '复用已有结果',
+            color: 'green',
+            title: '后端缓存命中,本次未重复调用 IR 模型(零计费)',
+          }
+        : task.metadata?.irSource === 'manual'
+          ? {
+              label: '手动重新优化',
+              color: 'orange',
+              title: '由片段「IR 优化详情」弹窗的「重新 IR 优化」按钮发起(强制重跑)',
+            }
+          : task.metadata?.irSource === 'prewarm'
+            ? {
+                label: '批量预热',
+                color: 'cyan',
+                title: '由「批量生成视频」触发的 IR 预热(入参与上一轮不同才会真正重跑)',
+              }
+            : null;
 
   // 仅「未提交模型」的任务可取消：pending（未开始）或并发守卫排队中（queued）
   const canCancel = task.status === 'pending' || isQueued;
@@ -529,7 +558,7 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
               {/* 名称 + 标签 */}
               <div className="flex items-center gap-2 mb-1 flex-wrap">
                 <span
-                  className="text-sm font-medium text-text-primary truncate"
+                  className="text-sm font-medium text-text-primary truncate min-w-0 max-w-full"
                 >
                   {task.name}
                 </span>
@@ -539,6 +568,18 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
                 <Tag color="purple" className="text-xs px-1.5 py-0">
                   {taskTypeLabels[task.type] || task.type}
                 </Tag>
+                {/* IR 优化条目来源标记(2026-11-06):同名「IR优化」条目可能同时来自
+                    手动「重新 IR 优化」与「批量生成视频」预热,面板上必须能一眼区分,
+                    否则用户会误以为「刚优化完又被优化了一次」 */}
+                {task.type === 'minimaxh3-ir' && irSourceTag && (
+                  <Tag
+                    color={irSourceTag.color}
+                    className="text-xs px-1.5 py-0"
+                    title={irSourceTag.title}
+                  >
+                    {irSourceTag.label}
+                  </Tag>
+                )}
                 {modelLabel && (
                   <Tag
                     color="blue"
@@ -700,7 +741,7 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
 
         {/* 提示词（视频生成任务不显示） */}
         {(task.prompt || task.name) && !task.type.includes('video') && (
-          <div className="mt-2 text-xs text-text-secondary bg-bg-tertiary rounded-lg p-2">
+          <div className="mt-2 text-xs text-text-secondary bg-bg-tertiary rounded-lg p-2 break-words">
             <span className="text-text-muted mr-1">提示词:</span>
             {parseVisualPromptToText(task.prompt || task.name)}
           </div>
@@ -708,7 +749,7 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
 
         {/* 生成结果 */}
         {(task.status === 'failed' || task.status === 'cancelled') && task.error && (
-          <div className="mt-2 text-xs text-accent-error bg-accent-error/10 p-2 rounded-lg">
+          <div className="mt-2 text-xs text-accent-error bg-accent-error/10 p-2 rounded-lg break-words">
             <span className="font-medium mr-1">错误:</span>
             {task.error}
             {/* 厂商原始返回 JSON 全量展示走弹窗，错误区只留短状态（fixes-20261021-06） */}
@@ -783,7 +824,7 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
         )}
 
         {task.status === 'completed' && resultContent.kind === 'text' && resultContent.text && (
-          <div className="mt-2 text-xs text-text-secondary bg-bg-tertiary rounded-lg p-2 whitespace-pre-wrap">
+          <div className="mt-2 text-xs text-text-secondary bg-bg-tertiary rounded-lg p-2 whitespace-pre-wrap break-words">
             {truncateText(resultContent.text)}
           </div>
         )}
@@ -803,6 +844,10 @@ type MediaFilter = 'all' | 'text' | 'image' | 'video' | 'audio';
 export const UserTaskPanel: React.FC = () => {
   const { tasks, isUserTaskPanelOpen, setUserTaskPanelOpen, clearCompleted, clearAll, historyLoading } = useTaskQueueStore();
   const [filter, setFilter] = useState<MediaFilter>('all');
+  // 有在途任务时，「清除全部」必须先确认（2026-11-07）：
+  // 清空任务条目会让正在跑的轮询链失去归属（resumeBullVideoPolling 的链以条目存在为存活条件），
+  // 批量队列随即判定该片段失败并继续后续片段 —— 用户在批量跑到一半时点一下就前功尽弃。
+  const hasInflightTasks = tasks.some((t) => t.status === 'running' || t.status === 'polling' || t.status === 'pending');
 
   // 每次打开面板都从后端重新合并历史（不同设备/源 localStorage 各自独立，
   // 仅启动时合并一次会导致两端列表不一致；backendId 去重幂等，重复触发安全）
@@ -856,30 +901,32 @@ export const UserTaskPanel: React.FC = () => {
   return (
     <Drawer
       title={
-        <div className="flex items-center gap-3">
-          <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-accent-primary/20 to-accent-secondary/20 flex items-center justify-center">
+        <div className="flex items-center gap-3 flex-wrap min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-accent-primary/20 to-accent-secondary/20 flex items-center justify-center flex-shrink-0">
             <ListTodo size={18} className="text-accent-primary" />
           </div>
-          <div>
+          <div className="min-w-0">
             <h3 className="text-lg font-medium text-text-primary">生成任务历史</h3>
-            <p className="text-xs text-text-muted">查看所有生成任务的提示词与结果</p>
+            <p className="text-xs text-text-muted truncate">查看所有生成任务的提示词与结果</p>
           </div>
           <button
             onClick={() => void loadBackendTasks()}
             disabled={historyLoading}
-            className="ml-2 px-2 py-1 text-xs rounded border border-border text-text-secondary hover:text-text-primary hover:bg-bg-tertiary transition-colors disabled:opacity-50"
+            className="ml-2 px-2 py-1 text-xs rounded border border-border text-text-secondary hover:text-text-primary hover:bg-bg-tertiary transition-colors disabled:opacity-50 flex-shrink-0"
           >
             {historyLoading ? '载入中…' : '刷新历史'}
           </button>
         </div>
       }
       placement="left"
-      width="min(960px, 100vw)"
+      // 宽度用 100% 而非 100vw：100vw 含经典滚动条宽度，会比视口可用宽度多出十几像素，
+      // 抽屉内容横向溢出 → 页面出现横向滚动条 → 内容左右晃动（2026-11-07 实测）
+      width="min(960px, 100%)"
       open={isUserTaskPanelOpen}
       onClose={() => setUserTaskPanelOpen(false)}
       // 需高于任务悬浮球（z-10001），抽屉打开时盖住悬浮球
       zIndex={10002}
-      className="[&_.ant-drawer-content]:bg-bg-primary [&_.ant-drawer-wrapper-body]:bg-bg-primary [&_.ant-drawer-body]:bg-bg-primary [&_.ant-drawer-header]:bg-bg-secondary [&_.ant-drawer-title]:text-text-primary [&_.ant-drawer-close]:text-text-muted [&_.ant-drawer-mask]:bg-black/60"
+      className="[&_.ant-drawer-content]:bg-bg-primary [&_.ant-drawer-content]:overflow-x-hidden [&_.ant-drawer-wrapper-body]:bg-bg-primary [&_.ant-drawer-body]:bg-bg-primary [&_.ant-drawer-body]:overflow-x-hidden [&_.ant-drawer-header]:bg-bg-secondary [&_.ant-drawer-title]:text-text-primary [&_.ant-drawer-close]:text-text-muted [&_.ant-drawer-mask]:bg-black/60"
     >
       <div className="h-full flex flex-col">
         {/* 筛选栏 */}
@@ -908,7 +955,10 @@ export const UserTaskPanel: React.FC = () => {
         </div>
 
         {/* 任务列表 */}
-        <div className="flex-1 overflow-auto pr-1">
+        {/* scrollbar-gutter:stable —— 纵向滚动条占位恒定：任务条数变化导致滚动条出现/消失时，
+            列表内容宽度不再随之变化，抽屉 content 不再左右晃动（2026-11-07 实测）
+            overflow-x-hidden + 下方长文本 break-words —— 长 URL/长提示词不再把内容撑出横向滚动条 */}
+        <div className="flex-1 overflow-y-auto overflow-x-hidden pr-1 [scrollbar-gutter:stable]">
           {filteredTasks.length === 0 ? (
             historyLoading ? (
               /* 后端历史任务载入中：本地任务已即时恢复，此处仅覆盖「连本地都没有」的空窗，
@@ -963,15 +1013,26 @@ export const UserTaskPanel: React.FC = () => {
             >
               清除已完成
             </Button>
-            <Button
-              type="text"
-              size="small"
-              danger
-              disabled={tasks.length === 0}
-              onClick={clearAll}
+            <Popconfirm
+              title="清除全部任务记录？"
+              description={
+                hasInflightTasks
+                  ? '有任务正在生成中：清除后前端会失去对这些任务的跟踪（批量队列会把对应片段判为失败并继续后续片段）。后端已提交的任务仍会继续执行，若该片段尚在第二阶段轮询，视频仍会自动回填。'
+                  : undefined
+              }
+              okText="清除"
+              cancelText="取消"
+              onConfirm={clearAll}
             >
-              清除全部
-            </Button>
+              <Button
+                type="text"
+                size="small"
+                danger
+                disabled={tasks.length === 0}
+              >
+                清除全部
+              </Button>
+            </Popconfirm>
           </div>
         </div>
       </div>

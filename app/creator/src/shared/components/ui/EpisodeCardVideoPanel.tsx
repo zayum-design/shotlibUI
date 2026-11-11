@@ -31,8 +31,26 @@ const ASPECT_SIZES: readonly (readonly [number, number])[] = [
   [960, 544],   // 16:9
   [544, 960],   // 9:16
   [832, 832],   // 1:1
-  [992, 736],   // 4:3
-  [736, 992],   // 3:4
+  [896, 672],   // 4:3
+  [672, 896],   // 3:4
+  [960, 416],   // 21:9
+];
+/**
+ * H3 原生画布(短边 768,官方训练分辨率)——「高清版」变体(minimax-h3-r2v-hd)出片尺寸,
+ * 归入 720p 档:21:9 → 1792×768、16:9 → 1344×768、9:16 → 768×1344、
+ * 1:1 → 768×768、4:3 → 1024×768、3:4 → 768×1024。
+ *
+ * 为什么必须单列(2026-11-06):高清版 21:9@720p 出片 1792×768,若候选表里没有它,
+ * 二维最近邻会匹配到 1920×1088 → 徽标错标成「1080p」(用户明明选的是 720p)。
+ */
+const H3_NATIVE_768: readonly (readonly [number, number])[] = [
+  [1344, 768],
+  [768, 1344],
+  [768, 768],
+  [1024, 768],
+  [768, 1024],
+  [1792, 768],
+  [768, 1792],
 ];
 const snap32 = (n: number) => Math.max(32, Math.round(n / 32) * 32);
 
@@ -48,6 +66,10 @@ const RESOLUTION_CANDIDATES: readonly { level: number; w: number; h: number }[] 
       const scale = level / 540;
       push(snap32(aw * scale), snap32(ah * scale));
       push(snap32(ah * scale), snap32(aw * scale));
+    }
+    // H3 原生画布只在 720p 档出现(高清版的 720p 档 = 原生短边 768)
+    if (level === 720) {
+      for (const [w, h] of H3_NATIVE_768) push(w, h);
     }
   }
   return list;

@@ -142,7 +142,7 @@ export class ComfyUIImageAdapter extends BaseAdapter {
     const startedAt = Date.now();
     const baseUrl = getComfyBaseUrl();
     const fetcher = this.fetcher();
-    const { template } = resolveVariantWorkflow(
+    const { variant, template } = resolveVariantWorkflow(
       this.config.variants,
       request.modelId,
     );
@@ -150,14 +150,30 @@ export class ComfyUIImageAdapter extends BaseAdapter {
     if (!prompt) {
       throw new ModelException('缺少提示词', 'NO_PROMPT', 400, false);
     }
-    const { width, height } = resolveSize(request, IMAGE_MAX_SIDE);
+    // 长边上限:变体可在 model.json 声明 max_side 收紧(M4Max 优化版 1024,
+    // 1344² → 1024² 像素量 -42%,attention O(n²) 实测 31s/步 → ~10s/步);
+    // 未声明的变体(标准版/编辑版)走默认 1344,零行为变化
+    const variantMaxSide = Number((variant as Record<string, unknown>).max_side);
+    const maxSide =
+      Number.isFinite(variantMaxSide) && variantMaxSide >= 256
+        ? Math.floor(variantMaxSide)
+        : IMAGE_MAX_SIDE;
+    const { width, height } = resolveSize(request, maxSide);
+
+    // 采样步数:变体显式声明优先(与视频 adapter 同模式:M4Max 优化版声明 20 步
+    // 保证提速承诺,业务侧传入的 steps 不覆盖);未声明回落请求参数,再回落默认 30
+    const declaredSteps = Number((variant as Record<string, unknown>).steps);
+    const effectiveSteps =
+      Number.isFinite(declaredSteps) && declaredSteps > 0
+        ? declaredSteps
+        : numberParam(request, 'steps', 30);
 
     const params: WorkflowInjectParams = {
       prompt,
       width,
       height,
       seed: numberParam(request, 'seed', randomSeed()),
-      steps: numberParam(request, 'steps', 30),
+      steps: effectiveSteps,
       // 按 operation 区分默认去噪(参考图生图 vs 真编辑):
       // - generate+参考图(多视图/形象照/年龄变体头像):Qwen-Image-Edit 工作流,
       //   参考图必须只通过 image token 做条件——denoise=1.0 让 latent 从纯噪声起步;

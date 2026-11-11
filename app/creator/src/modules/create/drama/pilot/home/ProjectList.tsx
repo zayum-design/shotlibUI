@@ -68,20 +68,9 @@ export default function ProjectList() {
           <List
             dataSource={projects}
             renderItem={(p) => (
-              <List.Item
-                actions={[
-                  <Button
-                    key="open"
-                    type="primary"
-                    icon={<FolderOpenOutlined />}
-                    loading={opening === p.id}
-                    disabled={opening !== null && opening !== p.id}
-                    onClick={() => handleOpen(p)}
-                  >
-                    继续创作
-                  </Button>,
-                ]}
-              >
+              /* 按钮独占整行（2026-11-07 用户要求）：原先放在 List.Item 的 actions 列，
+                 挤在条目右侧、窄屏点击区域很小；现改为条目内容下方整行 block 按钮 */
+              <List.Item style={{ display: 'block' }}>
                 <List.Item.Meta
                   title={<Space>{p.name}<Tag>{p.type === 'instant' ? '即时创作' : '剧本工作流'}</Tag></Space>}
                   description={
@@ -91,6 +80,18 @@ export default function ProjectList() {
                     </Typography.Text>
                   }
                 />
+                <Button
+                  type="primary"
+                  block
+                  size="large"
+                  icon={<FolderOpenOutlined />}
+                  loading={opening === p.id}
+                  disabled={opening !== null && opening !== p.id}
+                  onClick={() => handleOpen(p)}
+                  style={{ marginTop: 10 }}
+                >
+                  继续创作
+                </Button>
               </List.Item>
             )}
           />

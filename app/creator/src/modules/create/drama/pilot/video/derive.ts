@@ -19,6 +19,7 @@
 import { usePilotStore } from '../persistence/projectStore';
 import { captureFrameApi } from '../api/videoApi';
 import type { Episode, Scene } from '../contracts/types';
+import { getEpisodeVideoUrl } from '../utils/episodeVideo';
 
 /** 可见片段列表（与 PC getPrevVisibleEpisode/prepareDerivativeFirstFrame 同口径） */
 function visibleEpisodes(): Episode[] {
@@ -85,7 +86,7 @@ export async function pilotPrepareDerivativeFirstFrame(episodeId: string): Promi
     return false;
   }
   const prevEp = visible[idx - 1];
-  const videoUrl = prevEp.generatedVideoUrl;
+  const videoUrl = getEpisodeVideoUrl(prevEp);
   if (!videoUrl || !s.projectId) {
     console.warn('[pilot-derive] 衍生前置拒绝：上一片段无已生成视频或项目缺失', {
       episodeId, prevEpisodeId: prevEp.id, prevVideo: videoUrl, projectId: s.projectId,
@@ -134,7 +135,7 @@ export async function pilotPrepareDerivativeFirstFrame(episodeId: string): Promi
 export async function pilotDeriveEpisodeFromVideo(episodeId: string): Promise<string | null> {
   const s = usePilotStore.getState();
   const srcEp = s.episodes.find((e) => e.id === episodeId);
-  const videoUrl = srcEp?.generatedVideoUrl;
+  const videoUrl = srcEp ? getEpisodeVideoUrl(srcEp) : '';
   if (!srcEp || !videoUrl || !s.projectId) {
     console.warn('[pilot-derive] 一键衍生拒绝：源片段无已生成视频或项目缺失', { episodeId });
     return null;

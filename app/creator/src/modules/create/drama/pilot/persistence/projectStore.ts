@@ -13,6 +13,7 @@ import {
   getDramaEpisodeDataApi,
 } from '@/modules/create/drama/pilot/api/projectApi'
 import { getModelsApi } from '@/modules/create/drama/pilot/api/modelApi'
+import { useTaskQueueStore } from '@/shared/stores/taskQueueStore'
 
 /** 本地持久化 key（按项目隔离，pilot 自管理，与 creator 的 localStorage 无耦合） */
 const LS_PROJECT = 'pilot_current_project'
@@ -167,10 +168,11 @@ function deriveProgress(s: Pick<PilotState, 'script' | 'characters' | 'scenes' |
     4: step4, 5: step5, 6: step6, 7: step7, 8: step8,
     9: step5, 10: step5, // 关系网/故事背景随分解确认
     11: step11, 12: step12,
+    13: step12, // 合并预览（纯 UI 连看步）：片段视频齐了即可进入，无独立数据产物
   }
   let maxReached = 0
-  for (let i = 1; i <= 12; i++) if (done[i]) maxReached = i
-  const next = Math.min(maxReached + 1, 12)
+  for (let i = 1; i <= 13; i++) if (done[i]) maxReached = i
+  const next = Math.min(maxReached + 1, 13)
   return { maxReached, next }
 }
 
@@ -214,6 +216,14 @@ export const usePilotStore = create<PilotState>((set, get) => ({
       voice: all.filter((m) => m.type === 'voice' && m.enabled !== false),
     }
     set({ models })
+    // 注册模型显示名到任务队列共享 store —— 任务面板的模型标签据此显示可区分变体的短名
+    // （如「参考生视频 优化版」）；不注册则只显示原始 id，与 PC 面板不一致（2026-11-07 对齐）
+    useTaskQueueStore.getState().registerModelNames([
+      ...models.text,
+      ...models.image,
+      ...models.video,
+      ...models.voice,
+    ])
     // 模型字段为空（新项目/老项目未存过）时补默认：recommended 优先否则第一项
     const pickDefault = (list: ModelInfo[]) => (list.find((m) => m.recommended) ?? list[0])?.id ?? ''
     const patch: Partial<PilotState> = {}
@@ -480,6 +490,10 @@ export const usePilotStore = create<PilotState>((set, get) => ({
       case 12:
         await s.saveEpisodeData()
         break
+      case 13:
+        // 合并预览步骤不改数据，仅确保分集数据（含 composedVideoUrl）已落库
+        await s.saveEpisodeData()
+        break
     }
   },
 
@@ -489,7 +503,8 @@ export const usePilotStore = create<PilotState>((set, get) => ({
     console.log('[pilot] 下一步, 当前步骤:', s.currentStep)
     await s.persistForStep(s.currentStep)
     s.markStepDone(s.currentStep)
-    s.gotoStep(Math.min(s.currentStep + 1, 12))
+    // 末步为 13（合并预览）
+    s.gotoStep(Math.min(s.currentStep + 1, 13))
   },
 
   saveProjectData: async () => {

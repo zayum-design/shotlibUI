@@ -9,6 +9,12 @@ WORKDIR /app
 COPY package.json package-lock.json* ./
 RUN npm install --no-audit --no-fund
 
+# 前端构建期注入的 VITE_* 变量。
+# .dockerignore 排除了 .env*,故 .env.production 无法进入构建上下文,
+# 只能用 build arg 传入(docker-compose.yml 已透传 VITE_OSS_CUSTOM_DOMAIN)。
+ARG VITE_OSS_CUSTOM_DOMAIN=""
+ENV VITE_OSS_CUSTOM_DOMAIN=${VITE_OSS_CUSTOM_DOMAIN}
+
 COPY . .
 RUN npm run build
 

@@ -227,6 +227,7 @@ export type TaskType =
   | 'episode-generate'
   | 'episode-shots-regeneration'
   | 'episode-video'
+  | 'episode-compose'
   | 'minimaxh3-ir'
   | 'first-frame'
   | 'last-frame'
@@ -334,7 +335,10 @@ function inferProjectType(type: TaskType): string {
     type.startsWith('character-') || type.startsWith('scene-') ||
     type.startsWith('episode-') || type.startsWith('shot-') ||
     type === 'first-frame' || type === 'last-frame' || type === 'frame-expand' ||
-    type === 'voice-design' || type === 'dialogue-audio'
+    type === 'voice-design' || type === 'dialogue-audio' ||
+    // H3 Context-IR 优化（pilot 与 PC 共用同一类型；此前落库 project_type='unknown'，
+    // 按 project_type 过滤时 IR 任务会被归错类，2026-11-07 对齐）
+    type === 'minimaxh3-ir'
   ) return 'drama';
   return 'unknown';
 }
@@ -408,25 +412,32 @@ export const useTaskQueueStore = create<TaskQueueState>((set, get) => ({
                   : t
               ),
             }));
-            // IR cached/skipped 可能在建单返回前已结算:补写快速终态,防后端历史残留 running。
-            // 仅限 IR,其他任务类型的建单/恢复行为不变;若用户已重新发起,最新 running 不回写旧终态。
+            // 建单返回前条目已结算的「终态补写」：POST /llm-tasks 是异步的，条目可能先于
+            // 建单响应就到达终态（同步直返任务、IR cached/skipped 命中缓存等）。
+            // 此时 metadata.backendId 尚未回填 → completeTask/failTask 取不到 backendId
+            // → 后端行永远停在 running，另一端（PC/pilot 互看）载入时被判成
+            // 「页面刷新，任务中断」——两端任务面板就此不一致（2026-11-07 实测）。
+            // 故此处对**所有任务类型**补写终态（原先只对 minimaxh3-ir 生效）。
+            // 若用户已重新发起（最新状态为在途），不回写旧终态。
             const latest = get().tasks.find((t) => t.id === id);
             if (
-              newTask.type === 'minimaxh3-ir' &&
               latest &&
               ['completed', 'failed', 'cancelled'].includes(latest.status)
             ) {
               const status = latest.status as 'completed' | 'failed' | 'cancelled';
+              // 资源 URL 同步补写：否则另一端载入该行时拿不到产物地址（面板卡片只显示「已完成」）
+              const fastResourceUrls = status === 'completed' ? extractResourceUrls(latest.result) : [];
               updateLlmTask(backendTask.id, {
                 status,
                 response_data:
                   status === 'completed' && typeof latest.result === 'object' && latest.result !== null
                     ? (latest.result as Record<string, unknown>)
                     : undefined,
-                error_message: latest.error,
+                ...(fastResourceUrls.length > 0 ? { resource_urls: fastResourceUrls } : {}),
+                error_message: latest.error ?? (status === 'cancelled' ? '已手动取消' : undefined),
               })
                 .then(() => {
-                  console.log(`[addTask] IR快速终态补写完成 taskId=${id} backendId=${backendTask.id} status=${status}`);
+                  console.log(`[addTask] 建单竞态终态补写完成 taskId=${id} type=${newTask.type} backendId=${backendTask.id} status=${status}`);
                 })
                 .catch((e) => {
                   console.warn(`[addTask] IR快速终态补写失败 backendId=${backendTask.id}: ${e?.message}`);
@@ -833,6 +844,22 @@ const ORPHAN_MATCH_BEFORE_MS = 5 * 60 * 1000;
 const ORPHAN_MATCH_AFTER_MS = 15 * 60 * 1000;
 
 /**
+ * 「刷新前中断」的通用标记文案(共享层契约,与任务类型无关)
+ *
+ * 共享层对所有任务类型一视同仁:刷新时把在途条目判死,只有这两种文案:
+ * - 本地持久化副本(loadPersistedTasks):running/polling → failed「页面刷新，任务中断」
+ * - 后端历史合并副本(backendTaskToEntry):running/polling → cancelled「页面刷新前中断（无任务ID，不可恢复）」
+ *
+ * ⚠️ 共享层**不感知任务类型**:某些任务的真实状态可能并不在前端(如执行体在服务端、
+ * 可经该任务自己的状态端点取真值)。这类「任务专属的可恢复判定」由各业务模块自行识别并接管
+ * (识别本集合 → 复活条目 → 用该任务自己的状态端点按真值结算),共享层不感知其存在。
+ */
+export const REFRESH_INTERRUPTED_ERRORS = new Set([
+  '页面刷新，任务中断',
+  '页面刷新前中断（无任务ID，不可恢复）',
+]);
+
+/**
  * 第二遍恢复：无 jobId 的文本队列任务凭 projectId + 任务名 + 提交时间窗找回。
  * 覆盖「提交响应未返回就刷新/关浏览器」的窗口——任务实际已入队但前端未拿到 jobId，
  * loadPersistedTasks 只能标 failed；本函数按业务键反查 jobs-by-project 重新接续：
@@ -843,13 +870,9 @@ async function recoverOrphanQueueTasks() {
   // 1) 本地条目：running/polling 刷新被判死（error=页面刷新，任务中断）
   // 2) 后端载入条目：backendTaskToEntry 对「无任务ID」的 running 行映射为 cancelled
   //    （error=页面刷新前中断（无任务ID，不可恢复））——jobs-by-project 通道打通后它们同样可找回
-  const RECOVERABLE_ERRORS = new Set([
-    '页面刷新，任务中断',
-    '页面刷新前中断（无任务ID，不可恢复）',
-  ]);
   const entries = useTaskQueueStore.getState().tasks.filter(
     (t) =>
-      RECOVERABLE_ERRORS.has(t.error || '') &&
+      REFRESH_INTERRUPTED_ERRORS.has(t.error || '') &&
       !t.metadata?.jobId &&
       !t.metadata?.videoJobId &&
       typeof t.metadata?.projectId === 'string' &&

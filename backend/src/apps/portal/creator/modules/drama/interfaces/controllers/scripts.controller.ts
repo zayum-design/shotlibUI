@@ -1530,6 +1530,8 @@ export class ScriptsController {
           episodes: body.episodes,
           characters: body.characters,
           requirement: body.requirement,
+          // 创作模式（可选）：随任务入队，供处理器注入模式叠加层（秒数分配/节奏核对）
+          creationMode: body.creationMode,
         },
         { jobId: randomUUID() },
       );
@@ -1621,6 +1623,7 @@ export class ScriptsController {
           episodes: body.episodes || [],
           characters: body.characters,
           requirement: body.requirement,
+          creationMode: body.creationMode,
         });
       // 深度思考引导仅对推理模型的流式调用附加
       const fullUserText = `${userText}\n${this.aiModelService.buildReviewThinkingInstruction(body.mode === 'modify' ? 'episode-modify' : 'episode-review')}`;
@@ -1749,6 +1752,7 @@ export class ScriptsController {
         episodes: body.episodes || [],
         characters: body.characters,
         requirement: body.requirement!,
+        creationMode: body.creationMode,
       });
       return { mode: 'modify', changes };
     }
@@ -1756,6 +1760,7 @@ export class ScriptsController {
       script: body.script,
       episodes: body.episodes || [],
       characters: body.characters,
+      creationMode: body.creationMode,
     });
     return { mode: 'review', report };
   }

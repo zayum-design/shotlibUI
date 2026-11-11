@@ -5,7 +5,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, Repository } from 'typeorm';
+import { In, IsNull, Repository } from 'typeorm';
 import { CreatorDramaAssetEntity } from '../../modules/workspace/project-sync/entities/creator-drama-asset.entity';
 import { CreatorProjectEntity } from '../../modules/workspace/project-sync/entities/creator-project.entity';
 import { CreatorInstantAssetEntity } from '../../modules/workspace/project-sync/entities/creator-instant-asset.entity';
@@ -146,8 +146,7 @@ export class ImageAssetService {
   private async resolveProject(
     memberId: number,
     projectId: string,
-  ): Promise<ResolvedProject> {
-    // 遍历项目 repo 注册表，新增项目类型无需修改此方法
+  ): Promise<ResolvedProject> {    // 遍历项目 repo 注册表，新增项目类型无需修改此方法
     for (const [type, repo] of this.projectRepos) {
       const project = await repo.findOne({ where: { id: projectId } });
       if (project) {
@@ -158,6 +157,18 @@ export class ImageAssetService {
       }
     }
     throw new NotFoundException('项目不存在');
+  }
+
+  /**
+   * 归属校验：项目不存在 → NotFound；不属于该用户 → Forbidden
+   *
+   * 供「按项目清理资产」这类**破坏性**操作在动手前先校验归属。
+   */
+  async assertProjectOwnership(
+    memberId: number,
+    projectId: string,
+  ): Promise<void> {
+    await this.resolveProject(memberId, projectId);
   }
 
   private buildAssetData(dto: CreateImageAssetDto): Record<string, any> {
@@ -417,6 +428,69 @@ export class ImageAssetService {
       };
     }
     return result;
+  }
+
+  /**
+   * 按 asset_key 查询单条图片资产（供「重新生成覆盖原地址」读取旧 URL 使用）。
+   *
+   * 仅 drama 项目有独立 image_asset 行；instant 项目图片直接存角色/场景行，
+   * 无 image_asset 行 → 返回 null，由调用方回退新地址。
+   * 注意：本表 deleted_at 是普通列（非 @DeleteDateColumn），须显式 IsNull() 排除软删。
+   */
+  async findByAssetKey(
+    memberId: number,
+    projectId: string,
+    assetKey: string,
+  ): Promise<CreatorDramaAssetEntity | null> {
+    const { type } = await this.resolveProject(memberId, projectId);
+    if (this.isInstantLike(type)) return null;
+
+    const repo = this.assetReposByType.get(type);
+    if (!repo) return null;
+    return repo.findOne({
+      where: {
+        project_id: projectId,
+        member_id: memberId,
+        category: In(this.mediaCategories),
+        asset_key: assetKey,
+        deleted_at: IsNull(),
+      },
+    });
+  }
+
+  /**
+   * 回写 image_asset 行的 original_url（仅在覆盖写入返回的新鲜 URL ≠ 旧 URL 时，
+   * 即域名/前缀配置变更的罕见场景调用）。
+   */
+  async updateOriginalUrl(
+    memberId: number,
+    projectId: string,
+    assetKey: string,
+    newUrl: string,
+  ): Promise<boolean> {
+    const { type } = await this.resolveProject(memberId, projectId);
+    if (this.isInstantLike(type)) return false;
+
+    const repo = this.assetReposByType.get(type);
+    if (!repo) return false;
+    const asset = await repo.findOne({
+      where: {
+        project_id: projectId,
+        member_id: memberId,
+        category: In(this.mediaCategories),
+        asset_key: assetKey,
+        deleted_at: IsNull(),
+      },
+    });
+    if (!asset) return false;
+
+    const data = { ...(asset.data || {}), original_url: newUrl };
+    asset.data = data;
+    asset.data_size = this.calcDataSize(data);
+    asset.edit_count = (asset.edit_count || 0) + 1;
+    asset.last_editor_id = memberId;
+    await repo.save(asset);
+    return true;
   }
 
   /**

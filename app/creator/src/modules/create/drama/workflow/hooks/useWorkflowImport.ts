@@ -54,6 +54,9 @@ import { message } from '../../../../../shared/utils/message';
  *
  * 导入通常是跨项目操作，旧的 assetId 指向原项目的 creator_drama_project_assets，
  * 保留会导致新项目中解析到不存在的图片资产。清除后前端会回退到 imageUrl。
+ *
+ * 例外：**分镜参考附件**（ShotReferenceAsset）的 `assetId` 存的是附件 URL
+ * （不是资产行 UUID），剥掉会让附件彻底丢失 —— 只剥它的 `assetKey`（行 UUID）。
  */
 function stripProjectImageAssetIds(obj: any): any {
   if (Array.isArray(obj)) {
@@ -65,6 +68,31 @@ function stripProjectImageAssetIds(obj: any): any {
       // 剥离图片对象顶层的 assetId（image_asset UUID，指向原项目，需在新项目重建）
       // 但保留 seedance 内部的 assetId（火山合规 assetId，跨项目通用，导入时写入 image_asset.data）
       if (key === 'assetId' || key === 'imageAssetIds') {
+        continue;
+      }
+      // 其余「指向原项目资产行」的字段同样要剥：
+      // - firstFrameImageAssetId / lastFrameImageAssetId：片段首尾帧的资产行
+      // - referenceImageAssetId：分镜参考图的资产行
+      // - generatedVideoAssetId：片段视频的资产行
+      // 不剥的话，导入后这些行在旧项目里 → hydrate/合规检查会解析到别的项目的资产。
+      if (
+        key === 'firstFrameImageAssetId' ||
+        key === 'lastFrameImageAssetId' ||
+        key === 'referenceImageAssetId' ||
+        key === 'generatedVideoAssetId'
+      ) {
+        continue;
+      }
+      // 分镜参考附件：assetId 是附件 URL（保留），assetKey 是资产行 UUID（剥离）
+      if (key === 'referenceAssets') {
+        result[key] = Array.isArray(value)
+          ? value.map((a: any) => {
+              if (!a || typeof a !== 'object') return a;
+              const { assetKey: _dropped, ...rest } = a;
+              void _dropped;
+              return rest;
+            })
+          : value;
         continue;
       }
       // seedance 是合规数据对象，内部 assetId 是火山合规 ID，不递归剥离
@@ -210,13 +238,17 @@ interface UseWorkflowImportOptions {
  *    复制到当前用户的新项目路径（失败条目保留原 URL，走原建行逻辑兜底）
  * 2. 建行：按（新）imageUrl 在当前项目批量新建 image_asset 行，回填 assetId
  *    到所有引用（master + 各分集副本）；合规数据写入新项目的 image_asset.data.seedance
+ *
+ * @returns 转存统计（成功数/失败数），供导入完成后向用户提示
  */
 async function ensureCharacterImageAssets(
   projectId: string,
   cleanedAssets: any,
   cleanedEpisodesData: Record<number, any>,
   onProgress?: (done: number, total: number) => void,
-): Promise<void> {
+  extraEpisodeData?: any,
+): Promise<{ transferred: number; failed: number }> {
+  const summary = { transferred: 0, failed: 0 };
   type Pending = {
     url: string;
     episode_number: number;
@@ -294,7 +326,14 @@ async function ensureCharacterImageAssets(
       )
     : [];
 
-  for (const epData of Object.values(cleanedEpisodesData || {})) {
+  // 分集数据来源：各分集缓存 + 目标分集的 currentEpisodeData
+  // （后者是 episodesData 缺失该集时的回退数据，其角色/场景/片段附件同样要转存）
+  const episodeDataList: any[] = [
+    ...Object.values(cleanedEpisodesData || {}),
+    ...(extraEpisodeData ? [extraEpisodeData] : []),
+  ];
+
+  for (const epData of episodeDataList) {
     const ep = epData as any;
     if (Array.isArray(ep?.characters)) {
       ep.characters.forEach((c: any) => visitCharacter(c, ep?.currentEpisode));
@@ -306,17 +345,23 @@ async function ensureCharacterImageAssets(
   // 导入后仍指向旧项目 URL → ①fl2v 片段生成时取到旧项目首尾帧(既有缺陷);
   // ②IR 行签名按旧 URL 算,与生成时的新 URL 不一致 → 行永不命中(审阅发现)。
   // 这里一并纳入转存,并在转存后回写片段的 firstFrameImageUrl/lastFrameImageUrl。
-  const frameHolders: Array<{ holder: any; key: string }> = [];
+  const frameHolders: Array<{ holder: any; key: string; assetIdKey: string }> = [];
   // 分镜参考图 / 分镜参考附件图:此前**不参与转存** → 导入后仍指向旧项目路径(串图),
   // 且 referenceImageAssetId / referenceAssets[].assetKey 仍指向**旧项目**的
   // image_asset 行(合规检查按该行取状态 → 取到别的项目的资产行)。
   const shotImageHolders: Array<{ holder: any; key: string }> = [];
   const shotRefAssetHolders: Array<{ asset: any }> = [];
-  for (const epData of Object.values(cleanedEpisodesData || {})) {
+  // 分集数据来源：各分集缓存 + 目标分集的 currentEpisodeData
+  // （后者是 episodesData 缺失时的回退数据，其片段的附件同样要转存）
+  for (const epData of episodeDataList) {
     const ep = epData as any;
     for (const episode of ep?.episodes || []) {
-      if (episode?.firstFrameImageUrl) frameHolders.push({ holder: episode, key: 'firstFrameImageUrl' });
-      if (episode?.lastFrameImageUrl) frameHolders.push({ holder: episode, key: 'lastFrameImageUrl' });
+      if (episode?.firstFrameImageUrl) {
+        frameHolders.push({ holder: episode, key: 'firstFrameImageUrl', assetIdKey: 'firstFrameImageAssetId' });
+      }
+      if (episode?.lastFrameImageUrl) {
+        frameHolders.push({ holder: episode, key: 'lastFrameImageUrl', assetIdKey: 'lastFrameImageAssetId' });
+      }
       for (const shot of episode?.shots || []) {
         if (shot?.referenceImageUrl) shotImageHolders.push({ holder: shot, key: 'referenceImageUrl' });
         for (const a of shot?.referenceAssets || []) {
@@ -455,6 +500,8 @@ async function ensureCharacterImageAssets(
         transferFailures.slice(0, 10),
       );
     }
+    summary.transferred = transferred.size;
+    summary.failed = transferFailures.length;
 
     // 应用 URL 重写：角色图片（imageUrl + assetId 一并写入）
     for (const [oldUrl, t] of transferred) {
@@ -465,25 +512,13 @@ async function ensureCharacterImageAssets(
           img.assetId = t.assetId;
         });
       }
-      // 道具：URL 替换 + assetId 回填（与 imageUrls 顺序对应）
-      for (const prop of propsWithImages) {
-        if (Array.isArray(prop.imageUrls) && prop.imageUrls.includes(oldUrl)) {
-          prop.imageUrls = prop.imageUrls.map((u: string) => (u === oldUrl ? t.url : u));
-          if (!Array.isArray(prop.imageAssetIds)) prop.imageAssetIds = [];
-          const idx = prop.imageUrls.indexOf(t.url);
-          if (idx >= 0 && t.assetId) prop.imageAssetIds[idx] = t.assetId;
-        }
-      }
-      // 场景：仅替换 URL（场景资产行由后端 resolve 流程处理）
-      for (const scene of allSceneHolders) {
-        if (Array.isArray(scene.imageUrls) && scene.imageUrls.includes(oldUrl)) {
-          scene.imageUrls = scene.imageUrls.map((u: string) => (u === oldUrl ? t.url : u));
-        }
-      }
-      // 片段首/尾帧：回写新 URL（fl2v 参考媒体 + IR 签名口径）
+      // 片段首/尾帧：回写新 URL + 新资产行 ID（fl2v 参考媒体 + IR 签名口径）
+      // 资产行 ID 必须一起换新：导入前已剥离旧项目的 assetId，
+      // 留着空值会让 hydrate/合规检查拿不到新项目的资产行。
       for (const f of frameHolders) {
         if (f.holder?.[f.key] === oldUrl) {
           f.holder[f.key] = t.url;
+          f.holder[f.assetIdKey] = t.assetId;
         }
       }
       // 分镜参考图：回写新 URL + 新 assetId（合规检查按 assetId 取行）
@@ -501,6 +536,26 @@ async function ensureCharacterImageAssets(
         }
       }
     }
+
+    // 道具 / 场景：URL 替换 + imageAssetIds **按下标**回填
+    // （必须逐下标对齐：同一张图可能被多个道具/场景引用，用 indexOf(新URL) 会错位/漏填）
+    // 场景此前只换 URL 不回填 → 转存新建的 image_asset 行成孤儿行，
+    // 运行时按 assetId 取火山合规态取不到 → **场景图合规态丢失**。
+    const rewriteUrlArrayWithAssetIds = (holder: any) => {
+      if (!holder || !Array.isArray(holder.imageUrls)) return;
+      const ids: (string | undefined)[] = Array.isArray(holder.imageAssetIds)
+        ? [...holder.imageAssetIds]
+        : [];
+      holder.imageUrls = holder.imageUrls.map((u: string, idx: number) => {
+        const t = transferred.get(u);
+        if (!t) return u;
+        ids[idx] = t.assetId;
+        return t.url;
+      });
+      if (ids.some(Boolean)) holder.imageAssetIds = ids;
+    };
+    for (const prop of propsWithImages) rewriteUrlArrayWithAssetIds(prop);
+    for (const scene of allSceneHolders) rewriteUrlArrayWithAssetIds(scene);
 
     // 已转存的角色图片不再走 createImageAssets（assetId 已回填）；合规数据写入新 assetId
     const compliancePendingTransferred = pending.filter(
@@ -527,13 +582,18 @@ async function ensureCharacterImageAssets(
   // 道具：转存成功位的 assetId 已按 imageUrls 下标回填，仅补建 assetId 缺失位的 URL
   for (const prop of propsWithImages) {
     if (!prop || typeof prop !== 'object') continue;
-    const urls: string[] = ((prop.imageUrls || []) as string[]).filter(Boolean);
+    const allUrls: string[] = (prop.imageUrls || []) as string[];
     const ids: (string | undefined)[] = (prop.imageAssetIds || []) as any[];
-    const missedUrls = urls.filter((_u, idx) => !ids[idx]);
-    if (missedUrls.length === 0) continue;
+    // ⚠ 下标必须与 imageUrls 的**原始下标**对齐：imageUrls 里可能有空位，
+    // 过滤掉空位后再用过滤后的下标查/写 imageAssetIds 会整体错位
+    // → assetId 挂到别的图上（运行时解析到错误的资产行）。
+    const missed = allUrls
+      .map((u, idx) => ({ url: u, idx }))
+      .filter(({ url, idx }) => !!url && !ids[idx]);
+    if (missed.length === 0) continue;
     try {
       const res = await projectSyncApi.createImageAssets(projectId, {
-        assets: missedUrls.map((url) => ({
+        assets: missed.map(({ url }) => ({
           episode_number: 0,
           asset_type: 'prop_image',
           original_url: url,
@@ -543,14 +603,11 @@ async function ensureCharacterImageAssets(
       });
       if (res.success && Array.isArray(res.data)) {
         const newIds = res.data.map((created: any) => created?.id).filter(Boolean);
-        if (newIds.length === missedUrls.length) {
-          // 按缺失位依序回填
+        if (newIds.length === missed.length) {
+          // 按缺失位**原始下标**回填
           if (!Array.isArray(prop.imageAssetIds)) prop.imageAssetIds = [];
-          let cursor = 0;
-          urls.forEach((_u, idx) => {
-            if (!prop.imageAssetIds[idx] && cursor < newIds.length) {
-              prop.imageAssetIds[idx] = newIds[cursor++];
-            }
+          missed.forEach(({ idx }, i) => {
+            if (newIds[i]) prop.imageAssetIds[idx] = newIds[i];
           });
         }
       }
@@ -561,7 +618,7 @@ async function ensureCharacterImageAssets(
     reportProgress();
   }
 
-  if (pending.length === 0) return;
+  if (pending.length === 0) return summary;
 
   // 角色图片为一次批量创建 + 每条合规数据一次写入，计入进度总数
   try {
@@ -578,7 +635,7 @@ async function ensureCharacterImageAssets(
     reportProgress();
     if (!res.success || !Array.isArray(res.data) || res.data.length === 0) {
       console.warn('[ensureCharacterImageAssets] 创建 image_asset 失败:', res.message);
-      return;
+      return summary;
     }
     // createImageAssets 返回顺序与入参一致；按 original_url 建立映射
     const urlToAssetId = new Map<string, string>();
@@ -620,6 +677,7 @@ async function ensureCharacterImageAssets(
   } catch (e) {
     console.error('[ensureCharacterImageAssets] 异常:', e);
   }
+  return summary;
 }
 
 /**
@@ -822,13 +880,17 @@ async function importIrRows(
  *    分镜 referenceAudios/referenceAudioMap、项目级 audioAssets 全部替换为新地址/新 assetId
  * 3. 转存失败的视频字段清空（视频错串危害大，宁可让用户重新生成也不残留旧项目 URL）；
  *    音频失败降级保留原 URL（参考素材，危害低）
+ *
+ * @returns 转存统计（成功数/失败数），供导入完成后向用户提示
  */
 async function ensureEpisodeVideoAudioAssets(
   projectId: string,
   cleanedAssets: any,
   cleanedEpisodesData: Record<number, any>,
   onProgress?: (done: number, total: number) => void,
-): Promise<void> {
+  extraEpisodeData?: any,
+): Promise<{ transferred: number; failed: number }> {
+  const summary = { transferred: 0, failed: 0 };
   // 收集所有视频/音频 URL（sourceUrl -> 转存请求元数据）
   type VideoAudioItem = { url: string; assetType: string; episodeNumber?: number; metadata?: Record<string, any> };
   const toTransfer = new Map<string, VideoAudioItem>();
@@ -843,12 +905,19 @@ async function ensureEpisodeVideoAudioAssets(
     if (Array.isArray(ep.generatedVideos)) {
       ep.generatedVideos.forEach((v: any) => add(v?.url, 'episode_video', episodeNumber, { episodeId: ep.id, title: ep.title, kind: 'history' }));
     }
-    // 分镜参考音频
+    // 衍生片段首帧的来源视频（上一片段视频）：不转存则仍指向旧项目视频
+    add(ep.firstFrameSourceVideoUrl, 'derivative_source_video', episodeNumber, { episodeId: ep.id, kind: 'derivative_source' });
+    // 分镜参考音频 + 参考附件（视频/音频）
     if (Array.isArray(ep.shots)) {
       for (const shot of ep.shots) {
         (shot?.referenceAudios || []).forEach((u: string) => add(u, 'reference_audio', episodeNumber, { kind: 'reference_audio' }));
         if (shot?.referenceAudioMap && typeof shot.referenceAudioMap === 'object') {
           Object.values(shot.referenceAudioMap).forEach((u) => add(u, 'reference_audio', episodeNumber, { kind: 'reference_audio' }));
+        }
+        for (const a of shot?.referenceAssets || []) {
+          if (a?.type === 'video' || a?.type === 'audio') {
+            add(a?.assetId, a.type === 'video' ? 'shot_reference_video' : 'shot_reference_audio', episodeNumber, { kind: 'shot_reference_asset' });
+          }
         }
       }
     }
@@ -862,6 +931,10 @@ async function ensureEpisodeVideoAudioAssets(
     // 分集级参考音频（部分版本存在）
     (ep?.referenceAudios || []).forEach((u: string) => add(u, 'reference_audio', n, { kind: 'reference_audio' }));
   }
+  // 目标分集的 currentEpisodeData（episodesData 缺该集时的回退数据）
+  if (Array.isArray(extraEpisodeData?.episodes)) {
+    extraEpisodeData.episodes.forEach((e: any) => visitEpisodeVideos(e, cleanedAssets?.currentEpisode));
+  }
   // currentEpisodeData（部分数据结构单独存在）
   if (Array.isArray(cleanedAssets?.currentEpisodeData?.episodes)) {
     cleanedAssets.currentEpisodeData.episodes.forEach((e: any) => visitEpisodeVideos(e, cleanedAssets.currentEpisode));
@@ -872,12 +945,13 @@ async function ensureEpisodeVideoAudioAssets(
   }
 
   const urls = Array.from(toTransfer.keys());
-  if (urls.length === 0) return;
+  if (urls.length === 0) return summary;
 
   console.log(`[ensureEpisodeVideoAudioAssets] 待转存视频/音频: ${urls.length} 个`);
 
   // 分批转存（沿用图片转存的批次与超时配置）
   const transferred = new Map<string, { url: string; assetId: string }>();
+  const transferFailures: Array<{ url: string; error: string }> = [];
   const BATCH = 50; // 视频文件大，批次比图片小
   const batches = Math.ceil(urls.length / BATCH);
   let done = 0;
@@ -888,10 +962,15 @@ async function ensureEpisodeVideoAudioAssets(
       if (res.success && Array.isArray(res.data)) {
         for (const item of res.data) {
           if (item?.url && item?.assetId) transferred.set(item.sourceUrl, { url: item.url, assetId: item.assetId });
+          else if (item?.error) transferFailures.push({ url: item.sourceUrl, error: item.error });
         }
+      } else {
+        console.warn('[ensureEpisodeVideoAudioAssets] 转存批次返回异常:', res?.message);
+        for (const item of batch) transferFailures.push({ url: item.url, error: res?.message || '批量转存失败' });
       }
     } catch (e) {
       console.warn('[ensureEpisodeVideoAudioAssets] 转存批次失败，保留原地址兜底:', e);
+      for (const item of batch) transferFailures.push({ url: item.url, error: String(e) });
     }
     done += 1;
     onProgress?.(done, batches);
@@ -900,6 +979,8 @@ async function ensureEpisodeVideoAudioAssets(
   if (transferred.size > 0) {
     console.log(`[ensureEpisodeVideoAudioAssets] 已转存 ${transferred.size}/${urls.length} 个视频/音频到新项目`);
   }
+  summary.transferred = transferred.size;
+  summary.failed = transferFailures.length;
 
   // 回写：片段视频（命中换新 URL+assetId，未命中清空避免残留旧项目 URL）
   const rewriteEpisode = (ep: any) => {
@@ -925,6 +1006,10 @@ async function ensureEpisodeVideoAudioAssets(
         })
         .filter(Boolean);
     }
+    // 衍生片段首帧的来源视频：命中换新 URL，未命中保留原地址（仅用于幂等判定，残留危害低）
+    if (ep.firstFrameSourceVideoUrl && transferred.has(ep.firstFrameSourceVideoUrl)) {
+      ep.firstFrameSourceVideoUrl = transferred.get(ep.firstFrameSourceVideoUrl)!.url;
+    }
     // 分镜参考音频：命中换新 URL，未命中保留原地址（参考素材，降级不阻断）
     if (Array.isArray(ep.shots)) {
       for (const shot of ep.shots) {
@@ -937,6 +1022,12 @@ async function ensureEpisodeVideoAudioAssets(
             if (transferred.has(u)) shot.referenceAudioMap[k] = transferred.get(u)!.url;
           }
         }
+        // 分镜参考附件（视频/音频）：assetId 实为附件 URL → 换新 URL
+        for (const a of shot?.referenceAssets || []) {
+          if ((a?.type === 'video' || a?.type === 'audio') && a.assetId && transferred.has(a.assetId)) {
+            a.assetId = transferred.get(a.assetId)!.url;
+          }
+        }
       }
     }
   };
@@ -944,6 +1035,9 @@ async function ensureEpisodeVideoAudioAssets(
   for (const epData of Object.values(cleanedEpisodesData || {})) {
     const ep = epData as any;
     if (Array.isArray(ep?.episodes)) ep.episodes.forEach(rewriteEpisode);
+  }
+  if (Array.isArray(extraEpisodeData?.episodes)) {
+    extraEpisodeData.episodes.forEach(rewriteEpisode);
   }
   if (Array.isArray(cleanedAssets?.currentEpisodeData?.episodes)) {
     cleanedAssets.currentEpisodeData.episodes.forEach(rewriteEpisode);
@@ -954,6 +1048,7 @@ async function ensureEpisodeVideoAudioAssets(
       a?.url && transferred.has(a.url) ? { ...a, url: transferred.get(a.url)!.url } : a,
     );
   }
+  return summary;
 }
 
 /**
@@ -1019,7 +1114,12 @@ export function useWorkflowImport(options: UseWorkflowImportOptions) {
 
   /** 实际执行导入：按所选分集/步骤过滤后清空目标项目并写入，全程展示进度 */
   const proceedImport = useCallback(
-    async (rawData: any, selection: ImportSelection, videoFlags: Record<number, boolean> = {}) => {
+    async (
+      rawData: any,
+      selection: ImportSelection,
+      videoFlags: Record<number, boolean> = {},
+      cleanupOrphanAssets = false,
+    ) => {
       if (!projectId) {
         message.error('导入失败：当前项目 ID 为空');
         return;
@@ -1099,13 +1199,14 @@ export function useWorkflowImport(options: UseWorkflowImportOptions) {
         const data = filterImportDataBySelection(rawData, selection, videoFlags);
 
         if (isV2) {
-          const failed = await applyV2ProjectData(data, {
+          const result = await applyV2ProjectData(data, {
             projectId,
             currentEpisode,
             setEpisodeList,
             setEpisodeIdMap,
             setCurrentEpisode,
             saveProjectEpisodeInfo,
+            cleanupOrphanAssets,
             onProgress: (percent, stage) => setImportProgress((p) => ({ ...p, percent, stage: stage ?? p.stage })),
             onEpisodeStatus: (episodeNumber, status) =>
               setImportProgress((p) => ({
@@ -1113,16 +1214,24 @@ export function useWorkflowImport(options: UseWorkflowImportOptions) {
                 episodes: p.episodes.map((e) => (e.episodeNumber === episodeNumber ? { ...e, status } : e)),
               })),
           });
-          if (failed === null) {
+          if (result === null) {
             // 导入中途中止（项目切换等）：直接结束，不展示完成态
             setImportProgress((p) => ({ ...p, open: false }));
             return;
           }
+          const failed = result.failedEpisodes;
           setImportProgress((p) => ({ ...p, percent: 100, done: true, stage: '导入完成' }));
           if (failed.length > 0) {
             message.warning(`导入完成，但第 ${failed.join('、')} 集同步到后端失败，请勿刷新页面并重试导入`);
           } else {
             message.success(`已导入 ${selectedNums.length} 个分集的数据`);
+          }
+          // 附件转存失败必须显式告知：这些附件仍指向**原项目**的地址，
+          // 跨项目共用会串图/串视频（此前完全静默，用户以为已转存到新项目 id）
+          if (result.transferFailed > 0) {
+            message.warning(
+              `有 ${result.transferFailed} 个附件未能转存到当前项目（仍指向原项目地址），可能与原项目串图/串视频，请检查浏览器控制台的 [ensureCharacterImageAssets] 日志`,
+            );
           }
         } else {
           setImportProgress((p) => ({ ...p, percent: 40, stage: '写入当前分集数据…' }));
@@ -1160,7 +1269,11 @@ export function useWorkflowImport(options: UseWorkflowImportOptions) {
 
   /** 分集/步骤选择弹窗确认后：走原有的两次高危确认，再执行导入 */
   const handleStepSelectConfirm = useCallback(
-    (selection: ImportSelection, videoFlags: Record<number, boolean> = {}) => {
+    (
+      selection: ImportSelection,
+      videoFlags: Record<number, boolean> = {},
+      cleanupOrphanAssets = false,
+    ) => {
       const pending = pendingImport;
       setPendingImport(null);
       if (!pending) return;
@@ -1170,7 +1283,7 @@ export function useWorkflowImport(options: UseWorkflowImportOptions) {
 
       Modal.confirm({
         title: '确认导入？',
-        content: `⚠️ 高危操作：将清空当前项目的所有分集、片段、角色、场景、剧本、图片、快照和生成任务记录，并替换为导入内容（${epCount} 个分集，各分集导入到所选步骤，最深到第 ${maxStep} 步），删除后无法恢复。`,
+        content: `⚠️ 高危操作：将清空当前项目的所有分集、片段、角色、场景、剧本、图片、快照和生成任务记录，并替换为导入内容（${epCount} 个分集，各分集导入到所选步骤，最深到第 ${maxStep} 步），删除后无法恢复。${cleanupOrphanAssets ? '\n另将清理本项目路径下已不再被引用的旧附件文件（不影响其它项目）。' : ''}`,
         okText: '继续',
         okButtonProps: { danger: true },
         cancelText: '取消',
@@ -1185,7 +1298,7 @@ export function useWorkflowImport(options: UseWorkflowImportOptions) {
             // antd confirm 会等 Promise 完成才关闭弹窗，整个导入期间确认框
             // 会盖在进度弹窗上面。改为立即关闭，导入转后台由进度弹窗展示
             onOk: () => {
-              void proceedImport(rawData, selection, videoFlags);
+              void proceedImport(rawData, selection, videoFlags, cleanupOrphanAssets);
             },
           });
         },
@@ -1321,16 +1434,19 @@ async function applyV2ProjectData(
     ) => void;
     onProgress?: (percent: number, stage?: string) => void;
     onEpisodeStatus?: (episodeNumber: number, status: ImportEpisodeProgress['status']) => void;
+    /** 导入完成后是否清理本项目已废弃的旧资产文件（默认不清理） */
+    cleanupOrphanAssets?: boolean;
   },
-): Promise<number[] | null> {
+): Promise<{ failedEpisodes: number[]; transferFailed: number } | null> {
   const {
     projectId, currentEpisode, setEpisodeList, setEpisodeIdMap, setCurrentEpisode,
     saveProjectEpisodeInfo, onProgress, onEpisodeStatus,
+    cleanupOrphanAssets = false,
   } = ctx;
 
   if (!projectId) {
     message.error('导入失败：当前项目 ID 为空');
-    return [];
+    return { failedEpisodes: [], transferFailed: 0 };
   }
 
   // 捕获导入开始时的项目 ID，用于后续关键操作前校验项目上下文
@@ -1466,15 +1582,18 @@ async function applyV2ProjectData(
   // 项目旧数据已在导入前由 clearProjectData 彻底清空（drama-episode.service.clearProjectData），
   // 此处不再单独删除资产；ensureCharacterImageAssets 会按导入数据重建 image_asset 行。
   onProgress?.(12, '重建图片资产…');
-  await ensureCharacterImageAssets(projectId, cleanedAssets, cleanedEpisodesData, (done, total) => {
+  const imageTransfer = await ensureCharacterImageAssets(projectId, cleanedAssets, cleanedEpisodesData, (done, total) => {
     onProgress?.(12 + Math.round(20 * (total > 0 ? done / total : 1)), `重建图片资产（${done}/${total}）…`);
-  });
+  }, remappedCurrentEpisodeData);
 
   // 视频/音频资产转存到新项目（修复跨项目导入视频错串：URL/assetId 残留项目A 地址）
   onProgress?.(34, '转存视频/音频资产…');
-  await ensureEpisodeVideoAudioAssets(projectId, cleanedAssets, cleanedEpisodesData, (done, total) => {
+  const mediaTransfer = await ensureEpisodeVideoAudioAssets(projectId, cleanedAssets, cleanedEpisodesData, (done, total) => {
     onProgress?.(34 + Math.round(10 * (total > 0 ? done / total : 1)), `转存视频/音频资产（${done}/${total}）…`);
-  });
+  }, remappedCurrentEpisodeData);
+  // 转存失败数：导入完成后必须提示用户（此前完全静默 → 用户以为资产已转存到新项目，
+  // 实际仍指向旧项目路径 → 跨项目串图/串视频）
+  const transferFailed = (imageTransfer?.failed || 0) + (mediaTransfer?.failed || 0);
 
   // 项目级剧本（旧格式回退用）和目标分集专属剧本
   const importedScript = typeof cleanedAssets.script === 'string' ? cleanedAssets.script : '';
@@ -1551,12 +1670,16 @@ async function applyV2ProjectData(
       summary: targetEpisodeData.summary ?? '',
       previousEpisodeScript: targetEpisodeData.previousEpisodeScript ?? '',
       previousEpisodeSummary: targetEpisodeData.previousEpisodeSummary ?? '',
+      // 同上：目标分集的上一集片段必须取本集值——漏掉会继承导入前 store 里的旧值
+      previousEpisodeFragments: targetEpisodeNum === 1 ? [] : (targetEpisodeData.previousEpisodeFragments ?? []),
       isEnding: targetEpisodeData.isEnding ?? false,
       isSimplifiedMode: targetEpisodeData.isSimplifiedMode ?? false,
       activeCharacterIds: targetEpisodeData.activeCharacterIds ?? [],
       activeSceneIds: targetEpisodeData.activeSceneIds ?? [],
       activePropIds: targetEpisodeData.activePropIds ?? [],
       episodes: targetEpisodeData.episodes ?? [],
+      // 整集合成视频是分集级字段——漏掉会继承导入前 store 的旧值（可能还是上一个项目的）
+      composedVideoUrl: targetEpisodeData.composedVideoUrl ?? '',
     });
     // 排障追踪：导入写入 store 的片段中带视频的数量（选择「不载入视频」时应为 0）
     {
@@ -1672,7 +1795,7 @@ async function applyV2ProjectData(
     // 校验项目上下文：保存非目标分集前确认项目未切换
     if (!validateProjectContext('saveEpisodeDataToServer-非目标分集')) {
       console.warn('[导入] 项目已切换，跳过保存剩余分集数据');
-      return failedEpisodes;
+      return { failedEpisodes, transferFailed };
     }
 
     // 关键修复：保存所有非目标分集的数据到后端
@@ -1708,6 +1831,10 @@ async function applyV2ProjectData(
         summary: epData.summary ?? '',
         previousEpisodeScript: epNum === 1 ? '' : (epData.previousEpisodeScript ?? ''),
         previousEpisodeSummary: epNum === 1 ? '' : (epData.previousEpisodeSummary ?? ''),
+        // 同上：previousEpisodeFragments 必须取本集自己的值——漏掉会继承 stateSnapshot
+        // （目标分集）的上一集片段，导入后第2/3/4集的续写上下文串成第1集的。
+        // 口径与 useEpisodeManager 加载分集时一致（第1集恒为空，其余取本集值）。
+        previousEpisodeFragments: epNum === 1 ? [] : (epData.previousEpisodeFragments ?? []),
         isEnding: epData.isEnding ?? false,
         isSimplifiedMode: epData.isSimplifiedMode ?? (epNum !== 1),
         activeCharacterIds: epData.activeCharacterIds ?? [],
@@ -1717,6 +1844,8 @@ async function applyV2ProjectData(
         // activePropIds 可能悬空，覆写后为空数组，展示端按剧本道具名回退匹配）
         activePropIds: epData.activePropIds ?? [],
         episodes: epData.episodes ?? [],
+        // 同上：整集合成视频取本集值，避免继承目标分集的
+        composedVideoUrl: epData.composedVideoUrl ?? '',
         // 导出数据中每集可能包含 script 字段；旧格式无则回退空字符串，后端已有剧本不会被覆盖
         // 注意：script 可能是 JSON 编码的 {"script":"..."} 字符串，需解析
         script: extractScriptText(epData.script),
@@ -1736,6 +1865,16 @@ async function applyV2ProjectData(
       // 关键修复（导入 409 根因）：模块级版本号在上一集保存成功后已变成该集的新版本号，
       // 直接用于本集（新行 version=1）必然 409——逐集清除版本基准，强制写入
       clearEpisodeDataVersion();
+
+      // 关键修复（导入 SaveGuard 误拦截根因）：SaveGuard 的快照是**跨分集共享的全局单份**，
+      // 保存第 1 集成功后 recordSnapshot 记下的是**第 1 集**的片段数（本例 16）；
+      // 继续保存第 2/3/4 集时快照仍是第 1 集的，而本例第 2/3/4 集本就**没有片段**
+      // （续写集：片段在第 1 集，自身只有剧本/上文摘要）→ 指纹片段数 0 vs 快照 16
+      // = 下降 100% ≥ 阈值 0.8 → 被判「疑似数据被清空」BLOCKED → 三集全部同步失败，
+      // 且拦截发生在 episodeId 查找之前，连分集行都没建出来（后端只剩第 1 集）。
+      // 各集片段数本就独立、互不相同，快照跨集比较没有意义——逐集清快照（同
+      // useEpisodeManager 新建分集处的同款处置），让本集按「首次保存」放行。
+      saveGuard.clearSnapshot();
 
       onEpisodeStatus?.(epNum, 'saving');
       onProgress?.(50 + Math.round(50 * (syncDone / syncTotal)), `同步第 ${epNum} 集到后端…`);
@@ -1758,6 +1897,33 @@ async function applyV2ProjectData(
       reportSyncProgress();
     }
 
+    // 清理本项目已废弃的旧资产文件（用户勾选时）：
+    // 重复导入同一项目会在项目路径下堆积不再被引用的旧副本（库行已被 clearProjectData
+    // 重建，文件却还在）。必须在**所有分集保存完成之后**执行 —— 此时存活集合才是最新的。
+    if (cleanupOrphanAssets) {
+      try {
+        onProgress?.(96, '清理本项目已废弃的旧资产文件…');
+        const cleanupRes = await projectSyncApi.cleanupOrphanAssets(projectId, {
+          projectType: 'drama',
+        });
+        if (cleanupRes.success && cleanupRes.data) {
+          console.log(
+            `[导入] 旧资产清理完成: 扫描 ${cleanupRes.data.scanned} 个对象, 保留 ${cleanupRes.data.kept}, 删除 ${cleanupRes.data.deleted}, 失败 ${cleanupRes.data.failed?.length || 0}`,
+          );
+          if ((cleanupRes.data.deleted || 0) > 0) {
+            message.success(
+              `已清理本项目 ${cleanupRes.data.deleted} 个不再被引用的旧资产文件`,
+            );
+          }
+        } else {
+          console.warn('[导入] 旧资产清理未成功:', cleanupRes?.message);
+        }
+      } catch (e) {
+        // 清理失败不影响导入结果（数据已落库，文件残留只是占空间）
+        console.warn('[导入] 清理旧资产文件失败（不影响导入结果）:', e);
+      }
+    }
+
     // 导入片段 IR 优化内容（2026-11-06）：必须在**所有分集保存到后端之后**——
     // 参考图 URL 转存完成后才算得出最终值（签名依赖 URL），
     // 否则导入的 IR 行签名不匹配 → 行看似已优化实则失效（等于没导入）。
@@ -1778,7 +1944,7 @@ async function applyV2ProjectData(
     } catch (e) {
       console.warn('[导入] IR 内容导入失败(不影响其余导入):', e);
     }
-    return failedEpisodes;
+    return { failedEpisodes, transferFailed };
   } finally {
     // 始终恢复 store 中的分集号到目标分集
     // 导入循环中临时切换了 currentEpisodeNumber，必须恢复，否则切换分集时

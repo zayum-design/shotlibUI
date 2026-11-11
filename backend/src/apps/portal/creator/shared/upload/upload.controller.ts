@@ -14,10 +14,12 @@ import { CurrentUser } from '@core/common/decorators/current-user.decorator';
 import { CreatorAwareJwtAuthGuard } from '@/guards/creator-aware-jwt-auth.guard';
 import { UploadService } from './upload.service';
 import { AiAssetProxyService } from './ai-asset-proxy.service';
+import { OrphanAssetCleanupService } from './orphan-asset-cleanup.service';
 import {
   TransferAssetsRequestDto,
   TransferAssetItemDto,
 } from './dto/transfer-assets.dto';
+import { CleanupOrphanAssetsRequestDto } from './dto/cleanup-orphan-assets.dto';
 
 @ApiTags('upload')
 @Controller('api/creator')
@@ -26,6 +28,7 @@ export class UploadController {
   constructor(
     private readonly uploadService: UploadService,
     private readonly aiAssetProxyService: AiAssetProxyService,
+    private readonly orphanAssetCleanupService: OrphanAssetCleanupService,
   ) {}
 
   @Post('upload')
@@ -117,8 +120,8 @@ export class UploadController {
     description:
       '把导入/分享数据中指向他人（或原项目）路径的附件复制到当前用户的目标项目路径下，' +
       '并创建 image_asset 行，返回 sourceUrl → 新 url/assetId 映射。' +
-      '安全约束：仅接受本平台 OSS 的 uploads/ai-assets/ 公有地址（白名单），' +
-      '下载带 SSRF 防护，metadata 记录 imported_from 溯源，单次 ≤200 条；单条失败不影响其余',
+      '安全约束：仅接受本平台自有域名/官方 bucket 域名下的 /uploads/ 静态资源地址（白名单），' +
+      '下载带 SSRF 防护，metadata 记录 imported_from 溯源，单次 ≤500 条；单条失败不影响其余',
   })
   @ApiResponse({
     status: 200,
@@ -149,5 +152,33 @@ export class UploadController {
       );
     }
     return { success: true, data: results };
+  }
+
+  @Post('upload/cleanup-orphan-assets')
+  @ApiOperation({
+    summary: '清理本项目已废弃的旧资产文件',
+    description:
+      '删除本项目路径下（uploads/ai-assets/{uid}/{projectType}/{projectId}/）、' +
+      '不再被任何库行引用的孤儿对象。用于数据导入后清理重复导入产生的旧副本。' +
+      '安全约束：先校验项目归属；存活集合取自本项目全部库行（含无资产行的引用：' +
+      '整集合成视频、分镜上传的参考附件等）；只动本项目前缀，不影响其它项目。',
+  })
+  @ApiResponse({ status: 200, description: '清理结果统计', type: Object })
+  async cleanupOrphanAssets(
+    @Body() body: CleanupOrphanAssetsRequestDto,
+    @CurrentUser('id') memberId: number,
+  ) {
+    console.log(
+      `[API] POST /api/creator/upload/cleanup-orphan-assets - 用户: ${memberId}, 项目: ${body.projectId}`,
+    );
+    const result = await this.orphanAssetCleanupService.cleanup(
+      memberId,
+      body.projectId,
+      body.projectType || 'drama',
+    );
+    console.log(
+      `[cleanup-orphan-assets] 扫描 ${result.scanned} 个对象，保留 ${result.kept}，删除 ${result.deleted}，失败 ${result.failed.length}`,
+    );
+    return { success: true, data: result };
   }
 }

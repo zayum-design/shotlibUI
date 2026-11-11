@@ -53,6 +53,20 @@ services:
       # 上传:local = 容器内 uploads/ 目录(local 模式必须配 UPLOAD_BASE_URL 供前端回显)
       UPLOAD_MODE: ${UPLOAD_MODE:-local}
       UPLOAD_BASE_URL: ${UPLOAD_BASE_URL:-}
+      # 阿里云 OSS(UPLOAD_MODE=oss 时需要)
+      OSS_ACCESS_KEY_ID: ${OSS_ACCESS_KEY_ID:-}
+      OSS_ACCESS_KEY_SECRET: ${OSS_ACCESS_KEY_SECRET:-}
+      OSS_BUCKET: ${OSS_BUCKET:-}
+      OSS_REGION: ${OSS_REGION:-oss-cn-hangzhou}
+      OSS_ENDPOINT: ${OSS_ENDPOINT:-}
+      # OSS 自定义域名(对外访问用;留空则走默认 https://{bucket}.{region}.aliyuncs.com)
+      # 仅影响「读」,上传仍走 OSS_ENDPOINT 官方 endpoint
+      OSS_CUSTOM_DOMAIN: ${OSS_CUSTOM_DOMAIN:-}
+      # 广场(square)专用 OSS(开源版当前无 square 页面,预留)
+      OSS_SQUARE_BUCKET: ${OSS_SQUARE_BUCKET:-}
+      OSS_SQUARE_ACCESS_KEY_ID: ${OSS_SQUARE_ACCESS_KEY_ID:-}
+      OSS_SQUARE_ACCESS_KEY_SECRET: ${OSS_SQUARE_ACCESS_KEY_SECRET:-}
+      OSS_SQUARE_CUSTOM_DOMAIN: ${OSS_SQUARE_CUSTOM_DOMAIN:-}
       # AI 供应商 Key(留空则对应模型不可用,见 .env.example)
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       MOONSHOT_API_KEY: ${MOONSHOT_API_KEY:-}
@@ -73,6 +87,10 @@ services:
   creator:
     build:
       context: ./app/creator
+      args:
+        # 前端构建期注入:OSS 自定义域名(必须与后端 OSS_CUSTOM_DOMAIN 一致)。
+        # .dockerignore 排除了 .env*,故只能靠 build arg 传入。
+        VITE_OSS_CUSTOM_DOMAIN: ${VITE_OSS_CUSTOM_DOMAIN:-}
     restart: unless-stopped
     depends_on:
       - backend

@@ -947,7 +947,9 @@ export class AIModelService {
     const charactersText = options.characters
       .map((c) => {
         const lines = [`角色名：${c.name}`];
-        if (c.gender) lines.push(`性别：${c.gender}`);
+        // 非人类角色（characterType=creature）：性别概念不适用，不向音色模型暴露 gender，
+        // 避免模型给龙/魔兽硬套「男声/女声」（契约：creature 角色的 voicePrompt 由剧本分解直接产出）
+        if (c.gender && c.gender !== '不适用') lines.push(`性别：${c.gender}`);
         if (c.description) lines.push(`设定：${c.description}`);
         if (c.sampleLines?.length) {
           lines.push(`台词摘录：${c.sampleLines.map((l) => `「${l}」`).join('')}`);
@@ -1057,6 +1059,11 @@ export class AIModelService {
       episodes: any[];
       characters?: any[];
       requirement?: string;
+      /**
+       * 创作模式（drama/story/mood）：把对应模式的片段分解结构规则注入校验/修改提示词，
+       * 让审阅能按本项目节奏核对分镜秒数分配；缺省不注入（行为与改动前一致）。
+       */
+      creationMode?: string;
     },
   ): { systemPrompt: string; userText: string } {
     const template = this.promptLoader.loadPromptTemplate(
@@ -1067,6 +1074,11 @@ export class AIModelService {
       episodes: this.buildEpisodePromptListText(options.episodes),
       characters: this.buildCharacterPortraitListText(options.characters),
       requirement: options.requirement || '',
+      // 创作模式叠加层（片段分解结构规则）：注入后审阅可按本项目节奏核对秒数分配；
+      // 未传 creationMode 时为空串 → 模板里的 {{#if episodeModeGuide}} 块整体移除
+      episodeModeGuide: options.creationMode
+        ? this.promptLoader.loadEpisodeModeOverlay(options.creationMode)
+        : '',
     });
     return { systemPrompt, userText: `剧本正文：\n${options.script}` };
   }
@@ -1076,7 +1088,13 @@ export class AIModelService {
    */
   async reviewEpisodePrompts(
     modelId: string,
-    options: { script: string; episodes: any[]; characters?: any[] },
+    options: {
+      script: string;
+      episodes: any[];
+      characters?: any[];
+      /** 创作模式（可选）：注入模式叠加层，供审阅核对秒数分配与节奏 */
+      creationMode?: string;
+    },
   ): Promise<string> {
     const { systemPrompt, userText } = this.buildEpisodeReviewPrompt(
       modelId,
@@ -1102,6 +1120,8 @@ export class AIModelService {
       episodes: any[];
       characters?: any[];
       requirement: string;
+      /** 创作模式（可选）：注入模式叠加层，供修改时守住本项目节奏规则 */
+      creationMode?: string;
     },
   ): Promise<{
     episodes: {
@@ -2169,6 +2189,15 @@ export class AIModelService {
         ep.title || `片段${index + 1}`,
       );
 
+      // 角色指代与对白归属兜底校验（2026-11-08 V12）：LLM 不守「禁代词 + 说话者紧贴对白」红线时，
+      // 只打 warn 不自动改（自动改名可能破坏对白归属），把问题点显式暴露给调用方/人工，
+      // 与 ensureEpisodeSceneReference 同一策略——LLM 在生成环节被提示词约束，这里是出口探针。
+      this.ensureSpeakerAttribution({
+        episodeTitle: ep.title || `片段${index + 1}`,
+        shots,
+        characterMap,
+      });
+
       // 生成视频提示词（使用替换后的提示词）
       // 注意：prompt 中已包含 {对白内容}，无需再追加 dialogue
       const videoPromptLines = shots.map((s, idx) => {
@@ -2350,6 +2379,89 @@ export class AIModelService {
    *
    * 这里做程序化兜底，不再依赖 LLM 自觉：
    * ① 检测 shot 级是否已有场景引用（【场景:…】/ #<scene …>）；
+  /**
+   * 角色指代与对白归属兜底校验（2026-11-08 V12，出口探针·只告警不自动改）
+   *
+   * 背景：V12 提示词红线要求——① 画面描述部分（{对白} 之外）严禁人称代词，一律用角色全名；
+   * ② 说话者全名必须紧贴 {对白}（固定句式「说话者 + 短动作 + 说 + {对白}」），{对白} 前不得
+   * 出现他人代词/他人名字。实测 LLM 仍可能写「@李艾艾探身向前，一把拉住**她的**手腕，
+   * 手指从急切到慢慢收紧{电话关机…}」——名字离对白 30 多字，中间还有他人代词，
+   * 下游视频模型无法判断「这句话是谁说的」。
+   *
+   * 这里做出口探针（与 ensureEpisodeSceneReference 同一策略——不依赖 LLM 自觉、不静默放过）：
+   * ① 去掉 {对白} 后的画面描述里若含「她/他/它/我/你/咱/他们/此人/对方/那人/这人/人家/自己」
+   *    → 打 warn（片段 + shot + 角色清单名）；
+   * ② 每个 {对白} 之前的文本若出现角色清单里**其他角色**的名字（说话者只能是一个人，
+   *    出现两人名字 = 归属歧义）→ 打 warn；
+   * ③ {对白} 前 50 字内没有任何角色清单名（说话者名字离对白太远）→ 打 warn。
+   * 自动改正不做——改名可能破坏对白归属语义，交提示词约束 + 人工。
+   */
+  private ensureSpeakerAttribution(params: {
+    episodeTitle: string;
+    shots: any[];
+    characterMap: Map<string, CharacterInfo>;
+  }): void {
+    const { episodeTitle, shots, characterMap } = params;
+    if (!characterMap.size || !shots?.length) return;
+
+    const charNames = Array.from(
+      new Map(
+        Array.from(characterMap.values())
+          .filter((c) => c && c.name)
+          .map((c) => [c.id, (c.name || '').trim()]),
+      ).values(),
+    ).filter(Boolean);
+    if (!charNames.length) return;
+
+    const PRONOUN_RE = /她|他|它|我|你|咱|他们|她们|咱们|此人|对方|那人|这人|人家|自己/;
+    // 匹配单字代词时，需确保不是双字代词的一部分（如「他们」含「他」）
+    const DIALOGUE_RE = /\{([^{}]*)\}/g;
+
+    shots.forEach((shot: any, shotIndex: number) => {
+      const prompt = shot?.prompt || '';
+      if (!prompt.includes('{')) return;
+
+      // ① 画面描述部分（{对白} 之外）的代词扫描
+      const outside = prompt.replace(DIALOGUE_RE, '');
+      if (PRONOUN_RE.test(outside)) {
+        const m = outside.match(PRONOUN_RE);
+        console.warn(
+          `[AIModelService] 片段「${episodeTitle}」分镜${shotIndex + 1} 画面描述含人称代词「${m?.[0]}」` +
+            `（V12 红线：画面描述须用角色全名，{对白} 内部豁免）——建议重新生成分镜或人工修正`,
+        );
+      }
+
+      // ②③ 每个 {对白} 的说话者归属检查
+      let dm: RegExpExecArray | null;
+      const re = new RegExp(DIALOGUE_RE.source, 'g');
+      while ((dm = re.exec(prompt)) !== null) {
+        const before = prompt.slice(0, dm.index);
+        // 取 {对白} 前 50 字（紧贴说话者）
+        const nearWindow = before.slice(-50);
+        const namedInNear = charNames.filter((n) => nearWindow.includes(n));
+        if (namedInNear.length === 0) {
+          console.warn(
+            `[AIModelService] 片段「${episodeTitle}」分镜${shotIndex + 1} 的 {对白}「${dm[1].slice(0, 18)}…」` +
+              `前 50 字内没有任何角色名（V12 红线：说话者名必须紧贴 {对白}）——归属不明，建议重新生成`,
+          );
+        } else if (namedInNear.length >= 2) {
+          console.warn(
+            `[AIModelService] 片段「${episodeTitle}」分镜${shotIndex + 1} 的 {对白}「${dm[1].slice(0, 18)}…」` +
+              `前 50 字内出现多个角色名（${namedInNear.join('/')}）——说话者归属歧义，建议重新生成`,
+          );
+        }
+      }
+    });
+  }
+
+  /**
+   * 场景引用兜底校验 + 确定性修复（2026-11-07）
+   *
+   * 背景：实测存在**整集没有【场景:】标记**的片段（且 shot 里连场景名都没提），
+   * 而该片段的 firstFramePrompt / lastFramePrompt 里其实提到了场景 →
+   * 提交视频时它**一张场景参考图都没有**（画面与项目场景设定脱节）。
+   *
+   * 这里做程序化兜底，不再依赖 LLM 自觉：
    * ② 缺失则从该片段的首尾帧/简介里按**场景名**回捞一个（长名优先，
    *    避免「客厅」先于「李艾艾家客厅」命中）；
    * ③ 命中 → 注入到第一个 shot 的 prompt 开头，并同步 videoPrompt 的第一条分镜行
@@ -2685,9 +2797,13 @@ export class AIModelService {
       return {
         id: `char-${timestamp}-${index + 1}`,
         name: char.name || `角色${index + 1}`,
+        // 非人类角色（魔兽/怪物/外星人等无性别概念）：LLM 按新模板可返回「不适用」，
+        // 保留原值；旧数据/旧模型漏标时为空串（前端按空串走中性兜底，与改动前一致）
         gender: char.gender || '',
         age: char.age || '',
         description: char.description || '暂无描述',
+        // 角色类型标记：人类角色缺省；非人类贯穿角色由剧本分解模板标记为 'creature'
+        characterType: char.characterType === 'creature' ? 'creature' : 'human',
         imagePrompt:
           char.imagePrompt || `${char.name} 角色形象，高质量角色设计`,
         avatarPrompt: char.avatarPrompt || `${char.name} 面部特写，高质量肖像`,

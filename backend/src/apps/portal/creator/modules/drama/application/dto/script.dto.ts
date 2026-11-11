@@ -515,6 +515,18 @@ export class ReviewEpisodesRequest {
   characters?: any[];
 
   @ApiProperty({
+    example: 'drama',
+    description:
+      '创作模式（drama 付费短剧 / story 故事短片 / mood 氛围情绪短片）。' +
+      '用于把该模式的片段分解结构规则注入校验/修改提示词——' +
+      '审阅时按它核对分镜秒数分配与节奏是否合规；缺省则不注入，行为与改动前一致',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  creationMode?: string;
+
+  @ApiProperty({
     example: 'review',
     description: '模式：review=校验审阅，modify=按要求修改提示词',
     enum: ['review', 'modify'],

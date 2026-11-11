@@ -1,13 +1,37 @@
 {
  "id": "comfyui",
  "name": "ComfyUI 自建服务器",
- "description": "自建 ComfyUI 服务器(Qwen-Image-2.1 图片 / MiniMax H3 视频)。开源版经环境变量 COMFYUI_BASE_URL 配置服务器地址,如 http://127.0.0.1:8188",
+ "description": "自建 ComfyUI 服务器(Qwen-Image-2.1 图片 /H3 视频)。开源版经环境变量 COMFYUI_BASE_URL 配置服务器地址,如 http://127.0.0.1:8188",
  "apiDocUrl": "https://docs.comfy.org/development/comfyui-server/comms_routes",
  "config": {
   "proxyDefault": false
  },
  "referenceNoteStyle": "indexed",
  "variants": [
+  {
+   "id": "qwen-image-t2i-m4max",
+   "name": "[ShotLib] Qwen-Image-2.1 文生图 M4Max 优化版",
+   "type": "image",
+   "baseUrl": "",
+   "workflow": "qwen-image-t2i-m4max",
+   "description": "M4 Max 本地实测优化:固定 20 步 + 长边 1024 上限(标准版 30 步/1344² 约 16 分钟/张,优化版约 4 分钟/张,~4 倍)。注意:服务器需带 --use-pytorch-cross-attention 重启才完整生效",
+   "enabled": true,
+   "async": false,
+   "steps": 20,
+   "max_side": 1024,
+   "supports": {
+    "text_to_image": true,
+    "image_to_image": false,
+    "negative_prompt": false,
+    "seed": true,
+    "size_preset": false,
+    "size_custom": true,
+    "max_resolution": "1024x1024"
+   },
+   "priceType": "free",
+   "rpm": 30,
+   "ipm": 60
+  },
   {
    "id": "qwen-image-t2i",
    "name": "[ShotLib] Qwen-Image-2.1 文生图",
@@ -53,12 +77,36 @@
    "ipm": 60
   },
   {
+   "id": "qwen-image-edit-m4max",
+   "name": "[ShotLib] Qwen-Image-2.1 图生图编辑 M4Max 优化版",
+   "type": "image",
+   "baseUrl": "",
+   "workflow": "qwen-image-edit-m4max",
+   "description": "M4 Max 本地实测优化:固定 20 步(标准版 30 步),denoise 默认 0.85 与标准版一致。参考图尺寸决定输出尺寸,建议上传 ≤1024 的图。服务器需带 --use-pytorch-cross-attention 重启才完整生效",
+   "enabled": true,
+   "async": false,
+   "steps": 20,
+   "max_side": 1024,
+   "supports": {
+    "text_to_image": false,
+    "image_to_image": true,
+    "negative_prompt": false,
+    "seed": true,
+    "size_preset": false,
+    "size_custom": true,
+    "max_resolution": "1024x1024"
+   },
+   "priceType": "free",
+   "rpm": 30,
+   "ipm": 60
+  },
+  {
    "id": "minimax-h3-t2v",
-   "name": "[ShotLib] MiniMax H3 文生视频",
+   "name": "[ShotLib]H3 文生视频",
    "type": "video",
    "baseUrl": "",
    "workflow": "h3-t2v",
-   "description": "自建服务器 MiniMax H3(540p 15 秒约 15~30 分钟)",
+   "description": "自建服务器H3(540p 15 秒约 15~30 分钟)",
    "enabled": true,
    "async": true,
    "duration": {
@@ -76,7 +124,11 @@
     "size_custom": true,
     "max_resolution": "1920x1088",
     "context_ir": true,
-    "resolutions": ["480p", "720p", "1080p"],
+    "resolutions": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
     "requires_compliance": false
    },
    "priceType": "free",
@@ -85,7 +137,7 @@
   },
   {
    "id": "minimax-h3-fl2v",
-   "name": "[ShotLib] MiniMax H3 首尾帧视频",
+   "name": "[ShotLib]H3 首尾帧视频",
    "type": "video",
    "baseUrl": "",
    "workflow": "h3-fl2v",
@@ -107,7 +159,11 @@
     "size_custom": true,
     "max_resolution": "1920x1088",
     "context_ir": true,
-    "resolutions": ["480p", "720p", "1080p"],
+    "resolutions": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
     "requires_compliance": false
    },
    "priceType": "free",
@@ -115,7 +171,7 @@
   },
   {
    "id": "minimax-h3-r2v",
-   "name": "[ShotLib] MiniMax H3 参考生视频",
+   "name": "[ShotLib]H3 参考生视频",
    "type": "video",
    "baseUrl": "",
    "workflow": "h3-r2v",
@@ -139,7 +195,11 @@
     "size_custom": true,
     "max_resolution": "1920x1088",
     "context_ir": true,
-    "resolutions": ["480p", "720p", "1080p"],
+    "resolutions": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
     "requires_compliance": false
    },
    "priceType": "free",
@@ -147,7 +207,7 @@
   },
   {
    "id": "minimax-h3-r2v-accel",
-   "name": "[ShotLib] MiniMax H3 参考生视频 加速版(稀疏注意力+INT8)",
+   "name": "[ShotLib]H3 参考生视频 加速版(稀疏注意力+INT8)",
    "type": "video",
    "baseUrl": "",
    "workflow": "h3-r2v-accel",
@@ -171,7 +231,54 @@
     "size_custom": true,
     "max_resolution": "1920x1088",
     "context_ir": true,
-    "resolutions": ["480p", "720p", "1080p"],
+    "resolutions": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "requires_compliance": false
+   },
+   "priceType": "free",
+   "concurrent_limit": 1
+  },
+  {
+   "id": "minimax-h3-r2v-hd",
+   "name": "[ShotLib]H3 参考生视频 高清版",
+   "type": "video",
+   "baseUrl": "",
+   "workflow": "h3-r2v-hd",
+   "description": "H3 原生画布(短边 768,官方训练分辨率)+ 40 步采样,远景人脸清晰度专用。21:9 在 720p 档画布为 1792x768(标准版 1280x544,短边只有原生的 71% → 远景脸必糊)。耗时代价大:21:9/720p 10s 约 95 分钟、15s 约 140 分钟(1080p 档更久,1:1+1080p+15s 最坏约 6.5 小时)",
+   "enabled": true,
+   "async": true,
+   "steps": 40,
+   "polling_timeout_ms": 28800000,
+   "canvas": {
+    "short_edge_by_resolution": {
+     "720p": 768,
+     "1080p": 1088
+    }
+   },
+   "duration": {
+    "min": 4,
+    "max": 15,
+    "default": 5,
+    "allowAuto": false
+   },
+   "supports": {
+    "text_to_video": true,
+    "reference_image": true,
+    "reference_image_max_count": 9,
+    "reference_video": true,
+    "reference_video_max_count": 3,
+    "seed": true,
+    "size_preset": false,
+    "size_custom": true,
+    "max_resolution": "1920x1088",
+    "context_ir": true,
+    "resolutions": [
+     "720p",
+     "1080p"
+    ],
     "requires_compliance": false
    },
    "priceType": "free",
@@ -179,7 +286,7 @@
   },
   {
    "id": "minimax-h3-r2v-turbo",
-   "name": "[ShotLib] MiniMax H3 参考生视频 加速版",
+   "name": "[ShotLib]H3 参考生视频 加速版",
    "type": "video",
    "baseUrl": "",
    "workflow": "h3-r2v-turbo",
@@ -203,7 +310,10 @@
     "size_custom": true,
     "max_resolution": "1920x1088",
     "context_ir": true,
-    "resolutions": ["480p", "720p"],
+    "resolutions": [
+     "480p",
+     "720p"
+    ],
     "requires_compliance": false
    },
    "priceType": "free",
@@ -211,7 +321,7 @@
   },
   {
    "id": "minimax-h3-r2v-optimized",
-   "name": "[ShotLib] MiniMax H3 参考生视频 优化版",
+   "name": "[ShotLib]H3 参考生视频 优化版",
    "type": "video",
    "baseUrl": "",
    "workflow": "h3-r2v-optimized",
@@ -235,7 +345,10 @@
     "size_custom": true,
     "max_resolution": "1920x1088",
     "context_ir": true,
-    "resolutions": ["480p", "720p"],
+    "resolutions": [
+     "480p",
+     "720p"
+    ],
     "requires_compliance": false
    },
    "priceType": "free",
@@ -243,7 +356,7 @@
   },
   {
    "id": "minimax-h3-r2v-turbo-fast",
-   "name": "[ShotLib] MiniMax H3 极速测试(秒级)",
+   "name": "[ShotLib]H3 极速测试(秒级)",
    "type": "video",
    "baseUrl": "",
    "workflow": "h3-r2v-turbo-fast",

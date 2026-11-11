@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import {
   ImageProcessingRequest,
   ImageProcessingResponse,
@@ -13,6 +13,8 @@ import { RateLimitExceededException } from '@/shared/ai/application/rate-limit-e
 
 @Injectable()
 export class ImageProcessingService {
+  private readonly logger = new Logger(ImageProcessingService.name);
+
   constructor(
     private readonly modelConfigService: ModelConfigService,
     private readonly modelSDK: ModelSDKService,
@@ -75,9 +77,12 @@ export class ImageProcessingService {
     let assetIds: string[] | undefined;
 
     const shouldCreateAssets = (request as any).createAssets !== false;
+    const overwriteAssetId = (request as any).overwriteAssetId as
+      | string
+      | undefined;
 
     if (assetType && memberId && projectId && shouldCreateAssets) {
-      const assets = await this.aiAssetProxyService.proxyUrlsAsAsset(allUrls, {
+      const commonOpts = {
         moduleName: 'image',
         userId: memberId,
         projectType,
@@ -89,9 +94,34 @@ export class ImageProcessingService {
           type,
           ...(data.parameters || {}),
         },
-      });
-      proxiedUrls = assets.map((a) => a.url);
-      assetIds = assets.map((a) => a.assetId).filter(Boolean);
+      };
+
+      // 覆盖分支：重新生成时携带 overwriteAssetId，第 1 张图覆盖写回旧资产原地址，
+      // 复用旧 assetId；其余图（重新生成场景均为 1 张）仍走新地址。
+      if (overwriteAssetId && allUrls.length > 0) {
+        const [firstUrl, ...restUrls] = allUrls;
+        const first = await this.aiAssetProxyService.proxyUrlOverwriteAsAsset(
+          firstUrl,
+          { ...commonOpts, overwriteAssetId },
+        );
+        const rest =
+          restUrls.length > 0
+            ? await this.aiAssetProxyService.proxyUrlsAsAsset(restUrls, commonOpts)
+            : [];
+        this.logger.log(
+          `[overwrite] process 覆盖分支 assetKey=${overwriteAssetId} url=${first.url}`,
+        );
+        const assets = [first, ...rest];
+        proxiedUrls = assets.map((a) => a.url);
+        assetIds = assets.map((a) => a.assetId).filter(Boolean);
+      } else {
+        const assets = await this.aiAssetProxyService.proxyUrlsAsAsset(
+          allUrls,
+          commonOpts,
+        );
+        proxiedUrls = assets.map((a) => a.url);
+        assetIds = assets.map((a) => a.assetId).filter(Boolean);
+      }
     } else {
       proxiedUrls = await this.aiAssetProxyService.proxyUrls(
         allUrls,

@@ -47,6 +47,8 @@ import {
 import {
   getComfyBaseUrl,
   numberParam,
+  readVariantCanvasShortEdge,
+  resolveHdSize,
   resolveSize,
   resolveVariantWorkflow,
 } from './comfyui-shared';
@@ -182,6 +184,19 @@ const H3_ACCEL_PARAMS = {
     H3_ACCEL_DEFAULTS.attentionBackend,
 };
 
+/**
+ * 高清版采样步数 env 覆盖(免 rebuild 做 20/40/50 A/B)
+ *
+ * COMFYUI_H3_HD_STEPS:未设/非法 → 回落 model.json 变体声明的 steps(40)。
+ * 只在高清版分支生效,不影响其它变体。
+ */
+const h3HdStepsOverride = (): number | null => {
+  const raw = (process.env.COMFYUI_H3_HD_STEPS || '').trim();
+  if (!raw) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+};
+
 /** Promise race 预算:超时拒绝,原始 promise 的迟到 settle 由调用方兜底消费 */
 function raceWithBudget<T>(
   promise: Promise<T>,
@@ -273,7 +288,14 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
   }
 
   transformRequest(request: UnifiedModelRequest): unknown {
-    const { width, height } = resolveSize(request);
+    // 与 submit() 同一画布事实源(高清版走原生画布,其余走标准阶梯)
+    const variant = (this.config.variants || []).find(
+      (v) => v.id === request.modelId,
+    );
+    const { width, height } = this.resolveVariantCanvas(
+      variant,
+      request,
+    );
     const durationSec = numberParam(request, 'duration', 5);
     return {
       prompt: request.input.text,
@@ -291,6 +313,57 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
       400,
       false,
     );
+  }
+
+  /**
+   * 变体画布解析(单一事实源)
+   *
+   * 收两件事:
+   * 1) 档位回退——变体 `supports.resolutions` 约束:请求档位在允许列表内则原样采用,
+   *    不在列表内(如前端遗留的 1080p)才回退到列表中最接近的档位;
+   * 2) 高清版画布——变体声明 `canvas.short_edge_by_resolution` 时走 H3 原生短边
+   *    (逐维不小于标准版画布,见 resolveHdSize),未声明的变体一律走标准阶梯。
+   *
+   * submit() 与 transformRequest() 共用本方法:同一变体在两处必须算出同一画布,
+   * 否则同一请求在提交与预览两侧尺寸不一致(transformRequest 目前无调用方,
+   * 但它是 IModelAdapter 的公开方法,留着分叉实现等于埋雷)。
+   */
+  private resolveVariantCanvas(
+    variant: Record<string, any> | undefined,
+    request: UnifiedModelRequest,
+  ): {
+    width: number;
+    height: number;
+    hdShortEdge: number | null;
+    effectiveResolution: string;
+  } {
+    const allowedResolutions = variant?.supports?.resolutions;
+    let sizeRequest = request;
+    if (Array.isArray(allowedResolutions) && allowedResolutions.length > 0) {
+      const allowed = allowedResolutions.map(String);
+      const p = (request.parameters || {}) as Record<string, unknown>;
+      const requested = typeof p.resolution === 'string' ? p.resolution : '';
+      if (requested && !allowed.includes(requested)) {
+        // 回退到不高于请求档位的最大值;都比请求高则取最低档
+        const levelOf = (r: string) => parseInt(r, 10) || 0;
+        const fallback =
+          [...allowed].sort((a, b) => levelOf(a) - levelOf(b)).filter(
+            (r) => levelOf(r) <= levelOf(requested),
+          ).pop() || allowed[0];
+        this.logger.log(
+          `变体 ${variant?.id} 不支持分辨率 ${requested},回退到 ${fallback}`,
+        );
+        sizeRequest = { ...request, parameters: { ...p, resolution: fallback } };
+      }
+    }
+    const effectiveResolution =
+      String((sizeRequest.parameters || {}).resolution || '') || '';
+    const hdShortEdge = readVariantCanvasShortEdge(variant, effectiveResolution);
+    const { width, height } =
+      hdShortEdge !== null
+        ? resolveHdSize(sizeRequest, hdShortEdge)
+        : resolveSize(sizeRequest);
+    return { width, height, hdShortEdge, effectiveResolution };
   }
 
   /** 注入工作流并提交,返回 prompt_id 作为 taskId */
@@ -323,35 +396,16 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     } else if (referenceVideoUrls.length > 0) {
       prompt = prompt.replace(/\[视频(\d+)\]/g, '<Video $1>');
     }
-    // 变体配置声明了 resolutions 列表时,按配置约束分辨率:
-    // 请求档位在允许列表内则原样采用(如 480p/720p 都支持时选 720p 生效);
-    // 不在列表内(如前端遗留的 1080p)才回退到列表中最接近的档位
+    // 画布解析(档位回退 + 高清版原生画布):统一走 resolveVariantCanvas,
+    // 与 transformRequest() 同一事实源,避免同一变体两处算出不同尺寸
     const supports = variant.supports as Record<string, any> | undefined;
-    const allowedResolutions = supports?.resolutions;
-    let sizeRequest = request;
-    if (Array.isArray(allowedResolutions) && allowedResolutions.length > 0) {
-      const allowed = allowedResolutions.map(String);
-      const p = (request.parameters || {}) as Record<string, unknown>;
-      const requested = typeof p.resolution === 'string' ? p.resolution : '';
-      if (requested && !allowed.includes(requested)) {
-        // 回退到不高于请求档位的最大值;都比请求高则取最低档
-        const levelOf = (r: string) => parseInt(r, 10) || 0;
-        const fallback =
-          [...allowed].sort((a, b) => levelOf(a) - levelOf(b)).filter(
-            (r) => levelOf(r) <= levelOf(requested),
-          ).pop() || allowed[0];
-        logger.log(
-          `变体 ${variant.id} 不支持分辨率 ${requested},回退到 ${fallback}`,
-        );
-        sizeRequest = { ...request, parameters: { ...p, resolution: fallback } };
-      }
-    }
-    const { width, height } = resolveSize(sizeRequest);
+    const { width, height, hdShortEdge, effectiveResolution } =
+      this.resolveVariantCanvas(variant, request);
     const durationSec = numberParam(request, 'duration', 5);
     {
-      const p = (sizeRequest.parameters || {}) as Record<string, unknown>;
+      const p = (request.parameters || {}) as Record<string, unknown>;
       logger.log(
-        `[提交诊断] ComfyUI submit 入口 variant=${request.modelId} ratio=${p.ratio || '(未传,将按 16:9)'} resolution=${p.resolution || '(未传)'} 尺寸=${width}x${height} refImages=${(request.input.referenceImageUrls || []).length} refVideos=${(request.input.referenceVideoUrls || []).length} promptLen=${prompt.length}`,
+        `[提交诊断] ComfyUI submit 入口 variant=${request.modelId} ratio=${p.ratio || '(未传,将按 16:9)'} resolution=${p.resolution || '(未传)'} 生效档=${effectiveResolution || '(默认)'} 尺寸=${width}x${height} 画布=${hdShortEdge !== null ? `原生(短边${hdShortEdge})` : '标准阶梯'} 短边=${Math.min(width, height)} refImages=${(request.input.referenceImageUrls || []).length} refVideos=${(request.input.referenceVideoUrls || []).length} promptLen=${prompt.length}`,
       );
     }
 
@@ -562,7 +616,12 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
 
     // 极速测试变体(如 h3-r2v-turbo-fast):变体配置可显式声明固定采样步数(steps:1),
     // 覆盖请求参数与默认值,配合 240p 超低分辨率实现秒级出片,仅用于流程联调
-    const variantSteps = Number((variant as Record<string, unknown>).steps);
+    // 采样步数:变体显式声明优先(极速测试 1 步 / 高清版 40 步);
+    // 高清版额外支持 env 覆盖 COMFYUI_H3_HD_STEPS(免 rebuild 做 20/40/50 A/B),
+    // 覆盖优先级高于 model.json 声明值;非法/未设 → 回落声明值。
+    const declaredSteps = Number((variant as Record<string, unknown>).steps);
+    const hdEnvSteps = hdShortEdge !== null ? h3HdStepsOverride() : null;
+    const variantSteps = hdEnvSteps ?? declaredSteps;
     const params: WorkflowInjectParams = {
       prompt,
       width,
@@ -575,6 +634,13 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
           ? variantSteps
           : numberParam(request, 'steps', 20),
     };
+    if (hdShortEdge !== null) {
+      logger.log(
+        `[ComfyUI] 高清版画布已启用 variant=${request.modelId} resolution=${effectiveResolution} ` +
+          `短边=${hdShortEdge}(H3 原生 768) 尺寸=${width}x${height} 步数=${params.steps}` +
+          `${hdEnvSteps !== null ? '(env COMFYUI_H3_HD_STEPS 覆盖)' : '(model.json 声明)'}`,
+      );
+    }
 
     // 首尾帧:上传两张参考图并注入 LoadImage
     const needFirst = !!template['load_first'];

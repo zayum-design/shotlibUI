@@ -13,12 +13,19 @@ interface ImportStepSelectModalProps {
   /** 旧格式（平铺单集）：无可选分集，仅展示单集步骤选择 */
   isLegacy?: boolean;
   onCancel: () => void;
-  /** selection：分集号 → 该集导入的最大步数；videoFlags：分集号 → 是否载入已生成视频（默认全 true） */
-  onConfirm: (selection: ImportSelection, videoFlags: Record<number, boolean>) => void;
+  /**
+   * selection：分集号 → 该集导入的最大步数；videoFlags：分集号 → 是否载入已生成视频（默认全 true）；
+   * cleanupOrphanAssets：是否清理本项目已废弃的旧资产文件（默认 false）
+   */
+  onConfirm: (
+    selection: ImportSelection,
+    videoFlags: Record<number, boolean>,
+    cleanupOrphanAssets: boolean,
+  ) => void;
 }
 
 /**
- * 导入数据弹窗：分集多选 + 每集步骤选择
+ * 导入数据弹窗：分集多选 + 每集步骤选择 + 旧资产清理开关
  *
  * 解析导入文件后展示各分集及其检测到的完成步骤；
  * 每集可勾选是否导入、并独立选择导入到第几步（从第 1 步起连续，不可隔步）。
@@ -36,13 +43,16 @@ export const ImportStepSelectModal: React.FC<ImportStepSelectModalProps> = ({
   const [steps, setSteps] = useState<Record<number, number>>({});
   // 是否载入已生成的视频(每集独立设定,默认全部载入;false 则该集片段重置为未生成)
   const [videoFlags, setVideoFlags] = useState<Record<number, boolean>>({});
+  // 是否清理本项目已废弃的旧资产文件（默认不清理）
+  const [cleanupOrphan, setCleanupOrphan] = useState(false);
 
-  // 每次打开时重置：全选分集，各集默认导入到其最大完成步数，默认载入视频
+  // 每次打开时重置：全选分集，各集默认导入到其最大完成步数，默认载入视频，不清理旧资产
   useEffect(() => {
     if (!open) return;
     setChecked(new Set(episodes.map((e) => e.episodeNumber)));
     setSteps(Object.fromEntries(episodes.map((e) => [e.episodeNumber, e.stepCount])));
     setVideoFlags(Object.fromEntries(episodes.map((e) => [e.episodeNumber, true])));
+    setCleanupOrphan(false);
   }, [open, episodes]);
 
   const allChecked = episodes.length > 0 && checked.size === episodes.length;
@@ -89,7 +99,7 @@ export const ImportStepSelectModal: React.FC<ImportStepSelectModalProps> = ({
       }
     }
     if (Object.keys(selection).length === 0) return;
-    onConfirm(selection, videoFlags);
+    onConfirm(selection, videoFlags, cleanupOrphan);
   };
 
   const footer = (
@@ -251,6 +261,34 @@ export const ImportStepSelectModal: React.FC<ImportStepSelectModalProps> = ({
             ))}
           </div>
         )}
+
+        {/* 旧资产清理开关：重复导入同一项目会在项目路径下堆积不再被引用的旧副本 */}
+        <button
+          type="button"
+          onClick={() => setCleanupOrphan((v) => !v)}
+          className={`
+            w-full flex items-start gap-2.5 text-left rounded-lg border px-3 py-2.5 transition-colors
+            ${cleanupOrphan
+              ? 'border-accent-primary/50 bg-accent-primary/5'
+              : 'border-border bg-bg-tertiary/40 hover:border-accent-primary/30'}
+          `}
+          title="导入完成后，删除本项目路径下已不再被引用的旧附件（不影响其它项目）"
+        >
+          {cleanupOrphan ? (
+            <CheckCircle2 size={16} className="shrink-0 mt-0.5 text-accent-primary" />
+          ) : (
+            <Circle size={16} className="shrink-0 mt-0.5 text-text-muted" />
+          )}
+          <span className="min-w-0">
+            <span className="block text-sm text-text-primary">
+              清理本项目已废弃的旧资产文件
+            </span>
+            <span className="block text-xs text-text-muted mt-0.5">
+              导入后删除本项目路径下、不再被引用的旧附件副本（重复导入会堆积）。
+              只影响当前项目，其它项目不受影响；默认不清理。
+            </span>
+          </span>
+        </button>
 
         <div className="text-xs text-text-muted bg-bg-tertiary/50 rounded-lg px-3 py-2">
           ⚠️ 确认后仍需两次高危确认：导入将清空当前项目的所有数据，并替换为所选分集、所选步骤范围内的内容。

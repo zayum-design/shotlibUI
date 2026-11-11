@@ -43,7 +43,10 @@ export default function StepParse() {
       console.log('[pilot-step-5] 开始剧本分解, scriptLen:', script.length)
       const data = await runTask<ParseScriptData>({
         type: 'script-parse',
-        name: '剧本分解',
+        // 条目名/模型/提示词与 PC 同口径（任务面板两端长得一样，2026-11-07）
+        name: '解析剧本',
+        modelVariant: textModel,
+        prompt: script?.substring(0, 200),
         submit: () => parseScriptApi({
           script,
           model: textModel,

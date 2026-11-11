@@ -102,7 +102,9 @@ describe('MinimaxH3IrService v4 缓存懒失效', () => {
 
   it('同 episode 并发只重算一次', async () => {
     const svc = makeService();
-    svc.repo = { findOne: jest.fn().mockResolvedValue({ ...cachedRow }) };
+    // 2026-11-10 放宽后,后端/画幅/参考图差异不再触发重算,只有提示词/模型族/产物空才 miss;
+    // 此处用提示词不同制造「miss → 触发重算」前提(原依赖 ir_backend 不一致触发,现已不判定)。
+    svc.repo = { findOne: jest.fn().mockResolvedValue({ ...cachedRow, prompt_snapshot: '旧提示词' }) };
     svc.buildInputs = jest.fn(() => ({ modelId: 'model-1', inputs }));
     let release!: (v: string) => void;
     svc.callContextIrApiLoop = jest.fn(

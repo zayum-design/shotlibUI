@@ -1,12 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Alert, Button, Card, Empty, message, Radio, Select, Space, Switch, Tag, Tooltip, Typography } from 'antd'
+import { Button, Card, Empty, message, Radio, Select, Space, Switch, Tag, Tooltip, Typography } from 'antd'
 import { GitBranch } from 'lucide-react'
 import type { Episode } from '@/modules/create/drama/pilot/contracts/types'
 import { usePilotStore } from '@/modules/create/drama/pilot/persistence/projectStore'
-import { runTask, runVideoTask, addTask, updateTask, useTaskStore } from '@/modules/create/drama/pilot/tasks/taskStore'
+import { runVideoTask, addTask, updateTask, completeTask, failTask, useTaskStore } from '@/modules/create/drama/pilot/tasks/taskStore'
 import { workerSleep } from '@/shared/utils/workerTimer'
 import {
-  composeEpisodeVideosApi,
   fetchH3IrDetailApi,
   fetchH3IrStatusApi,
   generateEpisodeVideoApi,
@@ -18,6 +17,7 @@ import { buildUniversalReference } from '@/modules/create/drama/pilot/contracts/
 import { planVideoSubmit } from '@/modules/create/drama/pilot/video/submitVideo'
 import type { VideoSubmitPlan } from '@/modules/create/drama/pilot/video/submitVideo'
 import { pilotDeriveEpisodeFromVideo, pilotPrepareDerivativeFirstFrame } from '@/modules/create/drama/pilot/video/derive'
+import { getEpisodeVideoUrl } from '@/modules/create/drama/pilot/utils/episodeVideo'
 import { VisualPromptEditor } from '@/shared/components/ui/VisualPromptEditor'
 import IrDetailDialog from '@/modules/create/drama/pilot/components/IrDetailDialog'
 import { normalizePromptMarkers } from './pilotPromptUtils'
@@ -26,13 +26,13 @@ import ModelSelect from './ModelSelect'
 type Phase = 'idle' | 'generating' | 'done'
 
 /**
- * 步骤12：逐片段视频生成 + 整集合成（M5）
+ * 步骤12：逐片段视频生成（M5）——「合并预览 / 合成整集」已移至步骤13
  *
  * 流程（逐片段循环）：
  *  1. 「确认生成」（无需预览）→ 现场 buildPlan 装配参考+决策 → IR 预热门控（supports.context_ir
  *     模型，失败不阻断）→ runVideoTask 两阶段轮询 → videoUrl 写回 episodes[index].generatedVideoUrl。
- *  2. 已生成片段显示「重新生成」（同 buildPlan 直接提交）；「下一步」推进片段下标；最后合成整集。
- * 确认门：整集合成成功 → composedVideoUrl 落库 saveEpisodeData → markStepDone(12)。
+ *  2. 已生成片段显示「重新生成」（同 buildPlan 直接提交）；「下一步」推进片段下标；
+ *     最后一个片段后「下一步：合并预览」进入步骤13（连看 + 合成整集）。
  */
 export default function StepVideo() {
   const {
@@ -40,7 +40,7 @@ export default function StepVideo() {
     projectId, characters, scenes, props, episodes,
     episodeMaxDuration, aspectRatio, subStyleHint, artStylePromptHint, models, videoModel,
     currentEpisodeNumber,
-    setOption, saveEpisodeData, saveProjectData,
+    setOption, saveEpisodeData,
   } = usePilotStore()
 
   /** 当前片段下标 */
@@ -48,7 +48,6 @@ export default function StepVideo() {
   /** 当前片段所处阶段 */
   const [phase, setPhase] = useState<Phase>('idle')
   /** 预览文档（preview=true 响应） */
-  const [composing, setComposing] = useState(false)
   /** 重新生成中（done 态下触发，独立于 phase，保证按钮 loading 不消失） */
   const [regenerating, setRegenerating] = useState(false)
   /** 片段衍生：一键衍生截尾帧/插片段中 */
@@ -57,14 +56,15 @@ export default function StepVideo() {
   const [preparingDerivative, setPreparingDerivative] = useState(false)
 
   const ep = episodes[index]
-  const allGenerated = episodes.length > 0 && episodes.every((e) => !!e.generatedVideoUrl)
 
   // ===== 片段衍生（PC 版同款口径）：可见列表定位上一片段，第 1 个片段无承接对象不显示衔接区 =====
   const visibleEps = episodes.filter((e) => !e.deleted)
+  /** 全部片段已出视频（按**可见**片段判定：软删除片段不应把「合成整集」永久按住） */
+  const allGenerated = visibleEps.length > 0 && visibleEps.every((e) => !!getEpisodeVideoUrl(e))
   const visibleIndex = ep ? visibleEps.findIndex((e) => e.id === ep.id) : -1
   const canDerive = visibleIndex > 0
   const prevVisibleEp = canDerive ? visibleEps[visibleIndex - 1] : undefined
-  const prevVideoUrl = prevVisibleEp?.generatedVideoUrl || ''
+  const prevVideoUrl = prevVisibleEp ? getEpisodeVideoUrl(prevVisibleEp) : ''
   /** 衍生参考方式：缺省 'first_frame'（尾帧作图1首帧参照）；'video'=上一视频作视频延长接续 */
   const derivativeRefMode = ep?.derivativeRefMode ?? 'first_frame'
 
@@ -73,7 +73,6 @@ export default function StepVideo() {
     setPhase(ep?.generatedVideoUrl ? 'done' : 'idle')
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [index, ep?.id])
-  const composedVideoUrl = usePilotStore((s) => s.composedVideoUrl)
 
   console.log('[pilot-step-12] 视频生成, 片段数:', episodes.length, '当前下标:', index, '阶段:', phase)
 
@@ -240,7 +239,7 @@ export default function StepVideo() {
         ratio: plan.body.ratio,
         firstFrameUrl: plan.body.firstFrameUrl,
         referenceImageUrls: plan.body.referenceImageUrls,
-      }, { reprocess })
+      }, { reprocess, source: 'manual' })
     } finally {
       setIrBusy((m) => ({ ...m, [episode.id]: false }))
     }
@@ -380,23 +379,53 @@ export default function StepVideo() {
   }
 
   /**
-   * H3 Context-IR 服务追踪（PC 版同款）：任务面板登记「IR提示词优化」条目，
-   * 预热→cached/skipped 立即完成；processing 3s 轮询 /minimaxh3-ir/status 至
+   * H3 Context-IR 服务追踪（PC 版同款）：任务面板登记「IR优化」条目，
+   * 预热→cached/skipped 立即结算；processing 3s 轮询 /minimaxh3-ir/status 至
    * irProcessed（完成）/error（失败）；失败不阻断视频生成主流程。
+   *
+   * 与 PC 对齐的三处（2026-11-07）：
+   *  ① 终态走 completeTask/failTask（回写后端 llm_tasks；此前只 updateTask → 后端行永远 running，
+   *     PC 侧载入判「任务中断」，两端面板完全对不上）；
+   *  ② 条目名/来源标记与 PC 同款：`IR优化: {标题}`、`IR复用: {标题}`+irCached、
+   *     metadata.irSource（manual=手动优化 / prewarm=生成前预热）→ 面板来源标签一致；
+   *  ③ 建单带 modelVariant（面板显示模型标签 + 后端 model_id 落库）。
    */
-  const trackIrTask = async (episode: Episode, body: Parameters<typeof preprocessH3IrApi>[1], opts?: { reprocess?: boolean }) => {
+  const trackIrTask = async (
+    episode: Episode,
+    body: Parameters<typeof preprocessH3IrApi>[1],
+    opts?: { reprocess?: boolean; source?: 'manual' | 'prewarm' },
+  ) => {
     const taskId = addTask({
       type: 'episode-ir',
-      name: `IR提示词优化 · ${episode.title}`,
+      name: `IR优化: ${episode.title}`,
       status: 'polling',
-      metadata: { episodeId: episode.id },
+      modelVariant: body.model,
+      metadata: {
+        episodeId: episode.id,
+        projectType: 'drama',
+        stage: 'IR优化中',
+        irSource: opts?.source ?? 'manual',
+        irReprocess: opts?.reprocess === true,
+      },
     })
     try {
       const pre = await preprocessH3IrApi(episode.id, { ...body, reprocess: opts?.reprocess })
       const status = pre.data?.status
-      if (status === 'cached' || status === 'skipped') {
-        updateTask(taskId, { status: 'completed', metadata: { episodeId: episode.id, stage: status === 'cached' ? '命中缓存' : '已跳过' } })
-        console.log('[pilot-step-12] IR预热即时完成:', episode.title, status)
+      if (status === 'cached') {
+        // 缓存命中 = 本次没有真正调用模型（零计费）：条目改名标注「复用」，面板上可一眼分辨
+        // （与 PC 同款；否则同名「IR优化」条目会让人误以为又优化了一遍）
+        updateTask(taskId, {
+          name: `IR复用: ${episode.title}`,
+          metadata: { ...(useTaskStore.getState().tasks.find((t) => t.id === taskId)?.metadata ?? {}), irCached: true },
+        })
+        completeTask(taskId, { ir: 'cached' })
+        console.log('[pilot-step-12] IR预热命中缓存:', episode.title)
+        return
+      }
+      if (status === 'skipped') {
+        // skipped = 未执行（模型/后端不具备 IR 条件），不是失败也不是用户取消
+        updateTask(taskId, { status: 'cancelled', error: '当前模型或 IR 后端配置不可用，未执行优化' })
+        console.log('[pilot-step-12] IR预热跳过:', episode.title)
         return
       }
       for (let i = 0; i < 100; i++) {
@@ -405,20 +434,20 @@ export default function StepVideo() {
         const s = st.data?.[episode.id]
         updateTask(taskId, { pollCount: i + 1 })
         if (s?.irProcessed) {
-          updateTask(taskId, { status: 'completed', metadata: { episodeId: episode.id, stage: 'IR已优化' } })
+          completeTask(taskId, { ir: 'completed' })
           setIrBadgeMap((m) => ({ ...m, [episode.id]: { irProcessed: true } }))
           console.log('[pilot-step-12] IR优化完成:', episode.title)
           return
         }
         if (s?.error) {
-          updateTask(taskId, { status: 'failed', error: s.error, metadata: { episodeId: episode.id } })
+          failTask(taskId, s.error)
           console.warn('[pilot-step-12] IR优化失败:', episode.title, s.error)
           return
         }
       }
-      updateTask(taskId, { status: 'failed', error: 'IR状态查询超时', metadata: { episodeId: episode.id } })
+      failTask(taskId, 'IR状态查询超时')
     } catch (e) {
-      updateTask(taskId, { status: 'failed', error: e instanceof Error ? e.message : String(e), metadata: { episodeId: episode.id } })
+      failTask(taskId, e instanceof Error ? e.message : String(e))
     }
   }
 
@@ -457,7 +486,7 @@ export default function StepVideo() {
         ratio: plan.body.ratio,
         firstFrameUrl: plan.body.firstFrameUrl,
         referenceImageUrls: plan.body.referenceImageUrls,
-      })
+      }, { source: 'prewarm' })
     }
     setPhase('generating')
     console.log('[pilot-step-12] 确认生成, 片段:', ep.id, 'mode:', plan.mode)
@@ -465,7 +494,10 @@ export default function StepVideo() {
       const data = await runVideoTask<GenerateEpisodeVideoData>({
         episodeId: ep.id,
         episodeIndex: index,
-        name: `生成片段视频: ${ep.title}`,
+        // 条目名/模型/分辨率与 PC 同口径（面板上两端条目长得一样）
+        name: `生成视频: ${ep.title || '片段'}`,
+        modelVariant: plan.body.model,
+        resolution: plan.body.resolution,
         submit: () =>
           plan.mode === 'video-with-references'
             ? generateEpisodeVideoWithReferencesApi(ep.id, plan.body as GenerateEpisodeVideoWithReferencesBody)
@@ -487,37 +519,6 @@ export default function StepVideo() {
       message.error(`视频生成失败：${e instanceof Error ? e.message : String(e)}`)
       // 预览仍然有效，回到 preview 阶段允许重试
       setPhase('idle')
-    }
-  }
-
-  /** 合成整集：全部片段有 generatedVideoUrl 后可点（契约 §9 合成） */
-  const handleCompose = async () => {
-    if (!projectId) return
-    setComposing(true)
-    try {
-      const data = await runTask<{ videoUrl: string }>({
-        type: 'compose',
-        name: '合成整集视频',
-        submit: () => {
-          // 提交时取最新 store 状态（防闭包滞后）
-          const eps = usePilotStore.getState().episodes
-          return composeEpisodeVideosApi({
-            segments: eps.filter((e) => e.generatedVideoUrl).map((e) => ({ videoUrl: e.generatedVideoUrl })),
-            projectId,
-          })
-        },
-      })
-      setOption('composedVideoUrl', data.videoUrl)
-      // composedVideoUrl 落分集数据 + 视频模型选择落项目数据（步骤12无「下一步」，在此一并保存）
-      await saveEpisodeData()
-      await saveProjectData()
-      message.success('整集视频合成完成')
-      markStepDone(12)
-      console.log('[pilot-step-12] 整集合成完成:', data.videoUrl)
-    } catch (e) {
-      message.error(`合成失败：${e instanceof Error ? e.message : String(e)}`)
-    } finally {
-      setComposing(false)
     }
   }
 
@@ -568,7 +569,10 @@ export default function StepVideo() {
         <Card
           title={ep.title}
           extra={
-            <Space size={8}>
+            /* 参考图数量 / IR 优化标识 / 状态标签各占一行（2026-11-07 用户要求「参考图和 ir 信息单独一行」）：
+               原先三者同处一个横向 Space，窄屏（手机端卡片 extra 宽度受限）挤成一片、
+               文字互相挤压；现改为纵向排列，每项独占一行、互不干扰。 */
+            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}>
               {/* 参考图数量：显示实际张数（未超限=绿色 ✔️；超限=橙色 ⚠️ 警告）。
                   计数未知（装配失败，如数据未加载）→ 不显示，避免误报。
                   H3 节点 ref_images 硬上限 9，超出会挤掉参考图 → 角色/场景与 <Picture N>
@@ -583,7 +587,7 @@ export default function StepVideo() {
                 >
                   <Tag
                     color={refImageOverflow ? 'warning' : 'success'}
-                    style={{ whiteSpace: 'nowrap' }}
+                    style={{ whiteSpace: 'nowrap', marginInlineEnd: 0 }}
                   >
                     {refImageOverflow
                       ? `⚠️ 参考图 ${refImageCount} 张超上限 ${refImageLimit}`
@@ -607,10 +611,10 @@ export default function StepVideo() {
                   )}
                 </Button>
               )}
-              <Tag color={phase === 'done' ? 'green' : phase === 'generating' ? 'processing' : 'default'}>
+              <Tag color={phase === 'done' ? 'green' : phase === 'generating' ? 'processing' : 'default'} style={{ marginInlineEnd: 0 }}>
                 {phase === 'done' ? '已生成' : phase === 'generating' ? '生成中' : '待生成'}
               </Tag>
-            </Space>
+            </div>
           }
         >
           <Typography.Paragraph type="secondary">{ep.description}</Typography.Paragraph>
@@ -650,7 +654,10 @@ export default function StepVideo() {
                     : '开启后以 上一片段视频的尾帧 作为本片段首帧参照'}
                 </Typography.Text>
               </Space>
-              {/* 参考预览：参考视频显示上一片段视频；首帧参考显示上一视频尾帧图；上一视频未生成给提示 */}
+              {/* 参考预览：参考视频显示上一片段视频；首帧参考显示上一视频尾帧图；上一视频未生成给提示
+                  布局（2026-11-07 修）：媒体与说明文字【上下两行】——此前同一行（Space 默认横排）时
+                  竖图（9:16，240 宽≈427 高）把整行撑到 400+ px，文字被挤成窄条换行十几行，
+                  页面被拉得很长；现改为媒体单独一行（限高 180px）+ 说明文字整宽另起一行。 */}
               {ep.isDerivative && (
                 <div style={{ marginTop: 8 }}>
                   {preparingDerivative ? (
@@ -658,23 +665,42 @@ export default function StepVideo() {
                   ) : !prevVideoUrl ? (
                     <Typography.Text type="warning">上一个视频还未生成</Typography.Text>
                   ) : derivativeRefMode === 'video' ? (
-                    <Space align="start">
-                      <video src={prevVideoUrl} controls width={240} style={{ borderRadius: 8 }} />
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    <div>
+                      <video
+                        src={prevVideoUrl}
+                        controls
+                        style={{
+                          maxWidth: 240,
+                          maxHeight: 180,
+                          width: 'auto',
+                          height: 'auto',
+                          borderRadius: 8,
+                          display: 'block',
+                          background: '#000',
+                        }}
+                      />
+                      <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 6 }}>
                         上一片段视频将作为「视频1」提交，模型从上一视频结尾无缝接续生成
                       </Typography.Text>
-                    </Space>
+                    </div>
                   ) : ep.firstFrameImageUrl ? (
-                    <Space align="start">
+                    <div>
                       <img
                         src={ep.firstFrameImageUrl}
                         alt="上一片段视频尾帧"
-                        style={{ maxWidth: 240, borderRadius: 8, display: 'block' }}
+                        style={{
+                          maxWidth: 240,
+                          maxHeight: 180,
+                          width: 'auto',
+                          height: 'auto',
+                          borderRadius: 8,
+                          display: 'block',
+                        }}
                       />
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 6 }}>
                         上一视频尾帧将作为本片段首帧参照图（上一视频重新生成后自动重截）
                       </Typography.Text>
-                    </Space>
+                    </div>
                   ) : (
                     <Typography.Text type="secondary">尾帧尚未截取，生成视频前将自动截取</Typography.Text>
                   )}
@@ -752,24 +778,8 @@ export default function StepVideo() {
         </Card>
       )}
 
-      {allGenerated && (
-        <Card title="整集合成" style={{ marginTop: 16 }}>
-          <Space direction="vertical" style={{ width: '100%' }}>
-            {!composedVideoUrl && (
-              <Alert type="info" showIcon message={`${episodes.length} 个片段均已生成，可合成整集视频`} />
-            )}
-            <Button type="primary" loading={composing} onClick={handleCompose} disabled={!!composedVideoUrl}>
-              合成整集
-            </Button>
-            {composedVideoUrl && (
-              <div>
-                <video src={composedVideoUrl} controls width={320} style={{ borderRadius: 8 }} />
-                <div><Typography.Text type="secondary">{composedVideoUrl}</Typography.Text></div>
-              </div>
-            )}
-          </Space>
-        </Card>
-      )}
+      {/* 「合并预览 / 合成整集」已移出本步（2026-11-07 用户要求）：
+          步骤12 只负责逐片段生成视频；连看与真实拼接统一到步骤13「合并预览」。 */}
 
       {/* IR 优化详情弹窗（已优化标识点击查看；重新优化在弹窗内触发） */}
       <IrDetailDialog
@@ -782,11 +792,22 @@ export default function StepVideo() {
         }}
       />
 
-      {/* 底部导航：上一步 / 下一步（下一个片段） */}
+      {/* 底部导航：上一步 / 下一步（下一个片段）；最后一段后进入步骤13 合并预览 */}
       <Space style={{ marginTop: 16 }}>
         <Button onClick={() => gotoStep(currentStep - 1)}>上一步</Button>
         {index < episodes.length - 1 && (
           <Button type="primary" onClick={gotoNext}>下一步（下一个片段）</Button>
+        )}
+        {index >= episodes.length - 1 && (
+          <Button
+            type="primary"
+            onClick={() => {
+              markStepDone(12)
+              gotoStep(13)
+            }}
+          >
+            下一步：合并预览
+          </Button>
         )}
       </Space>
 

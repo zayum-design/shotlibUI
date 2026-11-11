@@ -34,6 +34,14 @@ export interface VariantConfig {
   record_tokens?: boolean; // 是否记录厂商实际消耗的 tokens
   /** ComfyUI 变体专用:工作流模板 key(workflows/<key>.json) */
   workflow?: string;
+  /**
+   * 变体级轮询总超时(毫秒),覆盖视频轮询默认预算(2 小时)。
+   *
+   * 用途:慢速变体(高分辨率/高步数/长时长)单条任务的生成时间可能超过默认上限,
+   * 超时会被判失败而远端仍在生成 → 结果无人收集、白耗 GPU。
+   * 由厂商在各自 model.json 里声明,公共层只读取、不含任何厂商特判。
+   */
+  polling_timeout_ms?: number;
 }
 
 /** 速率限制配置（带默认值） */

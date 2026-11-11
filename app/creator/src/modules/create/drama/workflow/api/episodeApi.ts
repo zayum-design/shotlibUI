@@ -790,17 +790,26 @@ export async function queryVideoTaskStatusApi(
   },
 ): Promise<ApiResponse<QueryVideoTaskResponse>> {
   let url = buildUrl(API_ENDPOINTS.EPISODE_VIDEO_TASK, { id: episodeId, taskId });
-  
+
   // 拼接 query 参数：modelId / projectId
   // projectId 用于后端把视频转存到正确的 OSS 目录（uploads/ai-assets/{uid}/drama/{projectId}/video）
   const params = new URLSearchParams();
   if (modelId) params.set('modelId', modelId);
   if (projectId) params.set('projectId', projectId);
-  if (namingContext?.episodeNumber !== undefined) {
-    params.set('episodeNumber', String(namingContext.episodeNumber));
-  }
-  if (namingContext?.episodeIndex !== undefined) {
-    params.set('episodeIndex', String(namingContext.episodeIndex));
+  // 命名参数（episodeNumber + episodeIndex）必须**成对**发送：
+  // 后端 buildDramaVideoAssetNaming 的契约是「两个都缺省 → 沿用旧随机命名；
+  // 只传一个 → 直接报错」。页面刷新后恢复轮询时若 store 的 episodes 尚未加载，
+  // findIndex 会返回 -1 —— 只传 episodeNumber 会让后端抛
+  // 「视频资产命名要求 episodeIndex 为大于等于 0 的整数」，
+  // 整个状态查询失败 → 前端把正在生成的任务判成失败（实测 dev 48 次请求里 4 次）。
+  // 故：episodeIndex 非法时**两个都不发**，让后端退回旧随机命名，任务继续轮询。
+  const hasValidIndex =
+    namingContext?.episodeIndex !== undefined &&
+    Number.isInteger(namingContext.episodeIndex) &&
+    namingContext.episodeIndex >= 0;
+  if (hasValidIndex) {
+    params.set('episodeNumber', String(namingContext!.episodeNumber));
+    params.set('episodeIndex', String(namingContext!.episodeIndex));
   }
   if (namingContext?.resolution) params.set('resolution', namingContext.resolution);
   if (namingContext?.referenceMode) params.set('referenceMode', 'true');

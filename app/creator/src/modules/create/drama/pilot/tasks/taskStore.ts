@@ -32,7 +32,8 @@ export type { TaskEntry, TaskStatus }
 /** pilot 任务类型（调用方口径）→ creator TaskType */
 function mapType(t: string): string {
   if (t === 'episode-ir') return 'minimaxh3-ir'
-  if (t === 'compose') return 'episode-video'
+  // 整集合成独立成类型：此前映射到 episode-video，面板上会显示成「片段视频」（与 PC 不一致）
+  if (t === 'compose') return 'episode-compose'
   return t
 }
 
@@ -41,6 +42,10 @@ export interface PilotTaskInput {
   type: string
   name: string
   status: TaskStatus
+  /** 模型 id（对齐 PC：面板显示模型短名标签 + 后端 model_id 落库，刷新后标签仍在） */
+  modelVariant?: string
+  /** 生成提示词（对齐 PC：面板结果区展示提示词） */
+  prompt?: string
   metadata?: Record<string, unknown>
 }
 
@@ -50,6 +55,9 @@ interface PilotTaskState {
   setPanelOpen: (open: boolean) => void
   addTask: (t: PilotTaskInput) => string
   updateTask: (id: string, patch: Partial<Omit<TaskEntry, 'id' | 'createdAt'>>) => void
+  /** 终态结算（回写后端 llm_tasks：completed/failed 不走 updateTask，否则后端行永远 running） */
+  completeTask: (id: string, result?: unknown, durationMs?: number) => void
+  failTask: (id: string, error: string, durationMs?: number) => void
   removeTask: (id: string) => void
   clearFinished: () => void
 }
@@ -72,6 +80,13 @@ const actions = {
   },
   updateTask: (id: string, patch: Partial<Omit<TaskEntry, 'id' | 'createdAt'>>) =>
     useTaskQueueStore.getState().updateTask(id, patch),
+  // 终态必须走 completeTask/failTask：共享层这两个动作会把终态回写后端 llm_tasks，
+  // 而 updateTask 只改本地（仅 cancelled 分支回写）——pilot 此前只用 updateTask，
+  // 导致后端行永远停在 running，另一端（PC/pilot 互看）载入即判「任务中断」，两端完全不一致。
+  completeTask: (id: string, result?: unknown, durationMs?: number) =>
+    useTaskQueueStore.getState().completeTask(id, result, durationMs),
+  failTask: (id: string, error: string, durationMs?: number) =>
+    useTaskQueueStore.getState().failTask(id, error, durationMs),
   removeTask: (id: string) => useTaskQueueStore.getState().removeTask(id),
   clearFinished: () => useTaskQueueStore.getState().clearCompleted(),
 }
@@ -113,7 +128,19 @@ export const useTaskStore = Object.assign(
   subscribe: typeof useTaskQueueStore.subscribe
 }
 
-const { addTask, updateTask } = actions
+const { addTask, updateTask, completeTask, failTask } = actions
+
+/**
+ * 更新条目 metadata 时保留既有字段（对齐 PC 的
+ * `metadata: { ...tasks.find(...)?.metadata, xxx }` 写法）。
+ * 共享 updateTask 对非 episode-video 类型是**整体替换** metadata，
+ * 直接传 { jobId } 会把 projectId / episodeId / backendId 冲掉——
+ * projectId 丢失后刷新恢复的「无 jobId 反查」找不到项目，backendId 丢失后终态回写后端取不到行。
+ */
+function patchMeta(taskId: string, patch: Record<string, unknown>) {
+  const cur = useTaskStore.getState().tasks.find((t) => t.id === taskId)
+  updateTask(taskId, { metadata: { ...(cur?.metadata ?? {}), ...patch } })
+}
 
 /** 轮询 Bull job 到终态（completed 取 result.data；failed 取 failedReason）。上限 60 分钟。 */
 async function pollBullJob<T>(taskId: string, jobId: string): Promise<T> {
@@ -125,7 +152,7 @@ async function pollBullJob<T>(taskId: string, jobId: string): Promise<T> {
     if (cur) updateTask(taskId, { pollCount: cur.pollCount + 1 })
     const res = await getJobStatusApi(jobId)
     const job = res.data as { state?: string; result?: { data?: T }; failedReason?: string; queue?: JobQueueInfo }
-    if (job.queue) updateTask(taskId, { metadata: { jobId, queue: job.queue, stage: job.queue.state === 'queued' ? `排队中（第${job.queue.position ?? '-'}位）` : undefined } })
+    if (job.queue) patchMeta(taskId, { jobId, queue: job.queue, stage: job.queue.state === 'queued' ? `排队中（第${job.queue.position ?? '-'}位）` : undefined })
     console.log('[pilot-task] job 轮询:', jobId, job.state, job.queue ? `pos=${job.queue.position}` : '')
     if (job.state === 'completed') return job.result?.data as T
     if (job.state === 'failed') throw new Error(job.failedReason || '任务失败')
@@ -138,32 +165,47 @@ async function pollBullJob<T>(taskId: string, jobId: string): Promise<T> {
  * submit 返回 ApiResponse<any>：data.jobId 存在 → 形态①轮询；否则把 data 当产物返回。
  */
 /** 供 IR 预热等自管理任务直接登记条目（addTask 返回 taskId，配合 updateTask 推进） */
-export { addTask, updateTask }
+export { addTask, updateTask, completeTask, failTask, patchMeta }
 
 export async function runTask<T>(opts: {
   type: string
   name: string
   submit: () => Promise<{ success: boolean; data: any; error?: string; message?: string }>
   episodeId?: string
+  /** 模型 id（对齐 PC：面板显示模型标签 + 后端 model_id 落库） */
+  modelVariant?: string
+  /** 提示词（对齐 PC：面板结果区展示） */
+  prompt?: string
 }): Promise<T> {
-  const taskId = addTask({ type: opts.type, name: opts.name, status: 'running', metadata: { episodeId: opts.episodeId } })
+  const taskId = addTask({
+    type: opts.type,
+    name: opts.name,
+    status: 'running',
+    modelVariant: opts.modelVariant,
+    prompt: opts.prompt,
+    metadata: { episodeId: opts.episodeId },
+  })
+  const startedAt = Date.now()
   try {
     const res = await opts.submit()
     if (!res.success) throw new Error(res.error || res.message || '提交失败')
     const jobId = res.data?.jobId as string | undefined
     if (jobId) {
-      updateTask(taskId, { status: 'polling', metadata: { jobId, episodeId: opts.episodeId } })
+      updateTask(taskId, { status: 'polling' })
+      patchMeta(taskId, { jobId })
       const data = await pollBullJob<T>(taskId, jobId)
-      updateTask(taskId, { status: 'completed', metadata: { jobId, episodeId: opts.episodeId } })
+      // 终态走 completeTask（回写后端 llm_tasks；只 updateTask 会让后端行永远 running）。
+      // 落库的 result 用**轮询取到的产物**（data），不是提交响应（res.data 只是 {jobId,status}）
+      completeTask(taskId, data, Date.now() - startedAt)
       return data
     }
     // 形态②：同步直返产物
-    updateTask(taskId, { status: 'completed', result: res.data })
+    completeTask(taskId, res.data, Date.now() - startedAt)
     return res.data as T
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
     console.error('[pilot-task] 失败:', opts.type, msg)
-    updateTask(taskId, { status: 'failed', error: msg })
+    failTask(taskId, msg, Date.now() - startedAt)
     throw e
   }
 }
@@ -179,8 +221,19 @@ export async function runVideoTask<T extends { videoUrl?: string; status?: strin
   name: string
   submit: () => Promise<{ success: boolean; data: any; error?: string; message?: string }>
   extraQuery?: Record<string, string | number | undefined>
+  /** 模型 id（对齐 PC：面板模型标签 + 后端 model_id 落库） */
+  modelVariant?: string
+  /** 提交时锁定的分辨率快照（对齐 PC：面板显示「模型 · 分辨率」，不随页面后续设置漂移） */
+  resolution?: string
 }): Promise<T> {
-  const taskId = addTask({ type: 'episode-video', name: opts.name, status: 'running', metadata: { episodeId: opts.episodeId } })
+  const taskId = addTask({
+    type: 'episode-video',
+    name: opts.name,
+    status: 'running',
+    modelVariant: opts.modelVariant,
+    metadata: { episodeId: opts.episodeId, resolution: opts.resolution },
+  })
+  const startedAt = Date.now()
   try {
     const res = await opts.submit()
     if (!res.success) throw new Error(res.error || res.message || '提交失败')
@@ -188,13 +241,14 @@ export async function runVideoTask<T extends { videoUrl?: string; status?: strin
     const jobId = res.data?.jobId as string | undefined
     if (!videoTaskId && jobId) {
       // 阶段1.5：轮询 Bull job 挖远端 taskId（首拍 3s 后每 5s）
-      updateTask(taskId, { status: 'polling', metadata: { jobId, episodeId: opts.episodeId, stage: '排队/提交中' } })
+      updateTask(taskId, { status: 'polling' })
+      patchMeta(taskId, { jobId, stage: '排队/提交中' })
       const start = Date.now()
       while (!videoTaskId && Date.now() - start < 10 * 60 * 1000) {
         await workerSleep(videoTaskId === undefined && Date.now() - start < 5000 ? 3000 : 5000)
         const jobRes = await getJobStatusApi(jobId)
         const job = jobRes.data as { state?: string; progress?: { taskId?: string }; result?: { data?: { taskId?: string } }; failedReason?: string; queue?: JobQueueInfo }
-        if (job.queue) updateTask(taskId, { metadata: { jobId, episodeId: opts.episodeId, queue: job.queue } })
+        if (job.queue) patchMeta(taskId, { jobId, queue: job.queue })
         videoTaskId = job.progress?.taskId || job.result?.data?.taskId
         if (job.state === 'failed') throw new Error(job.failedReason || '视频任务提交失败')
         if (job.state === 'completed' && !videoTaskId) throw new Error('任务完成但未拿到 videoTaskId')
@@ -203,7 +257,8 @@ export async function runVideoTask<T extends { videoUrl?: string; status?: strin
     }
     if (!videoTaskId) throw new Error('提交响应缺少 taskId/jobId')
     // 阶段2：远端轮询
-    updateTask(taskId, { status: 'polling', metadata: { jobId, videoTaskId, episodeId: opts.episodeId, stage: '生成中' } })
+    updateTask(taskId, { status: 'polling' })
+    patchMeta(taskId, { jobId, videoTaskId, stage: '生成中' })
     const COMPLETED = ['completed', 'success', 'succeeded', 'done']
     /** FAILED 容错重查次数：ComfyUI 执行中存在「queue 已移出、history 未写入」的查询空窗，
      *  会被后端误判「已取消或删除」；实测视频随后正常产出。failed 后延迟重查数次再判死 */
@@ -217,13 +272,15 @@ export async function runVideoTask<T extends { videoUrl?: string; status?: strin
       const data = stRes.data as unknown as T
       console.log('[pilot-task] 视频轮询:', videoTaskId, data?.status, `第${i + 1}次`)
       if (data?.videoUrl && COMPLETED.includes(data.status || '')) {
-        updateTask(taskId, { status: 'completed', result: data, metadata: { jobId, videoTaskId, episodeId: opts.episodeId } })
+        patchMeta(taskId, { jobId, videoTaskId })
+        // 终态走 completeTask（回写后端 llm_tasks；只 updateTask 会让后端行永远 running）
+        completeTask(taskId, { videoUrl: data.videoUrl }, Date.now() - startedAt)
         return data
       }
       if (data?.status === 'failed') {
         if (failRetries < 5) {
           failRetries++
-          updateTask(taskId, { metadata: { jobId, videoTaskId, episodeId: opts.episodeId, stage: `状态异常，容错重查 ${failRetries}/5` } })
+          patchMeta(taskId, { jobId, videoTaskId, stage: `状态异常，容错重查 ${failRetries}/5` })
           console.warn(`[pilot-task] 视频状态 failed，${failRetries}/5 次容错重查（ComfyUI 执行空窗可能误报）`)
           continue
         }
@@ -237,7 +294,7 @@ export async function runVideoTask<T extends { videoUrl?: string; status?: strin
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
     console.error('[pilot-task] 视频任务失败:', msg)
-    updateTask(taskId, { status: 'failed', error: msg })
+    failTask(taskId, msg, Date.now() - startedAt)
     throw e
   }
 }

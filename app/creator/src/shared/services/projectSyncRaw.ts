@@ -260,6 +260,11 @@ export const projectSyncApiRaw = {
     return apiRequest(`/api/creator/upload/transfer-assets`, { method: 'POST', body: { projectId, ...req }, timeout: 300000 });
   },
 
+  /** 清理本项目已废弃的旧资产文件：删除本项目路径下不再被引用的孤儿对象 */
+  cleanupOrphanAssets(projectId: string, req: { projectType?: string } = {}): Promise<any> {
+    return apiRequest(`/api/creator/upload/cleanup-orphan-assets`, { method: 'POST', body: { projectId, ...req }, timeout: 300000 });
+  },
+
   resolveImageAssets(projectId: string, req: { asset_ids: string[] }): Promise<any> {
     return apiRequest(`/api/creator/projects/${projectId}/image-assets/resolve`, { method: 'POST', body: req });
   },

@@ -1,9 +1,10 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Button, Empty, Progress, Tabs, Radio, Select, Tooltip, Checkbox } from 'antd';
-import { Clapperboard, Download, Play, Copy, Film, Square, Plus, ArrowRight } from 'lucide-react';
+import { Clapperboard, Download, Play, Copy, Film, Square, Plus, ArrowRight, Volume2, Zap } from 'lucide-react';
 import { buildUrl, getMemberTokenFromCookie } from '@/shared/config/api';
 import { motion } from 'framer-motion';
 import { useWorkflowStore, shouldPreview, triggerPreview } from '../../stores/workflowStore';
+import { prewarmH3IrItems } from '../../stores/workflowStore.episode.video';
 import { getVisibleEpisodes } from '../../stores/workflowStore.episode';
 import { useProjectStore } from '@/shared/stores/projectStore';
 import { useLoadingStore } from '@/shared/stores/useLoadingStore';
@@ -15,6 +16,8 @@ import { checkEpisodeVideoCompliance } from '../../utils/videoComplianceCheck';
 import { VideoComplianceDialog } from '@/shared/components/ui/VideoComplianceDialog';
 import { getComplianceHelpers } from '../../providers/compliance-factory';
 import { EpisodeDialoguePreviewButton } from '../EpisodeDialoguePreviewButton';
+import { useVoiceAnnounceStore } from '../../voice/voiceAnnounceStore';
+import { announce } from '../../voice/voiceAnnouncer';
 import { message } from '../../../../../../shared/utils/message';
 import { getEpisodeVideoUrl } from '../../utils/workflowUtils';
 import { DndContext, closestCenter, PointerSensor, useSensor, useSensors, DragOverlay } from '@dnd-kit/core';
@@ -240,6 +243,26 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
 
   // 批量生成控制：任务队列在 store + localStorage 持久化（浏览器刷新不丢失），此处订阅运行状态
   const isBatchGenerating = batchVideoQueue?.status === 'running';
+  // 批量进度（2026-11-07）：队列是**严格串行**的——上一片段视频出结果才提交下一片段，
+  // 而 H3 720p 单片段要 10~25 分钟。此前 UI 只显示「停止生成」，用户看不到
+  // 「还剩几个片段 / 现在轮到哪个」，只看到任务面板里孤零零一条 → 误以为
+  // 「批量只生成一个就停住了」。这里把队列进度显式化。
+  const batchProgress = useMemo(() => {
+    if (!batchVideoQueue || !isBatchGenerating) return null;
+    const total = batchVideoQueue.items.length;
+    const done = Math.min(batchVideoQueue.currentIndex, total);
+    const current = batchVideoQueue.items[batchVideoQueue.currentIndex];
+    return {
+      total,
+      done,
+      // 当前序号（clamp 到 1..total：最后一条刚 advance、status 还没翻 completed 时
+      // currentIndex 可能已等于 items.length，直接 +1 会显示成 N+1/N）
+      currentNo: Math.min(Math.max(done + 1, 1), Math.max(total, 1)),
+      // 「未开始」的条数 = 总数 - 已完成 - 当前正在跑的 1 个
+      pending: Math.max(0, total - done - 1),
+      currentTitle: current?.title || '',
+    };
+  }, [batchVideoQueue, isBatchGenerating]);
   // 批量合规审核 dialog（批量生成前统一审核所有角色的头像/多视图/形象照）
   const [batchComplianceOpen, setBatchComplianceOpen] = useState(false);
   // 批量生成统一使用的视频模型(fixes-20261022-2):直接读写 store 级 videoModel——
@@ -257,6 +280,13 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
   // 批量目标是否包含已生成片段：勾选后全量强制重新生成（导入旧项目/换模型重出场景），
   // 衍生片段按队列顺序衔接，前序重出完成后自动用新视频截尾帧
   const [batchIncludeGenerated, setBatchIncludeGenerated] = useState(false);
+
+  // 批量语音播报开关（2026-11-08）：
+  // 勾选后批量生成的每个片段出结果时（片段 tab 绿点出现的那一刻）播报
+  // 「片段N已经生成完毕」，整批结束再播报一次汇总。
+  // 开关持久化在 localStorage：批量队列刷新后会自动续跑，开关不持久化会让播报静默失效。
+  const voiceAnnounceEnabled = useVoiceAnnounceStore((s) => s.enabled);
+  const setVoiceAnnounceEnabled = useVoiceAnnounceStore((s) => s.setEnabled);
 
   // 分辨率选项：按所选视频模型 model.json supports.resolutions 生成（如 Seedance 2.5 的 480p/720p）
   const resolutionOptions = useMemo(
@@ -401,6 +431,35 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
         useLoadingStore.getState().hide();
       }
     }
+  };
+
+  // 批量 IR 预热（与「批量生成视频」内的预热同源）：把目标片段的 H3 Context-IR 优化
+  // 提前跑好并缓存，随后批量生成视频时 adapter 直接复用、无需逐片段等待 IR（20~95s/个）。
+  // 与批量生成视频同一模型口径：先统一目标片段模型为下拉框所选模型，保证预热签名与
+  // 后续提交一致（否则预热了旧模型的 IR，批量生成统一模型后签名失配还得重跑）。
+  const handleBatchPrewarmIr = () => {
+    const targetEpisodes = episodes.filter((ep) => batchIncludeGenerated || !ep.generatedVideoUrl);
+    if (targetEpisodes.length === 0) {
+      message.warning(batchIncludeGenerated ? '没有可预热的片段' : '所有片段视频已生成，无需预热');
+      return;
+    }
+    const projectId = useWorkflowStore.getState().currentProjectId;
+    if (!projectId) {
+      message.warning('项目未加载，无法预热 IR');
+      return;
+    }
+    if (batchVideoModel) {
+      targetEpisodes.forEach((ep) => {
+        if (ep.model !== batchVideoModel) {
+          useWorkflowStore.getState().updateEpisode(ep.id, { model: batchVideoModel });
+        }
+      });
+      if (selectedVideoModel !== batchVideoModel) setVideoModel(batchVideoModel);
+    }
+    const items = targetEpisodes.map((ep) => ({ episodeId: ep.id, title: ep.title || '未命名片段' }));
+    // 实际预热范围由 prewarmH3IrItems 内部按 model.supports.context_ir 过滤（非 H3 模型自动跳过）
+    prewarmH3IrItems(items, projectId, '手动批量预热');
+    message.info('已发起批量 IR 预热，进度见任务面板「IR优化」条目（仅 H3 Context-IR 模型生效）');
   };
 
   // 批量合规审核 dialog 的尾帧图清单：首帧参考衍生片段的尾帧作图1提交，须随 dialog 送审
@@ -664,26 +723,68 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
                     <span className="text-xs text-text-secondary">包含已生成</span>
                   </Checkbox>
                 </Tooltip>
+                <Tooltip title="勾选后批量生成时语音播报：每个片段生成完毕（片段 tab 出现绿点）播报「片段N已经生成完毕」，全部生成完毕后播报一次；语音用 TTS 生成，已生成过的同一句直接复用缓存文件播放">
+                  <Checkbox
+                    checked={voiceAnnounceEnabled}
+                    onChange={(e) => setVoiceAnnounceEnabled(e.target.checked)}
+                  >
+                    <span className="text-xs text-text-secondary">语音播报</span>
+                  </Checkbox>
+                </Tooltip>
+                {/* 试听：不跑批量也能立刻听到播报效果（首个片段要等十几分钟才有真实播报） */}
+                <Tooltip title="试听播报效果">
+                  <Button
+                    size="small"
+                    type="text"
+                    onClick={() => void announce('片段1已经生成完毕', { force: true })}
+                    icon={<Volume2 size={14} />}
+                    className="text-text-muted hover:text-accent-primary"
+                  />
+                </Tooltip>
                 {isBatchGenerating ? (
-                  <Button
-                    type="primary"
-                    danger
-                    onClick={handleStopBatchGenerate}
-                    icon={<Square size={16} />}
-                    className="bg-red-500 border-0"
-                  >
-                    停止生成
-                  </Button>
+                  <div className="flex items-center gap-2 max-md:flex-wrap">
+                    {batchProgress && (
+                      <span
+                        className="text-xs text-text-secondary"
+                        data-testid="batch-queue-progress"
+                        title="批量队列按片段顺序逐个生成，上一片段出结果才提交下一片段（单片段 H3 720p 约 10~45 分钟）。刷新页面不会中断批量，会自动续跑。"
+                      >
+                        批量生成中 {batchProgress.currentNo}/{batchProgress.total}
+                        {batchProgress.currentTitle ? ` · ${batchProgress.currentTitle}` : ''}
+                        {batchProgress.pending > 0 ? ` · 后续还有 ${batchProgress.pending} 个` : ''}
+                      </span>
+                    )}
+                    <Button
+                      type="primary"
+                      danger
+                      onClick={handleStopBatchGenerate}
+                      icon={<Square size={16} />}
+                      className="bg-red-500 border-0"
+                    >
+                      停止生成
+                    </Button>
+                  </div>
                 ) : (
-                  <Button
-                    type="primary"
-                    onClick={handleBatchGenerate}
-                    disabled={!batchVideoModel || (generatedCount === totalCount && !batchIncludeGenerated)}
-                    icon={<Play size={16} />}
-                    className="bg-accent-success border-0"
-                  >
-                    批量生成视频
-                  </Button>
+                  <>
+                    <Tooltip title="提前把目标片段的 H3 Context-IR 优化跑好并缓存，批量生成视频时直接复用、无需逐片段等待 IR（仅 H3 Context-IR 模型生效）">
+                      <Button
+                        onClick={handleBatchPrewarmIr}
+                        disabled={!batchVideoModel || (generatedCount === totalCount && !batchIncludeGenerated)}
+                        icon={<Zap size={16} />}
+                      >
+                        批量IR预热
+                      </Button>
+                    </Tooltip>
+                    <Button
+                      type="primary"
+                      onClick={handleBatchGenerate}
+                      disabled={!batchVideoModel || (generatedCount === totalCount && !batchIncludeGenerated)}
+                      icon={<Play size={16} />}
+                      className="bg-accent-success border-0"
+                    >
+                      批量生成视频
+                    </Button>
+                  </>
                 )}
               </div>
             </div>

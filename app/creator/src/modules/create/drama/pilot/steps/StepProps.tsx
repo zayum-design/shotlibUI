@@ -83,7 +83,10 @@ export default function StepProps() {
     try {
       const data = await runTask<GenerateImageData>({
         type: 'prop-image',
-        name: `道具图 · ${p.name}`,
+        // 条目名/模型/提示词与 PC 同口径（任务面板两端长得一样，2026-11-07）
+        name: `生成道具图片: ${p.name}`,
+        modelVariant: imageModel,
+        prompt: p.imagePrompt,
         submit: () => generateImageApi(buildBody()),
       })
       patchProp({ imageUrls: data.images, imageAssetIds: data.assetIds ?? [] })

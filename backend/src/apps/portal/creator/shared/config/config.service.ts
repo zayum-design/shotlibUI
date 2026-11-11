@@ -1,6 +1,24 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
+/** OSS 存储配置（对外访问用；上传走官方 endpoint 签名） */
+export interface OssStorageConfig {
+  region: string;
+  bucket: string;
+  accessKeyId: string;
+  accessKeySecret: string;
+  /** SDK 上传端点（官方 endpoint），用于签名请求 */
+  endpoint: string;
+  /** 自定义域名（对外访问用）；留空则使用默认域名 */
+  customDomain?: string;
+  /**
+   * 导入转存允许的额外来源 origin（跨实例/跨 bucket 导入旧数据用）。
+   * 由 OSS_TRANSFER_SOURCE_ORIGINS（逗号分隔）配置。
+   */
+  transferSourceOrigins?: string[];
+  enabled: boolean;
+}
+
 @Injectable()
 export class AppConfigService {
   constructor(private configService: ConfigService) {}
@@ -86,8 +104,20 @@ export class AppConfigService {
     return this.configService.get('storage.s3');
   }
 
-  getOSSConfig() {
-    return this.configService.get('storage.oss');
+  getOSSConfig(): OssStorageConfig {
+    // 配置缺失时返回 disabled 的空配置，调用方无需处理 undefined
+    return (
+      this.configService.get<OssStorageConfig>('storage.oss') ?? {
+        region: '',
+        bucket: '',
+        accessKeyId: '',
+        accessKeySecret: '',
+        endpoint: '',
+        customDomain: '',
+        transferSourceOrigins: [],
+        enabled: false,
+      }
+    );
   }
 
   // 通用配置获取方法

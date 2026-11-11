@@ -34,6 +34,7 @@ export function buildGenerateAvatarRequestBody(
   async?: boolean,
   episodeNumber?: number,
   referenceAvatarUrl?: string,
+  overwriteAssetId?: string,
 ): any {
   return {
     avatarPrompt,
@@ -44,6 +45,8 @@ export function buildGenerateAvatarRequestBody(
     projectId: getProjectId(),
     episodeNumber,
     referenceAvatarUrl,
+    // 重新生成时携带旧资产 ID：新图覆盖写回同一存储地址（不产生新 URL）
+    overwriteAssetId,
   };
 }
 
@@ -86,6 +89,7 @@ export function buildRegenerateViewRequestBody(
   preview?: boolean,
   async?: boolean,
   episodeNumber?: number,
+  overwriteAssetId?: string,
 ): any {
   return {
     index,
@@ -96,6 +100,8 @@ export function buildRegenerateViewRequestBody(
     async,
     projectId: getProjectId(),
     episodeNumber,
+    // 重新生成时携带旧资产 ID：新图覆盖写回同一存储地址（不产生新 URL）
+    overwriteAssetId,
   };
 }
 
@@ -162,12 +168,13 @@ export async function generateAvatarApi(
   async?: boolean,
   episodeNumber?: number,
   referenceAvatarUrl?: string,
+  overwriteAssetId?: string,
 ): Promise<ApiResponse<GenerateAvatarResponse>> {
   const url = buildUrl(API_ENDPOINTS.CHARACTER_AVATAR, { id: characterId });
 
   return apiRequest<ApiResponse<GenerateAvatarResponse>>(url, {
     method: 'POST',
-    body: buildGenerateAvatarRequestBody(avatarPrompt, model, globalPrompt, preview, async, episodeNumber, referenceAvatarUrl),
+    body: buildGenerateAvatarRequestBody(avatarPrompt, model, globalPrompt, preview, async, episodeNumber, referenceAvatarUrl, overwriteAssetId),
     timeout,
   });
 }
@@ -237,6 +244,7 @@ export async function regenerateViewApi(
   preview?: boolean,
   async?: boolean,
   episodeNumber?: number,
+  overwriteAssetId?: string,
 ): Promise<ApiResponse<RegenerateViewResponse>> {
   const url = buildUrl(API_ENDPOINTS.CHARACTER_VIEW_REGENERATE, {
     characterId,
@@ -245,7 +253,7 @@ export async function regenerateViewApi(
 
   return apiRequest<ApiResponse<RegenerateViewResponse>>(url, {
     method: 'POST',
-    body: buildRegenerateViewRequestBody(index, model, globalPrompt, aspectRatio, preview, async, episodeNumber),
+    body: buildRegenerateViewRequestBody(index, model, globalPrompt, aspectRatio, preview, async, episodeNumber, overwriteAssetId),
   });
 }
 
@@ -293,6 +301,8 @@ export interface GenerateCharacterPortraitRequest {
   aspectRatio?: string;
   preview?: boolean;
   async?: boolean;
+  /** 重新生成时携带旧资产 ID：新图覆盖写回同一存储地址（不产生新 URL） */
+  overwriteAssetId?: string;
 }
 
 export interface GenerateCharacterPortraitResponse {
@@ -311,7 +321,10 @@ export interface GenerateCharacterPortraitResponse {
  */
 export async function generateCharacterPortraitApi(
   characterId: string,
-  request: GenerateCharacterPortraitRequest & { episodeNumber?: number },
+  request: GenerateCharacterPortraitRequest & {
+    episodeNumber?: number;
+    overwriteAssetId?: string;
+  },
 ): Promise<GenerateCharacterPortraitResponse> {
   const url = buildUrl(API_ENDPOINTS.CHARACTER_PORTRAIT, { id: characterId });
   return apiRequest<GenerateCharacterPortraitResponse>(url, {

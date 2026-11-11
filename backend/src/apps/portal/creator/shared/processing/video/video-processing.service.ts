@@ -146,6 +146,39 @@ export class VideoProcessingService {
   /** queryTaskStatus 专用单例 Logger：避免每次查询新建 Logger（轮询高频路径） */
   private readonly queryLogger = new Logger('VideoProcessingService');
 
+  /**
+   * 轮询预算(按变体声明,默认全局 2 小时)
+   *
+   * 变体可在 model.json 声明 polling_timeout_ms 覆盖。慢速变体(高分辨率/高步数/长时长)
+   * 单条生成时间可能超过默认上限——超时会被判失败,而远端仍在生成、结果无人收集
+   * (=白耗 GPU,正是 VIDEO_POLLING_CONFIG 注释里「曾因 30 分钟上限误杀」的同类故障)。
+   *
+   * 公共层只读取声明值,**不含任何厂商特判**;具体数值由各厂商写在自家 model.json 里。
+   */
+  private pollingConfigFor(modelId: string): {
+    interval: number;
+    maxAttempts: number;
+    timeout: number;
+  } {
+    const variant = this.modelConfigService?.findVariant?.(modelId) as
+      | { polling_timeout_ms?: number }
+      | undefined;
+    const declared = Number(variant?.polling_timeout_ms);
+    const timeout =
+      Number.isFinite(declared) && declared > 0
+        ? declared
+        : VIDEO_POLLING_CONFIG.timeout;
+    return {
+      ...VIDEO_POLLING_CONFIG,
+      timeout,
+      // 次数上限随 timeout 同步放宽(取先到者),否则 timeout 放宽后次数先到、白白截断
+      maxAttempts: Math.max(
+        VIDEO_POLLING_CONFIG.maxAttempts,
+        Math.ceil(timeout / VIDEO_POLLING_CONFIG.interval),
+      ),
+    };
+  }
+
   /** 反 AI 味指令缓存：undefined=未加载，''=加载失败（优雅降级不追加） */
   private antiAiDirective?: string;
   /** 视频禁止项缓存：undefined=未加载，''=加载失败（优雅降级不追加） */
@@ -245,7 +278,7 @@ export class VideoProcessingService {
           },
           options: {
             pollingMode: request.pollingMode || PollingMode.SERVER_SIDE,
-            pollingConfig: { ...VIDEO_POLLING_CONFIG },
+            pollingConfig: this.pollingConfigFor(modelId),
             onTaskId: request.onTaskId,
           },
         };
@@ -275,7 +308,7 @@ export class VideoProcessingService {
           },
           options: {
             pollingMode: request.pollingMode || PollingMode.SERVER_SIDE,
-            pollingConfig: { ...VIDEO_POLLING_CONFIG },
+            pollingConfig: this.pollingConfigFor(modelId),
             onTaskId: request.onTaskId,
           },
         };
@@ -534,7 +567,7 @@ export class VideoProcessingService {
     );
     try {
       return await this.modelSDK.waitForCompletion(hooks.resumeTaskId, modelId, {
-        ...VIDEO_POLLING_CONFIG,
+        ...this.pollingConfigFor(modelId),
       });
     } catch (err: any) {
       // 续轮询失败仍保留 taskId，与提交失败路径一致，前端可凭 taskId 继续轮询

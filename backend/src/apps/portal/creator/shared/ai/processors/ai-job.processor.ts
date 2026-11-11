@@ -87,6 +87,8 @@ interface ReviewEpisodesJobData {
   episodes: any[];
   characters?: any[];
   requirement?: string;
+  /** 创作模式（可选）：注入模式叠加层，供审阅核对秒数分配与节奏 */
+  creationMode?: string;
 }
 
 interface GenerateAvatarJobData {
@@ -613,7 +615,7 @@ export class AiJobProcessor {
 
   @Process('review-episodes')
   async handleReviewEpisodes(job: Job<ReviewEpisodesJobData>) {
-    const { modelId, mode, script, episodes, characters, requirement } =
+    const { modelId, mode, script, episodes, characters, requirement, creationMode } =
       job.data;
     this.logger.log(`[Job ${job.id}] Starting review-episodes, mode: ${mode}`);
     const startTime = Date.now();
@@ -626,6 +628,7 @@ export class AiJobProcessor {
             episodes: episodes || [],
             characters,
             requirement: requirement || '',
+            creationMode,
           },
         );
         const duration = Date.now() - startTime;
@@ -638,6 +641,7 @@ export class AiJobProcessor {
         script,
         episodes: episodes || [],
         characters,
+        creationMode,
       });
       const duration = Date.now() - startTime;
       this.logger.log(

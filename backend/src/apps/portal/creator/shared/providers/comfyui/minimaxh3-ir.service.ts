@@ -45,7 +45,9 @@ import {
  * 把 ComfyUI 自定义节点 MiniMaxH3ContextIR(comfyui-nodes/shotlib-h3-context-ir)的功能
  * 搬进厂商层:comfyui-video.adapter submit() 提交前调用 resolveForSubmit() 在本地完成优化,
  * 结果存 minimaxh3_prompt_cache 专用表(一行一片段,ir_processed 标志 + 提示词快照):
- * - 命中(已优化且快照/变体/时长/画幅/后端一致) → 直接复用,不占用 ComfyUI 工作流与 GPU 排队
+ * - 命中(已优化且快照/时长/画幅/参考媒体签名一致、后端一致、模型**同族**) → 直接复用,
+ *   不占用 ComfyUI 工作流与 GPU 排队(2026-11-07 起模型维度按「IR 输入族」判,不再按精确变体 id:
+ *   同族变体 IR 输入逐字节相同,换变体不再重跑一次付费 IR)
  * - 未命中 → 按 IR_BACKEND 路由到对应后端优化 → 写表;片段提示词修改(reset 端点或快照
  *   不一致)→ 重新优化
  *
@@ -370,6 +372,61 @@ export function assembleMinimaxH3IrInputs(opts: {
   return { prompt, ratio, duration, imageUrls, imageRoles, imagesSig };
 }
 
+/**
+ * IR 输入族(2026-11-07 新增):决定 IR 输入组装方式的最小维度。
+ *
+ * IR 的输入(assembleMinimaxH3IrInputs)只由两件事决定:
+ * ① 「族」(isFl2v / isR2v)——决定标签转换([图片N]→<Picture N>)、画幅决策(fl2v/r2v 恒 adaptive)、
+ *    参考媒体组装(fl2v=首尾帧 / r2v=参考图 / t2v=无);
+ * ② 提示词 / 时长 / 画幅 / 参考媒体本身。
+ *
+ * **族与具体变体 id 无关**:h3-r2v / h3-r2v-accel / h3-r2v-hd / h3-r2v-turbo /
+ * h3-r2v-optimized / h3-r2v-turbo-fast 六个变体的 workflow 模板里 r2v 节点结构逐字相同
+ * → 同族变体之间 IR 输入逐字节相同 → IR 产物可互相复用。
+ *
+ * 修法由来:缓存可用性判定此前用「精确变体 id」比 model_variant,于是换视频模型变体
+ * (哪怕只是 r2v → r2v-accel)必然判失效 → 每片段真实重跑一次 IR(¥5-7/片段、20~95s)。
+ * 实测 stable 11 月 986 次 IR preprocess 请求里,24 次由变体切换触发
+ * (22 次为 r2v→r2v-accel,reprocess=false,即用户并未要求重优化)——纯属白跑。
+ */
+export type IrModelClass = 'r2v' | 'fl2v' | 't2v' | 'unknown';
+
+/**
+ * 由 workflow 模板推导 IR 输入族(权威口径:与 buildInputs 的 isFl2v/isR2v 判定**逐行同构**)。
+ * 模板缺失 → 'unknown'(调用方按保守口径处理:退回精确变体 id 比较,不跨族复用)。
+ *
+ * ⚠️ 混合模板(同时含 r2v 与 load_first)→ 'unknown':
+ * buildInputs 里 isFl2v / isR2v 是各自独立算的,混合模板的真实组装是
+ * 「fl2v 的媒体组装 + r2v 的标签转换」的混合体,任何单一族都描述不了它 → 判 unknown(保守重跑)。
+ * 当前 10 个模板无一混合(h3-r2v* 只有 r2v;h3-fl2v 只有 load_first;h3-t2v 只有 i2v)。
+ */
+export function irModelClassFromTemplate(
+  template: Record<string, unknown> | null | undefined,
+): IrModelClass {
+  if (!template) return 'unknown';
+  const isFl2v = !!template['load_first'];
+  const isR2v = !!template['r2v'];
+  if (isFl2v && isR2v) return 'unknown'; // 混合模板:任何单一族都描述不了 → 保守
+  if (isR2v) return 'r2v';
+  if (isFl2v) return 'fl2v';
+  return 't2v';
+}
+
+/**
+ * 由 supports 能力位推导 IR 输入族(**前端同口径**,后端仅用于「前后端口径一致」校验)。
+ * 前端拿不到 workflow 模板,只能按 supports 推导;两侧口径必须一致,
+ * 否则前端可能误判「同族可跳过预热」而后端判失效 → IR 退化成「视频提交内同步跑」。
+ * 一致性由 minimaxh3-ir.model-class.spec.ts 固化(逐变体断言两侧相等)。
+ */
+export function irModelClassFromSupports(
+  supports: Record<string, any> | null | undefined,
+): IrModelClass {
+  if (!supports) return 'unknown';
+  if (supports.reference_image === true) return 'r2v';
+  if (supports.first_last_frame === true) return 'fl2v';
+  return 't2v';
+}
+
 @Injectable()
 export class MinimaxH3IrService {
   private readonly logger = new Logger('MinimaxH3IrService');
@@ -554,6 +611,46 @@ export class MinimaxH3IrService {
         '[MinimaxH3IrService] MINIMAXH3_IR_BACKEND=skill 但未配置 MINIMAXH3_IR_SKILL_MODEL,H3 片段将跳过 IR 用原始提示词直出',
       );
     }
+    // 2026-11-07 IR 输入族口径自检(启动即跑,只读,失败不影响主流程):
+    // 前端按 supports 推导族(irModelClassFromSupports),后端按 workflow 模板推导族
+    // (irModelClassFromTemplate)。两侧必须一致——否则前端可能误判「同族可跳过预热」
+    // 而后端判失效 → 该片段 IR 没跑 → 退化成「视频提交内同步跑 20~95s」。
+    try {
+      const mismatched: string[] = [];
+      const checked: string[] = [];
+      // 覆盖 comfyui provider 下**全部** context_ir 变体(含未启用):
+      // 未启用变体日后被启用时会带着潜在的口径不一致上线,届时再发现就晚了
+      const comfyVariants =
+        this.modelConfig.getProviderConfig('comfyui')?.variants ||
+        this.modelConfig.getEnabledVariants().filter(
+          (v) => this.modelConfig.findProviderByVariantId(v.id) === 'comfyui',
+        );
+      for (const v of comfyVariants) {
+        const supports = (v as { supports?: Record<string, any> }).supports;
+        if (supports?.context_ir !== true) continue;
+        const supportsClass = irModelClassFromSupports(supports);
+        const templateClass = this.irModelClassOf(v.id);
+        checked.push(`${v.id}=${templateClass}`);
+        if (supportsClass !== templateClass) {
+          mismatched.push(`${v.id}(supports=${supportsClass}/模板=${templateClass})`);
+        }
+      }
+      if (mismatched.length > 0) {
+        this.logger.warn(
+          `[MinimaxH3IrService] ⚠️ IR 输入族口径不一致(前端 supports 推导 vs 后端 workflow 模板推导): ${mismatched.join(', ')}` +
+            '——前端可能误判同族而跳过后端预热,IR 退化为视频提交内同步执行;请修正 model.json supports 或对应 workflow 模板',
+        );
+      } else {
+        this.logger.log(
+          `[MinimaxH3IrService] 2026-11-07 已加载: IR 缓存键的模型维度改为「IR 输入族」(r2v/fl2v/t2v)——` +
+            `同族换变体(如 r2v→r2v-accel)复用已有产物,不再每片段重跑一次付费 IR;跨族仍判失效重跑。族口径自检通过: ${checked.join(', ')}`,
+        );
+      }
+    } catch (e) {
+      this.logger.warn(
+        `[MinimaxH3IrService] IR 输入族口径自检失败(不影响主流程): ${(e as Error)?.message || e}`,
+      );
+    }
     if (IR_BACKEND === 'openh3') {
       if (!IR_OPENH3_URL) {
         this.logger.warn(
@@ -696,18 +793,46 @@ export class MinimaxH3IrService {
           `updated_at=${row.updated_at}`,
       );
       const missReasons: string[] = [];
-      if (!row.ir_processed) missReasons.push('ir_processed=false(提示词/帧被修改后未重新优化)');
-      const rowBackend = row.ir_backend || 'official';
-      if (rowBackend !== IR_BACKEND) {
-        missReasons.push(`IR 后端不同(表=${rowBackend} 现=${IR_BACKEND},切换后全量重跑一次)`);
-      }
+      // 2026-11-10 放宽:缓存复用仅保留结构级两项(提示词快照逐字一致 + 模型同族),
+      // 后端/时长/画幅/参考图签名/已优化标志这 5 项参数级判断已去掉,不再导致重跑。
       if (row.prompt_snapshot !== inputs.prompt) missReasons.push('prompt_snapshot 与现算不一致');
-      if (row.model_variant !== modelId) missReasons.push(`变体不同(表=${row.model_variant} 现=${modelId})`);
-      if (row.duration !== inputs.duration) missReasons.push(`时长不同(表=${row.duration} 现=${inputs.duration})`);
-      if ((row.ratio || '') !== (inputs.ratio || '')) missReasons.push(`画幅不同(表=${row.ratio || '(空)'} 现=${inputs.ratio || '(空)'})`);
-      if (row.images_sig !== inputs.imagesSig) missReasons.push('参考媒体签名不同(换了首/尾帧/参考图)');
+      if (!this.isSameIrModelClass(row.model_variant, modelId)) {
+        // 跨族(r2v↔fl2v)才算失效:IR 输入结构、产物格式完全不同,不可复用
+        missReasons.push(
+          `IR 输入族不同(表=${row.model_variant || '(空)'} 现=${modelId},` +
+            `族=${this.irModelClassOf(row.model_variant || '')}/${this.irModelClassOf(modelId)})`,
+        );
+      } else if (row.model_variant !== modelId) {
+        // 同族不同变体:不算失效,但把行内变体更新为当前变体(行始终反映"最近用哪个变体")
+        this.dbg(
+          `[resolveForSubmit] 表=${row.model_variant} 现=${modelId} 属同一 IR 输入族(${this.irModelClassOf(modelId)}),产物复用不重跑`,
+        );
+      }
+      // 产物非空守卫:去掉 ir_processed 判断后,失败片段(processed_prompt 为空)不能复用 null
+      if (!row.processed_prompt) missReasons.push('产物为空(从未成功),需重新优化');
       if (missReasons.length === 0) {
-        this.emit('log', `[IR复用] episode=${raw.episodeId} 命中已优化结果,跳过 MiniMax 调用`);
+        // 同族换变体复用:把行内变体刷成当前变体(2026-11-07),行始终反映"最近用哪个变体"
+        if (row.model_variant !== modelId) {
+          const from = row.model_variant;
+          // ⚠️ 用 update(只写一列)而非 save(会重读整行+逐列 diff,把并发写的列回滚成旧值:
+          // 强制重优化的 ir_processed=false / 在途任务的 pending_task_id / 新产物都可能被回滚);
+          // 且失败只告警不外溢——命中缓存本就不该因一次「锦上添花的字段刷新」失败而让整个视频任务报错
+          try {
+            await this.repo.update(row.id, { model_variant: modelId });
+            row.model_variant = modelId;
+          } catch (e) {
+            this.emit(
+              'warn',
+              `[IR复用] episode=${raw.episodeId} 行内变体刷新失败(不影响复用): ${(e as Error)?.message || e}`,
+            );
+          }
+          this.emit(
+            'log',
+            `[IR复用] episode=${raw.episodeId} 同族换变体复用已有产物(表=${from} 现=${modelId},族=${this.irModelClassOf(modelId)}),未重复调用 IR 模型`,
+          );
+        } else {
+          this.emit('log', `[IR复用] episode=${raw.episodeId} 命中已优化结果,跳过 MiniMax 调用`);
+        }
         return row.processed_prompt!;
       }
       this.dbg(`[resolveForSubmit] 表行不可用,重新优化: ${missReasons.join('; ')}`);
@@ -750,10 +875,9 @@ export class MinimaxH3IrService {
       ) {
         const snapshotMatch =
           row.prompt_snapshot === inputs.prompt &&
-          row.model_variant === modelId &&
-          row.duration === inputs.duration &&
-          (row.ratio || '') === (inputs.ratio || '') &&
-          row.images_sig === inputs.imagesSig;
+          // 同族换变体也算快照一致(2026-11-07):族内 IR 输入逐字节相同,旧在途任务结果可直接续用
+          // 2026-11-10 放宽:与缓存复用同口径,去掉时长/画幅/参考图签名比较
+          this.isSameIrModelClass(row.model_variant, modelId);
         if (snapshotMatch) {
           resumeTaskId = row.pending_task_id;
         } else {
@@ -916,6 +1040,26 @@ export class MinimaxH3IrService {
       });
       const rowProcessed = row ? row.ir_processed : undefined;
       if (this.isRowUsable(row, modelId, inputs)) {
+        // 同族换变体命中缓存:把行内变体更新为当前变体(2026-11-07)——
+        // 行始终反映「该产物最近被哪个变体复用」,IR 详情弹窗显示的模型才是当前模型。
+        // ⚠️ 用 update(只写一列)而非 save(见 resolveForSubmitCore 同处注释:save 会重读整行
+        // 并把并发写的列回滚成旧值);失败只告警,不影响本次 cached 判定。
+        if (row && row.model_variant !== modelId) {
+          const from = row.model_variant;
+          try {
+            await this.repo.update(row.id, { model_variant: modelId });
+            row.model_variant = modelId;
+          } catch (e) {
+            this.emit(
+              'warn',
+              `[IR复用] episode=${raw.episodeId} 行内变体刷新失败(不影响复用): ${(e as Error)?.message || e}`,
+            );
+          }
+          this.emit(
+            'log',
+            `[IR复用] episode=${raw.episodeId} 同族换变体复用已有产物(表=${from} 现=${modelId},族=${this.irModelClassOf(modelId)}),未重复调用 IR 模型`,
+          );
+        }
         this.dbg(`[preprocessEpisode] → cached(episode=${raw.episodeId} 已优化且快照一致)`);
         return 'cached';
       }
@@ -1007,23 +1151,60 @@ export class MinimaxH3IrService {
     };
   }
 
-  /** 行可用条件:已优化标志 + IR 后端一致 + 快照/变体/时长/画幅/参考媒体签名全部一致 */
+  /**
+   * 推导变体所属的 IR 输入族(权威口径:workflow 模板标志,与 buildInputs 同源)。
+   * 变体已下架 / 无 workflow / 模板文件缺失 → 'unknown'(保守:调用方退回精确 id 比较)。
+   */
+  private irModelClassOf(modelId: string): IrModelClass {
+    if (!modelId) return 'unknown';
+    try {
+      const variant = this.modelConfig.findVariant(modelId);
+      const workflowKey = variant?.workflow;
+      if (!workflowKey) return 'unknown';
+      return irModelClassFromTemplate(loadWorkflowTemplate(workflowKey));
+    } catch (e) {
+      this.dbg(`[IR族判定] 变体 ${modelId} 族推导失败: ${(e as Error)?.message || e}`);
+      return 'unknown';
+    }
+  }
+
+  /**
+   * 两个变体是否属同一 IR 输入族(同族 ⇒ IR 输入逐字节相同 ⇒ 产物可互相复用)。
+   *
+   * 2026-11-07 新增:此前按精确变体 id 比较 model_variant,换视频模型(哪怕只是
+   * r2v → r2v-accel 这类同族变体)必然判缓存失效 → 每片段真实重跑一次付费 IR。
+   *
+   * 保守口径:
+   * - 变体 id 完全相同 → 同族(快路径,零额外开销);
+   * - 任一侧族为 'unknown'(变体下架 / 模板缺失)→ 判不同 → 走重跑(宁可多跑一次,不误复用);
+   * - 否则按族相等判定。
+   */
+  private isSameIrModelClass(
+    storedModelId: string | null | undefined,
+    currentModelId: string,
+  ): boolean {
+    if (!storedModelId) return false;
+    if (storedModelId === currentModelId) return true;
+    const storedClass = this.irModelClassOf(storedModelId);
+    const currentClass = this.irModelClassOf(currentModelId);
+    if (storedClass === 'unknown' || currentClass === 'unknown') return false;
+    return storedClass === currentClass;
+  }
+
+  /** 行可用条件(2026-11-10 放宽):仅保留结构级两项——提示词快照逐字一致 + 模型同族。
+   * 后端/时长/画幅/参考图签名/已优化标志这 5 项参数级判断已去掉;产物非空是复用前提
+   * (去掉 ir_processed 后,失败片段 processed_prompt 为空,不能复用 null)。 */
   private isRowUsable(
     row: MinimaxH3PromptCacheEntity | null | undefined,
     modelId: string,
     inputs: MinimaxH3IrInputs,
   ): row is MinimaxH3PromptCacheEntity {
-    const rowBackend = row?.ir_backend || 'official';
-    const backendOk = rowBackend === IR_BACKEND;
     return (
       !!row &&
-      row.ir_processed &&
-      backendOk &&
+      !!row.processed_prompt &&
       row.prompt_snapshot === inputs.prompt &&
-      row.model_variant === modelId &&
-      row.duration === inputs.duration &&
-      (row.ratio || '') === (inputs.ratio || '') &&
-      row.images_sig === inputs.imagesSig
+      // 模型维度按「IR 输入族」判(2026-11-07):同族变体(r2v/r2v-accel/r2v-turbo…)IR 输入相同,产物可复用
+      this.isSameIrModelClass(row.model_variant, modelId)
     );
   }
 

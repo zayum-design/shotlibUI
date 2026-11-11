@@ -35,6 +35,48 @@ export function hasValidWorkflowData(state: WorkflowState): boolean {
   return !!hasContent;
 }
 
+/**
+ * OSS 自定义域名（构建期注入，必须与后端 OSS_CUSTOM_DOMAIN 一致）。
+ * 绑定 CNAME 后 OSS 地址不再含 aliyuncs.com，需显式识别，否则已同步的素材
+ * 会被误判为「未同步」，导致每次保存都把全部素材重新上传一遍。
+ */
+const OSS_CUSTOM_DOMAIN = (import.meta.env.VITE_OSS_CUSTOM_DOMAIN || '').trim();
+
+/** 归一化站点根地址：去空白、去末尾斜杠、补 https:// 协议（与后端 normalizeCloudBaseUrl 同构） */
+function normalizeCloudBaseUrl(raw: string): string {
+  const value = (raw || '').trim();
+  if (!value) return '';
+  const withScheme = value.includes('://') ? value : `https://${value}`;
+  return withScheme.replace(/\/+$/, '');
+}
+
+/**
+ * 判断 URL 是否指向指定的自定义域名（与后端 isCustomDomainUrl 同构）：
+ * hostname 精确比对（防 cdn.x.com.evil.com 这类后缀伪装），
+ * 自定义域名带路径前缀时路径也必须命中该前缀——前后端口径必须一致，
+ * 否则后端认得、前端不认，仍会退化成每次保存全量重传。
+ */
+function isCustomDomainUrl(url: string, domain: string): boolean {
+  const base = normalizeCloudBaseUrl(domain);
+  if (!base || !url) return false;
+  let target: URL;
+  let baseUrl: URL;
+  try {
+    target = new URL(url);
+    baseUrl = new URL(base);
+  } catch {
+    return false;
+  }
+  if (target.hostname.toLowerCase() !== baseUrl.hostname.toLowerCase()) {
+    return false;
+  }
+  const basePath = baseUrl.pathname.replace(/\/+$/, '');
+  if (basePath && !target.pathname.startsWith(basePath)) {
+    return false;
+  }
+  return true;
+}
+
 /** 判断 URL 是否为尚未同步到云端的临时地址 */
 export function isUnsyncedImageUrl(url: string | undefined): boolean {
   if (!url || !url.startsWith('http')) return false;
@@ -42,6 +84,8 @@ export function isUnsyncedImageUrl(url: string | undefined): boolean {
   if (url.includes('aliyuncs.com')) return false;
   if (url.includes('amazonaws.com')) return false;
   if (url.includes('cos.')) return false;
+  // OSS 自定义域名地址已同步（绑定 CNAME 后不再含 aliyuncs.com）
+  if (isCustomDomainUrl(url, OSS_CUSTOM_DOMAIN)) return false;
   // 本地 uploads 目录 URL（来自 AiAssetProxyService.uploadToLocal）已可访问，无需同步
   if (url.includes('/uploads/ai-assets/')) return false;
   // workspace API URL 已可通过 WorkspaceController 访问，无需同步

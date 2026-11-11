@@ -85,7 +85,10 @@ export default function StepScenes() {
     try {
       const data = await runTask<GenerateImageData>({
         type: 'scene-image',
-        name: `场景图 · ${sc.name}`,
+        // 条目名/模型/提示词与 PC 同口径（任务面板两端长得一样，2026-11-07）
+        name: `生成场景图片: ${sc.name}`,
+        modelVariant: imageModel,
+        prompt: sc.imagePrompt,
         submit: () => generateImageApi(buildBody()),
       })
       patchScene({ imageUrls: data.images, imageAssetIds: data.assetIds ?? [] })
@@ -109,7 +112,9 @@ export default function StepScenes() {
     try {
       const data = await runTask<GenerateImageData>({
         type: 'scene-image',
-        name: `场景单张重生成 · ${sc.name} #${i + 1}`,
+        name: `生成场景图片: ${sc.name}`,
+        modelVariant: imageModel,
+        prompt: sc.imagePrompt,
         submit: () => generateImageApi(buildBody({ numImages: 1, referenceImages: [currentUrl] })),
       })
       const newUrl = data.images[0]

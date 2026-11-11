@@ -1,0 +1,120 @@
+{
+ "id": "h3c",
+ "name": "H3C 本地推理",
+ "description": "本机 h3.c 命令行 MiniMax-H3 推理引擎(Apple Metal),不依赖 HTTP 服务。环境变量 H3C_BINARY_PATH 指定 h3 二进制、H3C_MODEL_DIR 指定模型目录(默认 /Volumes/Python/h3.c/h3 与 /Volumes/Python/h3.c/MiniMax-H3)",
+ "apiDocUrl": "https://github.com/antirez/h3.c",
+ "referenceNoteStyle": "indexed",
+ "config": {
+  "proxyDefault": false
+ },
+ "variants": [
+  {
+   "id": "h3c-r2v",
+   "name": "[H3C]参考生视频 标准版",
+   "type": "video",
+   "baseUrl": "",
+   "description": "本机 h3.c Ref2VA 参考生视频,官方默认采样参数(20 步/reuse 2/45 层)。因 MPS attention 内核上限,480p 档时长限 2~3 秒(长片请分段)",
+   "enabled": true,
+   "async": true,
+   "steps": 20,
+   "reuse": 2,
+   "layers": 45,
+   "duration": {
+    "min": 1,
+    "max": 3,
+    "default": 2,
+    "allowAuto": false
+   },
+   "supports": {
+    "text_to_video": true,
+    "reference_image": true,
+    "reference_image_max_count": 9,
+    "reference_video": true,
+    "reference_video_max_count": 3,
+    "seed": true,
+    "ratio": true,
+    "duration": true,
+    "resolution": true,
+    "resolutions": [
+     "480p",
+     "768p"
+    ],
+    "requires_compliance": false
+   },
+   "priceType": "free",
+   "concurrent_limit": 1,
+   "recommended": true
+  },
+  {
+   "id": "h3c-r2v-fast",
+   "name": "[H3C]参考生视频 快速版",
+   "type": "video",
+   "baseUrl": "",
+   "description": "本机 h3.c 参考生视频快速档(8 步/reuse 3/40 层,速度优先,画质略降,固定 480p)",
+   "enabled": true,
+   "async": true,
+   "steps": 8,
+   "reuse": 3,
+   "layers": 40,
+   "duration": {
+    "min": 1,
+    "max": 3,
+    "default": 2,
+    "allowAuto": false
+   },
+   "supports": {
+    "text_to_video": true,
+    "reference_image": true,
+    "reference_image_max_count": 9,
+    "reference_video": true,
+    "reference_video_max_count": 3,
+    "seed": true,
+    "ratio": true,
+    "duration": true,
+    "resolution": true,
+    "resolutions": [
+     "480p"
+    ],
+    "requires_compliance": false
+   },
+   "priceType": "free",
+   "concurrent_limit": 1
+  },
+  {
+   "id": "h3c-r2v-hd",
+   "name": "[H3C]参考生视频 高清版",
+   "type": "video",
+   "baseUrl": "",
+   "description": "本机 h3.c 参考生视频高清档(40 步/reuse 1/50 层,短边 768 原生画布;MPS 上限下限 2 秒,耗时长)",
+   "enabled": true,
+   "async": true,
+   "steps": 40,
+   "reuse": 1,
+   "layers": 50,
+   "polling_timeout_ms": 28800000,
+   "duration": {
+    "min": 1,
+    "max": 2,
+    "default": 2,
+    "allowAuto": false
+   },
+   "supports": {
+    "text_to_video": true,
+    "reference_image": true,
+    "reference_image_max_count": 9,
+    "reference_video": true,
+    "reference_video_max_count": 3,
+    "seed": true,
+    "ratio": true,
+    "duration": true,
+    "resolution": true,
+    "resolutions": [
+     "768p"
+    ],
+    "requires_compliance": false
+   },
+   "priceType": "free",
+   "concurrent_limit": 1
+  }
+ ]
+}

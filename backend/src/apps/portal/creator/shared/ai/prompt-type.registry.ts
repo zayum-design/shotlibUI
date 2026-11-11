@@ -182,8 +182,9 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
     requiredVars: ['scenes', 'characters'],
   },
   'drama/episode-prompt-review': {
-    description: '片段提示词校验审阅（含连续性/AI 味维度）',
-    requiredVars: ['characters', 'episodes'],
+    description:
+      '片段提示词校验审阅（含连续性/AI 味/视线锚定/微表情强度/秒数节奏维度；episodeModeGuide 可选——有则按创作模式核对节奏）',
+    requiredVars: ['characters', 'episodes', 'episodeModeGuide'],
   },
   'drama/episode-prompt-modify': {
     description: '片段提示词修改（JSON 输出，含镜头合同/反 AI 味约束）',
@@ -191,7 +192,7 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
       directingCore: 'drama/shared/DIRECTING_CORE',
       shotLanguage: 'drama/shared/SHOT_LANGUAGE',
     },
-    requiredVars: ['characters', 'episodes', 'requirement'],
+    requiredVars: ['characters', 'episodes', 'requirement', 'episodeModeGuide'],
   },
   'drama/video-negatives': {
     description: '视频生成禁止项（追加到视频提示词末尾）',

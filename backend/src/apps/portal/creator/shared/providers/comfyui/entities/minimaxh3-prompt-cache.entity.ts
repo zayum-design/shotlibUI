@@ -4,7 +4,8 @@ import { Entity, PrimaryGeneratedColumn, Column, CreateDateColumn, UpdateDateCol
  * MiniMax H3 Context-IR 提示词优化专用表(minimaxh3 前缀,厂商隔离)
  *
  * 一行一个片段:adapter 提交视频前本地调 MiniMax Context-IR 优化提示词,结果落本表。
- * - ir_processed=true 且 提示词快照/变体/时长/画幅 与本次提交一致 → 直接复用 processed_prompt
+ * - ir_processed=true 且 提示词快照/时长/画幅/参考媒体签名 一致、且模型**同族**
+ *   (2026-11-07 起模型维度按「IR 输入族 r2v/fl2v/t2v」判,不再按精确变体 id)→ 复用 processed_prompt
  * - 片段提示词被修改(前端调 reset 端点,或快照比对不一致) → ir_processed=false,下次生成重新优化
  * 表由 TypeORM synchronize 自动创建,无 migration。
  */
@@ -18,7 +19,14 @@ export class MinimaxH3PromptCacheEntity {
   @Column({ type: 'varchar', length: 100, name: 'episode_id' })
   episode_id: string;
 
-  /** 模型变体 id(minimax-h3-*);切换模型视为失效条件之一 */
+  /**
+   * 模型变体 id(minimax-h3-*)
+   *
+   * 2026-11-07 起**不再**以「精确变体 id」作为行可用性判定条件:
+   * 行可用性按「IR 输入族」(r2v/fl2v/t2v)判 —— 同族变体(r2v / r2v-accel / r2v-turbo …)
+   * 的 IR 输入逐字节相同,产物可互相复用,换变体不该重跑 IR。
+   * 本列记录「该产物最近被哪个变体复用」(缓存命中时刷成当前变体),仅供展示与导入侧重算参考。
+   */
   @Column({ type: 'varchar', length: 64, name: 'model_variant' })
   model_variant: string;
 

@@ -290,6 +290,13 @@ export const projectSyncApi = {
     );
   },
 
+  /** 清理本项目已废弃的旧资产文件：返回 { scanned, kept, deleted, failed[] } */
+  async cleanupOrphanAssets(projectId: string, req: { projectType?: string } = {}) {
+    return unpack<{ scanned: number; kept: number; deleted: number; failed: string[]; mode: string; prefix: string }>(
+      projectSyncApiRaw.cleanupOrphanAssets(projectId, req),
+    );
+  },
+
   async resolveImageAssets(projectId: string, req: { asset_ids: string[] }) {
     const result = await unpack<Record<string, { url: string; thumbnailUrl?: string; status: string; assetType: string; metadata?: Record<string, any>; data?: Record<string, any> }>>(projectSyncApiRaw.resolveImageAssets(projectId, req));
     // 合并填充 image_asset.data 缓存（同时记录解析出的本地地址 __local_url，

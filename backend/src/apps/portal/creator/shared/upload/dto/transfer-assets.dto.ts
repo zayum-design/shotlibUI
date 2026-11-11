@@ -46,9 +46,13 @@ export class TransferAssetsRequestDto {
   @IsString()
   projectType?: string;
 
-  @ApiProperty({ type: () => TransferAssetItemDto, isArray: true, description: '待转存附件列表（≤200 条）' })
+  @ApiProperty({ type: () => TransferAssetItemDto, isArray: true, description: '待转存附件列表（≤500 条）' })
   @IsArray()
-  @ArrayMaxSize(200)
+  // 上限从 200 放宽到 500：前端按「条目数」切批（≤150），但同一 URL 会被多个
+  // 持有者引用（项目级角色表 + 各分集副本），展开后条目数可能是唯一 URL 数的
+  // 2~3 倍 —— 超过 200 时 ValidationPipe 直接 400，**整批附件一条都转存不了**
+  // （实测 stable 一次导入 250 条 → 400 → 图片资产零转存）。
+  @ArrayMaxSize(500)
   @ValidateNested({ each: true })
   @Type(() => TransferAssetItemDto)
   assets: TransferAssetItemDto[];

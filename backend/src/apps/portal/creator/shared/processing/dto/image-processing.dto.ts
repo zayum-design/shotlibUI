@@ -250,6 +250,15 @@ export class ImageProcessingRequest {
 
   @ApiPropertyOptional({
     description:
+      '要覆盖的旧图片资产 ID（重新生成时传入）：新图覆盖写回同一存储地址，复用旧 assetId，不产生新 URL',
+    example: 'a1b2c3d4-...',
+  })
+  @IsString()
+  @IsOptional()
+  overwriteAssetId?: string;
+
+  @ApiPropertyOptional({
+    description:
       '异步模式：true 且队列可用时立即返回 Bull jobId（生成在队列执行），' +
       '前端凭 jobId 轮询；false/队列不可用时保持同步返回',
     example: true,

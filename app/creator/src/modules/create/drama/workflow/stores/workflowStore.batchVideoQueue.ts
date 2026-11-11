@@ -18,15 +18,22 @@ import {
   buildEpisodeVideoSubmitRequest,
   prewarmH3IrItems,
   clearCancelledGenerationFlags,
+  // 失联检测判据：片段是否还有轮询链在跑（2026-11-07 起该表在 episode.video 侧维护）
+  isEpisodeVideoChainActive,
   type EpisodeVideoSubmitPlan,
 } from './workflowStore.episode.video';
 // fixes-20261024-1: IR 任务条目生命周期已提取到 workflowStore.irEntry.ts(模块级共享,
 // 供批量预热/单片段生成/面板重试三条路径共用),本文件闭包内原定义已删除。
 import { clearVideoQueueApi } from '../api/aiJobApi';
+import { announceEpisodeDone, announceBatchFinished } from '../voice/voiceAnnouncer';
 import type { WorkflowState } from './workflowStore';
 import { message } from '../../../../../shared/utils/message';
 import { workerSleep } from '../../../../../shared/utils/workerTimer';
-import { launchIrEntry, irPrewarmedThisSession, isIrEntryAccepted } from './workflowStore.irEntry';
+import {
+  launchIrEntry,
+  irModelClassOf,
+  isIrEntryAccepted,
+} from './workflowStore.irEntry';
 
 type SetFn = (partial: Partial<WorkflowState> | ((state: WorkflowState) => Partial<WorkflowState>)) => void;
 type GetFn = () => WorkflowState;
@@ -51,12 +58,91 @@ export interface BatchVideoQueue {
   currentIndex: number;
   status: 'running' | 'stopped' | 'completed';
   startedAt: number;
+  /**
+   * 最近一次活跃时间（每次持久化时刷新，2026-11-08）。
+   *
+   * 用途：页面刷新后判断「这条队列是不是刚刚还在跑」——
+   * 刚跑过（≤ AUTO_RESUME_WINDOW_MS）说明用户的意图仍然是新鲜的（刷新是误操作），
+   * 自动续跑；很久没动过则必须先问一句（避免隔天打开项目就自动提交一批视频）。
+   * 只看 startedAt 不准：批量可能已跑了几小时，但每一刻都在正常产出。
+   */
+  lastActivityAt?: number;
   /** 已被用户取消的片段（未提交的 runQueue 跳过，不再提交 API） */
   cancelledIds?: string[];
+  /**
+   * 建队阶段预检剔除的片段（衍生链断：前序无视频，注定失败）。
+   * 这些片段未入队 → 结束播报必须把它们计入「跳过」，
+   * 否则语音会说「全部片段已经生成完毕」而实际有片段没生成。
+   */
+  preSkipped?: { count: number; titles: string[] };
 }
 
 const storageKey = (projectId: string, episodeNumber: number) =>
   `shotlib:batch-video-queue:${projectId}:${episodeNumber}`;
+
+/**
+ * 「自动续跑」窗口（毫秒）：持久化队列最近一次活跃时间距今小于此值，
+ * 页面刷新后即自动续跑（刷新是误操作，用户「把这批视频生成完」的意图未变）。
+ * 超过此值仍需用户确认（隔天打开项目不该自动提交一批视频）。
+ */
+const AUTO_RESUME_WINDOW_MS = 30 * 60 * 1000;
+
+/**
+ * 单片段等待终态的最长时长（毫秒）。
+ *
+ * 取 6.5h，与前端自身的最坏预算对齐（Bull 链 maxWaitMs 3h + Phase2 maxAttempts 1080×10s=3h，
+ * 再加提交本身的耗时）。后端愿意等满 5h 的任务前端不该提前砍掉 —— 砍掉之后后端仍在生成、
+ * 费用已花，而晚到的结果会被「过期写回守卫」丢弃（片段已不是生成态）→ 纯浪费。
+ * 实测 H3 720p 的 15s 片段要 45+ 分钟，90min/2h/5h 都会砍掉合法的长片段。
+ *
+ * ⚠️ 这条上限是「批量只生成一个就停住」的最后一道兜底：
+ * 完成信号（片段 isGenerating 翻 false + 写回 URL）一旦丢失，
+ * waitEpisodeVideoDone 的等待就是无限的 → 队列永远不再提交后续片段。
+ * 注：现实的冻结场景由「失联检测(20s)」「轮询链停滞检测(180s)」提前收敛，
+ * 本上限只兜「链活着但远端一直没出结果」的极端情况。
+ */
+const EPISODE_WAIT_TIMEOUT_MS = 6.5 * 60 * 60 * 1000;
+
+/**
+ * 「片段生成中但无人认领」的连续宽限时间（毫秒）。
+ *
+ * 无人认领 = 任务面板里没有任何活跃条目（pending/running/polling）认领该片段。
+ * 正常路径下队列在提交前就建好了条目，条目在则有人管；条目消失只可能是
+ * 用户在任务面板点了「清空历史」或条目被删 → 轮询链随之退出 → 完成信号永远不会来。
+ * 连续超过该宽限即判失败并推进，绝不无限死等。
+ */
+const ORPHAN_GENERATING_GRACE_MS = 20 * 1000;
+
+/**
+ * 「条目还在但轮询链已死」的判定窗口（毫秒）。
+ *
+ * 僵尸条目：状态仍停在 polling/running（认领成立 → 上面的失联检测抓不到），
+ * 但真正的轮询链早已退出（条目被改状态/被删/链异常中止）。
+ * 活链每轮都会 `incrementPollCount`（Bull 阶段 5s 一拍、Phase2 10s 一拍），
+ * 所以「pollCount 长时间不增长」就是链已死的可观测征兆。
+ * 取 180s：提交请求本身可能同步跑 IR（20~95s）后才返回，那段时间还没有轮询。
+ */
+const POLL_PROGRESS_STALL_MS = 180 * 1000;
+
+/** 该片段是否有活跃任务条目在认领（条目被清空即无人认领） */
+const hasActiveVideoTaskEntry = (episodeId: string): boolean =>
+  useTaskQueueStore.getState().tasks.some(
+    (t) =>
+      t.type === 'episode-video' &&
+      (t.metadata?.episodeId === episodeId || t.metadata?.subId === episodeId) &&
+      (t.status === 'pending' || t.status === 'running' || t.status === 'polling'),
+  );
+
+/** 该片段认领条目当前的轮询计数（用于判断轮询链是否还活着） */
+const videoTaskPollCountOf = (episodeId: string): number => {
+  const entries = useTaskQueueStore.getState().tasks.filter(
+    (t) =>
+      t.type === 'episode-video' &&
+      (t.metadata?.episodeId === episodeId || t.metadata?.subId === episodeId) &&
+      (t.status === 'pending' || t.status === 'running' || t.status === 'polling'),
+  );
+  return entries.reduce((max, t) => Math.max(max, t.pollCount || 0), 0);
+};
 
 /**
  * 衍生链预检:按「未删除片段的列表序」串行模拟批量执行,找出注定失败的衍生条目。
@@ -140,11 +226,15 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
   // fixes-20261024-1: IR 条目生命周期已提取到 workflowStore.irEntry.ts(模块级共享)
 
   const persist = (queue: BatchVideoQueue | null) => {
-    set({ batchVideoQueue: queue });
+    if (!queue) {
+      set({ batchVideoQueue: null });
+      return;
+    }
+    // 刷新活跃度时间戳（2026-11-08）：页面刷新后据此判断「队列刚刚还在跑」→ 自动续跑
+    const stamped = { ...queue, lastActivityAt: Date.now() };
+    set({ batchVideoQueue: stamped });
     try {
-      if (queue) {
-        localStorage.setItem(storageKey(queue.projectId, queue.episodeNumber), JSON.stringify(queue));
-      }
+      localStorage.setItem(storageKey(queue.projectId, queue.episodeNumber), JSON.stringify(stamped));
     } catch {
       // 隐私模式等场景写入失败：降级为仅内存队列，刷新后无法恢复
     }
@@ -162,14 +252,61 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
   };
 
   /**
+   * 续跑一条持久化队列（页面刷新/恢复确认后统一出口，2026-11-08）。
+   *
+   * @param mode 'auto' = 刚刚还在跑，刷新是误操作 → 自动续跑并告知用户
+   *             'manual' = 用户在弹窗里点了「继续生成」
+   */
+  const startPersistedQueue = (
+    q: BatchVideoQueue,
+    remaining: number,
+    mode: 'auto' | 'manual',
+  ) => {
+    if (get().batchVideoQueue?.status === 'running') return;
+    persist(q);
+    if (mode === 'auto') {
+      message.info(
+        `已自动继续上次的批量生成（剩余 ${remaining} 个片段）。刷新页面不会再中断批量。`,
+      );
+    } else {
+      message.info(`继续批量生成队列（剩余 ${remaining} 个片段），将按片段顺序逐个生成`);
+    }
+    // fixes-20261023-2:续跑补齐 IR 预热(与新启动共用出口)。此前续跑零预热,
+    // 每个片段轮到提交时 adapter 发现缓存行失配(或不存在)→ 串行重跑 5 分钟 IR,
+    // 批量节奏从「每片段≈生成时长」劣化为「每片段≈生成+5min」。
+    prewarmH3IrItems(q.items.slice(q.currentIndex), q.projectId, '续跑');
+    void runQueue(q, true);
+  };
+
+  /**
    * 等待片段视频出终态。
    * generateEpisodeVideo 只保证提交+启动轮询，完成需要自行等待：
    * isGenerating=false 且有 generatedVideoUrl 即成功；否则取 videoTaskError。
+   *
+   * ⚠️ 本函数必须有上界（2026-11-07 修复）：
+   * 旧实现是无限 for(;;) 循环，只认片段 isGenerating 翻 false。
+   * 一旦完成信号丢失（用户在任务面板点「清空历史」→ 条目被删 → 轮询链退出 →
+   * 片段永远停在 isGenerating=true；或写回被「过期写回守卫」丢弃），
+   * 等待就是无限的 → 批量队列永远卡在当前片段，后续片段一个都不再提交
+   * （用户实测：批量生成视频只生成一个就停住）。
+   * 现在：①「生成中但无条目认领」连续超过宽限 → 判失败推进；
+   *      ② 总等待超过 EPISODE_WAIT_TIMEOUT_MS → 判失败推进。
+   * 两者都只让当前条目失败，后续条目照常提交（队列本就不熔断）。
    */
   const waitEpisodeVideoDone = async (
     episodeId: string,
     token: number,
   ): Promise<{ ok: boolean; error?: string }> => {
+    const deadline = Date.now() + EPISODE_WAIT_TIMEOUT_MS;
+    /** 连续「生成中且无人认领」的起点（0 = 当前不处于失联态） */
+    let orphanSince = 0;
+    /** 上一轮看到的轮询计数（活链每轮递增） */
+    let lastPollCount = -1;
+    /** 轮询计数连续不增长的起点（0 = 当前轮询有进展） */
+    let pollStalledSince = 0;
+    /** 上一次心跳日志的时间（每 15s 打一条，便于从 Console 一眼看出队列卡在哪） */
+    let lastBeatAt = 0;
+    const startedAt = Date.now();
     for (;;) {
       if (token !== runToken) return { ok: false, error: '已停止' };
       const ep = get().episodes.find((e) => e.id === episodeId);
@@ -188,6 +325,72 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
           );
         }
         return ep.generatedVideoUrl ? { ok: true } : { ok: false, error: ep.videoTaskError || '生成失败' };
+      }
+      // 队列心跳日志（2026-11-08）：每 15s 打一条，把「队列在等谁 / 链在不在 / 条目在不在 /
+      // 轮询计数有没有涨 / 已等多久」一次性打全 —— 下次再出现「只生成一个就停住」，
+      // 把这几行贴出来就能定位，不必再翻后端日志反推。
+      if (Date.now() - lastBeatAt > 15000) {
+        lastBeatAt = Date.now();
+        console.log(
+          `[batchVideoQueue] 等待心跳 episode=${episodeId.slice(0, 8)} title=${ep.title} ` +
+          `已等=${Math.round((Date.now() - startedAt) / 1000)}s ` +
+          `isGenerating=${ep.isGenerating} hasVideo=${!!ep.generatedVideoUrl} ` +
+          `活链=${isEpisodeVideoChainActive(episodeId)} 条目认领=${hasActiveVideoTaskEntry(episodeId)} ` +
+          `pollCount=${videoTaskPollCountOf(episodeId)}`,
+        );
+      }
+      // 失联检测:片段还在「生成中」,但**没有任何轮询链在跑**（完成信号不会再来的唯一可观测征兆）
+      // ⚠ 判据必须是「活链」而不是「任务条目」：
+      //   Phase2 链（pollVideoTaskStatus）全程不检查条目存在性，条目被删（用户点「清除全部」）
+      //   后它照常轮询并写回视频；若拿条目当代理，会把健康的 Phase2 链误判成失联
+      //   → 队列提前推进 → 两个片段并发生成（破坏串行不变量）+ 假失败提示。
+      const chainActive = isEpisodeVideoChainActive(episodeId);
+      if (chainActive) {
+        // 有活链在跑 → 完全信任它：链要么写回结果（isGenerating 翻 false → 队列推进），
+        // 要么自己判失败并复位片段。队列不二次判定（否则会误杀健康的慢任务）。
+        orphanSince = 0;
+        pollStalledSince = 0;
+        lastPollCount = videoTaskPollCountOf(episodeId);
+      } else {
+        const claimed = hasActiveVideoTaskEntry(episodeId);
+        if (!claimed) {
+          // 无链 + 无条目：条目被清空/被删 → 轮询链退出 → 完成信号不会再来
+          if (!orphanSince) {
+            orphanSince = Date.now();
+            console.warn(
+              `[batchVideoQueue] waitDone 失联预警 episode=${episodeId} title=${ep.title} 片段仍在生成中但无轮询链在跑(任务条目可能被清空),宽限 ${ORPHAN_GENERATING_GRACE_MS / 1000}s 后判失败推进`,
+            );
+          } else if (Date.now() - orphanSince > ORPHAN_GENERATING_GRACE_MS) {
+            console.error(
+              `[batchVideoQueue] waitDone 判定失联失败 episode=${episodeId} title=${ep.title} 连续 ${Math.round((Date.now() - orphanSince) / 1000)}s 无轮询链认领,放弃等待并推进后续片段`,
+            );
+            return { ok: false, error: '生成任务已失去跟踪（轮询已终止），请在任务历史中重试该片段' };
+          }
+        } else {
+          // 僵尸条目:条目还在（认领成立）但没有链在跑 → pollCount 不会再涨
+          // ——活链每轮都会递增 pollCount（Bull 5s/Phase2 10s 一拍），长期不增长即链已死。
+          // 窗口取 180s:提交请求本身可能同步跑 IR（20~95s）后才返回,那段时间还没有链。
+          const pollCount = videoTaskPollCountOf(episodeId);
+          if (pollCount !== lastPollCount) {
+            lastPollCount = pollCount;
+            pollStalledSince = 0;
+          } else {
+            if (!pollStalledSince) pollStalledSince = Date.now();
+            else if (Date.now() - pollStalledSince > POLL_PROGRESS_STALL_MS) {
+              console.error(
+                `[batchVideoQueue] waitDone 判定轮询链停滞 episode=${episodeId} title=${ep.title} pollCount 停在 ${pollCount} 超过 ${POLL_PROGRESS_STALL_MS / 1000}s,放弃等待并推进后续片段`,
+              );
+              return { ok: false, error: '生成轮询已停滞（任务失去跟踪），请在任务历史中重试该片段' };
+            }
+          }
+        }
+      }
+      // 总等待上限兜底:远端仍在跑但完成信号丢失时的最后一道闸
+      if (Date.now() > deadline) {
+        console.error(
+          `[batchVideoQueue] waitDone 等待超时 episode=${episodeId} title=${ep.title} 超过 ${EPISODE_WAIT_TIMEOUT_MS / 60000}min 未出终态,判失败推进`,
+        );
+        return { ok: false, error: '等待视频生成结果超时' };
       }
       // 后台 tab 防节流:主线程 setTimeout 在隐藏≥5分钟后被 Chrome 降为 1 次/分钟,推进变分钟级
       await workerSleep(2000);
@@ -290,9 +493,20 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
     };
     try {
       while (queue.currentIndex < queue.items.length) {
-        if (token !== runToken) return; // 被停止或重启
+        if (token !== runToken) {
+          // 退出原因必须留痕（2026-11-08）：此前所有退出路径都是静默 return，
+          // 「只生成一个就停住」时 Console 里什么都没有，只能靠后端日志反推。
+          console.warn(
+            `[batchVideoQueue] 队列退出：令牌失效(被停止或被新队列接管) idx=${queue.currentIndex}/${queue.items.length}`,
+          );
+          return;
+        }
         // 项目/分集切换：挂起循环；回到原项目时由 resumeBatchVideoQueueIfNeeded 续跑
         if (get().currentProjectId !== queue.projectId || (get().currentEpisodeNumber ?? 1) !== queue.episodeNumber) {
+          console.warn(
+            `[batchVideoQueue] 队列退出：项目/分集已切换 idx=${queue.currentIndex}/${queue.items.length} ` +
+            `(队列项目=${queue.projectId} 当前=${get().currentProjectId} 分集=${queue.episodeNumber}→${get().currentEpisodeNumber})`,
+          );
           return;
         }
         // 片段数据尚未就绪（页面刚加载/恢复时 hydration 未完成）：最多等 60s
@@ -463,6 +677,9 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
         if (result.ok) {
           succeeded++;
           console.log(`[batchVideoQueue] ✅条目成功 idx=${queue.currentIndex} ${item.title} (累计 ${succeeded}/${queue.items.length})`);
+          // 语音播报（可选开关）：此刻视频已写回片段（片段 tab 的绿点出现），
+          // 播报「片段N已经生成完毕」。播报失败不阻断队列。
+          void announceEpisodeDone(item.episodeId);
         } else if (result.error === '已手动取消') {
           // 用户主动取消当前片段：跳过并继续后续片段（不触发失败熔断）
           console.log(`[batchVideoQueue] 条目已取消(继续后续) idx=${queue.currentIndex} ${item.title}`);
@@ -495,7 +712,18 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
           `批量生成结束：成功 ${succeeded}，失败/跳过 ${failed.length}（${failed[0]}${failed.length > 1 ? ' 等' : ''}）`,
         );
       }
+      // 语音播报（可选开关）：整批结束播报一次汇总
+      // （全部成功播「全部片段已经生成完毕」；有失败/跳过则播实际数字，不谎报完成）
+      // 跳过总数 = 运行期衍生链断 + 运行期预检跳过 + 建队期预检剔除（后者未入队，不在 items 里）
+      const skippedTotal =
+        runtimeSkipped.length + preSkipped.doomedIds.size + (queue.preSkipped?.count ?? 0);
+      void announceBatchFinished(succeeded, failed.length, skippedTotal);
     } catch (e) {
+      // 异常必须带调用栈留痕（2026-11-08）：此前只弹一个 toast，Console 里没有堆栈
+      console.error(
+        `[batchVideoQueue] 队列异常终止 idx=${queue.currentIndex}/${queue.items.length}`,
+        e,
+      );
       if (token === runToken) abortWithError(e);
     } finally {
       setSkipPreview(false);
@@ -540,6 +768,9 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       // 衍生链预检:串行模拟批量执行,前序无视频的衍生条目注定失败——不入队、不建任务条目,
       // 否则「一点批量,任务历史全是『上一片段视频未生成成功』的瞬时失败」刷屏
       const precheck = precheckDerivativeChain(get().episodes, items);
+      // 预检剔除数记进队列（结束语音播报要如实报「跳过N个」，不能谎报全部完成）
+      const preSkippedCount = precheck.doomedIds.size;
+      const preSkippedTitles = precheck.details.map((d) => d.title);
       if (precheck.doomedIds.size > 0) {
         console.log(`[batchVideoQueue] 衍生链预检剔除 ${precheck.doomedIds.size} 个注定失败条目: ${precheck.details.map((d) => `${d.title}(${d.reason})`).join(' | ')}`);
         items = items.filter((i) => !precheck.doomedIds.has(i.episodeId));
@@ -572,6 +803,7 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
         currentIndex: 0,
         status: 'running',
         startedAt: Date.now(),
+        ...(preSkippedCount > 0 ? { preSkipped: { count: preSkippedCount, titles: preSkippedTitles } } : {}),
       };
       // 旧循环由令牌失效退出；同项目旧持久化记录被本条覆盖
       persist(queue);
@@ -658,8 +890,27 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       if (promptedQueues.has(queueKey)) return;
       promptedQueues.add(queueKey);
       const remaining = Math.max(0, q.items.length - q.currentIndex);
+
+      // ⚠⚠️ 2026-11-08 实测修正（本次「只生成一个就停住」的真凶之一）：
+      // 页面刷新会**销毁批量队列的运行循环**（队列只持久化状态，恢复需用户点确认）。
+      // 用户实测时反复刷新页面（07:25 / 07:26 / 07:31 / 07:57 / 07:59×2 / 08:15 / 08:16 共 8 次），
+      // 每次刷新都把正在跑的批量打断 → 表现为「每次只生成一个就停住」。
+      // ⇒ 队列**刚刚还在跑**（活跃度在 AUTO_RESUME_WINDOW_MS 内）时，刷新显然是误操作，
+      //   用户的意图（把这批 N 个视频生成完）没有变 → **自动续跑**，并明确告知。
+      // ⇒ 很久没动过的队列（隔天打开项目等）仍必须先问一句：
+      //   「点分集 tab 即自动提交一批视频」是幻影提交根因，涉及真实 AI 计费，不能静默。
+      const lastActive = q.lastActivityAt || q.startedAt || 0;
+      const recentlyActive = Date.now() - lastActive < AUTO_RESUME_WINDOW_MS;
+      if (recentlyActive) {
+        console.log(
+          `[batchVideoQueue] 检测到刚刚还在跑的批量队列（${Math.round((Date.now() - lastActive) / 1000)}s 前有活动），自动续跑（剩余 ${remaining} 个）`,
+        );
+        startPersistedQueue(q, remaining, 'auto');
+        return;
+      }
+
       // 静默自动恢复是"点分集 tab 即自动提交批量任务"的幻影提交根因——
-      // 批量生成涉及真实 AI 计费，必须经用户确认后才续跑；拒绝则停止并清除持久化队列
+      // 批量生成涉及真实 AI 计费，必须经用户确认后才续跑
       Modal.confirm({
         title: '检测到未完成的批量生成',
         content: `上次有 ${remaining} 个片段的视频批量生成未完成，是否继续？（不涉及的任务可点停止）`,
@@ -667,23 +918,17 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
         cancelText: '停止队列',
         onOk: () => {
           if (get().batchVideoQueue?.status === 'running') return;
-          persist(q);
-          message.info(`继续批量生成队列（剩余 ${remaining} 个片段），将按片段顺序逐个生成`);
-          // fixes-20261023-2:续跑补齐 IR 预热(与新启动共用出口)。此前续跑零预热,
-          // 每个片段轮到提交时 adapter 发现缓存行失配(或不存在)→ 串行重跑 5 分钟 IR,
-          // 批量节奏从「每片段≈生成时长」劣化为「每片段≈生成+5min」。
-          // 仅用户确认后续跑(本 onOk),绝不静默自动预热(涉及真实 AI 计费,与恢复语义一致)。
-          prewarmH3IrItems(q.items.slice(q.currentIndex), q.projectId, '续跑');
-          void runQueue(q, true);
+          startPersistedQueue(q, remaining, 'manual');
         },
         onCancel: () => {
-          persist({ ...q, status: 'stopped' });
-          // fixes-20261020-12：守卫豁免让恢复机制可能在确认前已接管在途任务——
-          // 用户明确选择停止时须一并取消（与 stopBatchVideoQueue 语义对齐），
-          // 否则远端任务继续跑且完成会写回视频。cancelEpisodeVideo 幂等。
-          const current = q.items[q.currentIndex];
-          if (current) get().cancelEpisodeVideo(current.episodeId);
-          message.info('已停止未完成的批量生成队列');
+          // ⚠ 2026-11-08：关闭弹窗（ESC / 误点遮罩）**不再销毁队列**。
+          //   旧实现在这里把队列置 stopped 并取消在途的远端生成 —— 用户只是关了个弹窗，
+          //   整批就被判死，且无法再恢复（下次刷新队列已 stopped → 不再提示）。
+          //   现在：保留持久化队列（仍可续跑），远端在途任务也不取消
+          //   （它本来就在正常生成，取消反而浪费已付的费用）。
+          //   要真正停止，请点页面上的「停止生成」按钮（走 stopBatchVideoQueue）。
+          persist({ ...q });
+          message.info('批量队列已保留，可随时点「继续生成」恢复；如需终止请点「停止生成」');
         },
       });
     },
@@ -708,9 +953,11 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
           message.info('该片段的普通预热正在排队或提交，请待受理后再点击重新优化');
           return null;
         }
-        // 后端已受理:附着到当前在途条目,不重复提交,但补开终态通知供弹窗跟踪
+        // 后端已受理:附着到当前在途条目,不重复提交,但补开终态通知供弹窗跟踪。
+        // 补 irSource='manual':本条是用户手动点「重新 IR 优化」触发的(沿用预热任务、未强制重跑),
+        // 面板若仍显示「批量预热」会与用户实际动作不符。
         useTaskQueueStore.getState().updateTask(activeIr.id, {
-          metadata: { ...activeIr.metadata, notifyOnSettle: true },
+          metadata: { ...activeIr.metadata, notifyOnSettle: true, irSource: 'manual' },
         });
         message.info('该片段正在优化中，将沿用当前任务并通知结果');
         return activeIr.id;
@@ -739,6 +986,9 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
         // 手动「重新 IR 优化」必须绕过旧缓存,按当前完整参数真正重跑
         reprocess: true,
       };
+      // 注:登记由 launchIrEntry 内部统一完成(条目建好即登记,受理后按状态修正)。
+      // 此处刻意不预登记 —— 预登记会在「projectId 缺失直接返回」时留下"已登记但从未提交"的悬空状态,
+      // 且会与「复用同片段在途条目」的提前返回分支打架(改写在途条目的签名)。
       // 复用最近的失败 IR 条目（backendId/落库记录延续），没有则新建
       const failedIr = useTaskQueueStore
         .getState()
@@ -755,13 +1005,18 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
         return null;
       }
       console.log(`[batchVideoQueue] retryIrTask 手动重试 IR episode=${episodeId.slice(0, 8)} title=${ep.title} 复用条目=${failedIr?.id || '(新建)'}`);
+      // IR 输入族(2026-11-07):与批量预热同一口径(否则两处登记的签名不一致 → 预热跳过失效)
+      const irClass = irModelClassOf(body.model, get().videoModels);
       const entryId = await launchIrEntry(
         episodeId,
         ep.title || '未命名片段',
         body,
         projectId,
         failedIr?.id,
-        { notifyOnSettle: true },
+        // source='manual':面板据此区分「手动重新优化」与「批量预热」两类同名条目;
+        // launchIrEntry 受理成功后会按入参签名登记本片段,后续批量预热同签名即跳过,
+        // 避免「手动优化完 → 批量生成视频」又发一次(重复条目 + 参数变时真实重复计费)
+        { notifyOnSettle: true, source: 'manual', irClass },
       );
       return entryId;
     },

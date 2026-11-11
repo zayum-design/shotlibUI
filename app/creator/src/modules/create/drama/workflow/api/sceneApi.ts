@@ -122,6 +122,7 @@ export function buildGenerateSceneViewRequestBody(
   aspectRatio?: string,
   preview?: boolean,
   async?: boolean,
+  overwriteAssetId?: string,
 ): any {
   const view = SCENE_VIEWS[viewIndex];
   const basePrompt = globalPrompt ? `${globalPrompt}，${prompt}` : prompt;
@@ -146,6 +147,8 @@ export function buildGenerateSceneViewRequestBody(
     projectId: getProjectId(),
     assetType: 'scene_image',
     episodeNumber: getProjectLevelEpisodeNumber(),
+    // 重新生成时携带旧资产 ID：新图覆盖写回同一存储地址（不产生新 URL）
+    overwriteAssetId,
   };
 }
 
@@ -242,6 +245,7 @@ export async function generateSceneViewApi(
   aspectRatio?: string,
   preview?: boolean,
   async?: false,
+  overwriteAssetId?: string,
 ): Promise<GenerateSceneImageResponse>;
 export async function generateSceneViewApi(
   prompt: string,
@@ -252,6 +256,7 @@ export async function generateSceneViewApi(
   aspectRatio?: string,
   preview?: boolean,
   async?: true,
+  overwriteAssetId?: string,
 ): Promise<ApiResponse<{ jobId: string; status: string }>>;
 export async function generateSceneViewApi(
   prompt: string,
@@ -262,6 +267,7 @@ export async function generateSceneViewApi(
   aspectRatio?: string,
   preview?: boolean,
   async?: boolean,
+  overwriteAssetId?: string,
 ): Promise<GenerateSceneImageResponse | ApiResponse<{ jobId: string; status: string }>> {
   const url = buildUrl(API_ENDPOINTS.SCENE_IMAGE_GENERATE);
 
@@ -280,6 +286,7 @@ export async function generateSceneViewApi(
     aspectRatio,
     preview,
     async,
+    overwriteAssetId,
   );
 
   console.log(`[generateSceneViewApi] 生成${view.name}视角，使用参考图: ${referenceImageUrl ? '是' : '否'}`);

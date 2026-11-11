@@ -5,6 +5,8 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { AssetIoService, MIME_TYPE_TO_EXT } from '../asset-io.service';
 import { CreatorDramaAssetEntity } from '../../project-sync/entities/creator-drama-asset.entity';
+import { AppConfigService } from '@/shared/config/config.service';
+import { isCloudAssetUrl } from '@/shared/storage/cloud-url';
 
 /**
  * DramaAssetProcessorService
@@ -14,6 +16,7 @@ import { CreatorDramaAssetEntity } from '../../project-sync/entities/creator-dra
 export class DramaAssetProcessorService {
   constructor(
     private readonly io: AssetIoService,
+    private readonly configService: AppConfigService,
     @InjectRepository(CreatorDramaAssetEntity)
     private readonly dramaAssetRepo: Repository<CreatorDramaAssetEntity>,
   ) {}
@@ -22,21 +25,13 @@ export class DramaAssetProcessorService {
    * 判断 URL 是否已经是已存储地址，不需要再下载
    *
    * 包括：内部 asset 协议、workspace 本地路径、OSS/S3/COS 云存储地址、
+   * OSS 自定义域名（绑定 CNAME 后地址不再含 aliyuncs.com）、
    * 以及 AiAssetProxyService.uploadToLocal 生成的本地 uploads 目录地址。
    */
   private isCloudUrl(url: string): boolean {
-    if (!url) return false;
-    // 内部 asset 协议
-    if (url.startsWith('asset://')) return true;
-    // workspace 本地路径（已下载到本地的）
-    if (url.startsWith('/api/workspace/')) return true;
-    // OSS/S3/COS 云存储地址（已在云端，无需重新下载）
-    if (url.includes('aliyuncs.com')) return true;
-    if (url.includes('amazonaws.com')) return true;
-    if (url.includes('cos.')) return true;
-    // 本地 uploads 目录 URL（来自 AiAssetProxyService.uploadToLocal）
-    if (url.includes('/uploads/ai-assets/')) return true;
-    return false;
+    return isCloudAssetUrl(url, {
+      ossCustomDomain: this.configService.getOSSConfig().customDomain,
+    });
   }
 
   /**

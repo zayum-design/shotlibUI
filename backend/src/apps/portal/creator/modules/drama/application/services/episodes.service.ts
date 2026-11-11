@@ -34,7 +34,10 @@ import {
 import { CreatorDramaEpisodeEntity } from '../../../workspace/project-sync/entities/creator-drama-episode.entity';
 import { CreatorDramaEpisodeDataEntity } from '../../../workspace/project-sync/entities/creator-drama-episode-data.entity';
 import { StylePresetService } from '@/shared/application/services/style-preset.service';
-import { buildDramaVideoAssetNaming } from './drama-video-naming.helper';
+import {
+  buildDramaVideoAssetNaming,
+  buildDramaVideoAssetNamingSafe,
+} from './drama-video-naming.helper';
 
 /**
  * Bull 队列处理器传入的重启防重参数（非 API 入参）：
@@ -385,16 +388,24 @@ export class EpisodesService {
     },
     referenceMode: boolean = false,
     defaultModelId?: string,
+    /**
+     * 容错模式（**仅状态查询路径**用）：命名参数非法时不抛错，退回旧随机命名。
+     * 命名只影响完成态转存的文件名；查询失败会让正在生成的任务被前端判成失败。
+     */
+    lenient: boolean = false,
   ) {
     const modelId = this.resolveVideoModelId(body, referenceMode, defaultModelId);
     const supports = this.modelMetadataService.getVariantSupports(modelId) as any;
     const resolution = body.resolution || supports?.resolutions?.[0] || '720p';
-    const naming = buildDramaVideoAssetNaming({
+    const namingInput = {
       episodeNumber: body.episodeNumber,
       episodeIndex: body.episodeIndex,
       modelId,
       resolution,
-    });
+    };
+    const naming = lenient
+      ? buildDramaVideoAssetNamingSafe(namingInput)
+      : buildDramaVideoAssetNaming(namingInput);
     if (naming) {
       console.log(
         `[视频资产命名] E=${body.episodeNumber} index=${body.episodeIndex} model=${modelId} resolution=${resolution} base=${naming.subdirectory}/${naming.baseName}`,
@@ -871,21 +882,32 @@ export class EpisodesService {
     try {
       // 透传 memberId/projectType/projectId，确保视频转存到正确的 OSS 目录
       // （缺失会导致路径回退为 unknown/unknown/unknown）
+      //
+      // 命名参数非法时**不让状态查询失败**（2026-11-07 修复）：
+      // 命名只影响「完成态转存」的文件名，而查询失败会让前端把**正在生成**的任务
+      // 直接判成失败（实测：页面刷新后 store 未加载完 → episodeIndex=-1 →
+      // 后端严格校验抛错 → 任务立刻变成「错误:视频资产命名要求 episodeIndex 为大于等于 0 的整数」）。
+      // 这里退回旧随机命名（文件名不带 E05/ep_N 前缀），任务继续正常轮询；
+      // 提交路径仍保持严格校验（buildDramaVideoAssetNaming 直接抛错 → 提交前拦截）。
+      const assetNaming = this.buildVideoAssetNaming(
+        {
+          episodeNumber,
+          episodeIndex,
+          model: modelId,
+          resolution,
+        },
+        referenceMode,
+        undefined,
+        true,
+      );
+
       const result = await this.videoProcessingService.queryTaskStatus(
         taskId,
         modelId,
         memberId,
         'drama',
         projectId,
-        this.buildVideoAssetNaming(
-          {
-            episodeNumber,
-            episodeIndex,
-            model: modelId,
-            resolution,
-          },
-          referenceMode,
-        ),
+        assetNaming,
       );
 
       return {

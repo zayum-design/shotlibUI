@@ -97,7 +97,8 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             true,
 				// 角色头像属于项目级资产（episode_number=0），跨集统一
 				0,
-            referenceAvatarUrl
+            referenceAvatarUrl,
+            character.avatarImages?.[character.currentAvatarIndex || 0]?.assetId,
           );
 
           if (!response.success) {
@@ -238,7 +239,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           {
             endpoint: `/api/creator/character/${characterId}/avatar`,
             // 预览 body 复用 build（与 generateAvatarApi 真实提交一致，仅 preview=true）
-            body: buildGenerateAvatarRequestBody(avatarPromptWithStyle, model || character.model, filteredGlobalPrompt, true, true, 0, referenceAvatarUrl),
+            body: buildGenerateAvatarRequestBody(avatarPromptWithStyle, model || character.model, filteredGlobalPrompt, true, true, 0, referenceAvatarUrl, character.avatarImages?.[character.currentAvatarIndex || 0]?.assetId),
           },
           doGenerate
         );
@@ -558,7 +559,8 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             undefined,
             true,
             // 多视图跨集共享；形象照按当前分集隔离
-            isMultiView ? 0 : currentEpisodeNumber
+            isMultiView ? 0 : currentEpisodeNumber,
+            isMultiView ? character.multiViewImages?.[index]?.assetId : character.fullBodyImages?.[index]?.assetId,
           );
 
           if (!response.success) {
@@ -656,7 +658,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           {
             endpoint: `/api/creator/character/${characterId}/fullbody/${index}`,
             // 预览 body 复用 build（与 regenerateViewApi 真实提交一致，仅 preview=true）
-            body: buildRegenerateViewRequestBody(index, imageModel, filteredGlobalPrompt, aspectRatio, true, true, isMultiView ? 0 : currentEpisodeNumber),
+            body: buildRegenerateViewRequestBody(index, imageModel, filteredGlobalPrompt, aspectRatio, true, true, isMultiView ? 0 : currentEpisodeNumber, isMultiView ? character.multiViewImages?.[index]?.assetId : character.fullBodyImages?.[index]?.assetId),
           },
           doGenerate
         );
@@ -668,7 +670,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
 
 
     // 生成单张形象照（基于头像）
-    generatePortrait: async (characterId: string, portraitPrompt: string, model?: string, name?: string): Promise<{ imageUrl: string; assetId?: string } | null> => {
+    generatePortrait: async (characterId: string, portraitPrompt: string, model?: string, name?: string, overwriteAssetId?: string): Promise<{ imageUrl: string; assetId?: string } | null> => {
       const character = get().characters.find((c) => c.id === characterId);
       const era = get().era;
       if (!character) return null;
@@ -730,6 +732,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             async: true,
             // 形象照按当前分集隔离
             episodeNumber: currentEpisodeNumber,
+            overwriteAssetId,
           });
 
           if (!response.success) {
@@ -795,6 +798,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
               preview: true,
               async: true,
               episodeNumber: currentEpisodeNumber,
+              overwriteAssetId,
             }),
           },
           doGenerate

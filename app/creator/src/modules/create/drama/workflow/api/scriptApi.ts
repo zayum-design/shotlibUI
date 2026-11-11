@@ -402,6 +402,7 @@ export async function reviewEpisodesApi(
   requirement?: string,
   model: string = 'deepseek',
   async?: boolean,
+  creationMode?: string,
 ): Promise<ApiResponse<ReviewEpisodesResponse>> {
   const url = buildUrl(API_ENDPOINTS.SCRIPT_REVIEW_EPISODES);
 
@@ -409,7 +410,9 @@ export async function reviewEpisodesApi(
     method: 'POST',
     // 片段提示词审阅耗时可超过默认 180s（不使用深度思考时无 SSE 保活），放宽到 10 分钟
     timeout: 10 * 60 * 1000,
-    body: { script, episodes, characters, mode, requirement, model, async, projectId: getProjectId() },
+    // creationMode：创作模式（drama/story/mood）→ 后端把该模式的片段分解结构规则
+    // 注入校验/修改提示词，审阅时按它核对分镜秒数分配与节奏；缺省不传（行为不变）
+    body: { script, episodes, characters, mode, requirement, model, async, projectId: getProjectId(), creationMode },
   });
 }
 
@@ -428,7 +431,7 @@ export type ReviewEpisodesStreamEvent =
  * 结束时下发结果（review 返回报告 report，modify 返回提示词修改 changes）
  */
 export async function reviewEpisodesStreamApi(
-  body: { script: string; episodes: unknown[]; characters?: unknown[]; mode: 'review' | 'modify'; requirement?: string; model?: string },
+  body: { script: string; episodes: unknown[]; characters?: unknown[]; mode: 'review' | 'modify'; requirement?: string; model?: string; creationMode?: string },
   handlers: { onEvent: (ev: ReviewEpisodesStreamEvent) => void; onDone?: () => void; onError?: (err: Error) => void },
 ): Promise<void> {
   try {

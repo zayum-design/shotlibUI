@@ -307,6 +307,145 @@ export class AiAssetProxyService {
   }
 
   /**
+   * 下载远程 URL（或解码 base64 data URI）为内存 buffer，供覆盖写入复用。
+   * 与 proxyUrl 的下载逻辑同构；失败时抛错，由调用方回退新地址。
+   */
+  private async fetchRemoteBuffer(remoteUrl: string): Promise<Buffer> {
+    if (remoteUrl.startsWith('data:')) {
+      const match = remoteUrl.match(/^data:([a-zA-Z0-9/+.-]+);base64,(.+)$/s);
+      if (!match) throw new Error('非法的 data URI 格式');
+      const buffer = Buffer.from(match[2], 'base64');
+      if (buffer.length === 0) throw new Error('data URI 解码后为空');
+      return buffer;
+    }
+
+    const response = await fetch(remoteUrl, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      },
+    });
+    if (!response.ok) {
+      throw new Error(`下载失败: HTTP ${response.status}`);
+    }
+    return Buffer.from(await response.arrayBuffer());
+  }
+
+  /**
+   * 重新生成覆盖：把远程 URL 下载后覆盖写到旧资产（overwriteAssetId）的同一存储
+   * key，复用旧 assetId，返回原 URL（不产生新地址）。任一环节失败则回退新地址。
+   *
+   * options 与 proxyUrlAsAsset 相同 + 必填 overwriteAssetId。
+   */
+  async proxyUrlOverwriteAsAsset(
+    remoteUrl: string,
+    options: {
+      moduleName?: string;
+      userId?: number;
+      projectType?: string;
+      projectId?: string;
+      assetType: string;
+      episodeNumber?: number;
+      metadata?: Record<string, any>;
+      overwriteAssetId: string;
+    },
+  ): Promise<{ url: string; assetId: string }> {
+    const {
+      moduleName = 'ai-assets',
+      userId,
+      projectType,
+      projectId,
+      assetType,
+      episodeNumber,
+      metadata,
+      overwriteAssetId,
+    } = options;
+
+    // 回退参数（覆盖链路失败时走既有新地址逻辑）
+    const fallbackOpts = {
+      moduleName,
+      userId,
+      projectType,
+      projectId,
+      assetType,
+      episodeNumber,
+      metadata,
+    };
+
+    try {
+      if (!projectId || userId === undefined || !overwriteAssetId) {
+        return this.proxyUrlAsAsset(remoteUrl, fallbackOpts);
+      }
+
+      const old = await this.imageAssetService.findByAssetKey(
+        userId,
+        projectId,
+        overwriteAssetId,
+      );
+      const oldUrl = old?.data?.original_url as string | undefined;
+      if (!oldUrl) {
+        this.logger.warn(
+          `[proxyUrlOverwriteAsAsset] 未找到旧资产 original_url，回退新地址: assetKey=${overwriteAssetId}`,
+        );
+        return this.proxyUrlAsAsset(remoteUrl, fallbackOpts);
+      }
+
+      // basename 提取兼容相对/绝对 URL（本地模式 original_url 为相对路径，勿用 new URL）
+      const oldFilename = decodeURIComponent(oldUrl)
+        .split('/')
+        .filter(Boolean)
+        .pop();
+      if (!oldFilename) {
+        this.logger.warn(
+          `[proxyUrlOverwriteAsAsset] 无法从旧 URL 提取文件名，回退新地址: oldUrl=${oldUrl}`,
+        );
+        return this.proxyUrlAsAsset(remoteUrl, fallbackOpts);
+      }
+      this.assertSafeFileBaseName(oldFilename);
+
+      // 校验旧 URL 落在当前存储根，防止覆盖到本存储根之外的对象（导入/上传型资产）
+      const prefix = this.buildPrefix(moduleName, userId, projectType, projectId);
+      if (!oldUrl.includes(prefix)) {
+        this.logger.warn(
+          `[proxyUrlOverwriteAsAsset] 旧 URL 不在当前存储根，回退新地址: oldUrl=${oldUrl}, prefix=${prefix}`,
+        );
+        return this.proxyUrlAsAsset(remoteUrl, fallbackOpts);
+      }
+
+      const buffer = await this.fetchRemoteBuffer(remoteUrl);
+      // 不传 namingHint → 同名覆盖写（OSS forbidOverwrite:false / 本地 flag:'w'）
+      const freshUrl = await this.uploadBufferToStorage(
+        moduleName,
+        oldFilename,
+        buffer,
+        userId,
+        projectType,
+        projectId,
+      );
+
+      if (freshUrl && freshUrl !== oldUrl) {
+        await this.imageAssetService
+          .updateOriginalUrl(userId, projectId, overwriteAssetId, freshUrl)
+          .catch((err) =>
+            this.logger.warn(
+              `[proxyUrlOverwriteAsAsset] 回写 original_url 失败: ${err.message}`,
+            ),
+          );
+      }
+
+      this.logger.log(
+        `[overwrite] 覆盖写成功 assetKey=${overwriteAssetId} oldFilename=${oldFilename} freshUrl=${freshUrl}`,
+      );
+      return { url: freshUrl, assetId: overwriteAssetId };
+    } catch (error: any) {
+      this.logger.error(
+        `[proxyUrlOverwriteAsAsset] 覆盖失败，回退新地址: ${error.message}`,
+      );
+      return this.proxyUrlAsAsset(remoteUrl, fallbackOpts);
+    }
+  }
+
+  /**
    * 导入数据资产转存：把分享/导入数据中指向他人（或原项目）路径的附件
    * 下载后转存到当前用户的新项目路径下，并创建 image_asset 行。
    *
@@ -332,41 +471,57 @@ export class AiAssetProxyService {
     Array<{ sourceUrl: string; url?: string; assetId?: string; error?: string }>
   > {
     const { userId, projectId, projectType = 'drama' } = opts;
-    const results: Array<{
-      sourceUrl: string;
-      url?: string;
-      assetId?: string;
-      error?: string;
-    }> = [];
-    const allowedPrefixes = this.getPlatformAssetUrlPrefixes();
+    const allowedOrigins = this.getPlatformAssetOrigins();
     const ownBaseUrl =
       (this.configService.get('upload.baseUrl') as string) || '';
 
     // 允许的外国地址主机：管理员配置的 ComfyUI 服务器（见 isAllowedForeignAssetUrl）
     const comfyBaseUrl = this.getComfyBaseUrlOrEmpty();
 
+    // 同一 URL 可能被多个持有者引用（项目级角色表 + 各分集副本），
+    // 逐条转存会把同一张图下载/上传多次，并在目标项目建出多条重复 image_asset 行。
+    // 这里按 URL 去重：**只转存一次**，结果按入参顺序还原（对外契约不变）。
+    const uniqueItems = new Map<string, (typeof items)[number]>();
     for (const item of items) {
-      const isPlatform = this.isPlatformAssetUrl(item.url, allowedPrefixes);
+      if (!item?.url) continue;
+      if (!uniqueItems.has(item.url)) uniqueItems.set(item.url, item);
+    }
+    if (uniqueItems.size < items.length) {
+      this.logger.log(
+        `[transferAssets] 入参 ${items.length} 条去重为 ${uniqueItems.size} 个唯一 URL`,
+      );
+    }
+
+    const resultByUrl = new Map<
+      string,
+      { sourceUrl: string; url?: string; assetId?: string; error?: string }
+    >();
+
+    for (const [url, item] of uniqueItems) {
+      const isPlatform = this.isPlatformAssetUrl(url, allowedOrigins);
       const isAllowedForeign =
-        !!comfyBaseUrl && this.isAllowedForeignAssetUrl(item.url, comfyBaseUrl);
+        !!comfyBaseUrl && this.isAllowedForeignAssetUrl(url, comfyBaseUrl);
       if (!isPlatform && !isAllowedForeign) {
-        results.push({
-          sourceUrl: item.url,
+        this.logger.warn(
+          `[transferAssets] 跳过非本平台资产地址: ${url}（允许的来源: ${allowedOrigins.join(', ') || '无'}）`,
+        );
+        resultByUrl.set(url, {
+          sourceUrl: url,
           error: '非本平台资产地址，已跳过',
         });
         continue;
       }
       try {
-        this.logger.log(`[transferAssets] 转存: ${item.url}`);
+        this.logger.log(`[transferAssets] 转存: ${url}`);
         let buffer: Buffer;
         let contentType: string | undefined;
         if (isPlatform) {
           // 本站地址：fetchAssetBuffer 走本地磁盘快路径，含 SSRF 防护
-          buffer = await fetchAssetBuffer(item.url, ownBaseUrl);
+          buffer = await fetchAssetBuffer(url, ownBaseUrl);
         } else {
           // 已配置的 ComfyUI 地址：其主机由管理员显式配置且常位于内网/本机，
           // 不走 SSRF 拦截，直接下载（与生成路径 proxyUrl 行为一致）
-          const response = await fetch(item.url, {
+          const response = await fetch(url, {
             headers: {
               'User-Agent':
                 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
@@ -378,7 +533,7 @@ export class AiAssetProxyService {
           contentType = response.headers.get('content-type') || undefined;
           buffer = Buffer.from(await response.arrayBuffer());
         }
-        const ext = this.inferExtension(item.url, contentType);
+        const ext = this.inferExtension(url, contentType);
         const filename = `ai_${Date.now()}_${crypto
           .randomBytes(3)
           .toString('hex')}.${ext}`;
@@ -401,58 +556,143 @@ export class AiAssetProxyService {
             source: 'ai',
             metadata: {
               ...(item.metadata || {}),
-              imported_from: item.url,
+              imported_from: url,
             },
           },
         );
-        results.push({ sourceUrl: item.url, url: newUrl, assetId: asset.id });
+        resultByUrl.set(url, {
+          sourceUrl: url,
+          url: newUrl,
+          assetId: asset.id,
+        });
       } catch (error: any) {
         this.logger.error(
-          `[transferAssets] 转存失败 ${item.url}: ${error.message}`,
+          `[transferAssets] 转存失败 ${url}: ${error.message}`,
         );
-        results.push({ sourceUrl: item.url, error: error.message });
+        resultByUrl.set(url, { sourceUrl: url, error: error.message });
       }
     }
-    return results;
+
+    // 按入参顺序还原结果（对外契约：与入参顺序一致）
+    return items.map((item) =>
+      resultByUrl.get(item?.url || '') ?? {
+        sourceUrl: item?.url || '',
+        error: '未处理',
+      },
+    );
   }
 
   /**
-   * 本平台资产 URL 的合法前缀（upload.baseUrl 与当前 OSS 公有域名）
+   * 本平台资产 URL 的合法来源 origin 集合
+   *
+   * 判定口径（2026-11-07 修复）：从「URL 前缀 + 固定路径 /uploads/ai-assets/」
+   * 改为 **origin 精确匹配 + 路径根校验**。原口径有两个致命缺口，
+   * 都会让「数据导入把资产转存到新项目 id」整批失效：
+   *
+   * 1. 路径只允许 /uploads/ai-assets/ → 本站自己的其它资产路径被误判为
+   *    「非本平台资产地址」而跳过转存：
+   *    - /uploads/{uid}/drama/{avatar,portrait,fullbody}/*（用户本地上传的角色图）
+   *    - /uploads/{uid}/image-assets/video-frame/*（视频帧图）
+   *    → 导入后这些附件仍指向**旧项目**的路径（跨项目串图）。
+   * 2. 域名只含「当前配置 bucket」的官方域名 → 跨实例/跨 bucket 导入
+   *    （旧服务器导出的数据导入到新服务器）时，源地址在另一个 bucket 的
+   *    公共读域名上 → 整批被判「非本平台资产地址」跳过（实测 stable 环境
+   *    182/182 条视频全部被跳过）。
+   *
+   * 现口径：
+   * - origin 白名单：本站 upload.baseUrl、OSS 自定义域名、当前 bucket 官方域名、
+   *   OSS endpoint 域名、广场 bucket 官方域名、管理员显式声明的额外来源
+   *   （OSS_TRANSFER_SOURCE_ORIGINS）。
+   * - 官方云厂商 bucket 域名（*.oss-*.aliyuncs.com / *.amazonaws.com）：
+   *   DNS 由云厂商控制，不会解析到内网地址 → 无 SSRF 风险；请求不带签名
+   *   → 只能读公共读对象（私有对象 403）；路径仍限 /uploads/。
+   * - 路径根校验：必须以 /uploads/ 开头（静态资源根），避免把 API 端点当资源抓取。
    */
-  private getPlatformAssetUrlPrefixes(): string[] {
-    const prefixes = new Set<string>();
-    const baseUrl = (this.configService.get('upload.baseUrl') as string) || '';
-    if (baseUrl) prefixes.add(baseUrl.replace(/\/+$/, ''));
+  private getPlatformAssetOrigins(): string[] {
+    const origins = new Set<string>();
+    const addOrigin = (raw?: string | null) => {
+      const value = (raw || '').trim();
+      if (!value) return;
+      try {
+        origins.add(
+          new URL(value.includes('://') ? value : `https://${value}`).origin.toLowerCase(),
+        );
+      } catch {
+        // 非法地址忽略（不影响其它来源）
+      }
+    };
+
+    // 本站上传资源对外前缀（自建部署/反代域名；为空时本地模式走相对路径 /uploads/...）
+    addOrigin(this.configService.get('upload.baseUrl') as string);
+
     const rawProvider =
       (this.configService.get('upload.ossProvider') as string) || 'aliyun';
     const provider: CloudProvider =
       rawProvider === 'amazon' ? 'amazon' : 'aliyun';
-    try {
-      // 用 getPublicUrl 反推当前 OSS 公有域名
-      const probe = this.cloudStorageService.getPublicUrl(
-        provider,
-        'uploads/ai-assets',
-        'probe.jpg',
-      );
-      prefixes.add(probe.replace(/\/uploads\/ai-assets\/probe\.jpg$/, ''));
-    } catch {
-      // 配置异常时仅依赖 baseUrl
+
+    if (provider === 'aliyun') {
+      const ossConfig = this.configService.getOSSConfig();
+      // 官方 bucket 域名 + 自定义域名 + SDK endpoint（同一份公共读资源的三个入口）
+      if (ossConfig.bucket && ossConfig.region) {
+        addOrigin(`https://${ossConfig.bucket}.${ossConfig.region}.aliyuncs.com`);
+      }
+      addOrigin(ossConfig.customDomain);
+      addOrigin(ossConfig.endpoint);
+      // 广场(square)独立 bucket 的官方域名/自定义域名同样是平台资产
+      const square = this.configService.get('storage.ossSquare') as any;
+      if (square?.bucket && square?.region && square.bucket !== ossConfig.bucket) {
+        addOrigin(`https://${square.bucket}.${square.region}.aliyuncs.com`);
+        addOrigin(square.customDomain);
+      }
+    } else if (provider === 'amazon') {
+      const s3 = this.configService.getS3Config();
+      if (s3?.bucket && s3?.region) {
+        addOrigin(`https://${s3.bucket}.s3.${s3.region}.amazonaws.com`);
+        addOrigin(`https://${s3.bucket}.s3-${s3.region}.amazonaws.com`);
+      }
+      addOrigin(s3?.endpoint);
     }
-    return Array.from(prefixes);
+
+    // 管理员显式声明的额外来源（跨实例/跨 bucket 导入旧数据）
+    const extra = this.configService.getOSSConfig()?.transferSourceOrigins;
+    (extra || []).forEach(addOrigin);
+
+    return Array.from(origins);
   }
 
   /**
-   * 校验是否为本平台 ai-assets 公有地址：
-   * 必须以合法域名前缀开头，且路径以 /uploads/ai-assets/ 开始
+   * 官方云厂商 bucket 域名（DNS 由云厂商托管 → 不会解析到内网地址，无 SSRF 风险）
    */
-  private isPlatformAssetUrl(url: string, allowedPrefixes: string[]): boolean {
-    if (!url || !/^https?:\/\//.test(url)) return false;
-    return allowedPrefixes.some(
-      (p) =>
-        url.startsWith(`${p}/uploads/ai-assets/`) ||
-        url === p ||
-        url.startsWith(`${p}:`), // 本地开发 http://localhost:3000/uploads/... 形态
+  private isOfficialBucketHost(hostname: string): boolean {
+    const host = hostname.toLowerCase();
+    return (
+      /^[a-z0-9][a-z0-9-]*\.oss-[a-z0-9-]+\.aliyuncs\.com$/.test(host) ||
+      /^[a-z0-9][a-z0-9-]*\.s3[.-][a-z0-9-]+\.amazonaws\.com(\.cn)?$/.test(host)
     );
+  }
+
+  /**
+   * 校验是否为本平台静态资产地址：
+   * 1. 相对路径 /uploads/... → 本站本地磁盘资源（upload.mode=local）
+   * 2. 绝对地址：origin 必须在白名单内（或为官方 bucket 域名），
+   *    且路径必须以 /uploads/ 开头（静态资源根）
+   */
+  private isPlatformAssetUrl(url: string, allowedOrigins: string[]): boolean {
+    if (!url) return false;
+    // 本地模式：相对路径直接读本站 uploads 目录
+    if (url.startsWith('/uploads/')) return true;
+    if (!/^https?:\/\//i.test(url)) return false;
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return false;
+    }
+    const pathname = decodeURIComponent(parsed.pathname);
+    if (!pathname.startsWith('/uploads/')) return false;
+    const origin = parsed.origin.toLowerCase();
+    if (allowedOrigins.includes(origin)) return true;
+    return this.isOfficialBucketHost(parsed.hostname);
   }
 
   /**
@@ -696,6 +936,27 @@ export class AiAssetProxyService {
    * 安全：projectType / projectId 可能来自用户请求参数，拼接进文件路径前
    * 必须做白名单校验，防止 ../ 导致路径穿越（同时覆盖 local 与 OSS 路径）。
    */
+  /**
+   * 本项目附件在存储中的对象前缀（**不含 moduleName 子目录**）
+   *
+   * 形如 `uploads/ai-assets/{uid}/{projectType}/{projectId}/`。
+   * 用途：清理本项目已废弃的旧资产文件时列举/删除该前缀下的对象，
+   * 与 buildPrefix 保持同一套路径规则（避免两处各写一份模板）。
+   */
+  getAssetPrefix(
+    userId?: number,
+    projectType?: string,
+    projectId?: string,
+  ): string {
+    const uid = userId ?? 'unknown';
+    const pType = projectType || 'unknown';
+    const pId = projectId || 'unknown';
+    this.assertSafePathSegment(String(uid), 'userId');
+    this.assertSafePathSegment(pType, 'projectType');
+    this.assertSafePathSegment(pId, 'projectId');
+    return `uploads/ai-assets/${uid}/${pType}/${pId}/`;
+  }
+
   private buildPrefix(
     moduleName: string,
     userId?: number,
@@ -703,16 +964,11 @@ export class AiAssetProxyService {
     projectId?: string,
     subdirectory?: string,
   ): string {
-    const uid = userId ?? 'unknown';
-    const pType = projectType || 'unknown';
-    const pId = projectId || 'unknown';
     this.assertSafePathSegment(moduleName, 'moduleName');
-    this.assertSafePathSegment(pType, 'projectType');
-    this.assertSafePathSegment(pId, 'projectId');
     if (subdirectory) {
       this.assertSafePathSegment(subdirectory, 'subdirectory');
     }
-    return `uploads/ai-assets/${uid}/${pType}/${pId}/${moduleName}${subdirectory ? `/${subdirectory}` : ''}`;
+    return `${this.getAssetPrefix(userId, projectType, projectId)}${moduleName}${subdirectory ? `/${subdirectory}` : ''}`;
   }
 
 }

@@ -37,6 +37,7 @@ export function buildGeneratePropImageRequestBody(
   aspectRatio?: string,
   preview?: boolean,
   async?: boolean,
+  overwriteAssetId?: string,
 ): any {
   const finalPrompt = globalPrompt ? `${globalPrompt}，${prompt}` : prompt;
   return {
@@ -56,6 +57,8 @@ export function buildGeneratePropImageRequestBody(
     projectId: getProjectId(),
     assetType: 'prop_image',
     episodeNumber: PROJECT_LEVEL_EPISODE_NUMBER,
+    // 重新生成时携带旧资产 ID：新图覆盖写回同一存储地址（不产生新 URL）
+    overwriteAssetId,
   };
 }
 
@@ -72,6 +75,7 @@ export async function generatePropImageApi(
   timeout?: number,
   preview?: boolean,
   async?: boolean,
+  overwriteAssetId?: string,
 ): Promise<ApiResponse<GeneratePropImageResponse>> {
   const url = buildUrl(API_ENDPOINTS.SCENE_IMAGE_GENERATE);
 
@@ -83,6 +87,7 @@ export async function generatePropImageApi(
     aspectRatio,
     preview,
     async,
+    overwriteAssetId,
   );
 
   console.log('[generatePropImageApi] 发送请求体:', JSON.stringify(requestBody, null, 2));

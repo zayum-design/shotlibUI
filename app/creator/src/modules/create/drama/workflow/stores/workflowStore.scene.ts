@@ -68,7 +68,8 @@ regenerateSceneImage: async (sceneId: string, index: number) => {
         era?.sceneStylePrompt || undefined,
         aspectRatio,
         undefined,
-        true
+        true,
+        scene.imageAssetIds?.[index],
       );
 
       if (!response.success) {
@@ -208,6 +209,8 @@ regenerateSceneImage: async (sceneId: string, index: number) => {
           era?.sceneStylePrompt || undefined,
           aspectRatio,
           true,
+          undefined,
+          scene.imageAssetIds?.[index],
         ),
       },
       doGenerate

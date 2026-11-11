@@ -24,6 +24,7 @@ import { AliyunImageAdapter } from '@/shared/providers/aliyun/aliyun-image.adapt
 import { MiniMaxAdapter } from '@/shared/providers/minimaxi/minimaxi.adapter';
 import { MiniMaxVideoAdapter } from '@/shared/providers/minimaxi/minimaxi-video.adapter';
 import { SunoAdapter } from '@/shared/providers/suno/suno.adapter';
+import { H3CVideoAdapter } from '@/shared/providers/h3c/h3c-video.adapter';
 
 @Global()
 @Module({
@@ -54,6 +55,7 @@ import { SunoAdapter } from '@/shared/providers/suno/suno.adapter';
     MiniMaxAdapter,
     MiniMaxVideoAdapter,
     SunoAdapter,
+    H3CVideoAdapter,
   ],
   exports: [
     // Core services
@@ -80,6 +82,7 @@ import { SunoAdapter } from '@/shared/providers/suno/suno.adapter';
     MiniMaxAdapter,
     MiniMaxVideoAdapter,
     SunoAdapter,
+    H3CVideoAdapter,
   ],
 })
 export class AiSdkModule {}

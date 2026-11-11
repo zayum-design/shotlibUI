@@ -273,13 +273,7 @@ describe('IR 行导入:重算口径必须与生成路径逐比特一致', () => 
     expect(saved[0].episode_id).toBe('shot-race');
   });
 
-  it('画幅口径:r2v 传入合法画幅时保留并落库一致(不误判失效)', () => {
-    // 口径澄清(2026-11-07 二次核查实测 dev 库 290 行存量数据后修正):
-    // assembleMinimaxH3IrInputs 的 ratio 决策是
-    //   isFl2v ? undefined : (ratioParam 命中 H3_RATIOS ? ratioParam : isR2v ? undefined : '16:9')
-    // H3_RATIOS 含项目全部画幅(21:9/16:9/4:3/1:1/3:4/9:16)→ **r2v 传入合法画幅时
-    // inputs.ratio 就是该画幅**(源码注释"r2v 恒 adaptive"与代码实际不符,勿据注释推断)。
-    // 故存量行的 ratio(9:16/16:9/21:9)与生成侧现算值同口径 → 严格比较即可,无需放宽。
+  it('复用判定(2026-11-10 放宽):仅提示词 + 模型族两项,画幅/参考图不再失效', () => {
     const svc: any = Object.create(
       require('./minimaxh3-ir.service').MinimaxH3IrService.prototype,
     );
@@ -297,6 +291,7 @@ describe('IR 行导入:重算口径必须与生成路径逐比特一致', () => 
       episode_id: 'x',
       ir_processed: true,
       ir_backend: 'official',
+      processed_prompt: '产物',
       prompt_snapshot: inputs.prompt,
       model_variant: 'minimax-h3-r2v',
       duration: inputs.duration,
@@ -304,11 +299,17 @@ describe('IR 行导入:重算口径必须与生成路径逐比特一致', () => 
     };
     // 画幅一致 → 可用
     expect(isRowUsable({ ...baseRow, ratio: '9:16' }, 'minimax-h3-r2v', inputs)).toBe(true);
-    // 画幅不同(用户改了项目画幅)→ 必须判失效(重跑 IR 是正确行为)
-    expect(isRowUsable({ ...baseRow, ratio: '16:9' }, 'minimax-h3-r2v', inputs)).toBe(false);
-    // 其他字段不匹配同样判失效
+    // 画幅不同 / 参考图签名不同 → 仍可用(参数级差异已不再参与复用判定)
+    expect(isRowUsable({ ...baseRow, ratio: '16:9' }, 'minimax-h3-r2v', inputs)).toBe(true);
     expect(
       isRowUsable({ ...baseRow, ratio: '9:16', images_sig: 'othersig' }, 'minimax-h3-r2v', inputs),
+    ).toBe(true);
+    // 结构级两项仍判失效:提示词不同 / 产物为空
+    expect(
+      isRowUsable({ ...baseRow, prompt_snapshot: '别的提示词' }, 'minimax-h3-r2v', inputs),
+    ).toBe(false);
+    expect(
+      isRowUsable({ ...baseRow, processed_prompt: null }, 'minimax-h3-r2v', inputs),
     ).toBe(false);
   });
 });

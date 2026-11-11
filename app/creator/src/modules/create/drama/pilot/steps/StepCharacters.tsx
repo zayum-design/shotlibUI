@@ -118,7 +118,10 @@ export default function StepCharacters() {
       if (key === 'avatar') {
         const data = await runTask<GenerateAvatarData>({
           type: 'character-avatar',
-          name: `角色头像 · ${ch.name}`,
+          // 条目名/模型/提示词与 PC 同口径（任务面板两端长得一样，2026-11-07）
+          name: `生成角色头像: ${ch.name}`,
+          modelVariant: imageModel,
+          prompt: avatarPrompt,
           submit: () =>
             generateAvatarApi(ch.id, {
               avatarPrompt,
@@ -140,7 +143,9 @@ export default function StepCharacters() {
         if (!selectedAvatarUrl) throw new Error('缺少头像参考图，请先生成头像并投票选中')
         const data = await runTask<GenerateCharacterViewsData>({
           type: 'character-views',
-          name: `角色多视图 · ${ch.name}`,
+          name: `生成角色全身照: ${ch.name}`,
+          modelVariant: imageModel,
+          prompt: ch.imagePrompt,
           submit: () =>
             generateCharacterViewsApi(ch.id, {
               model: imageModel,
@@ -168,7 +173,9 @@ export default function StepCharacters() {
         if (!slotPrompt.trim()) throw new Error('请先填写该形象照的提示词')
         const data = await runTask<GenerateCharacterPortraitData>({
           type: 'character-portrait',
-          name: `角色形象照 · ${ch.name} #${slotIndex + 1}`,
+          name: `生成角色形象照: ${ch.name}`,
+          modelVariant: imageModel,
+          prompt: slotPrompt,
           submit: () =>
             generateCharacterPortraitApi(ch.id, {
               avatarUrl: selectedAvatarUrl,

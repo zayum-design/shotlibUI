@@ -67,20 +67,9 @@ export default function EpisodeList() {
           <List
             dataSource={episodes}
             renderItem={(ep: any) => (
-              <List.Item
-                actions={[
-                  <Button
-                    key="enter"
-                    type="primary"
-                    icon={<PlayCircleOutlined />}
-                    loading={entering === ep.episode_number}
-                    disabled={entering !== null && entering !== ep.episode_number}
-                    onClick={() => handleEnter(ep.episode_number)}
-                  >
-                    进入创作
-                  </Button>,
-                ]}
-              >
+              /* 按钮独占整行（2026-11-07 用户要求）：原先放在 List.Item 的 actions 列，
+                 挤在条目右侧、窄屏点击区域很小；现改为条目内容下方整行 block 按钮 */
+              <List.Item style={{ display: 'block' }}>
                 <List.Item.Meta
                   title={
                     <Space>
@@ -98,6 +87,18 @@ export default function EpisodeList() {
                     </Typography.Text>
                   }
                 />
+                <Button
+                  type="primary"
+                  block
+                  size="large"
+                  icon={<PlayCircleOutlined />}
+                  loading={entering === ep.episode_number}
+                  disabled={entering !== null && entering !== ep.episode_number}
+                  onClick={() => handleEnter(ep.episode_number)}
+                  style={{ marginTop: 10 }}
+                >
+                  进入创作
+                </Button>
               </List.Item>
             )}
           />

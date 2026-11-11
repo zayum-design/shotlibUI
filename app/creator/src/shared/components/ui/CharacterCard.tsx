@@ -360,7 +360,7 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
     }
     updateCharacterFullBody(character.id, actualIndex, { isGenerating: true });
     try {
-      const result = await generatePortrait(character.id, prompt, character.model, img.name || undefined);
+      const result = await generatePortrait(character.id, prompt, character.model, img.name || undefined, img.assetId);
       if (result) {
         updateCharacterFullBody(character.id, actualIndex, {
           imageUrl: result.imageUrl,

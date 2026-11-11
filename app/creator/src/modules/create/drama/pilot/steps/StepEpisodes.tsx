@@ -35,7 +35,10 @@ export default function StepEpisodes() {
     try {
       const data = await runTask<GenerateEpisodesData>({
         type: 'episode-generate',
-        name: '片段分解',
+        // 条目名/模型/提示词与 PC 同口径（任务面板两端长得一样，2026-11-07）
+        name: '生成片段',
+        modelVariant: textModel,
+        prompt: script?.substring(0, 200),
         submit: () =>
           generateEpisodesApi({
             script,

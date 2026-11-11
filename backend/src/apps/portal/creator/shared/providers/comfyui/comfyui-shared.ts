@@ -120,6 +120,54 @@ const RESOLUTION_BASE: Record<number, { width: number; height: number }> = {
 };
 
 /**
+ * H3 原生画布(短边 768)——MiniMax 官方训练分辨率
+ *
+ * 官方规格:输出「短边默认 768px」,16:9 → 1344×768(ComfyUI 官方模板 / DiffSynth 默认
+ * width=1344,height=768 一致)。短边固定、长边随画幅走,故越宽的画幅像素越多:
+ *   21:9 → 1792×768 / 16:9 → 1344×768 / 9:16 → 768×1344
+ *   1:1  → 768×768   / 4:3  → 1024×768  / 3:4  → 768×1024
+ *
+ * 为什么需要它(2026-11-06 实测):上面的 ASPECT_SIZE 阶梯是「540 基准 × level/540」,
+ * 21:9 基准 960×416 的短边(416)比其它画幅(544)低 24%,于是 21:9@720p 只剩短边 544
+ * (=原生的 71%)。人脸这类小面积高频细节在 VAE latent 里没有足够信息承载 → 远景脸必糊。
+ * 服务器实测(同 prompt 同模型同 20 步,仅画布不同):
+ *   720p 21:9 = 1280×544(短边 544)→ 远景角色 ~55px 高、脸全糊,近景脸 119px 也蜡化;
+ *   1080p 21:9 = 1920×832(短边 832)→ 远景角色 ~330px 高、脸清晰,近景脸 153px 有睫毛/发丝。
+ */
+const NATIVE_ASPECT_SIZE: Record<string, { width: number; height: number }> = {
+  '16:9': { width: 1344, height: 768 },
+  '21:9': { width: 1792, height: 768 },
+  '9:16': { width: 768, height: 1344 },
+  '1:1': { width: 768, height: 768 },
+  '4:3': { width: 1024, height: 768 },
+  '3:4': { width: 768, height: 1024 },
+};
+
+/** H3 原生短边(官方训练分辨率) */
+const H3_NATIVE_SHORT_EDGE = 768;
+
+/** H3 训练长边上限(长边超此值即外推出训练分布) */
+const H3_MAX_SIDE = 1920;
+
+/** 32 对齐(向下取最近倍数,最小 32) */
+const snap32 = (n: number): number => Math.max(32, Math.round(n / 32) * 32);
+
+/**
+ * 读取画幅:优先 aspectRatio(图片链路字段名),其次 ratio(视频链路字段名),兜底 16:9
+ *
+ * 抽成独立 helper 是为了 resolveSize(标准版阶梯)与 resolveHdSize(原生画布)
+ * 两处口径不漂移——两者的画幅来源必须完全一致,否则同一请求在两个分支出不同画幅。
+ */
+export function resolveAspectRatio(request: UnifiedModelRequest): string {
+  const p = (request.parameters || {}) as Record<string, unknown>;
+  return (
+    (typeof p.aspectRatio === 'string' && p.aspectRatio) ||
+    (typeof p.ratio === 'string' && p.ratio) ||
+    '16:9'
+  );
+}
+
+/**
  * 业务参数 → 像素尺寸:显式宽高优先,其次 resolution("720p") + ratio,再次画幅,兜底 960×544
  * (兼容图片链路的 aspectRatio 与视频链路的 ratio 两种字段名)
  *
@@ -148,10 +196,7 @@ export function resolveSize(
     return clampSide({ width: Math.round(w), height: Math.round(h) });
   }
 
-  const aspect =
-    (typeof p.aspectRatio === 'string' && p.aspectRatio) ||
-    (typeof p.ratio === 'string' && p.ratio) ||
-    '16:9';
+  const aspect = resolveAspectRatio(request);
 
   if (typeof p.resolution === 'string') {
     const level = parseInt(p.resolution, 10);
@@ -171,6 +216,90 @@ export function resolveSize(
   }
 
   return clampSide(ASPECT_SIZE[aspect] || ASPECT_SIZE['16:9']);
+}
+
+/**
+ * H3 原生画布(按画幅 + 目标短边推导)
+ *
+ * 以 NATIVE_ASPECT_SIZE(短边 768)为基准按比例缩放到目标短边,32 对齐,
+ * 长边超 H3 上限 1920 时按长边钳制后反推短边。
+ */
+function nativeCanvas(ratio: string, shortEdge: number): { width: number; height: number } {
+  const base = NATIVE_ASPECT_SIZE[ratio] || NATIVE_ASPECT_SIZE['16:9'];
+  const scale = shortEdge / H3_NATIVE_SHORT_EDGE;
+  let width = snap32(base.width * scale);
+  let height = snap32(base.height * scale);
+  const long = Math.max(width, height);
+  if (long > H3_MAX_SIDE) {
+    const k = H3_MAX_SIDE / long;
+    width = snap32(width * k);
+    height = snap32(height * k);
+  }
+  return { width, height };
+}
+
+/**
+ * 读取变体声明的高清版画布短边
+ *
+ * 变体在 model.json 里声明:
+ *   "canvas": { "short_edge_by_resolution": { "720p": 768, "1080p": 1088 } }
+ * 值 = 该档位的目标短边(768 = H3 原生短边,1088 = H3 训练长边上限档)。
+ *
+ * 为什么需要(服务器实测,2026-11-06):H3 原生画布是短边 768(16:9 → 1344×768,
+ * 官方训练分辨率)。现有 540 基准阶梯把 21:9 的短边压到 544(原生的 71%),
+ * 远景人脸在 VAE latent 里没有足够高频信息 → 必糊。同一 prompt 同模型同 20 步,
+ * 仅画布不同:720p(1280×544)远景角色 ~55px 高、脸全糊;1080p(1920×832)
+ * 远景角色 ~330px 高、脸清晰、近景脸有睫毛/发丝/皮肤纹理。
+ *
+ * 只有声明了 canvas 字段的变体返回非 null;标准版/加速版/优化版/turbo/极速测试
+ * 均无该字段 → 非目标路径执行次数 0,标准版画布逐像素不变。
+ *
+ * 未传分辨率 → 取声明的第一个档位(默认档),保证高清版永远走原生画布,
+ * 不因缺参数悄悄退回标准阶梯(那正是本次要修的糊脸路径)。
+ */
+export function readVariantCanvasShortEdge(
+  variant: Record<string, unknown> | undefined,
+  resolution: string,
+): number | null {
+  const canvas = (
+    variant as { canvas?: { short_edge_by_resolution?: Record<string, unknown> } } | undefined
+  )?.canvas;
+  const map = canvas?.short_edge_by_resolution;
+  if (!map || typeof map !== 'object') return null;
+  const keys = Object.keys(map);
+  if (keys.length === 0) return null;
+  const key = resolution && map[resolution] !== undefined ? resolution : keys[0];
+  const v = Number(map[key]);
+  return Number.isFinite(v) && v > 0 ? v : null;
+}
+
+/**
+ * 高清版画布:逐维取「H3 原生画布」与「标准版画布」两者的大者
+ *
+ * 规则(2026-11-06 定):
+ *   - 短边不低于 H3 原生短边 → 21:9@720p 从 1280×544(短边 544=原生 71%)提到
+ *     1792×768(短边 768=原生),这是远景人脸从糊变清晰的关键;
+ *   - 同时逐维不小于标准版画布 → 1:1 / 4:3 / 3:4 这类标准版已超过原生的画幅
+ *     不会被缩小(高清版只增不减,零回归)。
+ *
+ * 显式宽高优先(与 resolveSize 同口径):调用方给了 width/height 就照用。
+ */
+export function resolveHdSize(
+  request: UnifiedModelRequest,
+  shortEdge: number = H3_NATIVE_SHORT_EDGE,
+): { width: number; height: number } {
+  const p = (request.parameters || {}) as Record<string, unknown>;
+  const w = Number(p.width);
+  const h = Number(p.height);
+  if (Number.isFinite(w) && Number.isFinite(h) && w >= 64 && h >= 64) {
+    return { width: Math.round(w), height: Math.round(h) };
+  }
+  const std = resolveSize(request);
+  const nat = nativeCanvas(resolveAspectRatio(request), shortEdge);
+  return {
+    width: Math.max(std.width, nat.width),
+    height: Math.max(std.height, nat.height),
+  };
 }
 
 /** 读取数值参数(parameters.x 或 input 兜底) */

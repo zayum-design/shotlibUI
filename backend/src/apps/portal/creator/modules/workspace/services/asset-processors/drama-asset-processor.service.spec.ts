@@ -4,7 +4,11 @@ describe('DramaAssetProcessorService 视频导出命名', () => {
   let service: DramaAssetProcessorService;
 
   beforeEach(() => {
-    service = new DramaAssetProcessorService({} as any, {} as any);
+    service = new DramaAssetProcessorService(
+      {} as any,
+      { getOSSConfig: () => ({ customDomain: '' }) } as any,
+      {} as any,
+    );
   });
 
   it('新规范资产直接复用 OSS basename', () => {

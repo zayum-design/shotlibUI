@@ -3,6 +3,7 @@ import {
   FileAddOutlined, AppstoreAddOutlined, TagsOutlined,
   FormatPainterOutlined, FileTextOutlined, ApartmentOutlined, UserAddOutlined, EnvironmentOutlined,
   GiftOutlined, ShareAltOutlined, GlobalOutlined, ScissorOutlined, VideoCameraOutlined, HomeOutlined,
+  PlaySquareOutlined,
 } from '@ant-design/icons'
 import { usePilotStore } from '@/modules/create/drama/pilot/persistence/projectStore'
 import { useIsMobile } from '@/modules/create/drama/pilot/hooks/useIsMobile'
@@ -20,12 +21,17 @@ import StepRelations from './StepRelations'
 import StepEra from './StepEra'
 import StepEpisodes from './StepEpisodes'
 import StepVideo from './StepVideo'
+import StepMergePreview from './StepMergePreview'
 
-/** 步骤定义：0-12 与用户流程一一对应（1=创作模式 2=剧本类型 3=风格画风） */
+/** 步骤定义：0-13 与用户流程一一对应（1=创作模式 2=剧本类型 3=风格画风 13=合并预览） */
 const STEP_TITLES = [
   '建立项目', '创作模式', '剧本类型', '风格与画风', '剧本生成', '剧本分解',
   '角色生成', '场景生成', '道具生成', '关系网确认', '故事背景确认', '片段分解', '视频生成',
+  '合并预览',
 ]
+
+/** 合并预览步索引（纯只读复核步：任何时候都可进入，步骤条不禁用） */
+const MERGE_PREVIEW_STEP = 13
 
 /** 各步骤图标（手机端左置竖排步骤条纯图标展示；桌面端横向条文字+图标） */
 const STEP_ICONS = [
@@ -33,12 +39,13 @@ const STEP_ICONS = [
   <FormatPainterOutlined key="3" />, <FileTextOutlined key="4" />, <ApartmentOutlined key="5" />,
   <UserAddOutlined key="6" />, <EnvironmentOutlined key="7" />, <GiftOutlined key="8" />,
   <ShareAltOutlined key="9" />, <GlobalOutlined key="10" />, <ScissorOutlined key="11" />,
-  <VideoCameraOutlined key="12" />,
+  <VideoCameraOutlined key="12" />, <PlaySquareOutlined key="13" />,
 ]
 
 const STEP_COMPONENTS = [
   StepProject, StepMode, StepGenre, StepStyle, StepScript, StepParse,
   StepCharacters, StepScenes, StepProps, StepRelations, StepEra, StepEpisodes, StepVideo,
+  StepMergePreview,
 ]
 
 /** 步骤圆徽标：纯 span 固定宽高 + 50% 圆角（antd Avatar 在 Steps 图标容器内会被挤压成椭圆） */
@@ -72,9 +79,10 @@ export default function Wizard() {
 
   const stepIcon = (i: number) => <StepBadge icon={STEP_ICONS[i]} active={i === currentStep} />
 
-  /** 步骤条跳转门控：上一步完成即可打开（N ≤ maxReached+1，前沿步骤可回点；两种形态共用） */
+  /** 步骤条跳转门控：上一步完成即可打开（N ≤ maxReached+1，前沿步骤可回点；两种形态共用）
+   *  例外：合并预览步（13）是**纯只读复核步**，任何时候都可进入（无片段视频时显示空态） */
   const handleStepChange = (s: number) => {
-    if (s <= maxReachedStep + 1) gotoStep(s)
+    if (s === MERGE_PREVIEW_STEP || s <= maxReachedStep + 1) gotoStep(s)
   }
 
   return (
@@ -100,7 +108,7 @@ export default function Wizard() {
               onChange={handleStepChange}
               items={STEP_TITLES.map((t, i) => ({
                 icon: stepIcon(i),
-                disabled: i > maxReachedStep + 1,
+                disabled: i !== MERGE_PREVIEW_STEP && i > maxReachedStep + 1,
                 // 纯图标展示：title 置空；悬浮/长按经外层 Tooltip 提示步骤名
                 title: '',
               }))}
@@ -123,7 +131,12 @@ export default function Wizard() {
               current={currentStep}
               size="small"
               onChange={handleStepChange}
-              items={STEP_TITLES.map((t, i) => ({ title: t, icon: stepIcon(i), disabled: i > maxReachedStep + 1 }))}
+              items={STEP_TITLES.map((t, i) => ({
+                title: t,
+                icon: stepIcon(i),
+                // 合并预览步（纯只读复核步）始终可点
+                disabled: i !== MERGE_PREVIEW_STEP && i > maxReachedStep + 1,
+              }))}
               className="pilot-steps-top"
               style={{ marginBottom: 24 }}
             />
