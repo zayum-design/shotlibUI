@@ -50,13 +50,14 @@ export class WorkflowExportService {
       Object.keys(data || {}),
     );
 
-    if (
+    const isInstant =
       category === 'instant' ||
       data.category === 'instant' ||
       data.instantCharacters ||
       data.instantScenes ||
-      data.instantSegments
-    ) {
+      data.instantSegments;
+
+    if (isInstant) {
       console.log(`[exportWorkflowZip:service] 进入即时创作处理路径`);
       await this.assetProcessor.processInstantAssets(
         projectId,
@@ -166,6 +167,14 @@ export class WorkflowExportService {
       }
     }
 
+    // 整集合并成片（分集级 composedVideoUrl）：单独下载到 merged/ep_N.mp4
+    //
+    // 放在格式分支之外：成片是**分集级**能力，与 v2/旧格式、projectAssets 是否存在无关。
+    // 放进 v2 分支会导致缺 projectAssets 的导出数据（老项目/部分结构）静默漏掉成片。
+    if (!isInstant) {
+      await this.processMergedVideos(projectId, tempPath, data, savedImages);
+    }
+
     // 复制本地路径资产到临时目录并替换为相对路径
     const sourceFilesPath = path.join(basePath, projectId);
     console.log(
@@ -221,6 +230,70 @@ export class WorkflowExportService {
       `[exportWorkflowZip:service] <<< 完成, zipPath=${zipPath}, savedImages=${savedImages.length}, 耗时=${Date.now() - startTime}ms`,
     );
     return { zipPath, savedImages };
+  }
+
+  /**
+   * 处理整集合并成片（分集级 composedVideoUrl）
+   *
+   * 成片与片段视频是两类资产：片段视频在 episodes 数组内（generatedVideoUrl），
+   * 成片是分集级字段，整集一份，导出到独立目录 merged/，命名为 ep_N.mp4。
+   *
+   * 成片 URL 可能同时出现在两处（都指向同一集）：
+   * - episodesData[N].composedVideoUrl（各集分集数据，来自服务端）
+   * - currentEpisodeData.composedVideoUrl（当前集，来自前端内存态）
+   * 两处都收集，按集号去重后只下载一次，再统一改写 URL。
+   */
+  private async processMergedVideos(
+    projectId: string,
+    tempPath: string,
+    data: any,
+    savedImages: string[],
+  ): Promise<void> {
+    const targets: Array<{
+      episodeNumber: number;
+      url: string;
+      data: any;
+    }> = [];
+
+    const currentEpisode = Number(data?.currentEpisode) || undefined;
+
+    // 当前集内存态的成片优先：分集数据来自服务端，可能还没落库（合并后立即下载的竞态）
+    const currentUrl = data?.currentEpisodeData?.composedVideoUrl;
+    if (currentUrl && typeof currentUrl === 'string' && currentEpisode) {
+      targets.push({
+        episodeNumber: currentEpisode,
+        url: currentUrl,
+        data: data.currentEpisodeData,
+      });
+    }
+
+    // 各集分集数据里的成片
+    if (data?.episodesData && typeof data.episodesData === 'object') {
+      for (const [epNum, epData] of Object.entries(
+        data.episodesData as Record<string, any>,
+      )) {
+        const url = epData?.composedVideoUrl;
+        if (!url || typeof url !== 'string') continue;
+        const n = Number(epNum);
+        if (!Number.isFinite(n) || n <= 0) continue;
+        targets.push({ episodeNumber: n, url, data: epData });
+      }
+    }
+
+    if (targets.length === 0) {
+      console.log('[exportWorkflowZip:service] 无合并成片，跳过 merged 目录');
+      return;
+    }
+    console.log(
+      `[exportWorkflowZip:service] 开始处理合并成片，来源 ${targets.length} 条`,
+    );
+    await this.assetProcessor.processDramaMergedVideos(
+      projectId,
+      tempPath,
+      targets,
+      savedImages,
+      true,
+    );
   }
 
   /**

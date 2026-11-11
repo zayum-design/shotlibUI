@@ -9,6 +9,14 @@ import { AppConfigService } from '@/shared/config/config.service';
 import { isCloudAssetUrl } from '@/shared/storage/cloud-url';
 
 /**
+ * 合并成片下载超时（毫秒）
+ *
+ * 整集成片体积远大于单片段视频（默认 30s 超时会被中途掐断），
+ * 这里放宽到 5 分钟；配合导出任务的 15 分钟兜底超时仍在安全范围内。
+ */
+const MERGED_VIDEO_TIMEOUT_MS = 5 * 60 * 1000;
+
+/**
  * DramaAssetProcessorService
  * 从 asset-processor.service.ts 拆分出来的 DramaAssetProcessorService 部分
  */
@@ -125,12 +133,16 @@ export class DramaAssetProcessorService {
    *
    * - 导出模式（useRelativePath=true）：始终下载文件，确保 zip 包含所有图片
    * - 同步模式（useRelativePath=false）：已存储的 URL（OSS/uploads）跳过下载，保持原 URL 不变
+   *
+   * @param timeoutMs 下载超时（毫秒）。默认 30s；整集合并成片体积远大于单片段视频，
+   *                  需显式放宽，避免大文件下载被中途掐断（下载失败=导出包缺片）。
    */
   private async saveImageFile(
     imageUrl: string,
     projectId: string,
     targetPath: string,
     useRelativePath: boolean,
+    timeoutMs?: number,
   ): Promise<boolean> {
     // workspace 本地路径：从 workspace 目录复制
     if (imageUrl.startsWith('/api/workspace/')) {
@@ -142,7 +154,7 @@ export class DramaAssetProcessorService {
     }
     // 导出模式或普通 HTTP URL：下载文件到目标路径
     if (imageUrl.startsWith('http://') || imageUrl.startsWith('https://')) {
-      return this.io.downloadFile(imageUrl, targetPath);
+      return this.io.downloadFile(imageUrl, targetPath, timeoutMs);
     }
     // base64 数据
     if (imageUrl.startsWith('data:')) {
@@ -380,6 +392,117 @@ export class DramaAssetProcessorService {
       }
       version = Math.max(2, version + 1);
     }
+  }
+
+  /**
+   * 处理整集合并成片（分集级 composedVideoUrl）
+   *
+   * 与片段视频（generatedVideoUrl / generatedVideos，在 episodes 数组内）不同：
+   * 合并成片是**分集级**字段，整集只有一份，因此：
+   * - 单独目录 merged/（与 videos/E0x/ 分离，导出后一眼区分"片段"与"成片"）
+   * - 命名 ep_{集号}{扩展名}（集号即分集号，与 episodesData 的 key 一致）
+   *
+   * 同一集可能有多个来源（episodesData[集] 与 currentEpisodeData 都带 composedVideoUrl），
+   * 按集号分组后只下载一次，再把所有来源的 URL 统一改写成同一个相对路径。
+   *
+   * @param targets 每项 = { episodeNumber: 集号, url: 成片 URL, data: 持有该字段的对象 }
+   */
+  async processDramaMergedVideos(
+    projectId: string,
+    filesPath: string,
+    targets: Array<{ episodeNumber: number; url: string; data: any }>,
+    savedImages: string[],
+    useRelativePath: boolean = false,
+  ): Promise<void> {
+    if (!Array.isArray(targets) || targets.length === 0) return;
+
+    const mergedPath = path.join(filesPath, 'merged');
+    await this.io.ensureDirectoryExists(mergedPath);
+
+    // 按集号分组：同一集只下载一次，避免重复下载大文件
+    const byEpisode = new Map<
+      number,
+      { url: string; datas: any[] }
+    >();
+    for (const t of targets) {
+      if (!t?.url || !t?.data) continue;
+      const epNum = Number(t.episodeNumber);
+      if (!Number.isFinite(epNum) || epNum <= 0) continue;
+      const group = byEpisode.get(epNum);
+      if (!group) {
+        byEpisode.set(epNum, { url: t.url, datas: [t.data] });
+      } else {
+        group.datas.push(t.data);
+      }
+    }
+    if (byEpisode.size === 0) return;
+
+    const usedFileNames = new Set<string>();
+    for (const [epNum, group] of byEpisode) {
+      const fileName = this.buildMergedVideoFileName(epNum, group.url, usedFileNames);
+      const targetPath = path.join(mergedPath, fileName);
+      console.log(
+        `[DramaAssetProcessor] 下载合并成片 第${epNum}集 -> merged/${fileName} url=${group.url}`,
+      );
+      // 整集成片体积远大于单个片段视频，放宽下载超时（默认 30s 会掐断大文件）
+      const success = await this.saveImageFile(
+        group.url,
+        projectId,
+        targetPath,
+        useRelativePath,
+        MERGED_VIDEO_TIMEOUT_MS,
+      );
+      if (!success) {
+        // 下载失败：保留原 URL（不改成指向不存在文件的相对路径）
+        console.warn(
+          `[DramaAssetProcessor] 合并成片下载失败 第${epNum}集，保留原 URL: ${group.url}`,
+        );
+        // 下载中断会留下半截文件（流被 abort 但已落盘），必须删除——
+        // 否则 zip 里会出现一个能播放失败/大小异常的"坏成片"，比缺片更难排查
+        await fs.unlink(targetPath).catch(() => undefined);
+        continue;
+      }
+      // 与片段视频一致：只有真正落盘并改写了 URL 才计数
+      // （非导出模式 + 云端 URL 时不下载，URL 保持原样，不应计入导出资产数）
+      let written = false;
+      for (const d of group.datas) {
+        if (useRelativePath) {
+          d.composedVideoUrl = `./merged/${fileName}`;
+          written = true;
+        } else if (!this.isCloudUrl(group.url)) {
+          d.composedVideoUrl = `/api/workspace/${projectId}/merged/${fileName}`;
+          written = true;
+        }
+      }
+      if (written) {
+        savedImages.push(`merged/${fileName}`);
+      }
+    }
+  }
+
+  /**
+   * 合并成片文件名：ep_{集号}{扩展名}
+   *
+   * 与片段视频命名（ep_2_模型_分辨率，来自 OSS basename）刻意区分：
+   * 成片按"集"归档，文件名只带集号，识别时不会与片段混淆。
+   */
+  private buildMergedVideoFileName(
+    episodeNumber: number,
+    url: string,
+    usedFileNames: Set<string>,
+  ): string {
+    const urlPath = new URL(url, 'http://local.invalid').pathname;
+    let ext = path.extname(urlPath).toLowerCase();
+    if (!/^\.[a-z0-9]{2,5}$/.test(ext)) ext = '.mp4';
+    const base = `ep_${episodeNumber}`;
+    let candidate = `${base}${ext}`;
+    let version = 2;
+    while (usedFileNames.has(candidate)) {
+      candidate = `${base}_v${version}${ext}`;
+      version += 1;
+    }
+    usedFileNames.add(candidate);
+    return candidate;
   }
 
   async processDramaEpisodes(

@@ -67,6 +67,13 @@ export class AssetProcessorService {
       ...args,
     )) as DramaAssetProcessorService['processDramaEpisodes'];
 
+  processDramaMergedVideos = ((
+    ...args: Parameters<DramaAssetProcessorService['processDramaMergedVideos']>
+  ) =>
+    this.drama.processDramaMergedVideos(
+      ...args,
+    )) as DramaAssetProcessorService['processDramaMergedVideos'];
+
   processDramaAudioAssets = ((
     ...args: Parameters<DramaAssetProcessorService['processDramaAudioAssets']>
   ) =>

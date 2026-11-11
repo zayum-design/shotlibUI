@@ -497,6 +497,10 @@ export function useWorkflowSync(projectId: string | undefined) {
         era: state.era,
         relationshipNetwork: state.relationshipNetwork,
         episodes: state.episodes,
+        // 整集合并成片（分集级字段）：必须随导出带走，否则 zip 里没有成片。
+        // 取内存态而非缓存：handleDownloadData 会先 loadAllEpisodesFromServer 用服务端
+        // 数据覆盖本地缓存，而合并成片是 1s 防抖落库——合并后立刻下载会拿到旧值。
+        composedVideoUrl: state.composedVideoUrl || '',
       };
 
       // 解析片段首/尾帧图 assetId → URL 并补回导出数据(2026-11-07 二次核查修复)。
