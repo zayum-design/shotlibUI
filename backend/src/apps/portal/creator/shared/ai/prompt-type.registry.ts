@@ -184,6 +184,13 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
   'drama/episode-prompt-review': {
     description:
       '片段提示词校验审阅（含连续性/AI 味/视线锚定/微表情强度/秒数节奏维度；episodeModeGuide 可选——有则按创作模式核对节奏）',
+    // 2026-11-12 复核修正：核查链原本**不注入**共享合同 ⇒ 审阅模型看不到
+    // 「前景可留空」「特写按剧情需要」这些新口径 ⇒ 会把合法的新产出判成缺项、
+    // 把存量片段刷出大批假问题。注入后与生成链同源。
+    sharedVars: {
+      directingCore: 'drama/shared/DIRECTING_CORE',
+      shotLanguage: 'drama/shared/SHOT_LANGUAGE',
+    },
     requiredVars: ['characters', 'episodes', 'episodeModeGuide'],
   },
   'drama/episode-prompt-modify': {

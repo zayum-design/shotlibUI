@@ -618,7 +618,13 @@ export class DramaEpisodeService {
           : item.generatedVideoUrl || item.videoUrl
             ? 'completed'
             : 'draft';
-        const duration = item.videoDuration || item.duration || 0;
+        // 片段实际出片时长 = 分镜时长之和(视频时长口径已统一为「分镜时长之和」)。
+// item.videoDuration 是 UI 滑块的历史值,不代表实际出片时长,用它会让片段时长偏小。
+const shotDurationSum = (item.shots || []).reduce(
+          (sum: number, sh: any) => sum + (Number(sh?.duration) || 0),
+          0,
+        );
+        const duration = shotDurationSum || item.videoDuration || item.duration || 0;
         const coverUrl = item.firstFrameImageUrl || item.coverUrl || '';
         const generationJobId = item.videoTaskId || item.generationJobId || '';
         const script = item.description || item.script || '';

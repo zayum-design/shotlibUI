@@ -18,11 +18,35 @@ import {
  */
 @Injectable()
 export class PromptLoaderService {
-  // 缓存提示词模板
-  private promptCache: Map<string, string> = new Map();
+  /**
+   * 缓存条目：内容 + **依赖文件指纹**。
+   *
+   * 为什么要指纹（2026-11-12）：原实现只按 key 缓存内容、**不看文件是否变化**，
+   * 于是「改了模板 → 磁盘是新的、进程还在吐旧的」，必须 rebuild + 重启才生效
+   * （本轮已因此反复踩坑：共享合同改完不生效、主模板改完不生效）。
+   * 指纹 = 依赖文件（主模板 + 被内联的各共享模板）的 mtime 组合；
+   * 文件一变 → 指纹变 → 缓存失效 → 下一次调用直接重读，**不需要重启进程**。
+   */
+  private promptCache: Map<string, { content: string; fingerprint: string }> = new Map();
 
-  // 缓存剧本类型预设（genres.json）：进程生命周期内不变，与 StylePresetService 同策略
-  private cachedGenres: any[] | null = null;
+  // 缓存剧本类型预设（genres.json）：同样按指纹失效（原来进程生命周期内永不变）
+  private cachedGenres: { list: any[]; fingerprint: string } | null = null;
+
+  /**
+   * 计算一组依赖文件的指纹（mtime 组合）。
+   * 文件不存在 → 该项记为 '-'（后续文件出现时指纹会变 → 缓存自然失效）。
+   */
+  private fingerprintOf(paths: string[]): string {
+    return paths
+      .map((p) => {
+        try {
+          return `${p}@${fs.statSync(p).mtimeMs}`;
+        } catch {
+          return `${p}@-`;
+        }
+      })
+      .join('|');
+  }
 
   /**
    * 从模型目录读取提示词模板
@@ -33,12 +57,19 @@ export class PromptLoaderService {
   loadPromptTemplate(_modelId: string, promptType: string): string {
     const cacheKey = `${promptType}`;
 
-    // 检查缓存
-    if (this.promptCache.has(cacheKey)) {
-      return this.promptCache.get(cacheKey)!;
-    }
-
     const entry = getPromptTypeEntry(promptType);
+
+    // 缓存命中判定：指纹一致才算命中（依赖文件变了 → 失效 → 重读）
+    const cached = this.promptCache.get(cacheKey);
+    if (cached) {
+      const fingerprint = this.fingerprintOf(this.templateDependencyPaths(promptType, entry));
+      if (cached.fingerprint === fingerprint) {
+        return cached.content;
+      }
+      console.log(
+        `[PromptLoaderService] 提示词模板依赖文件已变更，重新加载: ${cacheKey}`,
+      );
+    }
     if (!entry) {
       console.warn(
         `[PromptLoaderService] promptType「${promptType}」未在 prompt-type.registry.ts 登记，按旧路径推断解析`,
@@ -50,19 +81,8 @@ export class PromptLoaderService {
     const fileName = `${parts.pop()!.replace(/-/g, '_').toUpperCase()}.md`;
     const subDir = parts.join('/');
 
-    // 尝试新的子目录路径 (drama/workflow, drama/instant)
-    // 兼容 dev/prod:dev 走 src/assets,prod 走 dist/assets (deploy.sh 排除了 /src/)
-    const subDirPaths = ['workflow', 'instant', 'shared'].flatMap((sub) => [
-      path.join(process.cwd(), 'src/assets/prompts', subDir, sub, fileName),
-      path.join(process.cwd(), 'dist/assets/prompts', subDir, sub, fileName),
-    ]);
-    // 尝试原来的路径
-    const originalPaths = [
-      path.join(process.cwd(), 'src/assets/prompts', subDir, fileName),
-      path.join(process.cwd(), 'dist/assets/prompts', subDir, fileName),
-    ];
-
-    const pathsToTry = [...subDirPaths, ...originalPaths];
+    // 候选路径（src 优先、dist 回退；兼容 dev/prod：dev 走 src/assets，prod 走 dist/assets，deploy.sh 排除了 /src/）
+    const pathsToTry = this.promptTemplateCandidates(subDir, fileName);
 
     for (const promptPath of pathsToTry) {
       try {
@@ -70,7 +90,12 @@ export class PromptLoaderService {
           let template = fs.readFileSync(promptPath, 'utf-8');
           // 按注册表声明内联注入共享模板（导演核心协议 / 镜头语言合同等）
           template = this.inlineSharedVars(template, entry?.sharedVars);
-          this.promptCache.set(cacheKey, template);
+          this.promptCache.set(cacheKey, {
+            content: template,
+            fingerprint: this.fingerprintOf(
+              this.templateDependencyPaths(promptType, entry, promptPath),
+            ),
+          });
           console.log(`[PromptLoaderService] 已加载提示词模板: ${promptPath}`);
           return template;
         }
@@ -90,28 +115,82 @@ export class PromptLoaderService {
   }
 
   /**
+   * 共享模板的候选路径（dist 优先、src 回退）。
+   * 抽成 protected 以便测试指向临时目录（避免测试写仓库里的模板文件）。
+   */
+  protected sharedTemplateCandidates(relativePath: string): string[] {
+    return [
+      path.join(process.cwd(), 'dist/assets/prompts', `${relativePath}.md`),
+      path.join(process.cwd(), 'src/assets/prompts', `${relativePath}.md`),
+    ];
+  }
+
+  /**
+   * 主模板的候选路径（src 优先、dist 回退）。
+   * 抽成 protected 以便测试指向临时目录。
+   */
+  protected promptTemplateCandidates(subDir: string, fileName: string): string[] {
+    return [
+      ...['workflow', 'instant', 'shared'].flatMap((sub) => [
+        path.join(process.cwd(), 'src/assets/prompts', subDir, sub, fileName),
+        path.join(process.cwd(), 'dist/assets/prompts', subDir, sub, fileName),
+      ]),
+      path.join(process.cwd(), 'src/assets/prompts', subDir, fileName),
+      path.join(process.cwd(), 'dist/assets/prompts', subDir, fileName),
+    ];
+  }
+
+  /**
+   * 解析共享模板的实际文件路径（dist 优先、src 回退）；不存在返回 null。
+   */
+  private resolveSharedTemplatePath(relativePath: string): string | null {
+    for (const p of this.sharedTemplateCandidates(relativePath)) {
+      if (fs.existsSync(p)) return p;
+    }
+    return null;
+  }
+
+  /**
+   * 某个 promptType 的**全部依赖文件路径**（主模板 + 被内联的各共享模板）—— 指纹用。
+   * 主模板路径未解析出来时按候选列表算（文件出现后指纹会变 → 缓存自动失效）。
+   */
+  private templateDependencyPaths(
+    promptType: string,
+    entry: ReturnType<typeof getPromptTypeEntry>,
+    resolvedMainPath?: string,
+  ): string[] {
+    const parts = promptType.split('/');
+    const fileName = `${parts.pop()!.replace(/-/g, '_').toUpperCase()}.md`;
+    const subDir = parts.join('/');
+    const mainCandidates = resolvedMainPath
+      ? [resolvedMainPath]
+      : this.promptTemplateCandidates(subDir, fileName);
+    const sharedPaths = Object.values(entry?.sharedVars || {}).map((rel) =>
+      this.resolveSharedTemplatePath(rel),
+    );
+    return [...mainCandidates, ...sharedPaths.filter((p): p is string => !!p)];
+  }
+
+  /**
    * 加载 assets/prompts 下指定相对路径的共享模板（不含 .md），dist 优先、src 回退。
    * 文件缺失时返回空字符串（优雅降级，不阻断主流程）。
    */
   private loadSharedTemplate(relativePath: string): string {
     const cacheKey = `shared:${relativePath}`;
-    if (this.promptCache.has(cacheKey)) {
-      return this.promptCache.get(cacheKey)!;
+    const resolved = this.resolveSharedTemplatePath(relativePath);
+    const fingerprint = this.fingerprintOf(resolved ? [resolved] : []);
+    const cached = this.promptCache.get(cacheKey);
+    if (cached && cached.fingerprint === fingerprint) {
+      return cached.content;
     }
-    const candidates = [
-      path.join(process.cwd(), 'dist/assets/prompts', `${relativePath}.md`),
-      path.join(process.cwd(), 'src/assets/prompts', `${relativePath}.md`),
-    ];
-    for (const p of candidates) {
-      if (fs.existsSync(p)) {
-        const content = fs.readFileSync(p, 'utf-8');
-        this.promptCache.set(cacheKey, content);
-        return content;
-      }
+    if (!resolved) {
+      console.warn(`[PromptLoaderService] 共享模板缺失: ${relativePath}.md`);
+      this.promptCache.set(cacheKey, { content: '', fingerprint });
+      return '';
     }
-    console.warn(`[PromptLoaderService] 共享模板缺失: ${relativePath}.md`);
-    this.promptCache.set(cacheKey, '');
-    return '';
+    const content = fs.readFileSync(resolved, 'utf-8');
+    this.promptCache.set(cacheKey, { content, fingerprint });
+    return content;
   }
 
   /**
@@ -269,7 +348,6 @@ export class PromptLoaderService {
    * 从内存缓存获取剧本类型 genres（首次加载后缓存，dist 优先、src 回退）
    */
   private getGenresFromCache(): any[] {
-    if (this.cachedGenres) return this.cachedGenres;
     const distPath = path.join(
       process.cwd(),
       'dist',
@@ -289,18 +367,24 @@ export class PromptLoaderService {
       'genres.json',
     );
     const assetsPath = fs.existsSync(distPath) ? distPath : srcPath;
+    const fingerprint = this.fingerprintOf([assetsPath]);
+    if (this.cachedGenres && this.cachedGenres.fingerprint === fingerprint) {
+      return this.cachedGenres.list;
+    }
+    let list: any[] = [];
     try {
       const fileContent = fs.readFileSync(assetsPath, 'utf-8');
       const parsed = JSON.parse(fileContent);
-      this.cachedGenres = Array.isArray(parsed) ? parsed : [];
+      list = Array.isArray(parsed) ? parsed : [];
     } catch (error) {
       console.error(
         '[PromptLoaderService] 读取剧本类型文件失败:',
         error,
       );
-      this.cachedGenres = [];
+      list = [];
     }
-    return this.cachedGenres!;
+    this.cachedGenres = { list, fingerprint };
+    return list;
   }
 
   /**

@@ -194,6 +194,12 @@ export interface Episode {
   description: string;
   videoPrompt: string;
   rawVideoPrompt?: string;
+  /**
+   * 片段主体清单(2026-11-11):本片段用到的角色/场景/道具,
+   * 以及角色在本片段使用的形象照名 —— IR 产出时确定,随片段数据下发并落库。
+   * 前端据此生成「前置提示词」(主体描述 + 参考图绑定),不再从分镜文本反解。
+   */
+  subjects?: import('../../utils/episode-subject.util').EpisodeSubjectSpec[];
   model: string;
   shots: Shot[];
   firstFramePrompt?: string;

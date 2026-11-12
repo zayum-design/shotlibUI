@@ -39,6 +39,21 @@ import {
   restoreDialogueSegments,
   stripMarkersInDialogue,
 } from '../utils/character-token.util';
+import {
+  collectEpisodeSubjects,
+  type EpisodeSubjectSpec,
+  type SubjectNameEntry,
+} from '../utils/episode-subject.util';
+import {
+  composePromptFromBeats,
+  normalizeBeats,
+  normalizeLayers,
+  isNamedShot,
+} from '../utils/beat-prompt.util';
+import {
+  fixDialogueSpeakers,
+  parseScriptDialogueSpeakers,
+} from '../utils/script-dialogue.util';
 
 
 /**
@@ -1246,6 +1261,11 @@ export class AIModelService {
         }
         (ep.shots || []).forEach((shot: any, shotIndex: number) => {
           lines.push(`  分镜 ${shotIndex + 1}（id: ${shot.id}）：`);
+          // 时长一并带上：核查链的「秒数差异化 / 总时长加总 / 台词占比」需要逐镜秒数，
+          // 缺了它只能靠猜 ⇒ 时长类结论全是幻觉（2026-11-12 复核补上）
+          if (shot.duration !== undefined && shot.duration !== null) {
+            lines.push(`    分镜时长(duration)：${shot.duration}s`);
+          }
           lines.push(
             `    分镜提示词(prompt)：${stripNoise(shot.prompt) || '（空）'}`,
           );
@@ -1366,7 +1386,15 @@ export class AIModelService {
         modelId,
         taskType: 'text',
         operation: 'generate',
-        input: { text: `剧本：\n${options.script}` },
+        // 深度思考自检清单（2026-11-12）：**队列路径此前只有剧本、没有清单**，
+        // 而流式路径一直带（episodes.controller generate-stream）——两条路径不一致。
+        // 实测（dev 2026-11-12 13:51）：模型 32k 字推理链几乎逐条对应这份清单，
+        // ⇒ 清单就是它的推理骨架。清单缺项 = 该维度不会被想起
+        // （镜内子镜头规则因此在 27 个分镜里 0 命中）。
+        // 这里补齐队列路径，让两条路径同源。
+        input: {
+          text: `剧本：\n${options.script}\n${this.buildEpisodeThinkingInstruction()}`,
+        },
         systemPrompt,
         parameters,
         options: { timeout: 600000 },
@@ -1406,6 +1434,14 @@ export class AIModelService {
       '3. 资产引用：角色用已有的形象照名称引用、场景用已有场景名，名称与提供的清单逐字一致',
       '4. 结构合规：每集时长、shot 时长、台词字数符合时长约束（语速 2.5-3 字/秒）',
       '5. JSON 完整：所有字段齐全、无多余逗号、无markdown代码块包裹',
+      '6. 剧本逐句覆盖 → 机位落点：逐个 shot 回到**剧本原文**核对——这个 shot 对应的那几段话里，'
+        + '每一条独立事件句（出现新主体或新动作就是一条）都找到落点了吗？'
+        + '把每条事件句逐个翻译成一段机位：第 1 段写进 `prompt`，第 2 段及以后写进该 shot 的 `subShots` 数组'
+        + '（每项 {"label": "过肩镜头"|"特写"|"主观镜头"|"近景"|"中景"|"跟拍"|"环绕"…, "text": "该段负责的一件事"}），'
+        + 'label 按内容选具名景别、不写秒数，text 不重复已写过的内容；'
+        + '关键动作（受伤流血/攥拳/凶器出鞘/信物掉落/阻挡堵路/道具被操作）单独成一个 `label:"特写"` 的子镜头。'
+        + '**这是覆盖题不是判断题：剧本写了、画面没拍 = 那一段在成片里直接消失。**'
+        + '**注意：不要把子镜头直接写进 prompt 正文里——正文里写了子镜头又写 subShots 会重复，必须二选一。**',
       '自检完成后输出最终 JSON（episodes 数组）。',
     ].join('\n');
   }
@@ -1481,6 +1517,8 @@ export class AIModelService {
       characterInfos,
       sceneInfos,
       options.maxEpisodeDuration === 30 ? 30 : 15,
+      (options.props || []) as SubjectNameEntry[],
+      parseScriptDialogueSpeakers(options.script || ''),
     );
     console.log(`[AIModelService] enrichEpisodes 后数量: ${episodes.length}`);
     return {
@@ -1689,7 +1727,11 @@ export class AIModelService {
       modelId,
       taskType: 'text',
       operation: 'generate',
-      input: { text: `片段简介：\n${options.description}` },
+      // 与流式路径同源（2026-11-12）：队列路径此前只有简介、没有自检清单，
+      // 两条路径不一致 ⇒ 清单缺项的维度（镜内子镜头）模型根本不会想起。
+      input: {
+        text: `片段简介：\n${options.description}\n${this.buildEpisodeThinkingInstruction()}`,
+      },
       systemPrompt,
       parameters,
       options: { timeout: 600000 },
@@ -1727,6 +1769,32 @@ export class AIModelService {
       imageUrl: s.imageUrl || (s.imageUrls && s.imageUrls[0]),
     }));
 
+    const subShotStat = {
+      shots: 0,
+      shotsWithSubShots: 0,
+      shotsMultiSegment: 0,
+      items: 0,
+      namedShotSegments: 0,
+      withScriptLine: 0,
+      shotsWithForeground: 0,
+      shotsWithBackground: 0,
+      shotsWithEmotionWord: 0,
+      emotionWordInText: 0,
+      emotionWordMissingInText: 0,
+      emotionWordDuplicated: 0,
+      emotionWordInjected: 0,
+      dialogueSpeakersChecked: 0,
+      dialogueSpeakersOk: 0,
+      dialogueSpeakersFixed: 0,
+      dialogueSpeakersMissing: 0,
+      singleSegmentShots: 0,
+      dialogueTwoPartyShots: 0,
+      dialogueTwoPartyWithOTS: 0,
+      dialogueSingleSegmentShots: 0,
+      backgroundBlurred: 0,
+      shotsPlaceholder: 0,
+      composeApplied: 0,
+    };
     const episode = this.enrichSingleEpisode(
       rawEpisode,
       options.episodeIndex,
@@ -1736,11 +1804,14 @@ export class AIModelService {
           characterInfos,
           sceneInfos,
           options.maxEpisodeDuration === 30 ? 30 : 15,
+          (options.props || []) as SubjectNameEntry[],
         ),
         // 单片段重生成无"上一片段原始输出"上下文；衍生归属由前端保留原值
         prevEp: undefined,
+        subShotStat,
       },
     );
+    this.logSubShotStat(subShotStat);
 
     console.log(
       `[AIModelService] 按简介重新生成分镜完成: shots=${episode.shots?.length ?? 0} truncated=${parsedResult.repair?.truncated ?? false}`,
@@ -1864,15 +1935,46 @@ export class AIModelService {
       description: s.description,
       imageUrl: s.imageUrl || (s.imageUrls && s.imageUrls[0]),
     }));
+    // 2026-11-12 复核修正：SSE 版「按简介重新生成」这条路径原本**不传** subShotStat、
+    // 也不调 logSubShotStat ⇒ 该路径**完全没有探针输出**（用户会误以为"这条路径没有分层"）。
+    const subShotStat = {
+      shots: 0,
+      shotsWithSubShots: 0,
+      shotsMultiSegment: 0,
+      items: 0,
+      namedShotSegments: 0,
+      withScriptLine: 0,
+      shotsWithForeground: 0,
+      shotsWithBackground: 0,
+      shotsWithEmotionWord: 0,
+      emotionWordInText: 0,
+      emotionWordMissingInText: 0,
+      emotionWordDuplicated: 0,
+      emotionWordInjected: 0,
+      dialogueSpeakersChecked: 0,
+      dialogueSpeakersOk: 0,
+      dialogueSpeakersFixed: 0,
+      dialogueSpeakersMissing: 0,
+      singleSegmentShots: 0,
+      dialogueTwoPartyShots: 0,
+      dialogueTwoPartyWithOTS: 0,
+      dialogueSingleSegmentShots: 0,
+      backgroundBlurred: 0,
+      shotsPlaceholder: 0,
+      composeApplied: 0,
+    };
     const episode = this.enrichSingleEpisode(rawEpisodes[0], options.episodeIndex, {
       ...this.buildEnrichCtx(
         timestamp,
         characterInfos,
         sceneInfos,
         options.maxEpisodeDuration === 30 ? 30 : 15,
+        (options.props || []) as SubjectNameEntry[],
       ),
       prevEp: undefined,
+      subShotStat,
     });
+    this.logSubShotStat(subShotStat);
     return {
       episode,
       truncated: parsedResult.repair?.truncated,
@@ -1997,6 +2099,24 @@ export class AIModelService {
    * 从分镜 prompt 中提取 {对白} 内容（dialogue 字段缺失时的兜底）。
    * 拼接所有 {...} 段，按出现顺序以换行连接；无对白时返回空字符串。
    */
+  /**
+   * 取一个分镜的**正文文本**（兼容两种契约）：
+   * - 新契约：正文在 `beats[].text` 里（模型不写 prompt）
+   * - 旧契约：`prompt` 是正文
+   * 用于衍生判定等**读原始 episode** 的地方（enrich 之前，拿不到合成后的 shot）。
+   */
+  private shotTextOf(shot: any): string {
+    if (!shot) return '';
+    if (Array.isArray(shot.beats)) {
+      const text = shot.beats
+        .map((b: any) => (typeof b?.text === 'string' ? b.text : ''))
+        .filter(Boolean)
+        .join('\n');
+      if (text) return text;
+    }
+    return typeof shot.prompt === 'string' ? shot.prompt : '';
+  }
+
   private extractDialogueFromPrompt(prompt: string): string {
     if (!prompt) return '';
     const matches = prompt.match(/\{([^{}]+)\}/g);
@@ -2010,15 +2130,54 @@ export class AIModelService {
     characters?: CharacterInfo[],
     scenes?: SceneInfo[],
     maxTotalDuration = 15,
+    props?: SubjectNameEntry[],
+    /** 剧本里的「台词 → 说话人」映射（**对白归属的权威来源**，2026-11-12） */
+    scriptSpeakers?: Map<string, string>,
   ): Episode[] {
-    const ctx = this.buildEnrichCtx(timestamp, characters, scenes, maxTotalDuration);
-    return episodes.map((ep, index) =>
+    const ctx = this.buildEnrichCtx(
+      timestamp,
+      characters,
+      scenes,
+      maxTotalDuration,
+      props,
+      scriptSpeakers,
+    );
+    const subShotStat = {
+      shots: 0,
+      shotsWithSubShots: 0,
+      shotsMultiSegment: 0,
+      items: 0,
+      namedShotSegments: 0,
+      withScriptLine: 0,
+      shotsWithForeground: 0,
+      shotsWithBackground: 0,
+      shotsWithEmotionWord: 0,
+      emotionWordInText: 0,
+      emotionWordMissingInText: 0,
+      emotionWordDuplicated: 0,
+      emotionWordInjected: 0,
+      dialogueSpeakersChecked: 0,
+      dialogueSpeakersOk: 0,
+      dialogueSpeakersFixed: 0,
+      dialogueSpeakersMissing: 0,
+      singleSegmentShots: 0,
+      dialogueTwoPartyShots: 0,
+      dialogueTwoPartyWithOTS: 0,
+      dialogueSingleSegmentShots: 0,
+      backgroundBlurred: 0,
+      shotsPlaceholder: 0,
+      composeApplied: 0,
+    };
+    const enriched = episodes.map((ep, index) =>
       this.enrichSingleEpisode(ep, index, {
         ...ctx,
         // 衍生机械兜底需要上一片段的原始输出（description/shots 文本）
         prevEp: episodes[index - 1],
+        subShotStat,
       }),
     );
+    this.logSubShotStat(subShotStat);
+    return enriched;
   }
 
   /** enrich 上下文（map 构建一次，整批/单片段复用） */
@@ -2027,10 +2186,15 @@ export class AIModelService {
     characters?: CharacterInfo[],
     scenes?: SceneInfo[],
     maxTotalDuration = 15,
+    props?: SubjectNameEntry[],
+    /** 剧本「台词 → 说话人」映射（对白归属的权威来源，2026-11-12） */
+    scriptSpeakers?: Map<string, string>,
   ) {
     // 构建角色和场景名称映射（用于替换）
     const characterMap = new Map<string, CharacterInfo>();
     const sceneMap = new Map<string, SceneInfo>();
+    // 道具名称映射（主体清单里解析道具 id 用）
+    const propMap = new Map<string, SubjectNameEntry>();
 
     if (characters) {
       characters.forEach((char) => {
@@ -2047,11 +2211,21 @@ export class AIModelService {
       });
     }
 
+    if (props) {
+      props.forEach((prop) => {
+        if (!prop?.name) return;
+        propMap.set(prop.name, prop);
+        propMap.set(prop.name.trim(), prop);
+      });
+    }
+
     return {
       timestamp,
       characterMap,
       sceneMap,
+      propMap,
       maxTotalDuration,
+      scriptSpeakers,
       videoModels: ['SVD', 'DynamiCamera', 'MorphStudio'],
     };
   }
@@ -2070,9 +2244,39 @@ export class AIModelService {
       timestamp: number;
       characterMap: Map<string, CharacterInfo>;
       sceneMap: Map<string, SceneInfo>;
+      propMap: Map<string, SubjectNameEntry>;
       maxTotalDuration: number;
       videoModels: string[];
       prevEp?: any;
+      /** 剧本「台词 → 说话人」映射（对白归属的权威来源，2026-11-12） */
+      scriptSpeakers?: Map<string, string>;
+      /** 子镜头统计累加器（出口探针，见 logSubShotStat） */
+      subShotStat?: {
+        shots: number;
+        shotsWithSubShots: number;
+        shotsMultiSegment: number;
+        items: number;
+        namedShotSegments: number;
+        withScriptLine: number;
+        shotsWithForeground: number;
+        shotsWithBackground: number;
+        shotsWithEmotionWord: number;
+        emotionWordInText: number;
+        emotionWordMissingInText: number;
+        emotionWordDuplicated: number;
+        emotionWordInjected: number;
+        dialogueSpeakersChecked: number;
+        dialogueSpeakersOk: number;
+        dialogueSpeakersFixed: number;
+        dialogueSpeakersMissing: number;
+        singleSegmentShots: number;
+        dialogueTwoPartyShots: number;
+        dialogueTwoPartyWithOTS: number;
+        dialogueSingleSegmentShots: number;
+        backgroundBlurred: number;
+        shotsPlaceholder: number;
+        composeApplied: number;
+      };
     },
   ): Episode & {
     /** 未替换标记的原始拼接（整集生成产物既有扩展字段） */
@@ -2085,21 +2289,178 @@ export class AIModelService {
       timestamp,
       characterMap,
       sceneMap,
+      propMap,
       maxTotalDuration,
       videoModels,
+      scriptSpeakers,
     } = ctx;
     const prevEp = ctx.prevEp;
     const episodeId = randomUUID();
 
+      // 子镜头统计（2026-11-12 出口探针，见下方 shots map 内注释）
+      const subShotStat = ctx.subShotStat ?? {
+        shots: 0,
+        shotsWithSubShots: 0,
+        shotsMultiSegment: 0,
+        items: 0,
+        namedShotSegments: 0,
+        withScriptLine: 0,
+        shotsWithForeground: 0,
+        shotsWithBackground: 0,
+        shotsWithEmotionWord: 0,
+        emotionWordInText: 0,
+        emotionWordMissingInText: 0,
+        emotionWordDuplicated: 0,
+        emotionWordInjected: 0,
+        dialogueSpeakersChecked: 0,
+        dialogueSpeakersOk: 0,
+        dialogueSpeakersFixed: 0,
+        dialogueSpeakersMissing: 0,
+        singleSegmentShots: 0,
+        dialogueTwoPartyShots: 0,
+        dialogueTwoPartyWithOTS: 0,
+        dialogueSingleSegmentShots: 0,
+        backgroundBlurred: 0,
+        shotsPlaceholder: 0,
+        composeApplied: 0,
+      };
+
+      // 本片段上一个 shot 的情绪词（用于「相邻 shot 情绪词不重复」探针）
+      let lastEmotionWord = '';
+
       // 处理分镜数据
       let shots: any[] = (ep.shots || []).map(
         (shot: any, shotIndex: number) => {
-          const rawPrompt = shot.prompt || '场景描述';
-          const rawReferencePrompt = shot.referencePrompt || rawPrompt;
+          // 模型原 prompt：新契约下**不写**（正文由 beats 合成）⇒ 这里只是兜底底稿
+          const modelPrompt = typeof shot.prompt === 'string' ? shot.prompt.trim() : '';
+
+          // 镜内子镜头拼装（2026-11-12）：LLM 不会在散文 prompt 里自己写「过肩镜头：」
+          // 「特写：」这类镜内分段标识（实测 27 个分镜 0 命中，而同批的「镜头N：」前缀
+          // 与「保持面部特征稳定一致」后缀 27/27 命中）⇒ 子镜头改走**结构化字段**
+          // `subShots`，由后端确定性拼进正文；字段缺省时逐字不变（向后兼容）。
+          // 顺序：先拼子镜头、再统一做标记替换（子镜头文本里也可能带角色令牌）。
+          // 机位段合成（2026-11-12）：模型不再写散文正文，改写「机位段数组」——
+          // 段数由剧本句数决定（转录题），正文由后端合成（模型没有散文槽位可塞长句）。
+          // beats 缺省/脏 ⇒ 逐字沿用模型原 prompt（向后兼容，存量行为零变化）。
+          const beats = normalizeBeats(shot.beats);
+          // 画面分层（2026-11-12）：前景/后景改走**结构化字段** `layers`——
+          // 实测「要分层」写在共享合同里对模型是无效祈使句（29 个分镜 0 命中），
+          // 而给了槽位（beats 字段 29/29 被填）就必然有值。缺省/脏 ⇒ 不注入（逐字不变）。
+          const layers = normalizeLayers(shot.layers);
+          // 情绪词（2026-11-12）：`emotionWord` 声明本 shot 选用的情绪类型，
+          // 后端核对它是否真的落在正文里（声明了却没写进正文 = 没落地，只告警）。
+          const emotionWord =
+            typeof shot.emotionWord === 'string' ? shot.emotionWord.trim() : '';
+          // 「模型自己写的情绪词」判定：**注入前**的正文里有没有它
+          // （注入后必然有 ⇒ 那样判就永远看不出模型有多不听话）
+          const modelTextHasEmotion = emotionWord
+            ? beats.some((b) => (b.text || '').includes(emotionWord))
+            : false;
+          const composedRawPrompt0 = composePromptFromBeats(
+            shot.beats,
+            shotIndex,
+            modelPrompt,
+            layers,
+            emotionWord,
+          );
+          // 对白归属修正（2026-11-12）：**剧本是权威**。
+          // 实测 105 句对白里 59 句存在「另一个角色名离 {对白} 更近」的歧义
+          // （「@李艾艾偏过脸看了一眼@李莉莉，眉梢舒展开来，说{…}」→ 台词被判给李莉莉 ⇒ 出片串台词）。
+          // 这里按剧本口径把说话人标记补到说话动词前，让正文无歧义（只补标记，不改模型写的内容）。
+          const speakerFix = fixDialogueSpeakers(composedRawPrompt0, scriptSpeakers);
+          const composedRawPrompt = speakerFix.text;
+          subShotStat.dialogueSpeakersChecked += speakerFix.checked;
+          subShotStat.dialogueSpeakersOk += speakerFix.ok;
+          subShotStat.dialogueSpeakersFixed += speakerFix.fixed;
+          subShotStat.dialogueSpeakersMissing += speakerFix.missing;
+
+          // 机位段统计（2026-11-12 出口探针）：段数是**导演决策**，
+          // 两个极端都是错的 —— 0% 多段 = 从不切（该切的对话戏也不切），
+          // 100% 多段 = 每镜都切（把"必须拆"做成配额 = 外行做法）。
+          // 所以这里同时报单段/多段占比与平均段数，让人一眼看出分布偏到哪边。
+          subShotStat.shots += 1;
+          if (beats.length > 0) {
+            subShotStat.shotsWithSubShots += 1;
+            if (composedRawPrompt && composedRawPrompt !== modelPrompt) {
+              subShotStat.composeApplied += 1;
+            }
+            subShotStat.items += beats.length;
+            if (beats.length > 1) subShotStat.shotsMultiSegment += 1;
+            else subShotStat.singleSegmentShots += 1;
+            for (const b of beats) {
+              if (b.camera && isNamedShot(b.camera)) subShotStat.namedShotSegments += 1;
+              if (b.scriptLine) subShotStat.withScriptLine += 1;
+            }
+          }
+
+          // 对话戏的机位覆盖（2026-11-12）：
+          // 候选 = 本镜有对白、且全镜出现 ≥2 个角色（两人同框戏；分母含"只提到不登场"的假阳性，只作参考）
+          // **单段对话镜** = 候选里**只有 1 段**的 ⇒ 面对面对话却一镜到底 = 该切没切
+          //   （最精确的信号：不需要判断"是不是同框"——一镜到底的对话戏本来就该考虑正反打；
+          //     隔门对白若只有 1 段会计进来，所以这是**相对指标**，不做绝对判定）
+          // **已正反打** = 候选里带 `过肩镜头` 段的
+          // 判定口径：**单段对话镜减少 + 已正反打增加** = 模型开始切了。
+          const roleNames = new Set<string>();
+          for (const m of composedRawPrompt.matchAll(/@角色[:：]([^(@\n]+)/g)) {
+            roleNames.add(m[1].trim());
+          }
+          const hasDialogue =
+            typeof shot.dialogue === 'string' && shot.dialogue.trim().length > 0;
+          if (hasDialogue && roleNames.size >= 2) {
+            subShotStat.dialogueTwoPartyShots += 1;
+            // 一镜到底的对话戏 = 该切没切的最强信号（不需要判断"是不是同框"）
+            if (beats.length <= 1) subShotStat.dialogueSingleSegmentShots += 1;
+            if (beats.some((b) => (b.camera || '').includes('过肩'))) {
+              subShotStat.dialogueTwoPartyWithOTS += 1;
+            }
+          }
+
+          // 合成之后再算参考图与对白的兜底（2026-11-12 复核修正）：
+          // 原先它们兜底的是 `shot.prompt`（新契约下恒为空 ⇒ 兜底成了字面量「场景描述」，
+          // 参考图会拿这四个字去生成、对白会整条丢失）。现在一律以**合成后的正文**为底稿。
+          const rawPrompt = composedRawPrompt || modelPrompt || '场景描述';
+          if (rawPrompt === '场景描述') subShotStat.shotsPlaceholder += 1;
+          const rawReferencePrompt =
+            (typeof shot.referencePrompt === 'string' && shot.referencePrompt.trim()) ||
+            rawPrompt;
+
+          // 前景占比**不是越高越好**（特写脸部不该有前景遮挡）；背景则看处理方式：
+          // 提到"虚/光斑/轮廓"的 = 走虚化处理，其余 = 可读/半藏（都是合法选择）。
+          subShotStat.shotsWithForeground += layers?.foreground ? 1 : 0;
+          subShotStat.shotsWithBackground += layers?.background ? 1 : 0;
+          // 白名单而非黑名单：「轮廓」在共享合同里是**可读**背景的写法（「远处人群的轮廓」），
+          // 用 /虚|光斑|轮廓|化成/ 会把可读背景误判成虚化 ⇒ 虚化率虚高、误导判读
+          if (
+            layers?.background &&
+            /半虚|虚化|化成|光斑|只剩[^，。]*轮廓/.test(layers.background) &&
+            !/清晰/.test(layers.background)
+          ) {
+            subShotStat.backgroundBlurred += 1;
+          }
+          // 情绪词统计：声明率 + 真正写进正文的比例 + 片段内重复次数
+          if (emotionWord) {
+            subShotStat.shotsWithEmotionWord += 1;
+            // 「已写进正文」按**注入前**的正文判定 = 模型自己写的；
+            // 后端兜底注入的另计 —— 两个数分开才知道模型有多不听话
+            if (modelTextHasEmotion) {
+              subShotStat.emotionWordInText += 1;
+            } else {
+              subShotStat.emotionWordMissingInText += 1;
+              subShotStat.emotionWordInjected += 1;
+            }
+            if (emotionWord === lastEmotionWord) {
+              subShotStat.emotionWordDuplicated += 1;
+            }
+            lastEmotionWord = emotionWord;
+          } else {
+            // 口径：比的是**严格相邻**的两个 shot —— 没有声明的 shot 也要把"上一个"清空，
+            // 否则 shot2 无声明、shot3 与 shot1 同词会被误报成"相邻重复"
+            lastEmotionWord = '';
+          }
 
           // 替换角色和场景标记
           const processedPrompt = this.replaceCharacterAndSceneMarkers(
-            rawPrompt,
+            composedRawPrompt,
             characterMap,
             sceneMap,
           );
@@ -2123,15 +2484,15 @@ export class AIModelService {
             lighting: shot.lighting || 'natural',
             mood: shot.mood || 'bright',
             prompt: processedPrompt, // 替换标记后的提示词（已包含对白内容）
-            rawPrompt: rawPrompt, // 原始提示词
+            rawPrompt: composedRawPrompt, // 原始提示词（含拼装进来的子镜头）
             referencePrompt: processedReferencePrompt, // 替换标记后的参考图提示词
             rawReferencePrompt: rawReferencePrompt, // 原始参考图提示词
             // 保留 LLM 输出的对白字段（供下游配音/字幕/时长校验）；
             // LLM 漏输出时从 prompt 的 {} 中提取兜底
             dialogue:
-              typeof shot.dialogue === 'string'
+              typeof shot.dialogue === 'string' && shot.dialogue.trim()
                 ? shot.dialogue
-                : this.extractDialogueFromPrompt(rawPrompt),
+                : this.extractDialogueFromPrompt(composedRawPrompt),
           };
         },
       );
@@ -2278,7 +2639,9 @@ export class AIModelService {
         } else if (rawContinues === undefined || rawContinues === null) {
           // ③ 机械兜底：同场景 + 末镜/首镜出镜角色有交集（双方都无角色标记时退回纯同场景）
           const shotPrompts = (e: any, which: 'first' | 'last') => {
-            const list = (e?.shots || []).map((s: any) => s?.prompt || '');
+            // 新契约下模型不写 prompt（正文在 beats 里）⇒ 必须从 beats 的 text 取，
+            // 否则场景标记/角色令牌都取不到 ⇒ 续集衍生判定恒为 false（2026-11-12 复核修正）
+            const list = (e?.shots || []).map((s: any) => this.shotTextOf(s));
             return which === 'first' ? (list[0] || '') : (list[list.length - 1] || '');
           };
           const castOf = (text: string): string[] => {
@@ -2299,12 +2662,12 @@ export class AIModelService {
           const prevScene = extractSceneMarker(
             `${prevEp?.description || ''}\n` +
               (prevEp?.shots || [])
-                .map((s: any) => s?.prompt || '')
+                .map((s: any) => this.shotTextOf(s))
                 .join('\n'),
           );
           const curScene = extractSceneMarker(
             `${ep.description || ''}\n` +
-              (ep.shots || []).map((s: any) => s?.prompt || '').join('\n'),
+              (ep.shots || []).map((s: any) => this.shotTextOf(s)).join('\n'),
           );
           const sameScene = !!prevScene && prevScene === curScene;
           let castOverlap: boolean | null = null;
@@ -2349,6 +2712,24 @@ export class AIModelService {
         sceneMap,
       });
 
+      // ── 主体清单(2026-11-11)──────────────────────────────────────────
+      // 在 IR 产出时一次性确定「本片段用到哪些角色/场景/道具、角色用了哪张形象照」，
+      // 随片段数据一起下发并落库 —— 前端据此生成前置提示词(主体描述 + 参考图绑定)，
+      // 不再从分镜文本里反向解析(反向解析有一堆隐式约定,极易与解析链漂移)。
+      const subjectTexts: string[] = [];
+      for (const s of shots as any[]) {
+        if (s?.rawPrompt) subjectTexts.push(s.rawPrompt);
+        if (s?.rawReferencePrompt) subjectTexts.push(s.rawReferencePrompt);
+      }
+      if (ep.firstFramePrompt) subjectTexts.push(ep.firstFramePrompt);
+      if (ep.lastFramePrompt) subjectTexts.push(ep.lastFramePrompt);
+      const subjects: EpisodeSubjectSpec[] = collectEpisodeSubjects({
+        texts: subjectTexts,
+        characterMap: characterMap as any,
+        sceneMap: sceneMap as any,
+        propMap,
+      });
+
       return {
         id: episodeId,
         title: ep.title || `片段${index + 1}：剧情发展`,
@@ -2367,7 +2748,84 @@ export class AIModelService {
         lastFrameDialogue: ep.lastFrameDialogue || '',
         isDerivative,
         continuity: continuityOut,
+        subjects,
       };
+  }
+
+  /**
+   * 子镜头填充率统计日志（2026-11-12 出口探针）
+   *
+   * 为什么要它：模型对 `subShots` 的态度是「照抄 schema 但填空数组」
+   * （实测 39/39 个分镜都是 `"subShots": []`）——只看最终提示词分不清
+   * 「模型没填」与「后端没拼」。这个指标让下一次实测**一眼看数字**，
+   * 不必再靠肉眼逐条翻提示词。
+   */
+  private logSubShotStat(stat: {
+    shots: number;
+    shotsWithSubShots: number;
+    shotsMultiSegment: number;
+    items: number;
+    namedShotSegments: number;
+    withScriptLine: number;
+    shotsWithForeground: number;
+    shotsWithBackground: number;
+    shotsWithEmotionWord: number;
+    emotionWordInText: number;
+    emotionWordMissingInText: number;
+    emotionWordDuplicated: number;
+    emotionWordInjected: number;
+    dialogueSpeakersChecked: number;
+    dialogueSpeakersOk: number;
+    dialogueSpeakersFixed: number;
+    dialogueSpeakersMissing: number;
+    singleSegmentShots: number;
+    dialogueTwoPartyShots: number;
+    dialogueTwoPartyWithOTS: number;
+    dialogueSingleSegmentShots: number;
+    backgroundBlurred: number;
+    shotsPlaceholder: number;
+    composeApplied: number;
+  }): void {
+    const shots = stat.shots;
+    const withSub = stat.shotsWithSubShots;
+    const multi = stat.shotsMultiSegment;
+    const items = stat.items;
+    const pct = (n: number) => (shots ? Math.round((n / shots) * 100) : 0);
+    const single = stat.singleSegmentShots;
+    const avgSeg = shots ? (items / shots).toFixed(2) : '0';
+    console.log(
+      `[AIModelService] 机位段统计: 分镜=${shots} 有段=${withSub}(${pct(withSub)}%) ` +
+        `单段分镜=${single}(${pct(single)}%) 多段分镜=${multi}(${pct(multi)}%) 平均段数=${avgSeg} ` +
+        `机位段总数=${items} 具名景别段=${stat.namedShotSegments} 带剧本原句段=${stat.withScriptLine} ` +
+        `已合成=${stat.composeApplied} 占位符兜底=${stat.shotsPlaceholder}`,
+    );
+    console.log(
+      `[AIModelService] 对话机位覆盖观测: 对话戏镜=${stat.dialogueTwoPartyShots} ` +
+        `其中单段(该切没切)=${stat.dialogueSingleSegmentShots} ` +
+        `已正反打=${stat.dialogueTwoPartyWithOTS} ` +
+        `(判定口径：单段对话镜减少 + 已正反打增加 = 模型开始切了)`,
+    );
+    console.log(
+      `[AIModelService] 画面分层统计: 分镜=${shots} ` +
+        `用前景=${stat.shotsWithForeground}(${pct(stat.shotsWithForeground)}%) ` +
+        `有后景=${stat.shotsWithBackground}(${pct(stat.shotsWithBackground)}%) ` +
+        `背景虚化=${stat.backgroundBlurred}(${pct(stat.backgroundBlurred)}%) ` +
+        `(前景是"要不要用"的决策、后景是"怎么处理"的决策——两个占比都不是越高越好)`,
+    );
+    console.log(
+      `[AIModelService] 对白归属统计: 对白=${stat.dialogueSpeakersChecked} ` +
+        `本来就对=${stat.dialogueSpeakersOk} ` +
+        `后端补正=${stat.dialogueSpeakersFixed} ` +
+        `剧本无此台词=${stat.dialogueSpeakersMissing} ` +
+        `(判定口径：后端补正=0 ⇒ 模型自己就把说话人写在紧邻位置)`,
+    );
+    console.log(
+      `[AIModelService] 情绪词统计: 分镜=${shots} ` +
+        `声明情绪词=${stat.shotsWithEmotionWord}(${pct(stat.shotsWithEmotionWord)}%) ` +
+        `已写进正文=${stat.emotionWordInText}(${pct(stat.emotionWordInText)}%) ` +
+        `声明未落地=${stat.emotionWordMissingInText} 后端补写=${stat.emotionWordInjected} ` +
+        `相邻重复=${stat.emotionWordDuplicated}`,
+    );
   }
 
   /**

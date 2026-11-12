@@ -177,4 +177,15 @@ describe('stripMarkersInDialogue（存量脏对白自愈）', () => {
       '@<role character-id="c1">程晨</role>说{你到底想怎样}',
     );
   });
+
+  it('角色名被擅自加了年龄阶段后缀 → 按基名兜底解析出 character-id（2026-11-11 回归）', () => {
+    // 实测:清单里是「村妇甲」,IR 写成「村妇甲-青年」→ 精确匹配失败 → 令牌降级为纯文本
+    //       → 分镜里没有角色标记 → 前端绑定不到头像/形象照 → 参考图不提交
+    const chars = [...CHARACTERS, { id: 'c-village-a', name: '村妇甲' }];
+    const r = convertCharacterTokens('@角色:村妇甲-青年(30岁,村妇甲-赶集便装照)@', chars);
+    expect(r.unresolved).toEqual([]);
+    expect(r.text).toContain('character-id="c-village-a"');
+    expect(r.text).toContain('村妇甲');
+  });
+
 });
