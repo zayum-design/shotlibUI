@@ -41,6 +41,7 @@ import {
   numberParam,
   resolveSize,
   resolveVariantWorkflow,
+  scaleCanvasToMegapixels,
 } from './comfyui-shared';
 
 /** 轮询:间隔默认 10s(可用环境变量 COMFYUI_IMAGE_POLL_INTERVAL_MS 调整)。
@@ -118,14 +119,49 @@ export class ComfyUIImageAdapter extends BaseAdapter {
 
   /** 请求转换(仅供日志/调试;实际调用走 process()) */
   transformRequest(request: UnifiedModelRequest): unknown {
-    const { width, height } = resolveSize(request, IMAGE_MAX_SIDE);
+    const { variant } = resolveVariantWorkflow(
+      this.config.variants,
+      request.modelId,
+    );
+    const { width, height } = this.resolveCanvas(variant, request);
     return {
-      workflow: resolveVariantWorkflow(this.config.variants, request.modelId)
-        .variant.workflow,
+      workflow: variant.workflow,
       prompt: request.input.text,
       width,
       height,
     };
+  }
+
+  /**
+   * 变体画布解析(单一事实源)
+   *
+   * transformRequest() 与 process() 共用:预览/调试看到的尺寸必须与真正提交的
+   * 尺寸一致(视频链路踩过「显示 480p、实际出 720p」的坑——显示与提交两套口径)。
+   *
+   * 两条规则:
+   * 1) 长边上限(max_side / 默认 1344):给 Qwen-Image 这类小画布模型提速用;
+   * 2) 目标面积(target_megapixels):给 MiniMax-H3-Image 这类**按面积调优**的模型用
+   *    (官方 ~4MP 起,低于 4MP 效果差),按业务画幅等比放大到该面积。
+   *    声明了目标面积的变体不吃长边上限——两者语义不同,后者由面积单独决定。
+   */
+  private resolveCanvas(
+    variant: Record<string, any> | undefined,
+    request: UnifiedModelRequest,
+  ): { width: number; height: number } {
+    const variantMaxSide = Number(variant?.max_side);
+    const maxSide =
+      Number.isFinite(variantMaxSide) && variantMaxSide >= 256
+        ? Math.floor(variantMaxSide)
+        : IMAGE_MAX_SIDE;
+    const targetMegapixels = Number(variant?.target_megapixels);
+    const hasTargetArea =
+      Number.isFinite(targetMegapixels) && targetMegapixels > 0;
+    const baseSize = hasTargetArea
+      ? resolveSize(request)
+      : resolveSize(request, maxSide);
+    return hasTargetArea
+      ? scaleCanvasToMegapixels(baseSize, targetMegapixels)
+      : baseSize;
   }
 
   transformResponse(): UnifiedModelResponse {
@@ -150,15 +186,19 @@ export class ComfyUIImageAdapter extends BaseAdapter {
     if (!prompt) {
       throw new ModelException('缺少提示词', 'NO_PROMPT', 400, false);
     }
-    // 长边上限:变体可在 model.json 声明 max_side 收紧(M4Max 优化版 1024,
-    // 1344² → 1024² 像素量 -42%,attention O(n²) 实测 31s/步 → ~10s/步);
-    // 未声明的变体(标准版/编辑版)走默认 1344,零行为变化
-    const variantMaxSide = Number((variant as Record<string, unknown>).max_side);
-    const maxSide =
-      Number.isFinite(variantMaxSide) && variantMaxSide >= 256
-        ? Math.floor(variantMaxSide)
-        : IMAGE_MAX_SIDE;
-    const { width, height } = resolveSize(request, maxSide);
+    // 画布解析(与 transformRequest 同一事实源,见 resolveCanvas 注释)
+    const { width, height } = this.resolveCanvas(variant, request);
+    const targetMegapixels = Number(
+      (variant as Record<string, unknown>).target_megapixels,
+    );
+    // 提交诊断:画布尺寸是这类模型最容易「选了 A 出 B」的地方(画幅→面积→对齐),
+    // 打出来便于对账(视频链路有同口径的 [提交诊断])
+    this.logger.log(
+      `[图片提交诊断] variant=${request.modelId} operation=${request.operation} ` +
+        `尺寸=${width}x${height} 面积=${((width * height) / 1024 / 1024).toFixed(2)}MP ` +
+        `目标MP=${Number.isFinite(targetMegapixels) && targetMegapixels > 0 ? targetMegapixels : '(未声明)'} ` +
+        `参考图=${(request.input.imageUrls || []).length} promptLen=${prompt.length}`,
+    );
 
     // 采样步数:变体显式声明优先(与视频 adapter 同模式:M4Max 优化版声明 20 步
     // 保证提速承诺,业务侧传入的 steps 不覆盖);未声明回落请求参数,再回落默认 30

@@ -254,12 +254,21 @@ function nativeCanvas(ratio: string, shortEdge: number): { width: number; height
  * 只有声明了 canvas 字段的变体返回非 null;标准版/加速版/优化版/turbo/极速测试
  * 均无该字段 → 非目标路径执行次数 0,标准版画布逐像素不变。
  *
- * 未传分辨率 → 取声明的第一个档位(默认档),保证高清版永远走原生画布,
- * 不因缺参数悄悄退回标准阶梯(那正是本次要修的糊脸路径)。
+ * 未传分辨率 → 取 fallbackResolution 档(缺省取 canvas 声明的第一个键),
+ * 保证高清版永远走原生画布,不因缺参数悄悄退回标准阶梯(那正是本次要修的糊脸路径)。
+ *
+ * fallbackResolution(2026-11-11 新增):调用方传入「变体 supports.resolutions 声明的
+ * 第一档」。**请求没带分辨率时,画布必须落在用户默认看到的档位上**,而不是
+ * canvas map 的第一个键——两者的顺序可以不同(Pika 声明
+ * supports.resolutions=[480p,720p,1080p] 但 canvas map 键序为 [720p,1080p,480p]),
+ * 取错就会出现「用户选 480p、实际出 720p」(2026-11-11 实测:
+ * 提交诊断 `resolution=(未传)` → 尺寸 768×1344)。
+ * 高清版变体两者一致(声明首档=720p=canvas 首键)→ 行为不变。
  */
 export function readVariantCanvasShortEdge(
   variant: Record<string, unknown> | undefined,
   resolution: string,
+  fallbackResolution?: string,
 ): number | null {
   const canvas = (
     variant as { canvas?: { short_edge_by_resolution?: Record<string, unknown> } } | undefined
@@ -268,7 +277,12 @@ export function readVariantCanvasShortEdge(
   if (!map || typeof map !== 'object') return null;
   const keys = Object.keys(map);
   if (keys.length === 0) return null;
-  const key = resolution && map[resolution] !== undefined ? resolution : keys[0];
+  const key =
+    resolution && map[resolution] !== undefined
+      ? resolution
+      : fallbackResolution && map[fallbackResolution] !== undefined
+        ? fallbackResolution
+        : keys[0];
   const v = Number(map[key]);
   return Number.isFinite(v) && v > 0 ? v : null;
 }
@@ -300,6 +314,30 @@ export function resolveHdSize(
     width: Math.max(std.width, nat.width),
     height: Math.max(std.height, nat.height),
   };
+}
+
+/**
+ * 画布等比放大到目标像素面积(1 MP = 1024×1024 像素)
+ *
+ * 背景(2026-11-11 接入 MiniMax-H3-Image):该模型按 ~4MP 面积调优
+ * (官方:低于 4MP 效果差,可用区间 4~20MP),而图片链路的默认画布
+ * (ASPECT_SIZE)只有 ~0.5MP(16:9 → 960×544)——直接送进去会出糊图。
+ * 故变体可声明 target_megapixels:按业务画幅等比放大到该面积,
+ * 边长对齐 32 的倍数(模型要求所有边是 32 的倍数)。
+ *
+ * 只放大不缩小语义由调用方保证(调用方先按画幅取基础尺寸再放大)。
+ */
+export function scaleCanvasToMegapixels(
+  size: { width: number; height: number },
+  megapixels: number,
+): { width: number; height: number } {
+  if (!Number.isFinite(megapixels) || megapixels <= 0) return size;
+  const current = size.width * size.height;
+  if (!(current > 0)) return size;
+  const targetPx = megapixels * 1024 * 1024;
+  const scale = Math.sqrt(targetPx / current);
+  const snap = (n: number) => Math.max(32, Math.round((n * scale) / 32) * 32);
+  return { width: snap(size.width), height: snap(size.height) };
 }
 
 /** 读取数值参数(parameters.x 或 input 兜底) */

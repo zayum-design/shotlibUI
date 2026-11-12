@@ -101,6 +101,54 @@
    "ipm": 60
   },
   {
+   "id": "minimax-h3-image-t2i",
+   "name": "[ShotLib]MiniMax H3 Image 文生图",
+   "type": "image",
+   "baseUrl": "",
+   "workflow": "minimax-h3-image-t2i",
+   "description": "MiniMax-H3-Image(MiniMax H3 的图片分支,33.1B DiT,官方开源权重)。一个 checkpoint 同时覆盖文生图与以图编辑,蒸馏到 6 步采样、无 CFG(不传负向提示词,想避开的元素直接写进正向提示词)。画布按项目画幅派生、面积锁 4MP(官方按 ~4MP 面积调优,低于 4MP 效果差;官方可用范围 4~20MP)。服务器实测 4MP 冷启动约 15 分钟(大头是首次加载 12.55GB 权重),常驻后单张快很多。注意:本变体不接提示词扩写模型(提示词原样进模型,项目侧提示词本身已足够详细,也省掉 7.34GB 扩写模型的加载开销)",
+   "enabled": true,
+   "async": false,
+   "steps": 6,
+   "target_megapixels": 4,
+   "supports": {
+    "text_to_image": true,
+    "image_to_image": false,
+    "negative_prompt": false,
+    "seed": true,
+    "size_preset": false,
+    "size_custom": true,
+    "max_resolution": "2048x2048"
+   },
+   "priceType": "free",
+   "rpm": 30,
+   "ipm": 60
+  },
+  {
+   "id": "minimax-h3-image-edit",
+   "name": "[ShotLib]MiniMax H3 Image 以图编辑",
+   "type": "image",
+   "baseUrl": "",
+   "workflow": "minimax-h3-image-edit",
+   "description": "MiniMax-H3-Image 以图编辑(同一 checkpoint,不做 VAEEncode+denoise 那一套):参考图作为 <Picture 1> 送进条件节点,模型按提示词重绘该图,6 步采样、无 CFG。画布按项目画幅派生、面积锁 4MP。注意:官方模板是按参考图实际尺寸取画布,本变体按项目画幅取(扩图场景下项目画幅才是目标画布);参考图比例与项目画幅不一致时画面会被重构而非保真",
+   "enabled": true,
+   "async": false,
+   "steps": 6,
+   "target_megapixels": 4,
+   "supports": {
+    "text_to_image": false,
+    "image_to_image": true,
+    "negative_prompt": false,
+    "seed": true,
+    "size_preset": false,
+    "size_custom": true,
+    "max_resolution": "2048x2048"
+   },
+   "priceType": "free",
+   "rpm": 30,
+   "ipm": 60
+  },
+  {
    "id": "minimax-h3-t2v",
    "name": "[ShotLib]H3 文生视频",
    "type": "video",
@@ -383,6 +431,92 @@
     "context_ir": true,
     "resolutions": [
      "240p"
+    ],
+    "requires_compliance": false
+   },
+   "priceType": "free",
+   "concurrent_limit": 1
+  },
+  {
+   "id": "pika-h3-flex-r2v",
+   "name": "[ShotLib]Pika H3 Flex 参考生视频",
+   "type": "video",
+   "baseUrl": "",
+   "workflow": "pika-h3-flex-r2v",
+   "description": "Pika 在 MiniMax-H3 底模上的后训练适配器(LoRA,服务器已装 pika_h3_flex_ref2va_v1_bf16)。官方把 50 步蒸馏到 6 步,一次采样同时出画面+立体声:1344×768/5 秒实测约 130 秒,比 H3 标准版(20 步)快一个量级。参考图最多 9 张、参考视频最多 3 个(与 H3 同节点同上限)。注意:①帧数按官方公式向上取整到 17k+5 网格(6 秒=158 帧),故最短时长为 5 秒(=124 帧,H3 训练下限);②画布走 H3 原生短边(720p 档 1344×768,与官方模板一致);③参考图尺寸策略为官方模板的 match(保比例缩放到画布面积),若要更高身份一致性可把工作流里 r2v 节点的 ref_image_size 改成 max(参考编码走 2048 短边,慢数倍)",
+   "enabled": true,
+   "async": true,
+   "length_mode": "pika_flex",
+   "canvas": {
+    "short_edge_by_resolution": {
+     "720p": 768,
+     "1080p": 1088,
+     "480p": 480
+    }
+   },
+   "duration": {
+    "min": 5,
+    "max": 15,
+    "default": 5,
+    "allowAuto": false
+   },
+   "supports": {
+    "text_to_video": true,
+    "reference_image": true,
+    "reference_image_max_count": 9,
+    "reference_video": true,
+    "reference_video_max_count": 3,
+    "seed": true,
+    "size_preset": false,
+    "size_custom": true,
+    "max_resolution": "1920x1088",
+    "context_ir": true,
+    "resolutions": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "requires_compliance": false
+   },
+   "priceType": "free",
+   "concurrent_limit": 1
+  },
+  {
+   "id": "pika-h3-flex-fl2v",
+   "name": "[ShotLib]Pika H3 Flex 首尾帧视频",
+   "type": "video",
+   "baseUrl": "",
+   "workflow": "pika-h3-flex-fl2v",
+   "description": "Pika 在 MiniMax-H3 底模上的首尾帧后训练适配器(LoRA,服务器已装 pika_h3_flex_fl2va_v1_bf16)。官方把 50 步蒸馏到 6 步,一次采样同时出画面+立体声,首尾帧两张图给出后生成中间过程视频(768×1344/5 秒实测约 120 秒,比 H3 标准版快一个量级)。注意:①帧数按官方公式向上取整到 17k+5 网格(6 秒=158 帧),故最短时长为 5 秒(=124 帧,H3 训练下限);②画布按所选画幅/档位取(720p 档 1344×768),与既有 H3 首尾帧变体同口径(官方模板是按首帧图实际尺寸取画布,若首帧与所选画幅比例不一致需自行核对);③提示词沿用 H3 首尾帧格式(首行是首尾帧对齐指令行,IR 的 FL2V 模式产出同结构)",
+   "enabled": true,
+   "async": true,
+   "length_mode": "pika_flex",
+   "canvas": {
+    "short_edge_by_resolution": {
+     "720p": 768,
+     "1080p": 1088,
+     "480p": 480
+    }
+   },
+   "duration": {
+    "min": 5,
+    "max": 15,
+    "default": 5,
+    "allowAuto": false
+   },
+   "supports": {
+    "text_to_video": true,
+    "first_last_frame": true,
+    "reference_image": false,
+    "seed": true,
+    "size_preset": false,
+    "size_custom": true,
+    "max_resolution": "1920x1088",
+    "context_ir": true,
+    "resolutions": [
+     "480p",
+     "720p",
+     "1080p"
     ],
     "requires_compliance": false
    },

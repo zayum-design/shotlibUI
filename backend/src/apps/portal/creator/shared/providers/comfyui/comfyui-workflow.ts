@@ -56,6 +56,26 @@ export function secondsToH3Length(seconds: number): number {
   return Math.min(362, Math.max(124, snapped));
 }
 
+/**
+ * Pika H3 Flex 时长(秒)→ 帧数(官方公式,2026-11-11)
+ *
+ * 官方模板的帧数换算是 ComfyMathExpression:
+ *   max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17
+ * 等价于「**向上**取到最近的 17k+5 网格点」(Python 取模为非负余数)。
+ *
+ * 与 secondsToH3Length 的区别(两者不能混用):
+ *   - H3 标准版:**就近**取整 + 夹在 [124, 362](训练区间)内 → 6 秒给 141 帧(5.88s)
+ *   - Pika Flex:**向上**取整,不做下限夹取 → 6 秒给 158 帧(6.58s)
+ * 适配器按变体声明的 length_mode 选用哪一套(见 model.json 的 length_mode 字段)。
+ *
+ * 帧数恒为 17k+5:5 秒 → 124 帧(官方默认,约 5.17s);15 秒 → 362 帧(训练上限)。
+ */
+export function secondsToPikaFlexLength(seconds: number): number {
+  const frames = Math.max(5, Math.round(seconds * 24));
+  const k = Math.ceil((frames - 5) / 17);
+  return 17 * k + 5;
+}
+
 /** 生成随机种子(ComfyUI 种子范围 0 ~ 2^63) */
 export function randomSeed(): number {
   return Math.floor(Math.random() * Number.MAX_SAFE_INTEGER);

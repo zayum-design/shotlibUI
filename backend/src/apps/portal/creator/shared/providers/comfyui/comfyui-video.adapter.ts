@@ -31,6 +31,7 @@ import {
   injectWorkflow,
   randomSeed,
   secondsToH3Length,
+  secondsToPikaFlexLength,
   WorkflowInjectParams,
 } from './comfyui-workflow';
 import {
@@ -66,6 +67,15 @@ import { MinimaxH3IrService } from './minimaxh3-ir.service';
  */
 const STAGE_IR_BUDGET_MS = 180_000;
 const STAGE_FETCH_UPLOAD_BUDGET_MS = 300_000;
+
+/**
+ * 变体声明的帧数换算模式(model.json 的 length_mode 字段)
+ *
+ * Pika H3 Flex 的官方帧数公式是「向上取整到 17k+5 网格」,与 H3 标准版的
+ * 「就近取整 + 夹训练区间」不同(6 秒:标准版 141 帧 vs Pika 158 帧)。
+ * 该模式只影响声明了它的变体,其余变体逐字节不变。
+ */
+const PIKA_FLEX_LENGTH_MODE = 'pika_flex';
 
 /**
  * H3 参考图槽位分配(2026-11-06,厂商层专用)
@@ -301,7 +311,7 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
       prompt: request.input.text,
       width,
       height,
-      length: secondsToH3Length(durationSec),
+      length: this.resolveVariantLength(variant, durationSec),
       duration: durationSec,
     };
   }
@@ -358,12 +368,42 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     }
     const effectiveResolution =
       String((sizeRequest.parameters || {}).resolution || '') || '';
-    const hdShortEdge = readVariantCanvasShortEdge(variant, effectiveResolution);
+    // 请求没带分辨率 → 画布落在**变体 supports.resolutions 声明的第一档**(用户默认看到的档位),
+    // 而不是 canvas map 的第一个键——两者键序可以不同(Pika:声明首档 480p,map 首键 720p),
+    // 取错就是「用户选 480p、实际出 720p」(2026-11-11 实测:resolution=(未传) → 768×1344)。
+    const declaredResolutions = Array.isArray(allowedResolutions)
+      ? (allowedResolutions as unknown[]).map(String)
+      : [];
+    const fallbackResolution = declaredResolutions[0];
+    const hdShortEdge = readVariantCanvasShortEdge(
+      variant,
+      effectiveResolution,
+      fallbackResolution,
+    );
     const { width, height } =
       hdShortEdge !== null
         ? resolveHdSize(sizeRequest, hdShortEdge)
         : resolveSize(sizeRequest);
     return { width, height, hdShortEdge, effectiveResolution };
+  }
+
+  /**
+   * 变体帧数换算(单一事实源)
+   *
+   * H3 家族帧网格同为 17k+5,但**取整方向不同**,不能混用:
+   *   - 标准版(secondsToH3Length):就近取整 + 夹在 [124, 362](训练区间)
+   *   - Pika H3 Flex(secondsToPikaFlexLength):向上取整(官方公式),不做下限夹取
+   * 变体在 model.json 里用 length_mode 声明用哪套;未声明 → 走标准版
+   * (既有 11 个变体逐字节不变,非目标路径零影响)。
+   */
+  private resolveVariantLength(
+    variant: Record<string, any> | undefined,
+    durationSec: number,
+  ): number {
+    const mode = (variant as Record<string, unknown> | undefined)?.length_mode;
+    return mode === PIKA_FLEX_LENGTH_MODE
+      ? secondsToPikaFlexLength(durationSec)
+      : secondsToH3Length(durationSec);
   }
 
   /** 注入工作流并提交,返回 prompt_id 作为 taskId */
@@ -619,15 +659,23 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     // 采样步数:变体显式声明优先(极速测试 1 步 / 高清版 40 步);
     // 高清版额外支持 env 覆盖 COMFYUI_H3_HD_STEPS(免 rebuild 做 20/40/50 A/B),
     // 覆盖优先级高于 model.json 声明值;非法/未设 → 回落声明值。
+    //
+    // env 覆盖只在**模板真的消费 __STEPS__ 占位符**时生效:固定步数模板
+    // (h3-r2v-optimized / h3-r2v-turbo / Pika Flex 的 ManualSigmas)步数写死在图里,
+    // 注入的 steps 无处可去(不影响结果),此时若仍按 env 取值只会在日志里误导排障。
+    const templateUsesSteps = Object.values(template).some((n) =>
+      Object.values(n?.inputs || {}).some((v) => v === '__STEPS__'),
+    );
     const declaredSteps = Number((variant as Record<string, unknown>).steps);
-    const hdEnvSteps = hdShortEdge !== null ? h3HdStepsOverride() : null;
+    const hdEnvSteps =
+      hdShortEdge !== null && templateUsesSteps ? h3HdStepsOverride() : null;
     const variantSteps = hdEnvSteps ?? declaredSteps;
     const params: WorkflowInjectParams = {
       prompt,
       width,
       height,
-      // 业务传的是秒,模板要帧;H3 网格 17k+5
-      length: secondsToH3Length(durationSec),
+      // 业务传的是秒,模板要帧;帧网格 17k+5,取整方向按变体声明(length_mode)
+      length: this.resolveVariantLength(variant, durationSec),
       seed: numberParam(request, 'seed', randomSeed()),
       steps:
         Number.isFinite(variantSteps) && variantSteps > 0
@@ -636,9 +684,12 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     };
     if (hdShortEdge !== null) {
       logger.log(
-        `[ComfyUI] 高清版画布已启用 variant=${request.modelId} resolution=${effectiveResolution} ` +
-          `短边=${hdShortEdge}(H3 原生 768) 尺寸=${width}x${height} 步数=${params.steps}` +
-          `${hdEnvSteps !== null ? '(env COMFYUI_H3_HD_STEPS 覆盖)' : '(model.json 声明)'}`,
+        `[ComfyUI] 原生画布已启用 variant=${request.modelId} resolution=${effectiveResolution} ` +
+          `短边=${hdShortEdge} 尺寸=${width}x${height} ` +
+          (templateUsesSteps
+            ? `步数=${params.steps}` +
+              `${hdEnvSteps !== null ? '(env COMFYUI_H3_HD_STEPS 覆盖)' : '(model.json 声明)'}`
+            : '步数=模板固定(不消费 __STEPS__)'),
       );
     }
 
