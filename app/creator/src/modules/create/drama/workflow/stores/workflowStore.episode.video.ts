@@ -21,6 +21,7 @@ import { getVideoPromptFormatter } from '../providers/video-prompt-factory';
 import { getComplianceHelpers, readAnyCompliance } from '../providers/compliance-factory';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { calcSimulatedProgress, VIDEO_PROGRESS_TICK, VIDEO_PROGRESS_START } from '@/shared/utils/videoProgress';
+import { resolveEffectiveVideoResolution } from '@/shared/utils/videoResolution';
 import {
   launchIrEntry,
   irModelClassOf,
@@ -358,6 +359,8 @@ export interface VideoSubmitDeps {
   assetIdMap?: Map<string, string>;
   /** step1 视觉风格提示词（子风格 hint + 画风 hint），first_last_frame 模式追加到 videoPrompt */
   styleHints: Array<string | undefined>;
+  /** 项目片段时长上限（15/30 秒）——视频时长口径统一为「分镜时长之和」后按它夹一次 */
+  episodeMaxDuration?: number;
 }
 
 /**
@@ -473,6 +476,7 @@ export function prepareVideoSubmitDeps(
     buildUniversalReferenceRequestLocal,
     assetIdMap,
     styleHints: getVisualStyleHints(get),
+    episodeMaxDuration: get().episodeMaxDuration || 15,
   };
 }
 
@@ -642,10 +646,43 @@ export function buildEpisodeVideoSubmitRequest(
     const hasGenerateAudio = !!supports.generate_audio;
     const fallbackModel = videoModels.find((m: any) => m.supports?.first_frame);
     const frameSupportedModel = hasFirstFrame && selectedModel ? selectedModel.id : fallbackModel?.id || '';
-    const videoDuration = episode.videoDuration || 5;
+    // ── 片段视频时长口径(2026-11-12 统一)───────────────────────────────
+    // **= 本片段所有分镜的 duration 之和**(再按模型可用的时长范围夹一次)。
+    //
+    // 为什么不用 episode.videoDuration(UI 滑块,默认 5s):
+    //   首尾帧取自**本片段的首/末镜**,片段本就该整段演完;而片段内容按分镜时长展开是 10~15s。
+    //   滑块值 5s 与内容 15s 不匹配 → 视频模型必须把 15s 的内容压进 5s
+    //   → 动作/微表情等细节被整体丢弃(实测)。
+    // 参考模式(全能参考)早就用分镜时长之和(refData.totalDuration),这里与它同口径。
+    const shotDurationSum = (episode.shots || []).reduce(
+      (sum: number, s: any) => sum + (Number(s.duration) || 0),
+      0,
+    );
+    // 项目片段时长上限(15/30)——与参考模式 refData.totalDuration 同一口径
+    const episodeMaxDuration = deps.episodeMaxDuration || 15;
+    const frameModelDurationCfg = videoModels.find((m: any) => m.id === frameSupportedModel)?.duration;
+    const modelMaxDuration = Number(frameModelDurationCfg?.max) || 15;
+    const modelMinDuration = Number(frameModelDurationCfg?.min) || 1;
+    const videoDuration = Math.min(
+      Math.max(shotDurationSum || Number(episode.videoDuration) || 5, modelMinDuration),
+      modelMaxDuration,
+      episodeMaxDuration,
+    );
+    if (shotDurationSum > modelMaxDuration) {
+      console.warn(
+        `[buildEpisodeVideoSubmitRequest] 分镜时长之和 ${shotDurationSum}s 超过模型上限 ${modelMaxDuration}s(${frameSupportedModel})，已按上限截断：尾部镜头可能被裁掉`,
+      );
+    }
     const canUseLastFrame = episode.lastFrameImageUrl && hasLastFrame;
     const canUseAudio = hasGenerateAudio;
     const ratio = getCurrentProjectAspectRatio();
+    // 生效分辨率(与 UI 下拉显示口径一致):片段没存 videoResolution 时,
+    // UI 显示的是兜底档(480p/模型首档),提交必须送同一个值,
+    // 否则请求不带 resolution → 后端按自己的默认画布出片(用户选 480p 却出 720p)
+    const frameResolution = resolveEffectiveVideoResolution(
+      episode.videoResolution,
+      videoModels.find((m: any) => m.id === frameSupportedModel),
+    );
 
     if (episode.firstFrameImageUrl && canUseLastFrame) {
       const firstFrameUrl = replaceUrlWithAssetId(episode.firstFrameImageUrl);
@@ -654,7 +691,7 @@ export function buildEpisodeVideoSubmitRequest(
         mode: 'frames',
         invoke: () => workflowApi.generateEpisodeVideoWithFramesApi(
           episodeId, videoPrompt, firstFrameUrl, lastFrameUrl, frameSupportedModel,
-          canUseAudio, ratio, videoDuration, { resolution: episode.videoResolution, ...namingContext },
+          canUseAudio, ratio, videoDuration, { resolution: frameResolution, ...namingContext },
           true, VIDEO_GENERATION_API_TIMEOUT,
         ),
         prewarm: { videoPrompt, model: frameSupportedModel, duration: videoDuration, ratio, firstFrameUrl, lastFrameUrl },
@@ -665,7 +702,7 @@ export function buildEpisodeVideoSubmitRequest(
         mode: 'frames',
         invoke: () => workflowApi.generateEpisodeVideoWithFramesApi(
           episodeId, videoPrompt, firstFrameUrl, undefined, frameSupportedModel,
-          canUseAudio, ratio, videoDuration, { resolution: episode.videoResolution, ...namingContext },
+          canUseAudio, ratio, videoDuration, { resolution: frameResolution, ...namingContext },
           true, VIDEO_GENERATION_API_TIMEOUT,
         ),
         prewarm: { videoPrompt, model: frameSupportedModel, duration: videoDuration, ratio, firstFrameUrl },
@@ -675,7 +712,7 @@ export function buildEpisodeVideoSubmitRequest(
         mode: 'video',
         invoke: () => workflowApi.generateEpisodeVideoApi(
           episodeId, videoPrompt, frameSupportedModel, videoDuration,
-          undefined, true, VIDEO_GENERATION_API_TIMEOUT, undefined, episode.videoResolution, namingContext,
+          undefined, true, VIDEO_GENERATION_API_TIMEOUT, undefined, frameResolution, namingContext,
         ),
         prewarm: { videoPrompt, model: frameSupportedModel, duration: videoDuration },
       };
@@ -730,12 +767,22 @@ export function buildEpisodeVideoSubmitRequest(
         mode: 'video',
         invoke: () => workflowApi.generateEpisodeVideoApi(
           episodeId, refData.processedPrompt, episode.model, refData.totalDuration,
-          undefined, true, VIDEO_GENERATION_API_TIMEOUT, ratio, episode.videoResolution, namingContext,
+          undefined, true, VIDEO_GENERATION_API_TIMEOUT, ratio,
+          resolveEffectiveVideoResolution(
+            episode.videoResolution,
+            videoModels.find((m: any) => m.id === episode.model),
+          ),
+          namingContext,
         ),
         prewarm: { videoPrompt: refData.processedPrompt, model: episode.model, duration: refData.totalDuration, ratio },
       };
     } else {
       const referenceImageUrls = refData.referenceImages.map(replaceUrlWithAssetId);
+      // 参考生视频路径的生效分辨率(与 UI 显示口径一致,见上方 frameResolution 注释)
+      const refResolution = resolveEffectiveVideoResolution(
+        episode.videoResolution,
+        videoModels.find((m: any) => m.id === refData.referenceModel),
+      );
       // 衍生片段（参考视频=视频延长方式）：首帧引导语（延续视频1=上一片段视频，视频延长任务）插入【分镜时间线】之前，
       // 紧贴镜头内容；全能参考不支持 first_frame 角色与参考图混用。
       // 「向后延续」为官方文档要求的时间延长任务关键词（文档：提示词需表达向前/向后延长、延续、续写意图）。
@@ -751,7 +798,7 @@ export function buildEpisodeVideoSubmitRequest(
           episodeId, finalPrompt, referenceImageUrls, refData.referenceModel, ratio, refData.totalDuration,
           refData.referenceAudios.length > 0 || Object.keys(refData.referenceAudioMap).length > 0 || refData.referenceVideos.length > 0 || (refData.derivativeFirstFrames?.length ?? 0) > 0
             ? {
-                resolution: episode.videoResolution,
+                resolution: refResolution,
                 ...namingContext,
                 referenceVideos: refData.referenceVideos.length > 0 ? refData.referenceVideos : undefined,
                 referenceAudios: refData.referenceAudios.length > 0 ? refData.referenceAudios : undefined,
@@ -760,7 +807,7 @@ export function buildEpisodeVideoSubmitRequest(
                 derivativeFirstFrames: refData.derivativeFirstFrames?.length ? refData.derivativeFirstFrames : undefined,
               }
             : {
-                resolution: episode.videoResolution,
+                resolution: refResolution,
                 ...namingContext,
                 derivativeFirstFrames: refData.derivativeFirstFrames?.length ? refData.derivativeFirstFrames : undefined,
               },
@@ -1114,13 +1161,18 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         const videoDuration = episode.videoDuration || 5;
         const canUseLastFrame = episode.lastFrameImageUrl && hasLastFrame;
         const canUseAudio = hasGenerateAudio;
+        // 生效分辨率(与真实提交同一口径,见 resolveEffectiveVideoResolution 注释)
+        const frameResolution = resolveEffectiveVideoResolution(
+          episode.videoResolution,
+          videoModels.find((m: any) => m.id === frameSupportedModel),
+        );
 
         if (episode.firstFrameImageUrl && canUseLastFrame) {
-          previewRequestData = { endpoint: `/api/creator/episode/${episodeId}/video-with-frames`, body: { videoPrompt, firstFrameUrl: replaceUrlWithAssetId(episode.firstFrameImageUrl), lastFrameUrl: replaceUrlWithAssetId(episode.lastFrameImageUrl), model: frameSupportedModel, generateAudio: canUseAudio, ratio: getCurrentProjectAspectRatio(), duration: videoDuration, resolution: episode.videoResolution } };
+          previewRequestData = { endpoint: `/api/creator/episode/${episodeId}/video-with-frames`, body: { videoPrompt, firstFrameUrl: replaceUrlWithAssetId(episode.firstFrameImageUrl), lastFrameUrl: replaceUrlWithAssetId(episode.lastFrameImageUrl), model: frameSupportedModel, generateAudio: canUseAudio, ratio: getCurrentProjectAspectRatio(), duration: videoDuration, resolution: frameResolution } };
         } else if (episode.firstFrameImageUrl) {
-          previewRequestData = { endpoint: `/api/creator/episode/${episodeId}/video-with-frames`, body: { videoPrompt, firstFrameUrl: replaceUrlWithAssetId(episode.firstFrameImageUrl), model: frameSupportedModel, generateAudio: canUseAudio, ratio: getCurrentProjectAspectRatio(), duration: videoDuration, resolution: episode.videoResolution } };
+          previewRequestData = { endpoint: `/api/creator/episode/${episodeId}/video-with-frames`, body: { videoPrompt, firstFrameUrl: replaceUrlWithAssetId(episode.firstFrameImageUrl), model: frameSupportedModel, generateAudio: canUseAudio, ratio: getCurrentProjectAspectRatio(), duration: videoDuration, resolution: frameResolution } };
         } else {
-          previewRequestData = { endpoint: `/api/creator/episode/${episodeId}/video`, body: { videoPrompt, model: frameSupportedModel, duration: videoDuration, resolution: episode.videoResolution } };
+          previewRequestData = { endpoint: `/api/creator/episode/${episodeId}/video`, body: { videoPrompt, model: frameSupportedModel, duration: videoDuration, resolution: frameResolution } };
         }
       } else {
         const currentEpisodeNumber = get().currentEpisodeNumber ?? 1;
@@ -1134,12 +1186,16 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
           : '';
         const refData = buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, assetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl, get().currentEpisodeNumber ?? 1, getVisualStyleHints(get));
         if (refData.referenceImages.length === 0 && refData.referenceAudios.length === 0 && refData.referenceVideos.length === 0) {
-          previewRequestData = { endpoint: `/api/creator/episode/${episodeId}/video`, body: { videoPrompt: refData.processedPrompt, model: episode.model, ratio: getCurrentProjectAspectRatio(), duration: refData.totalDuration, resolution: episode.videoResolution } };
+          previewRequestData = { endpoint: `/api/creator/episode/${episodeId}/video`, body: { videoPrompt: refData.processedPrompt, model: episode.model, ratio: getCurrentProjectAspectRatio(), duration: refData.totalDuration, resolution: resolveEffectiveVideoResolution(episode.videoResolution, videoModels.find((m: any) => m.id === episode.model)) } };
         } else {
           // 衍生片段（参考视频=视频延长方式）：首帧引导语（延续视频1=上一片段视频）仅该方式注入；
           // 首帧参考方式无视频1，由 buildUniversalReferenceRequest 的图1首帧机制引导
           const derivativeGuidance = isDerivativeVideoRefMode(episode) ? '向后延续<Video 1>，画面无缝延续，' : '';
-          previewRequestData = { endpoint: `/api/creator/episode/${episodeId}/video-with-references`, body: { videoPrompt: withDerivativeGuidance(refData.processedPrompt, derivativeGuidance), referenceImageUrls: refData.referenceImages.map((u) => replaceUrlWithAssetId(u) || u), referenceVideos: refData.referenceVideos.length > 0 ? refData.referenceVideos : undefined, referenceAudios: refData.referenceAudios.length > 0 ? refData.referenceAudios : undefined, referenceAudioMap: Object.keys(refData.referenceAudioMap).length > 0 ? refData.referenceAudioMap : undefined, derivativeFirstFrames: refData.derivativeFirstFrames?.length ? refData.derivativeFirstFrames : undefined, model: refData.referenceModel, ratio: getCurrentProjectAspectRatio(), duration: refData.totalDuration, resolution: episode.videoResolution } };
+          const refResolution = resolveEffectiveVideoResolution(
+            episode.videoResolution,
+            videoModels.find((m: any) => m.id === refData.referenceModel),
+          );
+          previewRequestData = { endpoint: `/api/creator/episode/${episodeId}/video-with-references`, body: { videoPrompt: withDerivativeGuidance(refData.processedPrompt, derivativeGuidance), referenceImageUrls: refData.referenceImages.map((u) => replaceUrlWithAssetId(u) || u), referenceVideos: refData.referenceVideos.length > 0 ? refData.referenceVideos : undefined, referenceAudios: refData.referenceAudios.length > 0 ? refData.referenceAudios : undefined, referenceAudioMap: Object.keys(refData.referenceAudioMap).length > 0 ? refData.referenceAudioMap : undefined, derivativeFirstFrames: refData.derivativeFirstFrames?.length ? refData.derivativeFirstFrames : undefined, model: refData.referenceModel, ratio: getCurrentProjectAspectRatio(), duration: refData.totalDuration, resolution: refResolution } };
         }
       }
 
@@ -1234,7 +1290,11 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
               subId: episodeId,
               projectId: get().currentProjectId,
               // 任务创建时锁定分辨率快照,历史面板不得随页面后续设置变化
-              resolution: episode.videoResolution,
+              // 取生效分辨率(与实际提交同一口径):片段没存该字段时,面板要显示真正出片的档位
+              resolution: resolveEffectiveVideoResolution(
+                episode.videoResolution,
+                get().videoModels.find((m: any) => m.id === episode.model),
+              ),
             },
           });
         }
@@ -1306,7 +1366,12 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             episodeNumber: deps.episodeNumber,
             episodeIndex: deps.episodeIndex,
             modelId: submitPlan.prewarm.model || episode.model,
-            resolution: episode.videoResolution,
+            resolution: resolveEffectiveVideoResolution(
+              episode.videoResolution,
+              get().videoModels.find(
+                (m: any) => m.id === (submitPlan.prewarm.model || episode.model),
+              ),
+            ),
             referenceMode: submitPlan.mode === 'references',
           };
           set((state) => ({

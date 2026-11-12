@@ -220,6 +220,43 @@ export interface Episode {
   // 衍生首帧的截帧来源视频 URL：上一视频重出后与新 URL 不一致 → 幂等检查判定失效并重截，
   // 防止拿旧视频尾帧锚定新视频画面（批量「包含已生成」前序重出场景）
   firstFrameSourceVideoUrl?: string;
+  /**
+   * 前置提示词（可编辑，2026-11-11）：承载「主体描述 + 参考图绑定」，位于分镜正文之前。
+   * 内部用 `{{ref:key}}` 占位符记录参考图身份，渲染时才换成 `[图N]`/`[音频N]` ——
+   * 资产增删导致的编号漂移由渲染期重编号吸收，用户改文本不会错位。
+   * 缺省时由系统按当前资产自动生成（用户未编辑过）。
+   */
+  subjectPrefix?: string;
+  /**
+   * 片段主体清单（2026-11-11）：IR 产出时确定，随片段数据下发并落库。
+   * 缺省（存量片段）时前端按分镜文本兜底反解，新片段一律以本字段为准。
+   */
+  subjects?: EpisodeSubjectSpec[];
+}
+
+/**
+ * 片段主体规格（2026-11-11）
+ *
+ * **由片段生成（IR）产出时确定**，随片段数据一起下发并落库：
+ * 本片段用到哪些角色/场景/道具，角色在本片段用的是哪张形象照。
+ *
+ * 前端据此生成「前置提示词」（主体描述 + 参考图绑定）——
+ * 主体是谁、用哪张图，由 IR 的解析结果说了算，不再从分镜文本里反向解析。
+ *
+ * 与后端 `backend/src/apps/portal/creator/shared/ai/utils/episode-subject.util.ts`
+ * 的 `EpisodeSubjectSpec` 一一对应（改一处必须同步另一处）。
+ */
+export interface EpisodeSubjectSpec {
+  /** 主体类型（同时是主体 key 的前缀：char:{id} / scene:{id} / prop:{id}） */
+  kind: 'char' | 'scene' | 'prop';
+  /** 角色/场景/道具 id；临时角色（清单外自造）为空串 */
+  id: string;
+  /** 主体名（逐字取自清单） */
+  name: string;
+  /** 角色年龄（如「29岁」「年龄未知」）；场景/道具无此字段 */
+  age?: string;
+  /** 该角色在本片段使用的形象照名（逐字取自清单）；无则空 */
+  portraitName?: string;
 }
 
 // 分镜参考附件（图片/视频/音频，与 generate 模块 ReferenceAsset 结构一致）
@@ -389,6 +426,10 @@ export interface ModelSupports {
   reference_image?: boolean;
   reference_video?: boolean;
   reference_audio?: boolean;
+  /** 首尾帧生视频(fl2v)能力位——IR 输入族判定用(前端 irModelClassOf) */
+  first_last_frame?: boolean;
+  /** H3 Context-IR 提示词优化能力位——前端所有 IR 入口按此判定(与后端 isH3IrModel 同口径) */
+  context_ir?: boolean;
   requires_compliance?: boolean; // 是否需要资产合规检查（私域素材库）
   [key: string]: any;
 }

@@ -156,8 +156,9 @@ export default function StepVideo() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [episodes.length])
 
-  /** 当前片段是否 H3 IR 模型（PC 口径：model 含 'minimax-h3'） */
-  const isH3IrModel = (ep?.model || videoModel || '').includes('minimax-h3')
+  /** 当前片段是否支持 H3 Context-IR（按模型能力位 supports.context_ir 判定，与后端 isH3IrModel 同口径） */
+  const isH3IrModel =
+    models.video.find((x) => x.id === (ep?.model || videoModel || ''))?.supports?.context_ir === true
   const irBadge = ep ? irBadgeMap[ep.id] : undefined
 
   /**

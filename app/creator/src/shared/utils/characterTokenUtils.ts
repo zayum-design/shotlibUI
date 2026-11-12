@@ -57,6 +57,46 @@ export interface ConvertCharacterTokensResult {
  * - 内容非贪婪到下一个 @（标记内部不允许再出现 @）
  * - 长度上限 200，防止 LLM 漏写收尾 @ 时把整段正文吞进来
  */
+/**
+ * 年龄阶段后缀（与后端 character-token.util.ts 的同名常量保持同步）
+ *
+ * 用途：**基名兜底**。LLM 常把清单里**没有**年龄阶段的角色擅自加后缀
+ * （实测：清单里是「村妇甲」，IR 写成「村妇甲-青年」）→ 按全名查不到角色
+ * → 角色拿不到 id → 头像/形象照无法绑定、不会作为参考图提交。
+ */
+export const AGE_STAGE_SUFFIXES = ['童年', '少年', '青年', '中年', '晚年', '老年', '成年'];
+
+/**
+ * 去掉角色名里的年龄阶段后缀，返回**基名**。
+ * 兼容新格式「本名-年龄段」与旧格式「本名（年龄段）」；无后缀原样返回。
+ */
+export function stripAgeStageSuffix(name: string): string {
+  if (!name) return name;
+  for (const stage of AGE_STAGE_SUFFIXES) {
+    const suffix = `-${stage}`;
+    if (name.endsWith(suffix)) return name.slice(0, -suffix.length);
+  }
+  const m = name.match(/^(.*?)[（(](童年|少年|青年|中年|晚年|老年|成年)[）)]$/);
+  return m ? m[1] : name;
+}
+
+/**
+ * 按名字查角色 id：先精确匹配，再按**基名**兜底（见 stripAgeStageSuffix 的说明）。
+ */
+export function lookupCharacterId(
+  byName: Map<string, string>,
+  name: string,
+): string | undefined {
+  const direct = byName.get(name) || byName.get(name.trim());
+  if (direct) return direct;
+  const base = stripAgeStageSuffix(name);
+  if (base !== name) {
+    const hit = byName.get(base) || byName.get(base.trim());
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
 const CHARACTER_TOKEN_RE = /@角色[:：]([^@]{1,200}?)@/g;
 
 /** 未闭合的令牌（LLM 漏写收尾 @）：@角色:xxx —— 降级处理时用 */
@@ -168,7 +208,7 @@ export function convertCharacterTokens(
   const converted = text.replace(CHARACTER_TOKEN_RE, (m, body: string) => {
     const parsed = parseCharacterTokenBody(body);
     if (!parsed) return m;
-    const charId = byName.get(parsed.name) || byName.get(parsed.name.trim());
+    const charId = lookupCharacterId(byName, parsed.name);
     if (!charId) {
       // 不在清单：降级为纯文本（无图可关联，保留年龄/形象照名供人工辨识）
       unresolved.push(m);

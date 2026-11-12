@@ -11,6 +11,31 @@ function generateId(): string {
 }
 
 /** 替换 prompt 字符串中的 character-id / scene-id 属性值 */
+/**
+ * 重映射前置提示词模板里的参考图占位符 id（2026-11-11）
+ *
+ * 前置提示词用 `{{ref:char:{角色id}:face}}` 这类占位符记录参考图身份，
+ * 导入时角色/场景/道具都会**生成新 UUID** —— 不重映射的话占位符指向不存在的角色，
+ * 渲染时该引用被丢弃 → 前缀丢 [图N] → 那张图变成「提交了却没被引用」的孤儿图
+ * → H3 IR 判劣稿拒收重试。
+ */
+function remapSubjectPrefixIds(
+  prefix: string,
+  charIdMap: Map<string, string>,
+  sceneIdMap: Map<string, string>,
+  propIdMap?: Map<string, string>,
+): string {
+  if (!prefix) return prefix;
+  return prefix.replace(
+    /\{\{ref:(char|scene|prop):([^:}]+):([^}]+)\}\}/g,
+    (_match, kind: string, oldId: string, role: string) => {
+      const map = kind === 'char' ? charIdMap : kind === 'scene' ? sceneIdMap : propIdMap;
+      const newId = map?.get(oldId);
+      return newId ? `{{ref:${kind}:${newId}:${role}}}` : _match;
+    },
+  );
+}
+
 function remapPromptIds(prompt: string, charIdMap: Map<string, string>, sceneIdMap: Map<string, string>): string {
   if (!prompt) return prompt;
 
@@ -150,6 +175,16 @@ export function remapEpisodeIds(
       // 替换 episode 级别的 prompt
       newEpisode.prompt = remapPromptIds(newEpisode.prompt, charIdMap, sceneIdMap);
       newEpisode.rawPrompt = remapPromptIds(newEpisode.rawPrompt, charIdMap, sceneIdMap);
+
+      // 前置提示词模板里的参考图占位符同样要重映射 id（角色/场景/道具导入后都是新 UUID）
+      if (newEpisode.subjectPrefix) {
+        newEpisode.subjectPrefix = remapSubjectPrefixIds(
+          newEpisode.subjectPrefix,
+          charIdMap,
+          sceneIdMap,
+          propIdMap,
+        );
+      }
 
       return newEpisode;
     });

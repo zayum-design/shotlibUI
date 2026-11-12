@@ -3,6 +3,8 @@ import { Button, Spin, Tabs, Checkbox, Popconfirm, Tooltip } from 'antd';
 import { Edit3, Plus, Trash2, Film, Image as ImageIcon, ZoomIn, Wand2 } from 'lucide-react';
 import type { Episode, Shot, Character, Scene } from '../../types';
 import { generateShotPrompt, renderVisualPrompt, filterCharacterPortraitsByEpisode } from '@/modules/create/drama/workflow/utils/workflowUtils';
+import { stripSubjectDetails } from '@/modules/create/drama/workflow/utils/subjectManifest';
+import { SubjectManifestPanel } from '@/modules/create/drama/workflow/components/SubjectManifestPanel';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { PROMPT_INVALIDATE_FIELDS } from '@/modules/create/drama/workflow/stores/workflowStore.episode';
 import { buildUniversalReferenceRequest } from '@/modules/create/drama/workflow/stores/workflowStore.episode.utils';
@@ -61,7 +63,16 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
   const [irReferenceImages, setIrReferenceImages] = useState<string[]>([]);
   // 按钮旁状态:undefined=查询中(不展示),null=无记录/未优化;输入变化或后台任务完成后自动刷新
   const [irButtonDetail, setIrButtonDetail] = useState<EpisodeIrDetail | null | undefined>(undefined);
-  const isH3IrModel = episode.model?.includes('minimax-h3') ?? false;
+  const videoModels = useWorkflowStore((state) => state.videoModels);
+  const isH3IrModel = useMemo(
+    () =>
+      // IR 能力按**模型能力位**判定(supports.context_ir),与后端 isH3IrModel 同口径。
+      // 旧实现硬编码 model id 含 'minimax-h3':后端其实按能力位判定(新增 H3 族模型如
+      // Pika H3 Flex 照样跑 IR),但前端整块 UI(IR 优化详情入口/参考图计数)对这类模型
+      // 静默消失 —— 用户看到的就是「选了 Pika,没有 IR 优化」。
+      videoModels.find((m) => m.id === episode.model)?.supports?.context_ir === true,
+    [videoModels, episode.model],
+  );
   // 输入失效字段与 updateEpisode 共用同一份清单,避免提示词/首末帧变更后按钮仍显示旧成功态
   const irInputsVersion = JSON.stringify(
     Object.fromEntries(PROMPT_INVALIDATE_FIELDS.map((field) => [field, episode[field as keyof Episode]])),
@@ -253,6 +264,9 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
         </div>
       </div>
 
+      {/* 主体清单(角色/场景/道具 + 参考图 + 前置提示词编辑入口) */}
+      <SubjectManifestPanel episode={episode} characters={characters} scenes={scenes} />
+
       {/* 分镜 / 参考图 外层 Tabs */}
       <Tabs
         size="small"
@@ -359,7 +373,7 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
                               className="text-sm text-text-secondary html-content whitespace-pre-wrap break-words rounded-lg bg-bg-secondary p-2 cursor-pointer hover:bg-bg-secondary/80 transition-colors min-h-[60px] max-h-40 overflow-y-auto"
                               onClick={handlePromptClick}
                               dangerouslySetInnerHTML={{
-                                __html: sanitizeHtml(renderVisualPrompt(generateShotPrompt(shot), characters, scenes, currentEpisodeNumber))
+                                __html: sanitizeHtml(renderVisualPrompt(stripSubjectDetails(generateShotPrompt(shot)), characters, scenes, currentEpisodeNumber))
                               }}
                             />
                           </div>

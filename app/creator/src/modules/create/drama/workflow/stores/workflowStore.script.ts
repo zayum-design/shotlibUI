@@ -1219,6 +1219,9 @@ reviewEpisodePrompts: async (mode: 'review' | 'modify', requirement?: string) =>
       id: shot.id,
       prompt: shot.prompt,
       referencePrompt: shot.referencePrompt,
+      // 时长必须带上：核查链的「秒数差异化 / 总时长加总 / 台词占比」等核查项
+      // 需要逐镜秒数，缺了它只能靠猜 ⇒ 时长类结论全是幻觉（2026-11-12 复核补上）
+      duration: shot.duration,
     })),
   }));
   // 角色清单（名称 + id + 形象照名列表）：供后端校验/修正 @<portrait> 标签的 character-id 归属

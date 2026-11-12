@@ -146,6 +146,9 @@ export const PROMPT_INVALIDATE_FIELDS = [
   'lastFrameImageUrl',
   'firstFrameImageAssetId',
   'lastFrameImageAssetId',
+  // 前置提示词(2026-11-11):用户改完前置提示词必须让 H3 IR 缓存失效,
+  // 否则 IR 仍用旧产物 → 用户的修改不生效(且前缀里的图号已重排,会与旧产物错位)
+  'subjectPrefix',
 ];
 
 export interface EpisodeSliceActions {

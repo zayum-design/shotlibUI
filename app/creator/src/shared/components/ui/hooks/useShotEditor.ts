@@ -10,6 +10,7 @@ import type {
 } from '../../../types';
 import { generateShotPrompt } from '@/modules/create/drama/workflow/utils/workflowUtils';
 import { stripVideoPromptSuffix } from '@/modules/create/drama/workflow/stores/workflowStore.episode.utils';
+import { stripSubjectDetails } from '@/modules/create/drama/workflow/utils/subjectManifest';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { message } from '../../../utils/message';
 
@@ -20,9 +21,17 @@ interface UseShotEditorOptions {
   shots: Shot[];
   updateEpisode: (id: string, data: Partial<unknown>) => void;
   generateShotReferenceImage?: (episodeId: string, shotIndex: number) => Promise<void>;
+  /**
+   * 该片段是否有 IR 主体清单(2026-11-11)
+   *
+   * 有 → 身份信息(年龄/形象照名)由 IR 的主体清单承载,分镜提示词里**不再需要**,
+   *       编辑器按新样式显示(只留主体名),保存后也不会丢装束绑定。
+   * 无(存量片段)→ 保留原样:形象照绑定还挂在提示词的括注里,剥了会丢装束参考。
+   */
+  hasIrSubjects?: boolean;
 }
 
-export function useShotEditor({ episodeId, shots, updateEpisode, generateShotReferenceImage }: UseShotEditorOptions) {
+export function useShotEditor({ episodeId, shots, updateEpisode, generateShotReferenceImage, hasIrSubjects }: UseShotEditorOptions) {
   const [isAddingShot, setIsAddingShot] = useState(false);
   const [editingShot, setEditingShot] = useState<Shot | null>(null);
 
@@ -52,7 +61,9 @@ export function useShotEditor({ episodeId, shots, updateEpisode, generateShotRef
         setShotLighting(shot.lighting);
         setShotMood(shot.mood);
         // 编辑框中剥离统一约束后缀（提交时由系统重新追加，不在输入框显示）
-        setShotPrompt(stripVideoPromptSuffix(shot.prompt));
+        const withoutSuffix = stripVideoPromptSuffix(shot.prompt);
+        // 有 IR 主体清单时,身份信息(年龄/形象照)由主体清单承载 → 编辑器按新样式只显示主体名
+        setShotPrompt(hasIrSubjects ? stripSubjectDetails(withoutSuffix) : withoutSuffix);
         setShotReferencePrompt(shot.rawReferencePrompt || '');
         setShotReferenceAssets(shot.referenceAssets || []);
       } else {
@@ -73,7 +84,7 @@ export function useShotEditor({ episodeId, shots, updateEpisode, generateShotRef
       }
       setIsAddingShot(true);
     },
-    [remainingDuration],
+    [remainingDuration, hasIrSubjects],
   );
 
   const closeShotModal = useCallback(() => {

@@ -1,7 +1,23 @@
 /**
  * workflowStore.episode.utils.ts — 片段相关纯工具函数
  */
-import type { Character, Scene, Episode, ModelConfig } from '@/shared/types/index';
+import type {
+  Character,
+  Scene,
+  Episode,
+  ModelConfig,
+  EpisodeSubjectSpec,
+} from '@/shared/types/index';
+import {
+  buildSubjectManifest,
+  collectUnreferencedBindings,
+  renderSubjectPrefix,
+  prefixTemplateToText,
+  stripSubjectDetails,
+  subjectKey,
+  type RawRefBinding,
+  type SubjectEntry,
+} from '../utils/subjectManifest';
 import { getComplianceHelpers, readAnyCompliance } from '../providers/compliance-factory';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { buildUrl } from '@/shared/config/api';
@@ -10,6 +26,7 @@ import {
   parseCharacterTokenBody,
   protectDialogueSegments,
   restoreDialogueSegments,
+  stripAgeStageSuffix,
   stripMarkersInDialogue,
 } from '@/shared/utils/characterTokenUtils';
 
@@ -1012,6 +1029,12 @@ export interface UniversalReferenceData {
   /** 衍生尾帧后置拼接(H3 Context-IR 新契约,仅 supports.context_ir 模型非空):
    * 尾帧不进 referenceImages、提示词不含首帧引导语;由 ComfyUI 适配器在 IR 返回后拼接 */
   derivativeFirstFrames?: Array<{ shotIndex: number; imageUrl: string }>;
+  /** 本片段的主体清单(角色/场景/道具)+ 各自的参考图绑定(2026-11-11) */
+  subjects?: SubjectEntry[];
+  /** 本片段登记的全部参考媒体绑定(图/音频),编号与 referenceImages 下标一致 */
+  refBindings?: RawRefBinding[];
+  /** 渲染后的前置提示词(含 [图N]/[音频N]),已按当前绑定重编号 */
+  subjectPrefix?: string;
 }
 
 /**
@@ -1090,6 +1113,80 @@ export function buildUniversalReferenceRequest(
   // 避免老年镜头被主头像（青年面部参考图）拉回年轻
   const charIdToAgeVariant = new Map<string, number>();
   const sceneIdToImageNum = new Map<string, number>();
+  // ── 主体清单采集(2026-11-11)────────────────────────────────────────────
+  // 参考图收集顺序与数组内容**保持不变**；这里只在既有扫描循环里顺带记录「谁被用到了」
+  // 与「每张图的稳定身份」，供 buildSubjectManifest 组装主体清单。
+  // 稳定键是主体级语义键(char:{id}:face / char:{id}:portrait / scene:{id}:img / prop:{id}:img)，
+  // 不含资产实例 —— 形象照换了、图被删 key 都不变，渲染时按当前绑定解析出新的编号。
+  const refBindings: RawRefBinding[] = [];
+  // IR 主体清单(2026-11-11):片段分解产出时确定,随片段数据下发 —— 权威来源
+  const irSubjects: EpisodeSubjectSpec[] = episode.subjects || [];
+  const hasIrSubjects = irSubjects.length > 0;
+  // IR 清单是**快照**:用户改分镜 / 校验修改之后清单会过期 ——
+  // 过期主体的形象照仍会被提交,模型可能把它当成额外人物塞进画面
+  // (《Seedance 2.5 指南》「角色对应错误」)。故按「当前分镜文本里这个主体还在不在」过滤。
+  //
+  // ⚠️ 判据必须是**精确标识**,不能按全名匹配:
+  //    分镜正文里常写短名(主体名「东施-青年」,正文写「东施」),
+  //    按全名匹配会把这个主体误杀 → 角色丢失头像/形象照参考 → 串脸/形象漂移
+  //    (2026-11-11 实测:片段2 的「东施-青年」被误杀,面板只剩 1 个角色)。
+  //    角色/场景按 id 精确判断(标记里带 character-id / scene-id);
+  //    清单外临时角色(无 id)与道具按名字判断。
+  // 文本集必须与后端 collectEpisodeSubjects 的 texts **完全对齐**
+  // (分镜正文 + 分镜参考图提示词 + 首尾帧提示词 + 片段简介 + videoPrompt):
+  // 角色的 character-id 可能只出现在首尾帧提示词里(如片段2 的「东施-青年」),
+  // 少扫一处就会把这个主体误判成「已不在本片段」→ 角色丢失头像/形象照参考 → 串脸。
+  const currentSubjectTexts = [
+    episode.videoPrompt || '',
+    episode.firstFramePrompt || '',
+    episode.lastFramePrompt || '',
+    episode.description || '',
+    ...(episode.shots || []).flatMap((sh) => [sh.prompt || '', sh.referencePrompt || '']),
+  ].join('\n');
+  const subjectStillUsed = (spec: EpisodeSubjectSpec): boolean => {
+    if (spec.kind === 'char' && spec.id) return currentSubjectTexts.includes(`character-id="${spec.id}"`);
+    if (spec.kind === 'scene' && spec.id) return currentSubjectTexts.includes(`scene-id="${spec.id}"`);
+    return !spec.name || currentSubjectTexts.includes(spec.name);
+  };
+  const irSubjectSpecs: EpisodeSubjectSpec[] = hasIrSubjects
+    ? irSubjects.filter(subjectStillUsed)
+    : [];
+  const usedCharacterIds: string[] = [];
+  /** 清单外的临时角色(LLM 自造,没有 character-id)—— 也要进主体清单 */
+  const usedTempCharacterNames: string[] = [];
+  const usedSceneIds: string[] = [];
+  const usedPropIds: string[] = [];
+  /** 道具 URL → 道具(道具图与分镜附件图都走 !<ref> 通道,靠这个区分) */
+  const propUrlToProp = new Map<string, { id: string; name: string }>();
+  for (const prop of props || []) {
+    const url = prop.resolvedImageUrls?.[0] || prop.imageUrls?.[0];
+    if (prop.id && prop.name && url && !propUrlToProp.has(url)) propUrlToProp.set(url, { id: prop.id, name: prop.name });
+  }
+  /** 登记一条参考媒体绑定(同一 key+编号 只登记一次) */
+  const addRefBinding = (b: Omit<RawRefBinding, 'subjectKey'>) => {
+    if (refBindings.some((x) => x.key === b.key && x.num === b.num)) return;
+    refBindings.push({
+      ...b,
+      subjectKey: b.ownerId && b.ownerKind ? subjectKey(b.ownerKind, b.ownerId) : '',
+    });
+  };
+  const markUsed = (list: string[], id: string) => {
+    if (id && !list.includes(id)) list.push(id);
+  };
+  /** 记录一个场景的参考图绑定(场景图在多处收集,统一走这里避免漏记) */
+  const recordSceneRef = (scene: Scene, finalUrl: string, imgNum: number) => {
+    markUsed(usedSceneIds, scene.id);
+    addRefBinding({
+      key: `scene:${scene.id}:img`,
+      displayUrl: scene.imageUrls?.[0] || '',
+      submitUrl: finalUrl,
+      kind: 'image',
+      role: 'scene',
+      ownerId: scene.id,
+      ownerKind: 'scene',
+      num: imgNum,
+    });
+  };
   const referenceAudios: string[] = [];
   const referenceAudioMap: Record<string, string> = {};
   // 衍生片段（视频延长）：上一片段视频固定为视频1，附件视频其后编号
@@ -1127,7 +1224,45 @@ export function buildUniversalReferenceRequest(
         const refUrl = needsCompliance && complianceHelpers
           ? complianceHelpers.resolveReferenceUrl(url, undefined, passThroughAssetIdMap)
           : url;
-        return `${trimmed}[图片${addImageUrl(refUrl)}]`;
+        const num = addImageUrl(refUrl);
+        // 道具判定:存量片段一律按道具处理;IR 路径下**只有清单内的道具**才是主体,
+        // 清单外的道具按分镜附件处理(图号留在正文)—— 否则会提交一张清单没声明的图(孤儿图)
+        const rawProp = propUrlToProp.get(url);
+        const prop = !rawProp
+          ? undefined
+          : !hasIrSubjects
+            ? rawProp
+            : irSubjectSpecs.some(
+                (sp) => sp.kind === 'prop' && (sp.id === rawProp.id || sp.name === rawProp.name),
+              )
+              ? rawProp
+              : undefined;
+        if (prop) {
+          // 道具图:主体是「道具」→ 图号引用搬到前置提示词的道具行,正文只留道具名。
+          // (道具图与分镜附件图都走 !<ref> 通道,靠 URL 是否命中道具清单区分)
+          markUsed(usedPropIds, prop.id);
+          addRefBinding({
+            key: `prop:${prop.id}:img`,
+            displayUrl: url,
+            submitUrl: refUrl,
+            kind: 'image',
+            role: 'prop',
+            ownerId: prop.id,
+            ownerKind: 'prop',
+            num,
+          });
+          return trimmed;
+        }
+        // 分镜附件图:不是主体(用户上传的参考附件),图号引用留在正文
+        addRefBinding({
+          key: `attach:${url}:img`,
+          displayUrl: url,
+          submitUrl: refUrl,
+          kind: 'image',
+          role: 'attachment',
+          num,
+        });
+        return `${trimmed}[图片${num}]`;
       }
       if (type === 'video') {
         if (!supportsRefVideo) {
@@ -1144,7 +1279,16 @@ export function buildUniversalReferenceRequest(
         }
         if (!referenceAudios.includes(url)) referenceAudios.push(url);
         referenceAudioMap[url] = url;
-        return `${trimmed}[音频${referenceAudios.indexOf(url) + 1}]`;
+        const num = referenceAudios.indexOf(url) + 1;
+        addRefBinding({
+          key: `attach:${url}:audio`,
+          displayUrl: url,
+          submitUrl: url,
+          kind: 'audio',
+          role: 'attachment',
+          num,
+        });
+        return `${trimmed}[音频${num}]`;
       }
       return trimmed;
     });
@@ -1196,7 +1340,20 @@ export function buildUniversalReferenceRequest(
       if (variantAvatar?.imageUrl) faceImage = variantAvatar.imageUrl;
     }
     const faceImageUrl = resolveCharImageUrl(char, faceImage);
-    if (faceImageUrl) { const imgNum = addImageUrl(faceImageUrl); charIdToFaceImageNum.set(charId, imgNum); }
+    if (faceImageUrl) {
+      const imgNum = addImageUrl(faceImageUrl);
+      charIdToFaceImageNum.set(charId, imgNum);
+      addRefBinding({
+        key: `char:${charId}:face`,
+        displayUrl: faceImage,
+        submitUrl: faceImageUrl,
+        kind: 'image',
+        role: 'face',
+        ownerId: charId,
+        ownerKind: 'char',
+        num: imgNum,
+      });
+    }
 
     // 装束参照（形象照优先，多视图兜底）——与 prompt 是否标注 @<portrait> 无关，
     // 每个片段的出场角色都必须带装束参照，否则只有首片段有形象照、后续片段服装漂移：
@@ -1210,6 +1367,16 @@ export function buildUniversalReferenceRequest(
       const imgNum = addImageUrl(defaultPortraitUrl);
       charIdToPortraitCostumeUrl.set(charId, defaultPortraitUrl);
       charIdToPortraitImageNum.set(charId, imgNum);
+      addRefBinding({
+        key: `char:${charId}:portrait`,
+        displayUrl: portraits[0].imageUrl!,
+        submitUrl: defaultPortraitUrl,
+        kind: 'image',
+        role: 'portrait',
+        ownerId: charId,
+        ownerKind: 'char',
+        num: imgNum,
+      });
       // 默认形象照同样可能是年龄变体（名称含"N岁"），记录供头像匹配
       const ageVariant = extractAgeVariant(portraits[0].name);
       if (ageVariant !== undefined) charIdToAgeVariant.set(charId, ageVariant);
@@ -1224,7 +1391,18 @@ export function buildUniversalReferenceRequest(
         mvImages.find((i: any) => !!i?.imageUrl && !i?.viewType);
       if (costumeMv?.imageUrl) {
         const costumeImageUrl = resolveCharImageUrl(char, costumeMv.imageUrl);
-        const imgNum = addImageUrl(costumeImageUrl); charIdToCostumeImageNum.set(charId, imgNum);
+        const imgNum = addImageUrl(costumeImageUrl);
+        charIdToCostumeImageNum.set(charId, imgNum);
+        addRefBinding({
+          key: `char:${charId}:costume`,
+          displayUrl: costumeMv.imageUrl,
+          submitUrl: costumeImageUrl,
+          kind: 'image',
+          role: 'costume',
+          ownerId: charId,
+          ownerKind: 'char',
+          num: imgNum,
+        });
       }
     }
     // 角色音色音频：优先取角色音频引用中的 vocal 音频（含用户上传/音色库点选的自定义音色）；
@@ -1241,6 +1419,16 @@ export function buildUniversalReferenceRequest(
         const audioNum = referenceAudios.indexOf(audioUrl) + 1;
         charIdToAudioNum.set(charId, audioNum);
         referenceAudioMap[audioUrl] = audioUrl;
+        addRefBinding({
+          key: `char:${charId}:voice`,
+          displayUrl: audioUrl,
+          submitUrl: audioUrl,
+          kind: 'audio',
+          role: 'voice',
+          ownerId: charId,
+          ownerKind: 'char',
+          num: audioNum,
+        });
       }
     }
   };
@@ -1328,92 +1516,201 @@ export function buildUniversalReferenceRequest(
       shot.prompt = replaceRefAssetTags(shot.prompt);
     });
 
-    shots.forEach((shot) => {
-      for (const m of shot.prompt.matchAll(/@<portrait\s+[^>]*?character-id="([^"]+)"[^>]*?portrait-index="(\d+)"([^>]*)>/g)) {
-        const charId = m[1];
-        if (charIdToPortraitCostumeUrl.has(charId)) continue;
-        const portraitIdx = parseInt(m[2], 10);
-        // multi-view="1"：多视图托底标注，portrait-index 指向 multiViewImages 而非 fullBodyImages
-        const isMultiViewTag = /multi-view="1"/.test(m[3] || '');
-        const char = characters.find((c) => c.id === charId);
-        let portraitUrl = isMultiViewTag
-          ? (char?.multiViewImages?.[portraitIdx] || char?.multiViewImages?.[0])?.imageUrl || ''
-          : char?.fullBodyImages?.[portraitIdx]?.imageUrl || '';
-        let resolvedChar = char;
-        // 显式引用的形象照被分集过滤清空时，从原始角色列表兜底解析
-        if (!portraitUrl && unfilteredCharacters) {
-          const rawChar = unfilteredCharacters.find((c) => c.id === charId);
-          portraitUrl = isMultiViewTag
-            ? (rawChar?.multiViewImages?.[portraitIdx] || rawChar?.multiViewImages?.[0])?.imageUrl || ''
-            : rawChar?.fullBodyImages?.[portraitIdx]?.imageUrl || '';
-          if (portraitUrl) resolvedChar = rawChar;
-        }
-        // 标签声称形象照但形象照无图、名字又是多视图托底时，同样回退多视图
-        if (!portraitUrl && !isMultiViewTag) {
-          const mv = char?.multiViewImages?.[portraitIdx] || char?.multiViewImages?.[0];
-          if (mv?.imageUrl) portraitUrl = mv.imageUrl;
-        }
-        if (portraitUrl) {
-          const finalPortraitUrl = resolveCharImageUrl(resolvedChar, portraitUrl);
-          charIdToPortraitCostumeUrl.set(charId, finalPortraitUrl);
-          const imgNum = addImageUrl(finalPortraitUrl);
-          charIdToPortraitImageNum.set(charId, imgNum);
-          // 记录本片使用的形象照年龄变体（供 addCharImages 切换同年龄头像参考）；
-          // 多视图托底无年龄语义，跳过
-          if (!isMultiViewTag) {
-            const portraitName = char?.fullBodyImages?.[portraitIdx]?.name
-              || unfilteredCharacters?.find((c) => c.id === charId)?.fullBodyImages?.[portraitIdx]?.name;
-            const ageVariant = extractAgeVariant(portraitName);
-            if (ageVariant !== undefined) charIdToAgeVariant.set(charId, ageVariant);
+    if (hasIrSubjects) {
+      // ── 主体图片按 IR 主体清单收集(权威)────────────────────────────
+      // 清单外的角色/场景一律不收集 → 不会出现「图提交了、清单里没有」的孤儿图
+      // (H3 IR 对产物里零引用 ≥2 张的稿子判劣稿拒收并重试,每次 ¥5-7)
+      // ── IR 主体清单优先:角色形象照按清单解析 ────────────────────────────
+      // IR 按剧情状态选定了形象照(清单里的 portraitName),这里直接按名字解析并预绑定;
+      // 下面的文本扫描分支检测到已有绑定会自行跳过 → 编号只分配一次,不会双份。
+      // 意义:分镜提示词里**不必再携带**「(年龄,形象照名)」括注(编辑器可以只显示主体名),
+      //       装束参考依然指向 IR 选的那张形象照。
+      for (const spec of irSubjects) {
+        if (spec.kind !== 'char' || !spec.portraitName) continue;
+        // 基名兜底:IR 可能给清单里没有年龄阶段的角色擅自加「-青年」等后缀,
+        // 精确匹配失败 → 该角色的头像/形象照绑定丢失 → 参考图不提交
+        const char =
+          characters.find((c) => c.id === spec.id) ||
+          characters.find((c) => c.name === spec.name) ||
+          characters.find((c) => stripAgeStageSuffix(c.name) === stripAgeStageSuffix(spec.name));
+        if (!char) continue;
+        const portraits = (char.fullBodyImages || []).filter((p: any) => !!p.imageUrl);
+        let url: string | undefined = '';
+        let portraitName: string = spec.portraitName;
+        const idx = portraits.findIndex((p: any) => p.name === spec.portraitName);
+        if (idx >= 0) {
+          url = portraits[idx].imageUrl;
+          portraitName = portraits[idx].name || spec.portraitName;
+        } else {
+          // 多视图托底:IR 令牌里的照名固定写「多视图」三个字
+          const mv = (char.multiViewImages || []).find((m: any) => !!m.imageUrl);
+          if (mv && (spec.portraitName === '多视图' || portraits.length === 0)) {
+            url = mv.imageUrl;
           }
         }
+        if (!url) continue;
+        const finalUrl = resolveCharImageUrl(char, url);
+        const num = addImageUrl(finalUrl);
+        charIdToPortraitCostumeUrl.set(char.id, finalUrl);
+        charIdToPortraitImageNum.set(char.id, num);
+        addRefBinding({
+          key: `char:${char.id}:portrait`,
+          displayUrl: url!,
+          submitUrl: finalUrl,
+          kind: 'image',
+          role: 'portrait',
+          ownerId: char.id,
+          ownerKind: 'char',
+          num,
+        });
+        // 年龄变体:形象照名里的「N岁」→ 面部参考图切到同年龄头像变体
+        const ageVariant = extractAgeVariant(portraitName);
+        if (ageVariant !== undefined) charIdToAgeVariant.set(char.id, ageVariant);
       }
-    });
-    shots.forEach((shot) => {
-      for (const match of shot.prompt.matchAll(/@<role\s+character-id="([^"]+)">/g)) { addCharImages(match[1]); }
-      for (const match of shot.prompt.matchAll(/@<role>([^<]*?)<img[^>]*><\/role>/g)) {
-        const name = match[1].trim(); if (!name) continue;
-        const char = characters.find((c) => c.name === name); if (char) addCharImages(char.id);
+
+      // 角色面部图 + 音色(形象照已在上面预绑定 → addCharImages 不会重复分配)
+      for (const spec of irSubjectSpecs.filter((s) => s.kind === 'char')) {
+        const char =
+          characters.find((c) => c.id === spec.id) ||
+          characters.find((c) => c.name === spec.name) ||
+          characters.find((c) => stripAgeStageSuffix(c.name) === stripAgeStageSuffix(spec.name));
+        if (char) addCharImages(char.id);
       }
-      for (const match of shot.prompt.matchAll(/@<role>([^<]*?)<\/role>/g)) {
-        const name = match[1].trim(); if (!name) continue;
-        const char = characters.find((c) => c.name === name); if (char) addCharImages(char.id);
-      }
-      const sortedChars = [...characters].sort((a, b) => b.name.length - a.name.length);
-      for (const char of sortedChars) {
-        if (charIdToFaceImageNum.has(char.id) || charIdToCostumeImageNum.has(char.id)) continue;
-        const escapedName = char.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        if (new RegExp(`@${escapedName}(?![^<]*>)`, 'g').test(shot.prompt)) { addCharImages(char.id); }
-      }
-      for (const match of shot.prompt.matchAll(/#<scene\s+scene-id="([^"]+)">/g)) {
-        const sId = match[1]; if (sceneIdToImageNum.has(sId)) continue;
-        const scene = scenes.find((s) => s.id === sId);
-        // 衍生场景图不作为参考图（衍生片段参考图来自 shot.referenceImageUrl），避免同名衍生场景重复提交
-        if (scene && !scene.isDerived && scene.imageUrls?.[0]) { const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]); const imgNum = addImageUrl(finalUrl); sceneIdToImageNum.set(sId, imgNum); }
-      }
-      for (const match of shot.prompt.matchAll(/#<scene>([^<]*?)<img[^>]*><\/scene>/g)) {
-        const name = match[1].trim(); if (!name) continue;
-        const scene = scenes.find((s) => s.name === name && !s.isDerived);
-        if (scene && !sceneIdToImageNum.has(scene.id) && scene.imageUrls?.[0]) {
-          const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]); const imgNum = addImageUrl(finalUrl); sceneIdToImageNum.set(scene.id, imgNum);
-        }
-      }
-      for (const match of shot.prompt.matchAll(/[@#]<scene>([^<]*?)<\/scene>/g)) {
-        const name = match[1].trim(); if (!name) continue;
-        const scene = scenes.find((s) => s.name === name && !s.isDerived);
-        if (scene && !sceneIdToImageNum.has(scene.id) && scene.imageUrls?.[0]) {
-          const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]); const imgNum = addImageUrl(finalUrl); sceneIdToImageNum.set(scene.id, imgNum);
-        }
-      }
-      const sortedScenes = [...scenes].filter((s) => !s.isDerived).sort((a, b) => b.name.length - a.name.length);
-      for (const scene of sortedScenes) {
+      // 场景图
+      for (const spec of irSubjectSpecs.filter((s) => s.kind === 'scene')) {
+        const scene = scenes.find((s) => s.id === spec.id) || scenes.find((s) => s.name === spec.name);
+        if (!scene || scene.isDerived || !scene.imageUrls?.[0]) continue;
         if (sceneIdToImageNum.has(scene.id)) continue;
-        const escapedName = scene.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        if (new RegExp(`[@#]${escapedName}(?![^<]*>)`, 'g').test(shot.prompt) && scene.imageUrls?.[0]) {
-          const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]); const imgNum = addImageUrl(finalUrl); sceneIdToImageNum.set(scene.id, imgNum);
-        }
+        const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]);
+        const imgNum = addImageUrl(finalUrl);
+        sceneIdToImageNum.set(scene.id, imgNum);
+        recordSceneRef(scene, finalUrl, imgNum);
       }
-    });
+    } else {
+      // 存量兜底:没有 IR 主体清单的片段,按分镜文本反解主体(旧口径)
+      shots.forEach((shot) => {
+        for (const m of shot.prompt.matchAll(/@<portrait\s+[^>]*?character-id="([^"]+)"[^>]*?portrait-index="(\d+)"([^>]*)>/g)) {
+          const charId = m[1];
+          if (charIdToPortraitCostumeUrl.has(charId)) continue;
+          const portraitIdx = parseInt(m[2], 10);
+          // multi-view="1"：多视图托底标注，portrait-index 指向 multiViewImages 而非 fullBodyImages
+          const isMultiViewTag = /multi-view="1"/.test(m[3] || '');
+          const char = characters.find((c) => c.id === charId);
+          let portraitUrl = isMultiViewTag
+            ? (char?.multiViewImages?.[portraitIdx] || char?.multiViewImages?.[0])?.imageUrl || ''
+            : char?.fullBodyImages?.[portraitIdx]?.imageUrl || '';
+          let resolvedChar = char;
+          // 显式引用的形象照被分集过滤清空时，从原始角色列表兜底解析
+          if (!portraitUrl && unfilteredCharacters) {
+            const rawChar = unfilteredCharacters.find((c) => c.id === charId);
+            portraitUrl = isMultiViewTag
+              ? (rawChar?.multiViewImages?.[portraitIdx] || rawChar?.multiViewImages?.[0])?.imageUrl || ''
+              : rawChar?.fullBodyImages?.[portraitIdx]?.imageUrl || '';
+            if (portraitUrl) resolvedChar = rawChar;
+          }
+          // 标签声称形象照但形象照无图、名字又是多视图托底时，同样回退多视图
+          if (!portraitUrl && !isMultiViewTag) {
+            const mv = char?.multiViewImages?.[portraitIdx] || char?.multiViewImages?.[0];
+            if (mv?.imageUrl) portraitUrl = mv.imageUrl;
+          }
+          if (portraitUrl) {
+            const finalPortraitUrl = resolveCharImageUrl(resolvedChar, portraitUrl);
+            charIdToPortraitCostumeUrl.set(charId, finalPortraitUrl);
+            const imgNum = addImageUrl(finalPortraitUrl);
+            charIdToPortraitImageNum.set(charId, imgNum);
+            // 角色出现在这里 → 计入主体清单(否则只有形象照、没有角色标记时该角色的装束图会成孤儿)
+            markUsed(usedCharacterIds, charId);
+            addRefBinding({
+              key: `char:${charId}:portrait`,
+              displayUrl: portraitUrl,
+              submitUrl: finalPortraitUrl,
+              kind: 'image',
+              role: 'portrait',
+              ownerId: charId,
+              ownerKind: 'char',
+              num: imgNum,
+            });
+            // 记录本片使用的形象照年龄变体（供 addCharImages 切换同年龄头像参考）；
+            // 多视图托底无年龄语义，跳过
+            if (!isMultiViewTag) {
+              const portraitName = char?.fullBodyImages?.[portraitIdx]?.name
+                || unfilteredCharacters?.find((c) => c.id === charId)?.fullBodyImages?.[portraitIdx]?.name;
+              const ageVariant = extractAgeVariant(portraitName);
+              if (ageVariant !== undefined) charIdToAgeVariant.set(charId, ageVariant);
+            }
+          }
+        }
+      });
+      shots.forEach((shot) => {
+        for (const match of shot.prompt.matchAll(/@<role\s+character-id="([^"]+)">/g)) {
+          markUsed(usedCharacterIds, match[1]);
+          addCharImages(match[1]);
+        }
+        for (const match of shot.prompt.matchAll(/@<role>([^<]*?)<img[^>]*><\/role>/g)) {
+          const name = match[1].trim(); if (!name) continue;
+          const char = characters.find((c) => c.name === name);
+          if (char) { markUsed(usedCharacterIds, char.id); addCharImages(char.id); }
+          else markUsed(usedTempCharacterNames, name);   // 清单外临时角色:无 id,按名字进清单
+        }
+        for (const match of shot.prompt.matchAll(/@<role>([^<]*?)<\/role>/g)) {
+          const name = match[1].trim(); if (!name) continue;
+          const char = characters.find((c) => c.name === name);
+          if (char) { markUsed(usedCharacterIds, char.id); addCharImages(char.id); }
+          else markUsed(usedTempCharacterNames, name);   // 清单外临时角色:无 id,按名字进清单
+        }
+        const sortedChars = [...characters].sort((a, b) => b.name.length - a.name.length);
+        for (const char of sortedChars) {
+          if (charIdToFaceImageNum.has(char.id) || charIdToCostumeImageNum.has(char.id)) continue;
+          const escapedName = char.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          if (new RegExp(`@${escapedName}(?![^<]*>)`, 'g').test(shot.prompt)) {
+            markUsed(usedCharacterIds, char.id);
+            addCharImages(char.id);
+          }
+        }
+        for (const match of shot.prompt.matchAll(/#<scene\s+scene-id="([^"]+)">/g)) {
+          const sId = match[1]; if (sceneIdToImageNum.has(sId)) continue;
+          const scene = scenes.find((s) => s.id === sId);
+          // 衍生场景图不作为参考图（衍生片段参考图来自 shot.referenceImageUrl），避免同名衍生场景重复提交
+          if (scene && !scene.isDerived && scene.imageUrls?.[0]) {
+            const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]);
+            const imgNum = addImageUrl(finalUrl);
+            sceneIdToImageNum.set(sId, imgNum);
+            recordSceneRef(scene, finalUrl, imgNum);
+          }
+        }
+        for (const match of shot.prompt.matchAll(/#<scene>([^<]*?)<img[^>]*><\/scene>/g)) {
+          const name = match[1].trim(); if (!name) continue;
+          const scene = scenes.find((s) => s.name === name && !s.isDerived);
+          if (scene && !sceneIdToImageNum.has(scene.id) && scene.imageUrls?.[0]) {
+            const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]);
+            const imgNum = addImageUrl(finalUrl);
+            sceneIdToImageNum.set(scene.id, imgNum);
+            recordSceneRef(scene, finalUrl, imgNum);
+          }
+        }
+        for (const match of shot.prompt.matchAll(/[@#]<scene>([^<]*?)<\/scene>/g)) {
+          const name = match[1].trim(); if (!name) continue;
+          const scene = scenes.find((s) => s.name === name && !s.isDerived);
+          if (scene && !sceneIdToImageNum.has(scene.id) && scene.imageUrls?.[0]) {
+            const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]);
+            const imgNum = addImageUrl(finalUrl);
+            sceneIdToImageNum.set(scene.id, imgNum);
+            recordSceneRef(scene, finalUrl, imgNum);
+          }
+        }
+        const sortedScenes = [...scenes].filter((s) => !s.isDerived).sort((a, b) => b.name.length - a.name.length);
+        for (const scene of sortedScenes) {
+          if (sceneIdToImageNum.has(scene.id)) continue;
+          const escapedName = scene.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          if (new RegExp(`[@#]${escapedName}(?![^<]*>)`, 'g').test(shot.prompt) && scene.imageUrls?.[0]) {
+            const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]);
+            const imgNum = addImageUrl(finalUrl);
+            sceneIdToImageNum.set(scene.id, imgNum);
+            recordSceneRef(scene, finalUrl, imgNum);
+          }
+        }
+      });
+    }
   }
 
   // 兜底：shots 为空或 shots prompt 中未命中场景时，从 episode 的各文本字段再次扫描场景图
@@ -1437,14 +1734,16 @@ export function buildUniversalReferenceRequest(
   pushEpisodeText(episode.description);
   for (const shot of episode.shots || []) pushEpisodeText(shot.referencePrompt);
 
-  if (episodeLevelTexts.length > 0) {
+  if (!hasIrSubjects && episodeLevelTexts.length > 0) {
+    // ⚠ IR 路径(有 episode.subjects)下**不走**本兜底扫描:场景由主体清单驱动,
+    //   兜底扫描会收集清单外的场景图 → 提交了却没被清单声明的孤儿图。
     // ① 标记形态（含 scene-id）：【场景:#<scene scene-id="...">】→ 按 id 取图
     for (const text of episodeLevelTexts) {
       for (const match of text.matchAll(/#<scene\s+scene-id="([^"]+)">/g)) {
         const sId = match[1]; if (sceneIdToImageNum.has(sId)) continue;
         const scene = scenes.find((s) => s.id === sId);
         // 衍生场景图不作为参考图（同上分镜场景收集）
-        if (scene && !scene.isDerived && scene.imageUrls?.[0]) { const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]); const imgNum = addImageUrl(finalUrl); sceneIdToImageNum.set(sId, imgNum); }
+        if (scene && !scene.isDerived && scene.imageUrls?.[0]) { const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]); const imgNum = addImageUrl(finalUrl); sceneIdToImageNum.set(sId, imgNum); recordSceneRef(scene, finalUrl, imgNum); }
       }
     }
     // ② 标记形态（无 id 的 <scene>名称</scene>）→ 按名取图
@@ -1453,7 +1752,7 @@ export function buildUniversalReferenceRequest(
         const name = match[1].trim(); if (!name) continue;
         const scene = scenes.find((s) => s.name === name && !s.isDerived);
         if (scene && !sceneIdToImageNum.has(scene.id) && scene.imageUrls?.[0]) {
-          const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]); const imgNum = addImageUrl(finalUrl); sceneIdToImageNum.set(scene.id, imgNum);
+          const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]); const imgNum = addImageUrl(finalUrl); sceneIdToImageNum.set(scene.id, imgNum); recordSceneRef(scene, finalUrl, imgNum);
         }
       }
     }
@@ -1477,51 +1776,20 @@ export function buildUniversalReferenceRequest(
         workingTexts[ti] = text.replace(re, (m) => ' '.repeat(m.length));
       }
       if (!hit) continue;
-      const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]); const imgNum = addImageUrl(finalUrl); sceneIdToImageNum.set(scene.id, imgNum);
+      const finalUrl = resolveSceneImageUrl(scene, scene.imageUrls[0]); const imgNum = addImageUrl(finalUrl); sceneIdToImageNum.set(scene.id, imgNum); recordSceneRef(scene, finalUrl, imgNum);
     }
   }
 
-  const buildCharRef = (charId: string, name: string, parenContent?: string): string => {
-    const faceNum = charIdToFaceImageNum.get(charId);
-    const costumeNum = charIdToCostumeImageNum.get(charId);
-    const portraitNum = charIdToPortraitImageNum.get(charId);
-    const parts: string[] = [];
-    if (parenContent) {
-      const processedParenContent = parenContent.replace(
-        /@<portrait\s+[^>]*character-id="([^"]+)"[^>]*portrait-index="(\d+)"[^>]*>([^<]*)(?:<img[^>]*>)?<\/portrait>/g,
-        (_match, pCharId, _pIdx, pName) => {
-          const pNum = charIdToPortraitImageNum.get(pCharId);
-          if (pNum) {
-            // 形象照参考：装束之外明确要求发型完全参照形象图（发型是角色辨识度高频漂移点）
-            return `穿衣穿搭造型、装束样式严格遵守 [图${pNum}]，角色发型完全参考 [图${pNum}]，全程保持一致不得改动`;
-          }
-          return pName;
-        }
-      );
-      parts.push(processedParenContent);
-    }
-    if (faceNum) parts.push(`[图${faceNum}]`);
-    if (portraitNum && portraitNum !== faceNum) {
-      parts.push(`[图${portraitNum}]`);
-    } else if (costumeNum && costumeNum !== faceNum) {
-      parts.push(`[图${costumeNum}]`);
-    }
+  // 分镜正文里只保留**主体名**：面部锁定/装束/发型/音色的描述统一搬到前置提示词
+  // （见 renderSubjectPrefix）。参考图绑定也由前置提示词承载，正文不再内联 [图N]。
+  const buildCharRef = (charId: string, name: string, _parenContent?: string): string => {
     const char = characters.find((c) => c.id === charId);
     // 提交链与渲染层同口径:旧标签名字为空/零宽/漂移时按 ID 回源 canonical name
-    const canonicalName = (char?.name || name).replace(/[​‌‍﻿]/g, '').trim();
+    const canonicalName = (char?.name || name).replace(/[\u200B\u200C\u200D\uFEFF]/g, '').trim();
     if (char && canonicalName !== name) {
       warn(`[buildUniversalReferenceRequest] 角色名按ID回源 id=${charId} 原=${JSON.stringify(name)} 新=${canonicalName}`);
     }
-    // 音色提示词只要存在就输出（纯文本描述，不依赖是否选择音色）；
-    // [音频N] 引用仍要求已选择音色且模型支持音频参考
-    if (char?.voicePrompt) {
-      let voiceDesc = char.voicePrompt;
-      const audioNum = charIdToAudioNum.get(charId);
-      if (audioNum) { voiceDesc += `，发音音色必须严格参考 [音频${audioNum}]`; }
-      parts.push(voiceDesc);
-    }
-    if (parts.length === 0) return canonicalName;
-    return `${canonicalName}（${parts.join('，')}）`;
+    return canonicalName;
   };
 
   let processedPrompt = episode.videoPrompt || '';
@@ -1529,33 +1797,36 @@ export function buildUniversalReferenceRequest(
     // 先统一转换 videoPrompt 中的显式标记（【角色:】/【场景:】/【形象照:】/【道具:】）为结构化标签，
     // 确保后续正则链能正确识别角色、场景、形象照、道具引用
     processedPrompt = convertPromptToHtml(processedPrompt, characters, scenes, props, currentEpisodeNumber);
+    // 剥离分镜正文里的「身份信息」（年龄 / 形象照标记）——只删身份信息，括号里的表演提示保留。
+    // 主体描述与参考图绑定由前置提示词承载，正文只留主体名。
+    // ⚠️ 不影响参考图收集：收集扫的是 shots 的本地副本与原始 episode.videoPrompt，不是 processedPrompt。
+    processedPrompt = stripSubjectDetails(processedPrompt);
     // !<ref> 参考附件标签替换为「名称[类型N]」占位文本（与 shots 处理一致，同 url 编号复用）
     processedPrompt = replaceRefAssetTags(processedPrompt);
 
     processedPrompt = processedPrompt
       .replace(/@<role\s+character-id="([^"]+)">([^<]*)<img[^>]*><\/role>(?:（([^）]*)）)?/g, (_match: any, charId: string, name: string, parenContent: string) => buildCharRef(charId, name, parenContent))
-      .replace(/#<scene\s+scene-id="([^"]+)">([^<]*)<img[^>]*><\/scene>/g, (_match: any, sId: string, name: string) => { const imgNum = sceneIdToImageNum.get(sId); return imgNum ? `[图${imgNum}]${name}` : name; })
+      .replace(/#<scene\s+scene-id="([^"]+)">([^<]*)<img[^>]*><\/scene>/g, (_match: any, _sId: string, name: string) => name)
       .replace(/@<role\s+character-id="([^"]+)">([^<]*)<\/role>(?:（([^）]*)）)?/g, (_match: any, charId: string, name: string, parenContent: string) => buildCharRef(charId, name, parenContent))
-      .replace(/#<scene\s+scene-id="([^"]+)">([^<]*)<\/scene>/g, (_match: any, sId: string, name: string) => { const imgNum = sceneIdToImageNum.get(sId); return imgNum ? `[图${imgNum}]${name}` : name; })
-      .replace(/@<role>([^<]*)<img[^>]*><\/role>(?:（([^）]*)）)?/g, (_match: any, name: string, parenContent: string) => { const char = characters.find((c) => c.name === name.trim()); if (!char) return parenContent ? `${name.trim()}（${parenContent}）` : name.trim(); return buildCharRef(char.id, name.trim(), parenContent); })
-      .replace(/@<role>([^<]*)<\/role>(?:（([^）]*)）)?/g, (_match: any, name: string, parenContent: string) => { const char = characters.find((c) => c.name === name.trim()); if (!char) return parenContent ? `${name.trim()}（${parenContent}）` : name.trim(); return buildCharRef(char.id, name.trim(), parenContent); })
-      .replace(/[@#]<scene>([^<]*)<img[^>]*><\/scene>/g, (_match: any, name: string) => { const scene = scenes.find((s) => s.name === name.trim()); const imgNum = scene ? sceneIdToImageNum.get(scene.id) : undefined; return imgNum ? `[图${imgNum}]${name.trim()}` : name.trim(); })
-      .replace(/[@#]<scene>([^<]*)<\/scene>/g, (_match: any, name: string) => { const scene = scenes.find((s) => s.name === name.trim()); const imgNum = scene ? sceneIdToImageNum.get(scene.id) : undefined; return imgNum ? `[图${imgNum}]${name.trim()}` : name.trim(); });
+      .replace(/#<scene\s+scene-id="([^"]+)">([^<]*)<\/scene>/g, (_match: any, _sId: string, name: string) => name)
+      .replace(/@<role>([^<]*)<img[^>]*><\/role>(?:（([^）]*)）)?/g, (_match: any, name: string) => { const char = characters.find((c) => c.name === name.trim()); if (!char) return name.trim(); return buildCharRef(char.id, name.trim()); })
+      .replace(/@<role>([^<]*)<\/role>(?:（([^）]*)）)?/g, (_match: any, name: string) => { const char = characters.find((c) => c.name === name.trim()); if (!char) return name.trim(); return buildCharRef(char.id, name.trim()); })
+      .replace(/[@#]<scene>([^<]*)<img[^>]*><\/scene>/g, (_match: any, name: string) => name.trim())
+      .replace(/[@#]<scene>([^<]*)<\/scene>/g, (_match: any, name: string) => name.trim());
 
     const charEntries = characters.filter((c) => charIdToFaceImageNum.has(c.id) || charIdToCostumeImageNum.has(c.id)).map((c) => ({ charId: c.id, name: c.name })).sort((a, b) => b.name.length - a.name.length);
     for (const entry of charEntries) { processedPrompt = processedPrompt.replace(new RegExp(`@${entry.name}(?:（([^）]*)）)?`, 'g'), (_match: any, parenContent: string) => buildCharRef(entry.charId, entry.name, parenContent)); }
-    const sceneEntries = scenes.filter((s) => sceneIdToImageNum.has(s.id)).map((s) => ({ name: s.name, imgNum: sceneIdToImageNum.get(s.id)! })).sort((a, b) => b.name.length - a.name.length);
-    for (const entry of sceneEntries) { processedPrompt = processedPrompt.replace(new RegExp(`[@#]${entry.name}`, 'g'), `[图${entry.imgNum}]${entry.name}`); }
+    const sceneEntries = scenes.filter((s) => sceneIdToImageNum.has(s.id)).map((s) => ({ name: s.name })).sort((a, b) => b.name.length - a.name.length);
+    for (const entry of sceneEntries) { processedPrompt = processedPrompt.replace(new RegExp(`[@#]${entry.name}`, 'g'), entry.name); }
     processedPrompt = processedPrompt
-      .replace(/@<portrait\s+[^>]*character-id="([^"]+)"[^>]*portrait-index="(\d+)"[^>]*>([^<]*)(?:<img[^>]*>)?<\/portrait>/g, (_match, pCharId, _pIdx, pName) => {
-        const pNum = charIdToPortraitImageNum.get(pCharId);
-        if (pNum) {
-          // 形象照参考：装束之外明确要求发型完全参照形象图（发型是角色辨识度高频漂移点）
-          return `穿衣穿搭造型、装束样式严格遵守 [图${pNum}]，角色发型完全参考 [图${pNum}]，全程保持一致不得改动`;
-        }
-        return pName;
-      })
-      .replace(/<img[^>]*>/gi, '').replace(/<\/?[a-z][^>]*>/gi, '').trim().replace(/#([一-龥])/g, '$1').replace(/@([一-龥])/g, '$1');
+      // 形象照标签整段删除(含照名):主体描述与装束绑定已由前置提示词承载,
+      // 分镜正文只保留主体名(照名留在正文会被模型当成画面元素)
+      .replace(/@<portrait\s+[^>]*character-id="[^"]*"[^>]*portrait-index="\d+"[^>]*>[^<]*(?:<img[^>]*>)?<\/portrait>/g, '')
+      .replace(/<img[^>]*>/gi, '').replace(/<\/?[a-z][^>]*>/gi, '').trim()
+      // 中文方括号包装残留:混合形态标记(【角色:@<role …>名</role>】)替换掉内层标签后
+      // 只剩包装文字,必须解包,否则正文里会出现「【角色:李艾艾】」这种噪声
+      .replace(/【(?:角色|场景|道具):([^】]*)】/g, '$1')
+      .replace(/#([一-龥])/g, '$1').replace(/@([一-龥])/g, '$1');
     // 分镜标题实际格式为「【分镜1 | 9s】」（序号与竖线之间有空格），正则必须容忍 \\s*，
     // 否则注入静默失败：请求带图1但提示词无 [图1] 引用，首帧软锚点失效（E2E 实测抓包证实）
     // 注:旧契约(非 context_ir 模型)的衍生尾帧引导语也在本循环注入;H3 新契约下衍生条目在
@@ -1566,66 +1837,130 @@ export function buildUniversalReferenceRequest(
 
   const actingPrefix = buildActingPrefix(characters, episode);
 
+  // ── 主体清单 + 前置提示词(2026-11-11)────────────────────────────────
+  // 主体清单由采集期登记的绑定组装（不重复扫描）→ 渲染成「前置提示词」：
+  // 角色锁定行 / 场景行 / 道具行，逐主体写明参考图编号（编号与参考图数组下标一致）。
+  // 用户编辑过的前置提示词存在 episode.subjectPrefix（占位符模板形态），
+  // 按**当前**绑定重新编号渲染 —— 资产增删导致的编号漂移由渲染期吸收。
+  // 主体成员与顺序 = **IR 产出的主体清单**(episode.subjects,2026-11-11 起随片段数据下发);
+  // 存量片段(没有该字段)才按分镜文本兜底反解 —— 主体是谁、用哪张形象照由 IR 说了算。
+  const fallbackSpecs: EpisodeSubjectSpec[] = [
+    ...usedCharacterIds.map((id) => ({
+      kind: 'char' as const,
+      id,
+      name: characters.find((c) => c.id === id)?.name || '',
+    })),
+    ...usedSceneIds.map((id) => ({
+      kind: 'scene' as const,
+      id,
+      name: scenes.find((s) => s.id === id)?.name || '',
+    })),
+    ...usedPropIds.map((id) => ({
+      kind: 'prop' as const,
+      id,
+      name: (props || []).find((p) => p.id === id)?.name || '',
+    })),
+    // 清单外临时角色:没有 id,按名字进清单(无资产 → 面板显示「无图」)
+    ...usedTempCharacterNames.map((name) => ({
+      kind: 'char' as const,
+      id: '',
+      name,
+    })),
+  ];
+  // 主体清单 = IR 主体清单(已按「当前文本是否还提到」过滤过);存量片段才用文本反解兜底
+  const subjectSpecs: EpisodeSubjectSpec[] =
+    hasIrSubjects ? irSubjectSpecs : fallbackSpecs;
+  const subjectEntries: SubjectEntry[] = buildSubjectManifest({
+    characters,
+    scenes,
+    props: props || [],
+    specs: subjectSpecs,
+    bindings: refBindings,
+  });
+  let subjectPrefix = renderSubjectPrefix(subjectEntries, characters, props || []);
+  if (episode.subjectPrefix) {
+    const rendered = prefixTemplateToText(episode.subjectPrefix, refBindings);
+    if (rendered.missingKeys.length > 0) {
+      warn(`[buildUniversalReferenceRequest] 前置提示词有 ${rendered.missingKeys.length} 个引用已失效（资产被删/主体消失），已移除: ${rendered.missingKeys.join(', ')}`);
+    }
+    subjectPrefix = rendered.text;
+  }
+
   const totalDuration = Math.min(shots.reduce((sum, s) => sum + s.duration, 0), maxTotalDuration);
   let referenceModel = episode.model || videoModels.find((m) => m.type === 'video')?.id || '';
   if (!supportsReferenceImage) { const fallbackR2v = videoModels.find((m) => m.supports?.reference_image); referenceModel = fallbackR2v?.id || referenceModel; }
   const effectiveModel = referenceModel || episode.model || '';
   const effectiveModelConfig = videoModels.find((m) => m.id === effectiveModel);
   const formatter = getVideoPromptFormatter(effectiveModelConfig?.provider || '');
+
+  // 分镜正文：厂商 formatter 路径用「【分镜时间线】镜头N:」形态，
+  // 兜底路径用 episode.videoPrompt 的「【分镜N | Xs】」形态。
+  // 两条路径的前置提示词统一由上面渲染 —— 主体描述只有一份事实源。
+  let body: string;
+  if (formatter) {
+    body = formatter({
+      shots,
+      characters,
+      scenes,
+      charIdToFaceImageNum,
+      charIdToCostumeImageNum,
+      charIdToAudioNum,
+      sceneIdToImageNum,
+      shotFirstFrameMap,
+      charIdToPortraitImageNum,
+    });
+  } else {
+    // 清理 LLM 原文遗留的空括号（如「【角色:凌父（）】」剥标后的「凌父（）」）
+    body = processedPrompt.replace(/（\s*）/g, '').replace(/\(\s*\)/g, '');
+  }
+
+  // ── 护栏 A：孤儿图兜底 ────────────────────────────────────────────────
+  // H3 IR 的 findUnreferencedPictures 会对「产物里零引用 ≥2 张图」的稿子判劣稿拒收进重试。
+  // 用户在编辑框里删掉某个 [图N] 就会制造孤儿图 → 提交前把缺失主体的锁定行补回前缀。
+  const orphanBindings = collectUnreferencedBindings(`${subjectPrefix}\n${body}`, refBindings);
+  if (orphanBindings.length > 0) {
+    const orphanSubjectKeys = new Set(orphanBindings.map((b) => b.subjectKey).filter(Boolean));
+    const missingSubjects = subjectEntries.filter((s) => orphanSubjectKeys.has(s.key));
+    if (missingSubjects.length > 0) {
+      const missingLines = renderSubjectPrefix(missingSubjects, characters, props || []);
+      if (missingLines) {
+        subjectPrefix = subjectPrefix ? `${subjectPrefix}\n${missingLines}` : missingLines;
+        warn(`[buildUniversalReferenceRequest] ${orphanBindings.length} 张参考图未被提示词引用，已自动补齐主体锁定行: ${missingSubjects.map((s) => s.name).join('、')}`);
+      }
+    }
+    // 分镜附件图不在主体清单里(没有锁定行可补)——单独告警便于排查
+    const orphanAttachments = orphanBindings.filter((b) => b.role === 'attachment');
+    if (orphanAttachments.length > 0) {
+      warn(`[buildUniversalReferenceRequest] ${orphanAttachments.length} 张分镜附件图未被提示词引用（附件标签应留在正文，若出现请检查该片段的 videoPrompt 与 shots 是否同步）`);
+    }
+  }
+
   log('[buildUniversalReferenceRequest] 最终结果:', {
     referenceImages: imageUrls,
     shotFirstFrameMap: Array.from(shotFirstFrameMap.entries()),
     referenceModel,
     totalDuration,
+    subjects: subjectEntries.map((s) => `${s.kind}:${s.name}`),
+    subjectPrefixLen: subjectPrefix.length,
   });
-  if (formatter) {
-    // formatter 输出的最终视频提示词同样统一追加约束后缀（剥离旧后缀防重复）
-    return { processedPrompt: withVisualStyleSuffix(withVideoPromptSuffix(`${actingPrefix}\n\n${formatter(shots, characters, scenes, charIdToFaceImageNum, charIdToCostumeImageNum, charIdToAudioNum, sceneIdToImageNum, shotFirstFrameMap, charIdToPortraitImageNum)}`), styleHints), referenceImages: imageUrls, referenceVideos, referenceAudios, referenceAudioMap, referenceModel, originalModel: episode.model || '', totalDuration, sceneReferenceCount: sceneIdToImageNum.size, firstShotReferenceImageUrl: shots[0]?.referenceImageUrl, lastShotReferenceImageUrl: shots[shots.length - 1]?.referenceImageUrl, derivativeFirstFrames };
-  }
-  // 无 formatter 的兜底路径（minimaxi/aliyun/comfyui 等）：正文仍是内联 [图N] 引用风格，
-  // 提交前仿 seedance formatter 前置「参考锁定」块——先声明角色/场景参考，再进入分镜正文，
-  // 与 formatter 路径的提示词结构对齐（角色锁定行 + 场景行，编号与参考图数组一致）
-  const refBlockLines: string[] = [];
-  const refBlockCharIds = new Set<string>([
-    ...charIdToFaceImageNum.keys(),
-    ...charIdToCostumeImageNum.keys(),
-    ...charIdToPortraitImageNum.keys(),
-    ...charIdToAudioNum.keys(),
-  ]);
-  for (const charId of refBlockCharIds) {
-    const char = characters.find((c) => c.id === charId);
-    if (!char) continue;
-    const faceNum = charIdToFaceImageNum.get(charId);
-    const costumeNum = charIdToCostumeImageNum.get(charId);
-    const portraitNum = charIdToPortraitImageNum.get(charId);
-    const audioNum = charIdToAudioNum.get(charId);
-    const gender = char.gender || '';
-    const genderLabel = gender.includes('女') ? '女' : gender.includes('男') ? '男' : '';
-    let line = `- ${char.name}`;
-    if (genderLabel) line += `（${genderLabel}）`;
-    line += '：';
-    const parts: string[] = [];
-    if (faceNum) parts.push(`专属面部五官长相全程锁定完美复刻 [图${faceNum}]，绝对不能改动`);
-    if (portraitNum) {
-      parts.push(`穿衣穿搭造型、装束样式严格遵守 [图${portraitNum}]`);
-      // 形象照参考：发型完全参照形象图（发型是角色辨识度高频漂移点）
-      parts.push(`角色发型完全参考 [图${portraitNum}]，全程保持一致不得改动`);
-    }
-    else if (costumeNum) parts.push(`穿衣穿搭造型、装束样式严格遵守 [图${costumeNum}]`);
-    if (audioNum) parts.push(`发音音色必须严格参考 [音频${audioNum}]`);
-    if (char.voicePrompt) parts.push(char.voicePrompt.replace(/。+\s*$/, ''));
-    if (parts.length === 0) continue;
-    refBlockLines.push(line + parts.join('；') + '。');
-  }
-  for (const [sceneId, imgNum] of sceneIdToImageNum) {
-    const scene = scenes.find((s) => s.id === sceneId);
-    if (!scene) continue;
-    refBlockLines.push(`- 场景：参考 [图${imgNum}]（${scene.name}），图片仅做风格参考，实际场景要按剧情描述和需要进行调整`);
-  }
-  // 清理 LLM 原文遗留的空括号（如「【角色:凌父（）】」剥标后的「凌父（）」）
-  const cleanedPrompt = processedPrompt.replace(/（\s*）/g, '').replace(/\(\s*\)/g, '');
-  const fallbackPrompt = refBlockLines.length > 0
-    ? `${refBlockLines.join('\n')}\n\n${cleanedPrompt}`
-    : cleanedPrompt;
-  return { processedPrompt: withVisualStyleSuffix(withVideoPromptSuffix(`${actingPrefix}\n\n${fallbackPrompt}`), styleHints), referenceImages: imageUrls, referenceVideos, referenceAudios, referenceAudioMap, referenceModel, originalModel: episode.model || '', totalDuration, sceneReferenceCount: sceneIdToImageNum.size, firstShotReferenceImageUrl: shots[0]?.referenceImageUrl, lastShotReferenceImageUrl: shots[shots.length - 1]?.referenceImageUrl, derivativeFirstFrames };
+
+  const assembled = [actingPrefix, subjectPrefix, body].filter(Boolean).join('\n\n');
+  return {
+    processedPrompt: withVisualStyleSuffix(withVideoPromptSuffix(assembled), styleHints),
+    referenceImages: imageUrls,
+    referenceVideos,
+    referenceAudios,
+    referenceAudioMap,
+    referenceModel,
+    originalModel: episode.model || '',
+    totalDuration,
+    sceneReferenceCount: sceneIdToImageNum.size,
+    firstShotReferenceImageUrl: shots[0]?.referenceImageUrl,
+    lastShotReferenceImageUrl: shots[shots.length - 1]?.referenceImageUrl,
+    derivativeFirstFrames,
+    subjects: subjectEntries,
+    refBindings,
+    subjectPrefix,
+  };
 }
+

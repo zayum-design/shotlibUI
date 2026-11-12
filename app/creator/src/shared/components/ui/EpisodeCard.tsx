@@ -258,7 +258,8 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
     handleSaveShot,
     handleDeleteShot,
     handleGenerateShotReference,
-  } = useShotEditor({ episodeId: episode.id, shots, updateEpisode, generateShotReferenceImage });
+  } = useShotEditor({ episodeId: episode.id, shots, updateEpisode, generateShotReferenceImage , hasIrSubjects: !!(episode.subjects && episode.subjects.length > 0),
+    });
 
   const {
     isEditingFirstFrame,

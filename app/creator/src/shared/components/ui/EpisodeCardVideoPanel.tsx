@@ -148,6 +148,15 @@ export const EpisodeCardVideoPanel: React.FC<EpisodeCardVideoPanelProps> = ({
     () => getVideoResolutionOptions(videoModels.find((m) => m.id === effectiveModelId)),
     [videoModels, effectiveModelId]
   );
+  // 视频时长口径(2026-11-12):**= 本片段所有分镜的时长之和**,按模型可用范围夹一次。
+  // 与提交侧(workflowStore.episode.video.ts)同口径 —— 参考模式与首尾帧模式一致。
+  const shotTotalDuration = totalDuration || 0;
+  const episodeMaxDuration = useWorkflowStore((s) => s.episodeMaxDuration) || 15;
+  const effectiveDuration = useMemo(() => {
+    const min = durationConfig?.min ?? 1;
+    const max = durationConfig?.max ?? 15;
+    return Math.min(Math.max(shotTotalDuration || min, min), max, episodeMaxDuration);
+  }, [shotTotalDuration, durationConfig, episodeMaxDuration]);
   const [deriving, setDeriving] = useState(false);
   const handleDerive = async () => {
     setDeriving(true);
@@ -370,39 +379,32 @@ export const EpisodeCardVideoPanel: React.FC<EpisodeCardVideoPanelProps> = ({
 
       {/* 模型选择和生成按钮 */}
       <div className="space-y-3">
-        {/* 首尾帧模式下显示时长选择 */}
-        {currentGenerationMode === 'first_last_frame' && (
-          <div className="flex flex-col gap-3 bg-bg-tertiary/50 rounded-lg p-3 border border-border/50">
-            <div className="flex items-center gap-3 max-md:flex-wrap">
-              <span className="text-xs text-text-secondary whitespace-nowrap">视频时长:</span>
-              <div className="flex items-center gap-2 flex-1">
-                <Slider
-                  min={durationConfig?.min ?? 1}
-                  max={durationConfig?.max ?? 15}
-                  value={episode.videoDuration ?? (durationConfig?.default ?? 5)}
-                  onChange={handleVideoDurationChange}
-                  className="flex-1 max-w-[200px]"
-                  disabled={episode.isGenerating}
-                />
-                <Input
-                  type="number"
-                  min={durationConfig?.min ?? 1}
-                  max={durationConfig?.max ?? 15}
-                  value={episode.videoDuration ?? (durationConfig?.default ?? 5)}
-                  onChange={(e) => handleVideoDurationChange(parseInt(e.target.value) || (durationConfig?.default ?? 5))}
-                  className="w-14"
-                  disabled={episode.isGenerating}
-                />
-                <span className="text-xs text-text-muted">秒</span>
-              </div>
-              {durationConfig && (
-                <span className="text-xs text-text-muted">
-                  支持范围: {durationConfig.min}-{durationConfig.max}秒
-                </span>
-              )}
-            </div>
+        {/* 视频时长(只读):口径 = 本片段所有分镜时长之和,与提交侧一致(2026-11-12)。
+            旧实现这里是 UI 滑块(默认 5s),与片段内容(10~15s)不匹配 → 视频模型必须把整段
+            内容压进 5s,动作/微表情等细节被整体丢弃(实测);首尾帧取自本片段首/末镜,
+            片段本就该整段演完。要改时长请改分镜时长。 */}
+        <div className="flex flex-col gap-2 bg-bg-tertiary/50 rounded-lg p-3 border border-border/50">
+          <div className="flex items-center gap-3 max-md:flex-wrap">
+            <span className="text-xs text-text-secondary whitespace-nowrap">视频时长:</span>
+            <span className="text-sm font-medium text-text-primary">{effectiveDuration} 秒</span>
+            <Tooltip title="视频时长 = 本片段所有分镜的时长之和(参考模式与首尾帧模式同口径)。想改时长请改分镜时长。">
+              <span className="text-[10px] text-text-muted underline decoration-dotted cursor-help">口径说明</span>
+            </Tooltip>
+            {durationConfig && (
+              <span className="text-xs text-text-muted">
+                模型支持范围: {durationConfig.min}-{durationConfig.max}秒
+              </span>
+            )}
           </div>
-        )}
+          {shotTotalDuration > (durationConfig?.max ?? 15) && (
+            <div className="flex items-start gap-1.5 text-[11px] text-amber-500">
+              <AlertTriangle size={12} className="flex-shrink-0 mt-0.5" />
+              <span>
+                分镜时长之和 {shotTotalDuration} 秒 超过模型上限 {durationConfig?.max} 秒,已按上限截断,尾部镜头可能被裁掉
+              </span>
+            </div>
+          )}
+        </div>
 
         {/* 分辨率 + 视频模型 + 积分（无文字标签） */}
         <div className="flex items-center gap-2 mb-2 max-md:flex-wrap">
@@ -436,7 +438,7 @@ export const EpisodeCardVideoPanel: React.FC<EpisodeCardVideoPanelProps> = ({
           />
           <ModelPriceTag
             model={videoModels.find((m) => m.id === effectiveModelId)}
-            duration={currentGenerationMode === 'reference_image' ? totalDuration : episode.videoDuration}
+            duration={effectiveDuration}
             resolution={episode.videoResolution}
           />
         </div>

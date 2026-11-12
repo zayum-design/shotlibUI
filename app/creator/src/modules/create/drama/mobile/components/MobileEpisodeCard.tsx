@@ -51,6 +51,15 @@ export const MobileEpisodeCard: React.FC<MobileEpisodeCardProps> = ({ episode, e
     [episode.shots],
   );
 
+  // 有效出片时长(2026-11-12):与提交侧同口径 = 分镜时长之和,按模型范围与项目上限夹一次。
+  // 与 PC EpisodeCardVideoPanel 的 effectiveDuration 一致(定价口径统一)。
+  const effectiveDuration = useMemo(() => {
+    const modelCfg = videoModels.find((m) => m.id === episode.model)?.duration;
+    const min = modelCfg?.min ?? 1;
+    const max = modelCfg?.max ?? 15;
+    return Math.min(Math.max(totalDuration || min, min), max, episodeMaxDuration);
+  }, [totalDuration, videoModels, episode.model, episodeMaxDuration]);
+
   // 视频模型过滤与 PC EpisodeCard 同规则：禁用/超时长上限/按生成模式 supports 字段过滤
   const currentGenerationMode = episode.videoGenerationMode ?? 'reference_image';
   const filteredVideoModels = useMemo(
@@ -176,7 +185,7 @@ export const MobileEpisodeCard: React.FC<MobileEpisodeCardProps> = ({ episode, e
           />
           <ModelPriceTag
             model={videoModels.find((m) => m.id === effectiveModelId)}
-            duration={currentGenerationMode === 'reference_image' ? totalDuration : episode.videoDuration}
+            duration={effectiveDuration}
             resolution={episode.videoResolution}
           />
         </div>
