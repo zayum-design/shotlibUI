@@ -8,7 +8,6 @@ import { DramaEpisodeService } from './services/drama-episode.service';
 import { InstantProjectService } from './services/instant-project.service';
 import { InstantSyncHelperService } from './services/instant-sync-helper.service';
 import { EpisodeSyncHelperService } from './services/episode-sync-helper.service';
-import { MusicProjectService } from './services/music-project.service';
 import { SnapshotService } from './services/snapshot.service';
 import { UserPreferenceService } from './services/user-preference.service';
 import { ProjectSyncCacheService } from './project-sync.cache.service';
@@ -28,10 +27,8 @@ import { CreatorInstantSegmentDataEntity } from './entities/creator-instant-segm
 import { CreatorInstantSceneEntity } from './entities/creator-instant-scene.entity';
 import { CreatorInstantSceneDataEntity } from './entities/creator-instant-scene-data.entity';
 import { CreatorInstantAssetEntity } from './entities/creator-instant-asset.entity';
-import { CreatorMusicProjectEntity } from './entities/creator-music-project.entity';
-import { CreatorMusicProjectDataEntity } from './entities/creator-music-project-data.entity';
-import { CreatorMusicProjectAssetEntity } from './entities/creator-music-project-asset.entity';
 import { CreatorAgreementEntity } from './entities/creator-agreement.entity';
+import { ModelConfigService } from '@/shared/providers/model-config.service';
 
 describe('ProjectSyncService', () => {
   let service: ProjectSyncService;
@@ -46,13 +43,6 @@ describe('ProjectSyncService', () => {
     Repository<CreatorDramaEpisodeDataEntity>
   >;
   let assetRepo: jest.Mocked<Repository<CreatorDramaAssetEntity>>;
-  let musicProjectRepo: jest.Mocked<Repository<CreatorMusicProjectEntity>>;
-  let musicProjectDataRepo: jest.Mocked<
-    Repository<CreatorMusicProjectDataEntity>
-  >;
-  let musicProjectAssetRepo: jest.Mocked<
-    Repository<CreatorMusicProjectAssetEntity>
-  >;
   let agreementRepo: jest.Mocked<Repository<CreatorAgreementEntity>>;
   let cacheService: jest.Mocked<ProjectSyncCacheService>;
   let instantProjectRepo: jest.Mocked<Repository<CreatorInstantProjectEntity>>;
@@ -65,6 +55,9 @@ describe('ProjectSyncService', () => {
     save: jest.fn((data) => Promise.resolve({ id: 'test-id', ...data })),
     update: jest.fn(),
     delete: jest.fn(),
+    // 软删除/恢复：实体带 @DeleteDateColumn，生产代码走 TypeORM 的 softRemove / recover
+    softRemove: jest.fn((data) => Promise.resolve(data)),
+    recover: jest.fn((data) => Promise.resolve(data)),
     manager: {
       transaction: jest.fn((cb) =>
         cb({
@@ -83,7 +76,9 @@ describe('ProjectSyncService', () => {
       andWhere: jest.fn().mockReturnThis(),
       orderBy: jest.fn().mockReturnThis(),
       take: jest.fn().mockReturnThis(),
+      withDeleted: jest.fn().mockReturnThis(),
       getMany: jest.fn(),
+      getManyAndCount: jest.fn().mockResolvedValue([[], 0]),
     })),
   });
 
@@ -97,7 +92,6 @@ describe('ProjectSyncService', () => {
         InstantProjectService,
         InstantSyncHelperService,
         EpisodeSyncHelperService,
-        MusicProjectService,
         SnapshotService,
         UserPreferenceService,
         {
@@ -137,18 +131,6 @@ describe('ProjectSyncService', () => {
           useValue: mockRepo(),
         },
         {
-          provide: getRepositoryToken(CreatorMusicProjectEntity),
-          useValue: mockRepo(),
-        },
-        {
-          provide: getRepositoryToken(CreatorMusicProjectDataEntity),
-          useValue: mockRepo(),
-        },
-        {
-          provide: getRepositoryToken(CreatorMusicProjectAssetEntity),
-          useValue: mockRepo(),
-        },
-        {
           provide: getRepositoryToken(CreatorAgreementEntity),
           useValue: mockRepo(),
         },
@@ -179,6 +161,13 @@ describe('ProjectSyncService', () => {
         {
           provide: getRepositoryToken(CreatorInstantAssetEntity),
           useValue: mockRepo(),
+        },
+        {
+          // InstantProjectService 的依赖：只用于从 model.json 收集「合规数据 key」。
+          // 本 spec 不测该逻辑，用空清单 mock 让单测与厂商 model.json 内容解耦
+          // （真实实现会读磁盘 provider 配置，配置一变单测行为就可能漂移）。
+          provide: ModelConfigService,
+          useValue: { getAllModelConfigs: () => [] },
         },
         {
           provide: ProjectSyncCacheService,
@@ -220,15 +209,6 @@ describe('ProjectSyncService', () => {
       getRepositoryToken(CreatorDramaEpisodeDataEntity),
     );
     assetRepo = module.get(getRepositoryToken(CreatorDramaAssetEntity));
-    musicProjectRepo = module.get(
-      getRepositoryToken(CreatorMusicProjectEntity),
-    );
-    musicProjectDataRepo = module.get(
-      getRepositoryToken(CreatorMusicProjectDataEntity),
-    );
-    musicProjectAssetRepo = module.get(
-      getRepositoryToken(CreatorMusicProjectAssetEntity),
-    );
     agreementRepo = module.get(getRepositoryToken(CreatorAgreementEntity));
     cacheService = module.get(ProjectSyncCacheService);
     instantProjectRepo = module.get(
@@ -253,9 +233,20 @@ describe('ProjectSyncService', () => {
 
     it('缓存未命中时应该从数据库查询并写入缓存', async () => {
       cacheService.getProjectList.mockResolvedValue(null);
-      const dbResult = [[{ id: '1', name: 'Test' }], 1];
-      projectRepo.findAndCount.mockResolvedValue(dbResult as any);
-      instantProjectRepo.findAndCount.mockResolvedValue([[], 0] as any);
+      // 生产实现的项目列表走 query builder 分页(getManyAndCount)，不是 findAndCount
+      const dramaList = [
+        { id: '1', name: 'Test', updated_at: '2026-01-01T00:00:00.000Z' },
+      ];
+      projectRepo.createQueryBuilder.mockReturnValue({
+        where: jest.fn().mockReturnThis(),
+        andWhere: jest.fn().mockReturnThis(),
+        orderBy: jest.fn().mockReturnThis(),
+        take: jest.fn().mockReturnThis(),
+        withDeleted: jest.fn().mockReturnThis(),
+        getMany: jest.fn(),
+        getManyAndCount: jest.fn().mockResolvedValue([dramaList, 1]),
+      } as any);
+      // instant 项目用 mockRepo 默认的空结果([[], 0])
 
       const result = await service.getProjects(1, { page: 1, pageSize: 20 });
 
@@ -443,16 +434,18 @@ describe('ProjectSyncService', () => {
   });
 
   describe('deleteProject - 软删除', () => {
-    it('应将项目状态设为 deleted 并失效缓存', async () => {
-      const project = { id: 'p-1', member_id: 1, status: 'active' };
+    it('应走 softRemove 软删除并失效缓存', async () => {
+      // 实体用 @DeleteDateColumn，删除=写 deleted_at，实体上并没有 status 字段
+      const project = { id: 'p-1', member_id: 1 };
       projectRepo.findOne.mockResolvedValue(project as any);
-      projectRepo.save.mockImplementation((d) => Promise.resolve(d as any));
+      projectRepo.softRemove.mockResolvedValue({
+        ...project,
+        deleted_at: new Date(),
+      } as any);
 
       await service.deleteProject(1, 'p-1');
 
-      expect(projectRepo.save).toHaveBeenCalledWith(
-        expect.objectContaining({ status: 'deleted' }),
-      );
+      expect(projectRepo.softRemove).toHaveBeenCalledWith(project);
       expect(cacheService.invalidateProjectList).toHaveBeenCalledWith(1);
       expect(cacheService.invalidateProjectData).toHaveBeenCalledWith('p-1');
     });
