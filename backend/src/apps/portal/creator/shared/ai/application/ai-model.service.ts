@@ -1787,6 +1787,7 @@ export class AIModelService {
       dialogueSpeakersOk: 0,
       dialogueSpeakersFixed: 0,
       dialogueSpeakersMissing: 0,
+      closeUpWithForeground: 0,
       singleSegmentShots: 0,
       dialogueTwoPartyShots: 0,
       dialogueTwoPartyWithOTS: 0,
@@ -1955,6 +1956,7 @@ export class AIModelService {
       dialogueSpeakersOk: 0,
       dialogueSpeakersFixed: 0,
       dialogueSpeakersMissing: 0,
+      closeUpWithForeground: 0,
       singleSegmentShots: 0,
       dialogueTwoPartyShots: 0,
       dialogueTwoPartyWithOTS: 0,
@@ -2160,6 +2162,7 @@ export class AIModelService {
       dialogueSpeakersOk: 0,
       dialogueSpeakersFixed: 0,
       dialogueSpeakersMissing: 0,
+      closeUpWithForeground: 0,
       singleSegmentShots: 0,
       dialogueTwoPartyShots: 0,
       dialogueTwoPartyWithOTS: 0,
@@ -2269,6 +2272,7 @@ export class AIModelService {
         dialogueSpeakersOk: number;
         dialogueSpeakersFixed: number;
         dialogueSpeakersMissing: number;
+        closeUpWithForeground: number;
         singleSegmentShots: number;
         dialogueTwoPartyShots: number;
         dialogueTwoPartyWithOTS: number;
@@ -2316,6 +2320,7 @@ export class AIModelService {
         dialogueSpeakersOk: 0,
         dialogueSpeakersFixed: 0,
         dialogueSpeakersMissing: 0,
+        closeUpWithForeground: 0,
         singleSegmentShots: 0,
         dialogueTwoPartyShots: 0,
         dialogueTwoPartyWithOTS: 0,
@@ -2428,6 +2433,13 @@ export class AIModelService {
           // 提到"虚/光斑/轮廓"的 = 走虚化处理，其余 = 可读/半藏（都是合法选择）。
           subShotStat.shotsWithForeground += layers?.foreground ? 1 : 0;
           subShotStat.shotsWithBackground += layers?.background ? 1 : 0;
+          // 特写/大特写带前景 = 前景会**挡脸**（摄影常识：主体占满画面时前景只会挡戏）⇒ 单列风险计数
+          if (
+            layers?.foreground &&
+            (shot.shotType === 'close_up' || shot.shotType === 'extreme_close_up')
+          ) {
+            subShotStat.closeUpWithForeground += 1;
+          }
           // 白名单而非黑名单：「轮廓」在共享合同里是**可读**背景的写法（「远处人群的轮廓」），
           // 用 /虚|光斑|轮廓|化成/ 会把可读背景误判成虚化 ⇒ 虚化率虚高、误导判读
           if (
@@ -2778,6 +2790,7 @@ export class AIModelService {
     dialogueSpeakersOk: number;
     dialogueSpeakersFixed: number;
     dialogueSpeakersMissing: number;
+    closeUpWithForeground: number;
     singleSegmentShots: number;
     dialogueTwoPartyShots: number;
     dialogueTwoPartyWithOTS: number;
@@ -2810,6 +2823,7 @@ export class AIModelService {
         `用前景=${stat.shotsWithForeground}(${pct(stat.shotsWithForeground)}%) ` +
         `有后景=${stat.shotsWithBackground}(${pct(stat.shotsWithBackground)}%) ` +
         `背景虚化=${stat.backgroundBlurred}(${pct(stat.backgroundBlurred)}%) ` +
+        `特写带前景(挡脸风险)=${stat.closeUpWithForeground} ` +
         `(前景是"要不要用"的决策、后景是"怎么处理"的决策——两个占比都不是越高越好)`,
     );
     console.log(

@@ -341,6 +341,19 @@ describe('提示词内 JSON 范文自洽性（范文即示范，示范必须合�
         });
       });
 
+      /**
+       * 特写/近景不该有前景（2026-11-13 专业口径）
+       *
+       * 摄影常识：主体占满画面时，前景只会**挡脸/挡动作** —— 戏就没了。
+       * ⇒ 范文的特写镜必须把 `foreground` 留空。
+       */
+      it('形状守卫：特写/大特写镜不写前景（前景会挡脸）', () => {
+        shots.forEach((s: any) => {
+          if (!['close_up', 'extreme_close_up'].includes(s.shotType)) return;
+          expect((s.layers?.foreground || '').trim()).toBe('');
+        });
+      });
+
       it('形状守卫：范文要同时演示「用前景」与「不用前景」', () => {
         const fgs = shots.map((s: any) => (s.layers?.foreground || '').trim());
         const withFg = fgs.filter((v) => v.length > 0).length;
