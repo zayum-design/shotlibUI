@@ -635,8 +635,10 @@ export function buildEpisodeVideoSubmitRequest(
       .replace(/\[图\d+\]/g, '')
       .replace(/\s+/g, ' ')
       .trim();
-    // 提交时统一追加约束后缀（剥离旧后缀防重复，含方言禁令），并前置表演指令；
+    // 提交时统一追加约束后缀（剥离旧后缀防重复，含方言禁令）；
     // 尾部再追加 step1 视觉风格提示词（子风格+画风），统一全片画面基调
+    // ⚠️ 2026-11-13：表演指令前缀已停用（buildActingPrefix 返回空串，用户要求注释掉
+    //    「IR 优化前自动前置的表演约束块」），这里保留调用位以便回滚。
     const actingPrefix = buildActingPrefix(characters, episode);
     const videoPrompt = withVisualStyleSuffix(withVideoPromptSuffix(`${actingPrefix}\n\n${rawPrompt}`), styleHints);
     const selectedModel = videoModels.find((m: any) => m.id === episode.model);

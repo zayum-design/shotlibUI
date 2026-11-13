@@ -86,7 +86,7 @@ export interface UniversalReferenceResult {
   referenceAudioMap?: Record<string, string>;
   /** 衍生尾帧后置拼接(H3 context_ir 新契约,仅 supports.context_ir 模型非空) */
   derivativeFirstFrames?: DerivativeFirstFrame[];
-  /** 加工后的 videoPrompt(含表演指令前缀 + 约束后缀 + 风格后缀) */
+  /** 加工后的 videoPrompt(约束后缀 + 风格后缀；表演指令前缀已于 2026-11-13 停用) */
   processedPrompt: string;
   /** false → 调用方回退纯文生 /episode/:id/video */
   hasReferences: boolean;
@@ -703,19 +703,15 @@ export function convertPromptToHtml(
 /**
  * 为视频生成提示词构建"表演指令"前缀。
  * 来源:workflowStore.episode.utils.ts:778-797
+ *
+ * ⚠️ 2026-11-13 起**停用**（与 creator 主链路同步）：该前缀会**自动加在提示词最前面**
+ * （组装顺序 `[actingPrefix, subjectPrefix, body]`），也就是**每次 IR 优化之前**都挂着一段
+ * 系统式表演约束。用户判断它会干扰画面表现，要求注释掉 ⇒ 保留函数与原文备查，返回空串。
  */
 export function buildActingPrefix(characters?: any[], _episode?: any): string {
   // 未来可扩展:按角色个性追加差异化表演提示
-  return `【表演指令——角色必须活着，不能只是张嘴】
-每个角色此刻都要有"想要"的目标与阻碍，用行为和微表情去追逐，不直接展示情绪。
-脸部微表情随台词与事件持续变化：真实眨眼、眼皮跳动、嘴角微颤、眉峰收紧、瞳孔变化；同一角色表情有从起点到终点的变化过程，禁止面瘫、僵直凝视、玻璃状眼神。
-动作必须有变化弧线：每个镜头内肢体动作要写出起始状态到结束状态的渐变（攥紧的拳头从指节发白到一根根松开、前倾质问的身体缓缓靠回椅背、压住伤口的手越收越紧），禁止全程同一姿势定格摆拍。
-听者与旁观者不是背景板：从对手台词中段就给出皱眉、移开视线、抿嘴、喉结滚动等反应，且反应要随台词推进升级变化。
-身体始终有事做：重心变化、手势、后撤/逼近、手里有动作任务；禁止站桩、双手自然下垂。
-情绪有余韵：强事件后的颤抖、失焦、紧绷延续到下一动作。
-地位写在身体上：谁压谁一头由姿态可见，两人距离改变就是节拍改变；强者安静静止，弱者忙乱喊叫；威胁与暴力不预告。
-受伤有身体反应：倒抽冷气、咬紧牙关、伤处肌肉抽搐、渗出冷汗、本能护住伤口。
-表情表演丰富自然，情绪通过眼神、嘴角、呼吸清晰可读。`;
+  // ⚠️ 2026-11-13 停用（见上方说明）：IR 优化前自动前置的表演约束块。
+  return '';
 }
 
 /**
