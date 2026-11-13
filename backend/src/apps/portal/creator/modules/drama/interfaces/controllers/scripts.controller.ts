@@ -533,7 +533,7 @@ export class ScriptsController {
         options,
       );
       // user 消息 = 话题 + 深度思考自检指令（推理模型的思考阶段承载二次校验）
-      const userText = `${body.topic}\n${this.aiModelService.buildThinkingSelfCheckInstruction()}`;
+      const userText = `${body.topic}\n${this.aiModelService.buildThinkingSelfCheckInstruction(body.creationMode)}`;
 
       // 客户端断开（loading 被关/页面切换）联动中止上游请求
       const abortController = new AbortController();
@@ -1293,6 +1293,8 @@ export class ScriptsController {
           script: body.script,
           summary: body.summary,
           requirement: body.requirement!,
+          // 创作模式必须透传：修改链按本模式口径改，否则 story/mood 项目会被套用付费短剧规则
+          creationMode: body.creationMode,
         },
       );
       // 剧本与故事梗概同步修改：summary 一并返回，由前端同时应用

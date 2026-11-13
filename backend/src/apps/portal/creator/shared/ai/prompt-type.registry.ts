@@ -119,27 +119,27 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
     requiredVars: ['previousCharacters', 'styleGuide', 'modeGuide', 'genreGuide'],
   },
   'drama/script-review': {
-    description: '剧本校验审阅（含 AI 味检测维度 + 剧作手艺合同同源口径）',
+    description: '剧本校验审阅（含 AI 味检测维度 + 剧作手艺合同同源口径 + 创作模式叠加层）',
     sharedVars: {
       scriptCraft: 'drama/shared/SCRIPT_CRAFT',
     },
-    requiredVars: ['summary', 'characterList'],
+    requiredVars: ['summary', 'characterList', 'modeGuide'],
   },
   'drama/script-audience-review': {
     description: '观众审阅：构建目标受众观众 agent，以观众视角审阅剧本并汇总修改建议',
-    requiredVars: ['summary', 'audienceList'],
+    requiredVars: ['summary', 'audienceList', 'modeGuide'],
   },
   'drama/complete-characters': {
     description: '按缺失角色清单补全角色条目（avatarPrompt/imagePrompt/description）',
     requiredVars: ['missingList'],
   },
   'drama/script-modify': {
-    description: '按修改要求输出完整修改后剧本（含反 AI 味红线 + 剧作手艺合同同源口径）',
+    description: '按修改要求输出完整修改后剧本（含反 AI 味红线 + 剧作手艺合同同源口径 + 创作模式叠加层）',
     sharedVars: {
       directingCore: 'drama/shared/DIRECTING_CORE',
       scriptCraft: 'drama/shared/SCRIPT_CRAFT',
     },
-    requiredVars: ['summary', 'requirement'],
+    requiredVars: ['summary', 'requirement', 'modeGuide'],
   },
   'drama/asset-prompt-review': {
     description: '角色/场景资产提示词校验审阅',

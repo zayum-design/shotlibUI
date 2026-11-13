@@ -263,3 +263,45 @@ describe('不照搬参考 skill：例子与人名必须自有', () => {
     expect(GEN_MD).toContain('结构对照');
   });
 });
+
+describe('深度核查修复项守卫（2026-11-13）', () => {
+  it('同步修改链必须透传 creationMode（否则 story/mood 被套用付费短剧口径）', () => {
+    // modifyScript 的入参类型必须带 creationMode
+    const src = fs.readFileSync(
+      path.join(
+        SRC_ROOT,
+        '../../../apps/portal/creator/shared/ai/application/ai-model.service.ts',
+      ),
+      'utf-8',
+    );
+    const m = src.match(/async modifyScript\([\s\S]*?\): Promise<\{ script/);
+    expect(m).toBeTruthy();
+    expect(m![0]).toContain('creationMode');
+  });
+
+  it('生成链深度思考自检指令不再硬写对白密度数字（会与模式叠加层打架）', () => {
+    const svc = service.buildThinkingSelfCheckInstruction('drama');
+    expect(svc).not.toContain('45-70 字/拍');
+    expect(svc).toContain('按**本片创作模式**的密度要求');
+  });
+
+  it('审阅链深度思考指令覆盖新增的剧作维度与模式分流', () => {
+    const svc = service.buildReviewThinkingInstruction('review');
+    expect(svc).toContain('场次发动机');
+    expect(svc).toContain('退出状态六项交接事实');
+    expect(svc).toContain('模式分流');
+    // 修改链也要约束"不许改坏发动机/退出状态"
+    expect(service.buildReviewThinkingInstruction('modify')).toContain(
+      '不破坏场次发动机',
+    );
+  });
+
+  it('对白密度口径按模式判（核查链不得用 45-70/70 字上限去判付费短剧）', () => {
+    expect(REVIEW_MD).toContain('密度口径按本片创作模式判');
+    expect(GEN_MD).toContain('创作模式叠加层另有对白密度要求时以叠加层为准');
+  });
+
+  it('存量剧本不被新增维度一次性判死（标 ⚠️ 新标准升级项）', () => {
+    expect(REVIEW_MD).toContain('新标准升级项');
+  });
+});
