@@ -176,6 +176,8 @@ export class AIModelService {
       '2. 梗概一致性：逐幕比对剧本正文与故事梗概——事件顺序、核心台词含义、情绪落点必须一一对应，不得出现梗概中没有的情节',
       '3. 时代与文化背景：服饰、器物、称谓、礼俗、语言习惯是否符合故事设定的年代与地域，禁止出现穿越感物件或现代词汇',
       '4. 人物关系与动机：每个角色的言行与其身份设定、性格、关系立场一致；无人在没有动机的情况下做出关键行为',
+      '5. 场次发动机与反应后果：逐场确认四问——人物此刻想达成什么**可执行**的动作、谁在反对（且不是单纯说"不"；对手只是沉默转身离场=没有转向）、局面变了以后还能不能按原计划继续走、结束时局面是否与开场具体地不一样；并检查每一处"抛出重大信息/挑明交锋"之后，对方有没有一个**带后果的行动反应**（只停在表情=这一拍没发生）',
+      '6. 退出状态交接：本集结尾是否写齐六项交接事实（谁在哪里正要做什么/谁知道什么谁不知道什么/关键持物归属与状态/关系与权力的变化/伤势服装光线天气时间的延续/哪项动作已不可撤回），能否被下一集直接接住（禁止"关系更紧张、危机升级"这类气氛词）',
       '自检完成后，输出按标准格式整理的最终剧本（含 # 故事梗概 与 # 剧本正文）。',
       '',
       '【输出格式铁律（自检后输出时必须严格遵守）】',
@@ -546,6 +548,9 @@ export class AIModelService {
           options.summary || '（未提供故事梗概，请仅基于剧本自身进行审阅）',
         audienceList:
           audienceList || '（未指定目标群体，请按泛大众短剧受众审阅）',
+        // 创作模式叠加层：观众 agent 必须按**本模式**的观看契约打分
+        // （故事短片/氛围情绪短片不强制黄金三秒与强悬念，别按付费短剧的标准判）
+        modeGuide: this.promptLoader.loadScriptModeOverlay(options?.creationMode),
       });
       return { systemPrompt, userText: options.script };
     }
@@ -557,6 +562,8 @@ export class AIModelService {
       const systemPrompt = this.promptLoader.renderTemplate(template, {
         summary: options.summary || '（未提供故事梗概）',
         requirement: options.requirement || '',
+        // 创作模式叠加层：修改链按本模式口径改，不破坏本模式的结构要求
+        modeGuide: this.promptLoader.loadScriptModeOverlay(options?.creationMode),
       });
       return { systemPrompt, userText: options.script };
     }
@@ -586,6 +593,10 @@ export class AIModelService {
       summary:
         options.summary || '（未提供故事梗概，请仅基于剧本自身进行审阅）',
       reviewRhythmHint,
+      // 创作模式叠加层（剧本生成侧 drama/story/mood）：审阅与修改链必须按**本模式**的
+      // 结构/幕标题/节拍功能口径核对，否则会用付费短剧的冲突标准去判氛围情绪短片，
+      // 刷出一批并不存在的假问题（2026-11-13 修）。
+      modeGuide: this.promptLoader.loadScriptModeOverlay(options?.creationMode),
       characterList:
         characterList || '（未提供角色清单，角色清单覆盖检测项标记为不适用）',
     });

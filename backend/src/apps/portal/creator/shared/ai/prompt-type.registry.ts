@@ -101,6 +101,9 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
     description: '短剧剧本生成（钩子集/连载集/大结局）',
     sharedVars: {
       directingCore: 'drama/shared/DIRECTING_CORE',
+      // 剧作手艺合同（写作方法层）：场次发动机/因果升级/对白手艺/退出状态/抉择双向…
+      // 与生成、核查、修改三条链**同源**，避免"生成写出来了、核查审不出来"。
+      scriptCraft: 'drama/shared/SCRIPT_CRAFT',
     },
     requiredVars: [
       'topic',
@@ -116,7 +119,10 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
     requiredVars: ['previousCharacters', 'styleGuide', 'modeGuide', 'genreGuide'],
   },
   'drama/script-review': {
-    description: '剧本校验审阅（含 AI 味检测维度）',
+    description: '剧本校验审阅（含 AI 味检测维度 + 剧作手艺合同同源口径）',
+    sharedVars: {
+      scriptCraft: 'drama/shared/SCRIPT_CRAFT',
+    },
     requiredVars: ['summary', 'characterList'],
   },
   'drama/script-audience-review': {
@@ -128,9 +134,10 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
     requiredVars: ['missingList'],
   },
   'drama/script-modify': {
-    description: '按修改要求输出完整修改后剧本（含反 AI 味红线）',
+    description: '按修改要求输出完整修改后剧本（含反 AI 味红线 + 剧作手艺合同同源口径）',
     sharedVars: {
       directingCore: 'drama/shared/DIRECTING_CORE',
+      scriptCraft: 'drama/shared/SCRIPT_CRAFT',
     },
     requiredVars: ['summary', 'requirement'],
   },
