@@ -20,8 +20,18 @@ backend/workspace/
 /.dev/
 
 # tests
+# tests/ 下是本地验证产物(IR 测试素材 1.2G / 参考资料 / old 归档)——整体忽略；
+# 但**纯函数验证脚本必须进版本库**(回归断言的唯一载体)⇒ 逐个解绑这 5 个目录。
+tests/*
+!tests/avatar-candidates/
+!tests/dialogue-timing/
+!tests/episode-batching/
+!tests/script-dialogue/
+!tests/subject-manifest/
+tests/**/.DS_Store
 
-tests
+# 导出产物(仓库根目录的 workflow 导出快照,含项目数据,不入库)
+workflow-cloud.json
 
 
 # comfyui-test
@@ -40,4 +50,3 @@ dist-stable/
 
 logs
 backup
-.pilot-dev/
