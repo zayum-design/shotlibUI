@@ -57,6 +57,19 @@ import {
   parseScriptDialogueSpeakers,
 } from '../utils/script-dialogue.util';
 
+/**
+ * 剧本解析的输出预算（2026-11-21 复审 S7：收敛为单一常量）
+ *
+ * 此前 `20000` 散落三处（真实链路 / 预览 body / 流式端点）⇒ 任一处改动就会造成
+ * 「预览显示的预算 ≠ 真实请求的预算」；而适配器实际还会按 model.json 的
+ * `variant.maxOutputTokens` 封顶、为推理模型追加 `config.reasoningTokenBuffer`
+ * ⇒ 三处硬编码天然会漂移。
+ *
+ * 数值来源：2026-11-07 由 12000 上调到 20000（解析提示词新增「创作模式叠加层」
+ * +「剧本类型指引」两块指令，推理模型「思考+正文合计」口径下 12000 容易被吃穿 ⇒ JSON 截断）。
+ */
+export const SCRIPT_PARSE_MAX_TOKENS = 20000;
+
 
 /**
  * 从片段文本(description + 分镜提示词)提取首个【场景:名称】标记的场景名,
@@ -227,7 +240,13 @@ export class AIModelService {
       isEnding: isEnding ? 'true' : '',
       genreGuide: genreGuide || '',
       genreHooks: genreHooks || '',
-      modeGuide: this.promptLoader.loadScriptModeOverlay(creationMode),
+      // 未传 creationMode ⇒ **不注入**叠加层（2026-11-21 复审 M4）：
+      // loadScriptModeOverlay 缺省会回落到 drama 叠加层 ⇒ 未传模式的请求（老客户端）
+      // 会被套上付费短剧口径；叠加层本轮又改过 ⇒ 这些请求的提示词整体变化
+      // （违反「存量逐字节不变」不变式）。网页端 store 默认 'drama' 恒会传 ⇒ 本端零影响。
+      modeGuide: creationMode
+        ? this.promptLoader.loadScriptModeOverlay(creationMode)
+        : '',
       // 视觉风格契约（电影风格/子风格/画风）：模板 {{#if styleGuide}} 注入，空串整块移除
       styleGuide: styleGuide || '',
     });
@@ -349,7 +368,8 @@ export class AIModelService {
         modelId.includes('volcengine') || modelId.includes('doubao');
       const requestParameters: Record<string, any> = {
         temperature: 0.3,
-        // maxTokens 20000（2026-11-07 由 12000 上调）：解析提示词新增「创作模式叠加层」
+        // maxTokens 取单一常量 SCRIPT_PARSE_MAX_TOKENS（2026-11-21 复审 S7）：
+        // 解析提示词新增「创作模式叠加层」
         // （剧集结构/幕标题/节拍功能）+「剧本类型指引」（题材爽点/禁忌）两块指令，
         // 推理模型是「思考+正文合计」口径，提示词变长 → 推理链变长 → 12000 更容易被吃穿，
         // 表现为 JSON 被截断、解析结果缺字段。
@@ -449,7 +469,9 @@ export class AIModelService {
       styleGuide: options?.styleGuide || '',
       // 创作模式叠加层（剧本生成侧 drama/story/mood）：其剧集结构/幕标题/节拍功能
       // 口径决定分集纲要 episodeOutlines 的 dramaticFunction/emotionalArc/cliffhanger 形态
-      modeGuide: this.promptLoader.loadScriptModeOverlay(options?.creationMode),
+      modeGuide: options?.creationMode
+        ? this.promptLoader.loadScriptModeOverlay(options.creationMode)
+        : '',
       // 剧本类型指引（题材）：影响角色/场景/道具提取口径与分集纲要的题材贴合度
       genreGuide: this.promptLoader.loadGenreGuide(options?.genre),
     });
@@ -557,7 +579,9 @@ export class AIModelService {
           audienceList || '（未指定目标群体，请按泛大众短剧受众审阅）',
         // 创作模式叠加层：观众 agent 必须按**本模式**的观看契约打分
         // （故事短片/氛围情绪短片不强制黄金三秒与强悬念，别按付费短剧的标准判）
-        modeGuide: this.promptLoader.loadScriptModeOverlay(options?.creationMode),
+        modeGuide: options?.creationMode
+        ? this.promptLoader.loadScriptModeOverlay(options.creationMode)
+        : '',
       });
       return { systemPrompt, userText: options.script };
     }
@@ -570,7 +594,9 @@ export class AIModelService {
         summary: options.summary || '（未提供故事梗概）',
         requirement: options.requirement || '',
         // 创作模式叠加层：修改链按本模式口径改，不破坏本模式的结构要求
-        modeGuide: this.promptLoader.loadScriptModeOverlay(options?.creationMode),
+        modeGuide: options?.creationMode
+        ? this.promptLoader.loadScriptModeOverlay(options.creationMode)
+        : '',
       });
       return { systemPrompt, userText: options.script };
     }
@@ -603,7 +629,9 @@ export class AIModelService {
       // 创作模式叠加层（剧本生成侧 drama/story/mood）：审阅与修改链必须按**本模式**的
       // 结构/幕标题/节拍功能口径核对，否则会用付费短剧的冲突标准去判氛围情绪短片，
       // 刷出一批并不存在的假问题（2026-11-13 修）。
-      modeGuide: this.promptLoader.loadScriptModeOverlay(options?.creationMode),
+      modeGuide: options?.creationMode
+        ? this.promptLoader.loadScriptModeOverlay(options.creationMode)
+        : '',
       characterList:
         characterList || '（未提供角色清单，角色清单覆盖检测项标记为不适用）',
     });
@@ -822,7 +850,7 @@ export class AIModelService {
    * 修改剧本：按用户修改要求对当前剧本进行修改，返回修改后的完整剧本
    *
    * ⚠️ creationMode 必须透传：修改链会注入创作模式叠加层（幕标题/节拍功能/对白密度），
-   * 缺省时 loadScriptModeOverlay 回落到 drama ⇒ story/mood 项目会被套上付费短剧口径
+   * 缺省时**不注入**叠加层（2026-11-21 复审 M4）⇒ 老客户端不会拿到 drama 口径
    * （2026-11-13 深度核查发现：同步修改链路曾漏传）。
    */
   async modifyScript(

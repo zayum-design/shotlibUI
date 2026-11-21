@@ -30,6 +30,14 @@ const AUDIO_PROBE_CONCURRENCY = 4;
 const MAX_CONCURRENT_COMPOSE = 2;
 
 /**
+ * 转码槽位排队超时（2026-11-21 复审）
+ *
+ * 超过这个时间还没排上 ⇒ 直接放弃本次合并（而不是无限期挂起）。
+ * 取值大于单次转码上限（5 分钟）+ 下载耗时，留足余量。
+ */
+const COMPOSE_SLOT_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
+
+/**
  * ffmpeg 二进制路径：优先使用 @ffmpeg-installer 随 npm install 下载的平台二进制，
  * 生产服务器无需单独安装 ffmpeg；不可用时回退到系统 PATH。
  */
@@ -54,17 +62,48 @@ export class VideoComposeService {
     private readonly configService: AppConfigService,
   ) {}
 
-  /** 占用一个转码槽位（超出上限时排队等待） */
-  private async acquireComposeSlot(): Promise<void> {
+  /**
+   * 占用一个转码槽位（超出上限时排队等待）
+   *
+   * 排队**必须带超时**（2026-11-21 复审）：原实现 `await new Promise(resolve =>
+   * waiters.push(resolve))` 没有超时 ⇒ 前面的转码卡死时，后续请求**永久挂起**
+   * 且**一直占着队列位置**，队列被慢慢吃光后所有合并请求全部排队等死。
+   *
+   * 超时后必须**把自己从等待队列摘掉**：否则槽位释放时会把已放弃的请求误唤醒
+   * ⇒ 交接计数错位（凭空多出一个槽位）。
+   *
+   * @returns true=已拿到槽位；false=排队超时（调用方**不得**再释放槽位）
+   */
+  private async acquireComposeSlot(): Promise<boolean> {
     if (this.runningCompose < MAX_CONCURRENT_COMPOSE) {
       this.runningCompose++;
-      return;
+      return true;
     }
     this.logger.warn(
       `[compose] 转码并发已达上限(${MAX_CONCURRENT_COMPOSE})，排队等待 member=${Date.now()}`,
     );
-    await new Promise<void>((resolve) => this.composeWaiters.push(resolve));
-    // 槽位由释放方直接移交（计数不变），此处即占用
+    const acquired = await new Promise<boolean>((resolve) => {
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+      const waiter = () => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve(true); // 槽位由释放方直接移交（计数不变），此处即占用
+      };
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const idx = this.composeWaiters.indexOf(waiter);
+        if (idx >= 0) this.composeWaiters.splice(idx, 1);
+        this.logger.warn(
+          `[compose] 转码槽位排队超时(${COMPOSE_SLOT_WAIT_TIMEOUT_MS}ms)，放弃本次合并`,
+        );
+        resolve(false);
+      }, COMPOSE_SLOT_WAIT_TIMEOUT_MS);
+      this.composeWaiters.push(waiter);
+    });
+    return acquired;
   }
 
   /** 释放转码槽位（有等待者则直接移交） */
@@ -98,7 +137,11 @@ export class VideoComposeService {
     const startedAt = Date.now();
 
     // 并发闸：异步化后不再天然串行，最多 2 个转码同时跑
-    await this.acquireComposeSlot();
+    const slotAcquired = await this.acquireComposeSlot();
+    if (!slotAcquired) {
+      // 排队超时：没有拿到槽位 ⇒ 不能释放（否则计数错位），workDir 也还没建
+      throw new Error('视频拼接失败: 转码槽位排队超时，请稍后重试');
+    }
     this.logger.log(
       `[compose] 开始 member=${memberId} scope=${scope} session=${sessionId} 段数=${validUrls.length} 当前并发=${this.runningCompose}`,
     );
@@ -136,7 +179,7 @@ export class VideoComposeService {
       } else {
         // 音轨探测：限并发（不是 Promise.all 全量并发 —— 一集 39 片段会同时起
         // 39 个 ffmpeg 进程打爆 CPU/内存；原来是串行的，这里保持受控并发）
-        const audioFlags = new Array<boolean>(localFiles.length);
+        const audioFlags = new Array<'yes' | 'no' | 'bad'>(localFiles.length);
         let probeCursor = 0;
         const probeWorker = async () => {
           while (true) {
@@ -151,7 +194,16 @@ export class VideoComposeService {
             () => probeWorker(),
           ),
         );
-        const hasAnyAudio = audioFlags.some(Boolean);
+        // 探测不可信（'bad'：超时/文件损坏/打不开）⇒ **中止合并**
+        // 不能当成「无音轨」用静音轨覆盖：那会让用户拿到一段无声视频，
+        // 而只要别的片段带音轨，hasAnyAudio 仍为 true ⇒ 成片照样「成功」返回。
+        const badIndex = audioFlags.findIndex((f) => f === 'bad');
+        if (badIndex >= 0) {
+          throw new Error(
+            `第 ${badIndex + 1} 个片段音轨探测失败（文件损坏或探测超时）→ 已中止合并，避免产出静默丢音的成片`,
+          );
+        }
+        const hasAnyAudio = audioFlags.some((f) => f === 'yes');
         if (hasAnyAudio) {
           // 无音轨片段先预处理加静音轨：-c:v copy 不重编码，
           // -shortest 用视频长度截断 lavfi 的无限静音流（anullsrc 直接进 concat 会无限缓冲）
@@ -263,11 +315,14 @@ export class VideoComposeService {
       };
       // 超时要**结构化判定**：execFile 超时后 err.message 是 ffmpeg 的进度输出尾巴，
       // 肉眼看不出是超时（会误判成"输入损坏/编码失败"）。
-      // execSync 超时是 code='ETIMEDOUT'；execFile 超时是 killed=true 且 code=255(SIGTERM 退出码)
+      // Node 的 execFile 超时形状是 `{ killed: true, signal: 'SIGTERM', code: null }`
+      // —— 旧判定 `err.code === 255 && err.signal === null` **永不成立**
+      // （255 是 ffmpeg 自己以 255 退出的码，不是超时信号），
+      // 同时会把「ffmpeg 以 255 退出且无信号」的真实失败**误报**成转码超时。
       const timedOut =
         err.killed === true ||
         err.code === 'ETIMEDOUT' ||
-        (err.code === 255 && err.signal === null);
+        (err.signal === 'SIGTERM' && err.code === null);
       // stderr：execSync 是 Buffer、execFile 是 string，统一转字符串
       const stderrText = err.stderr ? String(err.stderr) : '';
       const stderrHint = stderrText
@@ -281,8 +336,10 @@ export class VideoComposeService {
         err.stack,
       );
       // 回前端的文案不暴露后端目录结构（完整命令只进日志）
+      // 无 stderr 时保留原始 message（如「音轨探测失败中止合并」的自造错误），
+      // 否则会被吞成"未知错误"，排查时看不出真实原因
       throw new Error(
-        `视频拼接失败${timedOut ? '(转码超时)' : ''}: ${stderrHint || '未知错误'}`,
+        `视频拼接失败${timedOut ? '(转码超时)' : ''}: ${stderrHint || err.message || '未知错误'}`,
       );
     } finally {
       this.releaseComposeSlot();
@@ -296,8 +353,25 @@ export class VideoComposeService {
     }
   }
 
-  /** 探测片段是否有音轨（异步版：ffmpeg -i 无输出文件时退出码非零，流信息打印到 stderr） */
-  private async probeHasAudio(filePath: string): Promise<boolean> {
+  /**
+   * 探测片段是否有音轨（三态，2026-11-21 复审修正）
+   *
+   * ⚠️ 语义（写反过一次，务必按真实 ffmpeg 行为理解）：
+   * `ffmpeg -i file` **没有输出文件时退出码恒为非 0**，stderr 打的是流信息。
+   * 实测（ffmpeg 4.4）：
+   *   · 有效且**有**音轨 → stderr 含 `Input #0` 与 `Audio:`      ⇒ 'yes'
+   *   · 有效但**无**音轨 → stderr 含 `Input #0`、**无** `Audio:`  ⇒ 'no'
+   *   · 数据损坏/容器不认识 → `Invalid data found when processing input`（**无** `Input #0`）⇒ 'bad'
+   *   · 文件不存在 → `No such file or directory`（无 `Input #0`）  ⇒ 'bad'
+   *
+   * 「stderr 里没有 `Audio:` 标记」是**确认无音轨**的正常信号，**不是异常信号**
+   * —— 把它当异常会让**每一次合并都中止**（AI 生成的无声片段 100% 踩中）。
+   * 真正的判据是「能不能打开文件」：能打开才有 `Input #0` 流信息。
+   *
+   * 'bad' = 探测结果不可信（超时/文件损坏/打不开）⇒ 调用方必须**中止合并**，
+   * 绝不能当成「无音轨」用静音轨覆盖（那会静默丢音）。
+   */
+  private async probeHasAudio(filePath: string): Promise<'yes' | 'no' | 'bad'> {
     try {
       // 用 ffmpeg 自身探测（无 ffprobe 依赖）：ffmpeg -i 无输出文件时退出码非零，
       // 流信息打印到 stderr，包含 "Audio:" 即有音轨
@@ -305,28 +379,45 @@ export class VideoComposeService {
         timeout: 10000,
         maxBuffer: 10 * 1024 * 1024,
       });
-      return false;
+      // 走到这里说明命令"成功"——但 ffmpeg 无输出文件时本应非 0，
+      // 出现该分支说明环境异常（仍按无音轨处理，不阻断合并）
+      return 'no';
     } catch (error) {
       const stderr = String(
         (error as { stderr?: Buffer | string })?.stderr || '',
       );
-      // 探测失败（ffmpeg 缺失/超时）与「确认无音轨」要区分：
-      // 前者被当成无音轨会用静音轨覆盖掉真实音频（静默丢音）——至少留日志
       const meta = error as { code?: string | number; killed?: boolean };
+      // 探测超时 ⇒ 结果不可信
       if (meta.killed === true || meta.code === 'ETIMEDOUT') {
         this.logger.warn(
-          `[compose] 音轨探测超时（按无音轨处理，可能丢音）: ${filePath}`,
+          `[compose] 音轨探测超时（片段不可信，将中止合并）: ${filePath}`,
         );
-      } else if (!stderr.includes('Audio:') && !stderr.includes('Invalid data')) {
-        this.logger.warn(
-          `[compose] 音轨探测异常（按无音轨处理，可能丢音）: ${filePath} stderr=${stderr
-            .split('\n')
-            .slice(-2)
-            .join(' | ')
-            .slice(0, 200)}`,
-        );
+        return 'bad';
       }
-      return stderr.includes('Audio:');
+      // 文件读不出来（损坏 / 缺 moov atom / 容器不认识 / 文件不存在）⇒ 不可用
+      if (
+        stderr.includes('Invalid data') ||
+        stderr.includes('moov atom not found') ||
+        stderr.includes('No such file or directory') ||
+        stderr.includes('Permission denied')
+      ) {
+        this.logger.warn(
+          `[compose] 音轨探测失败（文件读不出来，将中止合并）: ${filePath} ` +
+            `stderr=${stderr.split('\n').slice(-1).join(' ').slice(0, 200)}`,
+        );
+        return 'bad';
+      }
+      // ⚠️ 关键：能打开才有 "Input #0" 流信息。没有 ⇒ 打不开 ⇒ 不可信
+      if (!stderr.includes('Input #0')) {
+        this.logger.warn(
+          `[compose] 音轨探测异常（拿不到流信息，将中止合并）: ${filePath} ` +
+            `stderr=${stderr.split('\n').slice(-2).join(' | ').slice(0, 200)}`,
+        );
+        return 'bad';
+      }
+      // 有流信息 ⇒ 文件有效：含 "Audio:" 即有音轨，否则**确认无音轨**
+      if (stderr.includes('Audio:')) return 'yes';
+      return 'no';
     }
   }
 }

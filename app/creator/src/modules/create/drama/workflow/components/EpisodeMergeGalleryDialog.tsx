@@ -354,10 +354,15 @@ export const EpisodeMergeGalleryDialog: React.FC<EpisodeMergeGalleryDialogProps>
     }
     mergingEpsRef.current.add(row.episodeNumber);
     try {
-      // store 持有的那一集优先用 store 里的片段（比库里新），
+      // 该集片段以**服务端清单 + store 合并**为准（按 id 合并，store 更新鲜）
       // 并同步刷新行内时间线，保证「展示的片段」与「合成的片段」是同一批
       const store = useWorkflowStore.getState();
       const owner = (store as any).episodeDataOwner as number | undefined;
+      // 服务端清单（row.segments）为准 + store 补充/更新（**按 id 合并**）
+      // ⚠️ 旧实现用 store 的片段**整体覆盖**服务端清单（2026-11-21 复审 M14）：
+      //   store 中该集片段比服务端少（另一端刚新增 / store 未刷新）⇒
+      //   合成出**缺片成片**并被落库（persistComposedUrl 写成该集成片、行状态显示 done）
+      //   ⇒ 用户拿到**永久缺片**的成片，且与弹窗自己「只合全部片段就绪的集」的规则自相矛盾。
       let segments = row.segments.map((s) => s.url).filter(Boolean);
       if (owner && owner === row.episodeNumber) {
         const seen = new Set<string>();
@@ -371,15 +376,24 @@ export const EpisodeMergeGalleryDialog: React.FC<EpisodeMergeGalleryDialogProps>
           }))
           .filter((s) => !!s.url);
         if (storeSegments.length > 0) {
-          segments = storeSegments.map((s) => s.url);
+          // 按 id 合并两侧：服务端为准，store 补充/更新（URL 以 store 为准——更新鲜）
+          const byId = new Map<string, { id: string; url: string; title: string; index: number }>();
+          for (const s of row.segments) byId.set(s.id, s);
+          for (const s of storeSegments) {
+            const prev = byId.get(s.id);
+            byId.set(s.id, prev ? { ...prev, url: s.url, title: s.title } : s);
+          }
+          const merged = Array.from(byId.values()).sort((a, b) => a.index - b.index);
+          segments = merged.map((s) => s.url).filter(Boolean);
           setRows((prev) =>
             prev.map((r) =>
               r.episodeNumber === row.episodeNumber
-                ? // 时间线换成 store 的片段（与实际合成的一致）；总数取两者的较大值
+                ? // 时间线换成**合并后**的片段（与实际合成的一致）
                   {
                     ...r,
-                    segments: storeSegments,
-                    totalSegments: Math.max(r.totalSegments, storeSegments.length),
+                    segments: merged,
+                    // 总数 = 两侧的片段总数（服务端总片数 ∪ store 片数）
+                    totalSegments: Math.max(r.totalSegments, merged.length),
                   }
                 : r,
             ),

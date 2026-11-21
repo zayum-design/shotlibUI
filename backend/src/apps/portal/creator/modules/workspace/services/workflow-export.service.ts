@@ -171,8 +171,19 @@ export class WorkflowExportService {
     //
     // 放在格式分支之外：成片是**分集级**能力，与 v2/旧格式、projectAssets 是否存在无关。
     // 放进 v2 分支会导致缺 projectAssets 的导出数据（老项目/部分结构）静默漏掉成片。
-    if (!isInstant) {
+    //
+    // ⚠️ 守卫必须**只放行 drama**（2026-11-21 复审 S6）：旧守卫只排除 instant
+    //   ⇒ music / mv / novel / mv2 也会进 drama 专属的成片处理，
+    //   落出 `merged/ep_N.mp4` 这种短剧专属结构。
+    //   （category 缺省值就是 'drama'，drama 项目不受影响。）
+    const isDramaCategory =
+      category === 'drama' || data?.category === 'drama';
+    if (!isInstant && isDramaCategory) {
       await this.processMergedVideos(projectId, tempPath, data, savedImages);
+    } else if (!isInstant) {
+      console.log(
+        `[exportWorkflowZip:service] 非 drama 分类(${category})，跳过 drama 专属的合并成片处理`,
+      );
     }
 
     // 复制本地路径资产到临时目录并替换为相对路径
@@ -259,12 +270,44 @@ export class WorkflowExportService {
 
     // 当前集内存态的成片优先：分集数据来自服务端，可能还没落库（合并后立即下载的竞态）
     const currentUrl = data?.currentEpisodeData?.composedVideoUrl;
-    if (currentUrl && typeof currentUrl === 'string' && currentEpisode) {
-      targets.push({
-        episodeNumber: currentEpisode,
-        url: currentUrl,
-        data: data.currentEpisodeData,
-      });
+    if (currentUrl && typeof currentUrl === 'string') {
+      if (currentEpisode) {
+        targets.push({
+          episodeNumber: currentEpisode,
+          url: currentUrl,
+          data: data.currentEpisodeData,
+        });
+      } else {
+        // ⚠️ 集号解析失败 ⇒ 这一条**整条被跳过** ⇒ zip 里静默少一个成片，且**没有任何日志**
+        //   （而「当前集成片只在内存态、尚未落库」恰是最需要兜底的场景：
+        //     合并后立刻点下载，服务端还是旧值）。
+        //   修法：用 episodesData 的 key 反查**同 URL** 的集号；仍找不到就 warn（不静默）。
+        let resolved = 0;
+        if (data?.episodesData && typeof data.episodesData === 'object') {
+          for (const [epNum, epData] of Object.entries(
+            data.episodesData as Record<string, any>,
+          )) {
+            if (epData?.composedVideoUrl === currentUrl) {
+              resolved = Number(epNum) || 0;
+              break;
+            }
+          }
+        }
+        if (resolved > 0) {
+          console.warn(
+            `[exportWorkflowZip:service] 当前集成片集号解析失败，按 episodesData 同 URL 反查得到第${resolved}集`,
+          );
+          targets.push({
+            episodeNumber: resolved,
+            url: currentUrl,
+            data: data.currentEpisodeData,
+          });
+        } else {
+          console.warn(
+            `[exportWorkflowZip:service] 当前集成片集号解析失败且 episodesData 里找不到同 URL ⇒ 跳过该成片: ${currentUrl}`,
+          );
+        }
+      }
     }
 
     // 各集分集数据里的成片

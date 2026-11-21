@@ -604,6 +604,10 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             // 多视图跨集共享；形象照按当前分集隔离
             isMultiView ? 0 : currentEpisodeNumber,
             isMultiView ? character.multiViewImages?.[index]?.assetId : character.fullBodyImages?.[index]?.assetId,
+            // 画风锚（2026-11-21 复审 M2）：漏传 ⇒ 动漫项目重生成出真人写实图
+            get().artStylePromptHint || undefined,
+            // 用户描述：漏传 ⇒ 重生成只剩模板+globalPrompt，角色外观全丢
+            character.imagePrompt || character.description || undefined,
           );
 
           if (!response.success) {
@@ -701,7 +705,9 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           {
             endpoint: `/api/creator/character/${characterId}/fullbody/${index}`,
             // 预览 body 复用 build（与 regenerateViewApi 真实提交一致，仅 preview=true）
-            body: buildRegenerateViewRequestBody(index, imageModel, filteredGlobalPrompt, aspectRatio, true, true, isMultiView ? 0 : currentEpisodeNumber, isMultiView ? character.multiViewImages?.[index]?.assetId : character.fullBodyImages?.[index]?.assetId),
+            // ⚠️ styleHint/imagePrompt 必须与真实提交**完全一致**（2026-11-21 复审 M2），
+            //   否则「预览显示的画风」≠「实际出图的画风」
+            body: buildRegenerateViewRequestBody(index, imageModel, filteredGlobalPrompt, aspectRatio, true, true, isMultiView ? 0 : currentEpisodeNumber, isMultiView ? character.multiViewImages?.[index]?.assetId : character.fullBodyImages?.[index]?.assetId, get().artStylePromptHint || undefined, character.imagePrompt || character.description || undefined),
           },
           doGenerate
         );

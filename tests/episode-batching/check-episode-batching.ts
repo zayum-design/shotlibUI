@@ -17,6 +17,7 @@ import {
   parseScriptBeats,
   pickBeatsPerBatch,
   splitScriptByBeats,
+  stripPortraitDescriptions,
 } from '../../app/creator/src/modules/create/drama/workflow/utils/episodeBatching.ts';
 
 let pass = 0;
@@ -182,6 +183,35 @@ eq(
 );
 eq('空输入 ⇒ 空数组', mergeBatchEpisodes([]), []);
 eq('无 title 的片段不报错', mergeBatchEpisodes([[{ id: 'x' }]])[0].title, undefined);
+
+console.log('\n[4.5] 批次边界 isDerivative（2026-11-21 复审 M1）');
+{
+  // 后端按**单次响应内**的下标算衍生标记（index > 0）⇒ 每批第 0 个被判非衍生
+  // ⇒ 批次边界的「上一片段尾帧 → 本片段首帧」变成硬切而非续接转场
+  const m = mergeBatchEpisodes([
+    [{ id: 'a' }, { id: 'b', continuesFromPrevious: true }],
+    [{ id: 'c', continuesFromPrevious: true }],
+  ]);
+  eq('批次边界首片若声明 continuesFromPrevious ⇒ 修正为 isDerivative', m[2].isDerivative, true);
+  eq('批内第 2 片不受影响（后端已按单响应下标判定）', m[1].isDerivative, undefined);
+  const m2 = mergeBatchEpisodes([
+    [{ id: 'a' }],
+    [{ id: 'b' }], // 未声明 continuesFromPrevious ⇒ 不改
+  ]);
+  eq('未声明续接的批次边界片保持原样', m2[1].isDerivative, undefined);
+}
+
+console.log('\n[4.6] 剥形象照不截断对白行（2026-11-21 复审 #12）');
+{
+  const header = '### 第一场 御花园水榭旁 日\n苏青棠：「东施-乡村劳作照」——深灰色羊毛西装三件套';
+  const stripped = stripPortraitDescriptions(header);
+  eq('形象照描述被剥掉', stripped.includes('深灰色羊毛西装三件套'), false);
+  eq('形象照名保留', stripped.includes('东施-乡村劳作照'), true);
+  // 节拍正文**不再**剥（剥了会截断对白与动作）
+  const script = '【片段节拍1】张三推门进来，低声说——你终于回来了。他把包扔在沙发上。';
+  const batch = splitScriptByBeats(script, 3);
+  eq('节拍正文保留破折号后的对白与动作', batch[0].text.includes('你终于回来了。他把包扔在沙发上'), true);
+}
 
 console.log('\n[5] 边界');
 eq('无节拍标记的剧本 ⇒ 原样单批', splitScriptByBeats('随便一段文字', 3).length, 1);

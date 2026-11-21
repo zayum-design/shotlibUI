@@ -296,6 +296,87 @@ export function isEpisodeTombstoned(
 }
 
 /**
+ * 「服务端已确认该分集不存在」标记（2026-11-21 复审 #6）
+ *
+ * 背景：分集被**别的端**（iOS / 另一浏览器 / 后台清理）删除后，本机没有墓碑
+ * ⇒ 分集清单对账的「并集」把该集号**永久留在 tab 栏** ⇒ 用户点进去 404、
+ * 保存也 404 ⇒ episodeSaved=false ⇒ allSaved=false ⇒ persistWorkflowState 跳过
+ * ⇒ **切集时内存里的编辑被整体覆盖，编辑彻底丢失**。
+ *
+ * 机制：保存时后端返回 404 = 服务端**权威确认**「该集已不存在」⇒ 登记到这里；
+ * 下次对账时从并集里剔除（并把剔除后的清单**持久化**，避免它再从缓存里冒出来）。
+ *
+ * 与「删除墓碑」的区别：墓碑 = **本机**删的；confirmed-gone = **服务端**确认没的。
+ * 二者都让「别端看不到的集」不再复活，但语义不同 ⇒ 分表登记。
+ *
+ * ⚠️ 存储格式与墓碑表一致：`{ 分集号: 时间戳 }`（**对象**）。
+ *   （复审时曾误用数组格式写入、却按对象格式读取 ⇒ Object.entries([5,7]) 拿到的是
+ *     下标 0/1 ⇒ 剔掉的是**错的分集号**。）
+ */
+const confirmedGoneKey = (projectId: string): string =>
+  `shotlib_confirmed_gone_${projectId}`;
+
+/** 读取「服务端已确认不存在」的分集集合 */
+export function getConfirmedGoneEpisodes(projectId: string): Set<number> {
+  try {
+    const raw = userStorage.getItem(confirmedGoneKey(projectId));
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    const out = new Set<number>();
+    if (Array.isArray(parsed)) {
+      // 兼容早期的数组格式
+      for (const v of parsed) {
+        const n = Number(v);
+        if (Number.isFinite(n)) out.add(n);
+      }
+    } else if (parsed && typeof parsed === 'object') {
+      for (const [k, v] of Object.entries(parsed as Record<string, number>)) {
+        const n = Number(k);
+        if (Number.isFinite(n) && typeof v === 'number') out.add(n);
+      }
+    }
+    return out;
+  } catch {
+    return new Set();
+  }
+}
+
+/** 登记「服务端已确认该分集不存在」 */
+export function markEpisodeConfirmedGone(
+  projectId: string,
+  episodeNumber: number,
+): void {
+  try {
+    const marks = getConfirmedGoneEpisodes(projectId);
+    marks.add(episodeNumber);
+    const obj: Record<string, number> = {};
+    for (const n of marks) obj[String(n)] = Date.now();
+    userStorage.setItem(confirmedGoneKey(projectId), JSON.stringify(obj));
+    console.warn(
+      `[markEpisodeConfirmedGone] 服务端确认第${episodeNumber}集已不存在 ⇒ 后续对账将剔除该集`,
+    );
+  } catch (e) {
+    console.warn('[markEpisodeConfirmedGone] 写入失败:', e);
+  }
+}
+
+/** 清除「服务端已确认不存在」标记（新建同号分集时必须调用） */
+export function clearEpisodeConfirmedGone(
+  projectId: string,
+  episodeNumber: number,
+): void {
+  try {
+    const marks = getConfirmedGoneEpisodes(projectId);
+    if (!marks.delete(episodeNumber)) return;
+    const obj: Record<string, number> = {};
+    for (const n of marks) obj[String(n)] = Date.now();
+    userStorage.setItem(confirmedGoneKey(projectId), JSON.stringify(obj));
+  } catch (e) {
+    console.warn('[clearEpisodeConfirmedGone] 清除失败:', e);
+  }
+}
+
+/**
  * 本标签页标识（跨标签页广播用）
  *
  * 派发「分集已删除」广播时带上它，接收端据此跳过自己派发的事件——

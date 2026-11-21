@@ -31,7 +31,7 @@ import {
   AgentTypesResponse,
   SkillsResponse,
 } from '../../application/dto/script.dto';
-import { AIModelService } from '@/shared/ai/application/ai-model.service';
+import { AIModelService, SCRIPT_PARSE_MAX_TOKENS } from '@/shared/ai/application/ai-model.service';
 import { ModelRouterService } from '@/shared/ai/application/model-router.service';
 import { sanitizeErrorMessage } from '@core/common/utils/sanitize-error.util';
 import {
@@ -863,7 +863,7 @@ export class ScriptsController {
       );
 
       // 真实路径的输出预算（2026-11-07 由 12000 上调到 20000，预览同口径）
-      const maxTokens = 20000;
+      const maxTokens = SCRIPT_PARSE_MAX_TOKENS;
       const isVolcEngineModel =
         modelId.includes('volcengine') || modelId.includes('doubao');
 
@@ -1087,7 +1087,7 @@ export class ScriptsController {
         systemPrompt,
         // maxTokens 20000（2026-11-07 由 12000 上调）：解析提示词新增「创作模式叠加层」
         // +「剧本类型指引」两块指令，推理模型「思考+正文合计」口径下 12000 容易被吃穿 → JSON 截断
-        parameters: { temperature: 0.3, maxTokens: 20000 },
+        parameters: { temperature: 0.3, maxTokens: SCRIPT_PARSE_MAX_TOKENS },
         // 总上限 40min：kimi-k3 大继承提示词深度思考实测可超 20min（正文+思考合计 4.8 万 token 输出预算）
         options: { timeout: 2400000, abortSignal: abortController.signal },
       })) {

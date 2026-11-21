@@ -156,8 +156,8 @@ export interface WorkflowState {
    * 一次这样的保存即可让整集片段永久消失（生产事故：第1集 12 个片段被删）。
    *
    * 语义：只有「用户明确重新生成/重置」造成的空数组才允许清空服务端片段。
-   * · resetAfterStep1 / resetAfterStep2 / resetAfterStep3 → 置 true
-   * · 片段重新生成成功 / 载入分集数据 → 复位 false
+   * · resetAfterStep1（重新生成剧本）/ parseScript({replace:true})（重新分解剧本）→ 置 true
+   * · 片段重新生成成功 / 载入分集数据 / **重新分解失败** → 复位 false
    * 存量为 true 且 episodes 为空数组时，保存会带 `episodesIntent: 'clear'`；
    * 否则后端按 'keep' 处理（空数组不再删片段）。
    */
@@ -400,8 +400,6 @@ export interface WorkflowState {
   clearStore: () => void;
   resetLoadingStates: () => void;
   resetAfterStep1: () => void;
-  resetAfterStep2: () => void;
-  resetAfterStep3: () => void;
 
   // 音频资产
   addAudioAsset: (asset: AudioAsset) => void;
@@ -981,21 +979,11 @@ export const useWorkflowStore = create<WorkflowState>()(
       });
     },
 
-    // 步骤2重新解析后，清空步骤3、4的数据
-    resetAfterStep2: () =>
-      set({
-        episodes: [],
-        episodesClearRequest: true,
-        composedVideoUrl: '',
-      }),
-
-    // 步骤3重新生成片段后，清空步骤4的数据
-    resetAfterStep3: () =>
-      set({
-        episodes: [],
-        episodesClearRequest: true,
-        composedVideoUrl: '',
-      }),
+    // ⚠️ 「重新分解剧本」的清空意图由 `parseScript({ replace: true })` 置位
+    //   （2026-11-21 复审 R10：原 resetAfterStep2/resetAfterStep3 是**死代码**——
+    //    全仓无调用方，却是唯一会把 episodesClearRequest 置 true 的「重新解析后」钩子，
+    //    导致维护者误以为「重新分解会清服务端片段」已生效，实际不生效）。
+    //   ⇒ 这里删除，避免再被误接；新的置位点在 parseScript 入口（含失败复位）。
 
     ...createScriptSlice(set, get),
     ...createCharacterSlice(set, get),

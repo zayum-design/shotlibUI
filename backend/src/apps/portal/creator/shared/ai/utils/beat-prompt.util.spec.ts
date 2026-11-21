@@ -210,6 +210,22 @@ describe('normalizeLayers + 分层注入', () => {
     expect(out).not.toContain('注入的后景');
   });
 
+  it('前景写在**第 2 段**时也不重复注入（2026-11-21 复审：去重口径须与后景一致查全部段）', () => {
+    const out = composePromptFromBeats(
+      [
+        { camera: '中景固定', text: '@角色:林晚@背抵门板，眼眶泛红，保持面部特征稳定一致' },
+        { camera: '特写', text: '前景：模型自己写的前景，胸口的手从捂住变成抠紧，保持面部特征稳定一致' },
+      ],
+      0,
+      'fallback',
+      { foreground: '竹筐压住左下角', background: '注入的后景' },
+    );
+    // 只应出现模型自己写的那一份前景
+    expect((out.match(/前景：/g) || []).length).toBe(1);
+    expect(out).toContain('模型自己写的前景');
+    expect(out).not.toContain('竹筐压住左下角');
+  });
+
   it('normalizeLayers 剥掉值里自带的「前景：」「后景：」前缀', () => {
     expect(
       normalizeLayers({ foreground: '前景：竹筐虚化压住画面左下角', background: '后景：半虚的茅屋' }),

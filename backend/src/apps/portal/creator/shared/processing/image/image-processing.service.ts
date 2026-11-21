@@ -103,23 +103,31 @@ export class ImageProcessingService {
       };
 
       // 覆盖分支：重新生成时携带 overwriteAssetId，第 1 张图覆盖写回旧资产原地址，
-      // 复用旧 assetId；其余图（重新生成场景均为 1 张）仍走新地址。
+      // 复用旧 assetId。
+      //
+      // ⚠️ 覆盖语义 = **一图替一图**（2026-11-21 复审 M16）：旧实现把其余图走
+      //   proxyUrlsAsAsset（**新建 asset 行**）⇒ 返回的 assetIds 变成
+      //   「第 0 个复用旧 id + 其余全新 id」的混合数组 ⇒ 前端批量写回角色行时
+      //   旧槽位的 assetId 被丢弃 ⇒ **旧的资产行成为孤儿**（库里留着、没人引用）。
+      //   ⇒ 多余的图**丢弃并告警**，不另建行。
       if (overwriteAssetId && allUrls.length > 0) {
         const [firstUrl, ...restUrls] = allUrls;
         const first = await this.aiAssetProxyService.proxyUrlOverwriteAsAsset(
           firstUrl,
           { ...commonOpts, overwriteAssetId },
         );
-        const rest =
-          restUrls.length > 0
-            ? await this.aiAssetProxyService.proxyUrlsAsAsset(restUrls, commonOpts)
-            : [];
+        if (restUrls.length > 0) {
+          this.logger.warn(
+            `[overwrite] 覆盖分支只处理第 1 张，其余 ${restUrls.length} 张已丢弃` +
+              `（覆盖语义=一图替一图；另建行会产生没人引用的孤儿资产行）` +
+              `assetKey=${overwriteAssetId}`,
+          );
+        }
         this.logger.log(
           `[overwrite] process 覆盖分支 assetKey=${overwriteAssetId} url=${first.url}`,
         );
-        const assets = [first, ...rest];
-        proxiedUrls = assets.map((a) => a.url);
-        assetIds = assets.map((a) => a.assetId).filter(Boolean);
+        proxiedUrls = [first.url];
+        assetIds = [first.assetId].filter(Boolean);
       } else {
         const assets = await this.aiAssetProxyService.proxyUrlsAsAsset(
           allUrls,

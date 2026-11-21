@@ -220,7 +220,12 @@ export class MiniMaxAdapter extends BaseAdapter {
       this.config.baseUrl ||
       'https://api.minimaxi.com/v1';
     const url = `${baseUrl}/chat/completions`;
-    const timeout = request.options?.timeout || 600000;
+    // 流式与非流式**同口径**的超时下限（2026-11-21 复审）：
+    // 非流式是 Math.max(..., 1200000)（20 分钟），流式却是 600000（10 分钟）⇒
+    // 本轮 maxOutputTokens 提到 131072（实际可达 60000+）时，最坏生成 >10 分钟
+    // ⇒ 流式**先被 abort** 而非先截断；AbortError 又不被任何分类覆盖
+    // ⇒ 续写层拿不到已产出内容，只能从头重来（白烧一次全量推理）。
+    const timeout = Math.max(request.options?.timeout || 600000, 1200000);
 
     this.logger.log(
       `[MiniMaxAdapter] 流式开始 model=${body.model}, max_tokens=${body.max_tokens}, reasoning_effort=${body.reasoning_effort ?? '未传(上游默认max)'}, timeout=${timeout}ms`,
@@ -320,6 +325,15 @@ export class MiniMaxAdapter extends BaseAdapter {
               sawDone = true;
               lastEventType = '[DONE]';
               lastEventAt = Date.now();
+              // [DONE] 路径同样要冲刷 think 标签分流器的尾部缓冲：
+              // createThinkTagSplitter 把「半个标签」或 think 模式下不足 HOLD(7) 字的
+              // 尾巴缓存在 held 里等下一片补齐；上游恰好结束在缓冲态 ⇒ 这段被**静默丢弃**
+              // （正文尾部最多丢 7 字；思考尾部整段丢）⇒ 剧本 JSON 解析直接失败。
+              // 基类 streamProcess 在循环结束后总是 flush 一次，本覆写与之不一致。
+              yield* emitSplit(splitter.flush());
+              this.logger.log(
+                `[MiniMaxAdapter] 流式结束 model=${request.modelId} elapsed=${Math.round((Date.now() - startedAt) / 1000)}s frames=${frameCount} reasoning=${reasoningChars}字符 content=${contentChars}字符`,
+              );
               return { finishReason };
             }
             let chunk: any;
@@ -442,11 +456,18 @@ export class MiniMaxAdapter extends BaseAdapter {
     // MiniMax M 系列思考深度调节（OpenAI 兼容协议为 reasoning_effort，
     // 档位 low/medium/high/xhigh/max，省略时上游默认 max）；仅推理模型透传。
     // 优先级：业务显式传参 > model.json 变体默认（variant.reasoningEffort）
+    //
+    // ⚠️ **流式不注入变体默认**（2026-11-21 复审）：变体默认是 'low'（保输出预算），
+    // 而「深度思考」流式端点是用户**主动要看思考过程**的场景 ⇒ 无差别注入把思考
+    // 深度从上游默认 max 降到 low，正好打在用户显式要思考的地方。
+    // 与同仓 moonshot.adapter.ts 的既有口径一致（流式 params.stream=true 不注入，保持 max）。
     if (this.reasoningModelSet.has(actualModel)) {
+      const explicit = params.reasoning_effort ?? params.reasoningEffort;
       const effort =
-        params.reasoning_effort ??
-        params.reasoningEffort ??
-        this.variantReasoningEffortMap.get(actualModel);
+        explicit ??
+        (params.stream
+          ? undefined
+          : this.variantReasoningEffortMap.get(actualModel));
       if (effort !== undefined) processedParams.reasoning_effort = effort;
     }
     if (params.responseFormat !== undefined)

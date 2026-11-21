@@ -360,6 +360,16 @@ export class RegenerateViewRequest {
   @IsOptional()
   globalPrompt?: string;
 
+  @ApiProperty({
+    example: 'MAPPA风格，三渲二，块面明暗，赛璐璐平涂',
+    description:
+      '画风提示词（step1 选定的画风锚，纯风格词）。用于渲染方式判定（动漫/写实）与提示词置尾',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  styleHint?: string;
+
   @ApiProperty({ example: 2560, description: '图片宽度', required: false })
   @IsNumber()
   @IsOptional()

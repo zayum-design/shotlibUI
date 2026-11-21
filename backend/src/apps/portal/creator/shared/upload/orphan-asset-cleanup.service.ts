@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { IsNull } from 'typeorm';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { AppConfigService } from '@/shared/config/config.service';
@@ -150,7 +151,19 @@ export class OrphanAssetCleanupService {
       orphans,
     );
     result.deleted = deleted;
-    result.failed = orphans.slice(deleted);
+    // ⚠️ 失败列表**不能**用 `orphans.slice(deleted)` 推导（2026-11-21 复审 M22）：
+    //   deleteObjects 是逐对象语义（部分失败也返回成功计数）⇒ slice 推导出的
+    //   「失败列表」既**含已删的**（谎报失败）又**漏真正失败的**（漏报）。
+    //   ⇒ 数量不符时如实标注，不谎报成功。
+    if (deleted < orphans.length) {
+      result.failed = [
+        `（未逐对象定位）共 ${orphans.length - deleted} 个对象删除失败`,
+      ];
+      this.logger.warn(
+        `[孤儿清理] OSS 删除数(${deleted}) < 待删数(${orphans.length})：` +
+          `逐对象失败信息见 cloud-storage 的删除日志`,
+      );
+    }
     return result;
   }
 
@@ -236,8 +249,16 @@ export class OrphanAssetCleanupService {
     };
 
     // 项目资产行（含 image_asset：图片/视频资产行的 original_url 在 data 里）
+    //
+    // ⚠️ 必须排除**软删行**（2026-11-21 复审 M21）：删集回收时图片资产行是**软删**的，
+    //   其 data.original_url 仍指向本项目前缀下的文件 ⇒ 这些文件进了存活集合 ⇒
+    //   **永远不会被清理** ⇒「重复导入堆积的旧附件」这个清理目标达不到（资源泄漏）。
     const assetRows = await this.dramaAssetRepo.find({
-      where: { project_id: projectId, member_id: memberId },
+      where: {
+        project_id: projectId,
+        member_id: memberId,
+        deleted_at: IsNull(),
+      },
     });
     assetRows.forEach((row) => addStrings(row.data));
 

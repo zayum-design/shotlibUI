@@ -333,6 +333,15 @@ export class CloudStorageService {
             }),
           );
           const errs = res.Errors || [];
+          // ⚠️ S3 的 DeleteObjects 是**逐对象**语义：部分对象失败也返回 HTTP 200，
+          //   失败信息在响应体的 Errors 数组里 ⇒ 只数 Deleted.length 会让失败**完全不可见**
+          //   （2026-11-21 复审 M19：必须把逐对象失败打出来）。
+          if (errs.length > 0) {
+            console.error(
+              `[S3] 批量删除部分失败(${errs.length}/${chunk.length} 个):`,
+              errs.map((e: any) => `${e.Key}:${e.Code}`).join(', '),
+            );
+          }
           deleted += chunk.length - errs.length;
         } catch (error: any) {
           console.error(

@@ -142,4 +142,40 @@ describe('DramaAssetProcessorService 合并成片导出', () => {
     expect(ioMock.downloadFile).not.toHaveBeenCalled();
     expect(saved).toEqual([]);
   });
+
+  it('剩余预算不足时跳过剩余成片（M23：成片缺失好过整个导出失败）', async () => {
+    const saved: string[] = [];
+    const a = { composedVideoUrl: 'https://oss/a/compose_1.mp4' };
+    const b = { composedVideoUrl: 'https://oss/a/compose_2.mp4' };
+    // 预算已耗尽（deadline 在过去）
+    await service.processDramaMergedVideos(
+      'p1',
+      '/tmp/out',
+      [
+        { episodeNumber: 1, url: a.composedVideoUrl, data: a },
+        { episodeNumber: 2, url: b.composedVideoUrl, data: b },
+      ],
+      saved,
+      true,
+      Date.now() - 1000,
+    );
+    expect(ioMock.downloadFile).not.toHaveBeenCalled();
+    expect(saved).toEqual([]);
+  });
+
+  it('单集下载超时不超过剩余预算（M23）', async () => {
+    const epData = { composedVideoUrl: 'https://oss/a/compose_1.mp4' };
+    const remaining = 60 * 1000; // 只剩 1 分钟
+    await service.processDramaMergedVideos(
+      'p1',
+      '/tmp/out',
+      [{ episodeNumber: 1, url: epData.composedVideoUrl, data: epData }],
+      [],
+      true,
+      Date.now() + remaining,
+    );
+    const timeoutArg = ioMock.downloadFile.mock.calls[0][2];
+    expect(timeoutArg).toBeGreaterThan(0);
+    expect(timeoutArg).toBeLessThanOrEqual(remaining);
+  });
 });

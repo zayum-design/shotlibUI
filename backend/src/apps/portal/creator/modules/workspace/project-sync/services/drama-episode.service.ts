@@ -5,7 +5,7 @@ import {
   ConflictException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, In, IsNull, Not, MoreThan } from 'typeorm';
+import { Repository, In, IsNull, Not, MoreThan, Or } from 'typeorm';
 import { CreatorDramaEpisodeEntity } from '../entities/creator-drama-episode.entity';
 import { CreatorDramaEpisodeDataEntity } from '../entities/creator-drama-episode-data.entity';
 import { CreatorDramaAssetEntity } from '../entities/creator-drama-asset.entity';
@@ -519,8 +519,16 @@ export class DramaEpisodeService {
     // 一并计入「存活引用」，避免删掉历史数据仍然引用的图片。
     // 注意：任务表只增不减（已 1900+ 行 / 近 10MB），全量拉进内存会随项目增长
     // 把删除操作拖垮——只取「存活分集相关」的任务（sub_id 关联分集或片段）。
+    // ⚠️ 排除**本集自己的分集级快照**（2026-11-21 复审 #11）：
+    //   分集级快照是该集数据的**全量快照**（含该集独占的角色/场景/道具 UUID）
+    //   ⇒ 只被本集快照引用的独占资产被判「仍被引用」⇒ **永远回收不掉**。
+    //   而本集的快照在同事务的第 6 步就会被硬删 ⇒ 此刻已不该算存活引用。
+    //   （episode_id 可空 ⇒ Or(IsNull(), Not(...)) 保住项目级快照）
     const snapshotRows = await manager.find(CreatorProjectSnapshotEntity, {
-      where: { project_id: projectId },
+      where: {
+        project_id: projectId,
+        episode_id: Or(IsNull(), Not(episode.id)),
+      },
     });
     for (const row of snapshotRows) liveTexts.push(JSON.stringify(row.data ?? {}));
     const liveSubIds = [...otherEpisodeIds, ...otherSceneIds];
@@ -725,131 +733,148 @@ export class DramaEpisodeService {
     const episodesIntent = this.resolveEpisodesIntent(dataToSave);
     delete dataToSave.episodesIntent;
 
-    // 同步片段数据到 creator_drama_scenes，并获取 scene_id 映射
-    const hasEpisodesKey =
-      dataToSave.episodes !== undefined && dataToSave.episodes !== null;
-    if (episodesIntent === 'clear') {
-      // 显式清空：删除该集全部片段行与引用键
-      await this.syncScenesFromEpisodeData(
-        memberId,
-        episode.project_id,
-        episodeId,
-        [],
-      );
-      await this.dramaEpisodeRepo.update(
-        { id: episodeId },
-        { scene_count: 0 },
-      );
-      delete dataToSave.episodes;
-    } else if (episodesIntent === 'replace') {
-      const scenes = Array.isArray(dataToSave.episodes)
-        ? dataToSave.episodes
-        : [];
-      const sceneIdMap = await this.syncScenesFromEpisodeData(
-        memberId,
-        episode.project_id,
-        episodeId,
-        scenes,
-      );
-      await this.dramaEpisodeRepo.update(
-        { id: episodeId },
-        { scene_count: scenes.length },
-      );
+    // ===== 单事务：先校验版本 → 再动片段 → 最后写 episode_data =====
+    // ⚠️ 2026-11-21 复审 #8（顺序 bug）：旧实现的顺序是
+    //   ① clear/replace **先删/覆盖片段行** → ② 之后才校验 expectedVersion → 409。
+    //   ⇒ 409 抛出时**片段行已被物理删除**，而 episode_data 未更新（引用键指向已删的 scene）
+    //   ⇒ 刷新后该集片段为空且**无法自愈**。
+    //   且 syncScenesFromEpisodeData 未传 manager 时**自开事务** ⇒ 与 episode_data
+    //   的写入不在同一事务（半途失败 ⇒ 片段已改、数据未改）。
+    // ⇒ 现在：① 先查 record 校验版本（此刻还没动任何片段）② 片段同步 ③ episode_data 写入
+    //   三步在**同一个事务**里（失败整体回滚）。
+    return this.projectRepo.manager.transaction(async (manager) => {
+      const episodeRepo = manager.getRepository(CreatorDramaEpisodeEntity);
+      const episodeDataRepo = manager.getRepository(CreatorDramaEpisodeDataEntity);
 
-      if (scenes.length > 0) {
-        // 将 episodes 替换为 scene_id 引用数组，减少 episode_data 体积
-        // 键统一为 0 基数组位置（与 syncScenesFromEpisodeData 落库键一致）：
-        // item.index 来源混杂（导入数据/新增片段/LLM 重生成），与回退键 i+1 相撞
-        // 曾导致两个片段命中同一 scene 行、视频互相覆盖错串
-        dataToSave.episodes = scenes.map((item, index) => {
-          return { scene_id: sceneIdMap.get(index) };
-        });
-      } else {
-        delete dataToSave.episodes;
-      }
-    } else {
-      // keep：沿用现有 episodes 引用（如有），不动场景行，防止误清片段
-      const existingRecord = await this.dramaEpisodeDataRepo.findOne({
+      // ① 陈旧检测（客户端传入其加载时的 expectedVersion，与当前版本不符即 409，
+      //    防止另一会话（网页/iOS）已保存更新后，本端用旧快照覆盖）
+      const record = await episodeDataRepo.findOne({
         where: { episode_id: episodeId },
       });
       if (
-        existingRecord?.data &&
-        typeof existingRecord.data === 'object' &&
-        Array.isArray((existingRecord.data as Record<string, any>).episodes)
-      ) {
-        dataToSave.episodes = (existingRecord.data as Record<string, any>)
-          .episodes;
-      } else if (hasEpisodesKey) {
-        // 该集本来就没有片段：保持「无 episodes 键」
-        delete dataToSave.episodes;
-      }
-    }
-
-    const dataSize = this.calcDataSize(dataToSave);
-
-    const record = await this.dramaEpisodeDataRepo.findOne({
-      where: { episode_id: episodeId },
-    });
-
-    let result: CreatorDramaEpisodeDataEntity;
-
-    if (record) {
-      // 陈旧检测：客户端传入其加载时的 expectedVersion，与当前版本不符即 409，
-      // 防止另一会话（网页/iOS）已保存更新后，本端用旧快照覆盖
-      const currentVersion = record.version;
-      if (
+        record &&
         dto.expectedVersion !== undefined &&
         dto.expectedVersion !== null &&
-        dto.expectedVersion !== currentVersion
+        dto.expectedVersion !== record.version
       ) {
         throw new ConflictException(
-          `分集数据已被其他会话修改（当前版本 v${currentVersion}，你的版本 v${dto.expectedVersion}），请刷新后重试`,
+          `分集数据已被其他会话修改（当前版本 v${record.version}，你的版本 v${dto.expectedVersion}），请刷新后重试`,
         );
       }
-      const updateResult = await this.dramaEpisodeDataRepo.update(
-        { id: record.id, version: currentVersion },
-        {
+
+      // 同步片段数据到 creator_drama_scenes，并获取 scene_id 映射
+      const hasEpisodesKey =
+        dataToSave.episodes !== undefined && dataToSave.episodes !== null;
+      if (episodesIntent === 'clear') {
+        // 显式清空：删除该集全部片段行与引用键
+        await this.syncScenesFromEpisodeData(
+          memberId,
+          episode.project_id,
+          episodeId,
+          [],
+          manager,
+        );
+        // ⚠️ scene_count 用**定向列更新**（#9）：旧实现先 update 再被末尾的
+        //   `save(episode)` 把**内存里的旧值**写回去 ⇒ DB 的 scene_count 永远等于
+        //   「保存开始前」的旧值 ⇒ 前端「服务器有片段但组装为空」的阻断式导出校验命中
+        //   ⇒ 导出被永久阻断。定向更新还顺带避免陈旧实体覆盖他人改动。
+        await episodeRepo.update({ id: episodeId }, { scene_count: 0 });
+        delete dataToSave.episodes;
+      } else if (episodesIntent === 'replace') {
+        const scenes = Array.isArray(dataToSave.episodes)
+          ? dataToSave.episodes
+          : [];
+        const sceneIdMap = await this.syncScenesFromEpisodeData(
+          memberId,
+          episode.project_id,
+          episodeId,
+          scenes,
+          manager,
+        );
+        await episodeRepo.update(
+          { id: episodeId },
+          { scene_count: scenes.length },
+        );
+
+        if (scenes.length > 0) {
+          // 将 episodes 替换为 scene_id 引用数组，减少 episode_data 体积
+          // 键统一为 0 基数组位置（与 syncScenesFromEpisodeData 落库键一致）：
+          // item.index 来源混杂（导入数据/新增片段/LLM 重生成），与回退键 i+1 相撞
+          // 曾导致两个片段命中同一 scene 行、视频互相覆盖错串
+          dataToSave.episodes = scenes.map((item, index) => {
+            return { scene_id: sceneIdMap.get(index) };
+          });
+        } else {
+          delete dataToSave.episodes;
+        }
+      } else {
+        // keep：沿用现有 episodes 引用（如有），不动场景行，防止误清片段
+        if (
+          record?.data &&
+          typeof record.data === 'object' &&
+          Array.isArray((record.data as Record<string, any>).episodes)
+        ) {
+          dataToSave.episodes = (record.data as Record<string, any>)
+            .episodes;
+        } else if (hasEpisodesKey) {
+          // 该集本来就没有片段：保持「无 episodes 键」
+          delete dataToSave.episodes;
+        }
+      }
+
+      const dataSize = this.calcDataSize(dataToSave);
+
+      let result: CreatorDramaEpisodeDataEntity;
+
+      if (record) {
+        const currentVersion = record.version;
+        const updateResult = await episodeDataRepo.update(
+          { id: record.id, version: currentVersion },
+          {
+            data: dataToSave,
+            version: currentVersion + 1,
+            edit_count: record.edit_count + 1,
+            last_editor_id: memberId,
+            data_size: dataSize,
+            updated_at: new Date(),
+          },
+        );
+
+        if (updateResult.affected === 0) {
+          throw new ConflictException(
+            '分集数据已被其他会话修改，请刷新后重试',
+          );
+        }
+
+        result = {
+          ...record,
           data: dataToSave,
           version: currentVersion + 1,
           edit_count: record.edit_count + 1,
           last_editor_id: memberId,
           data_size: dataSize,
           updated_at: new Date(),
-        },
-      );
-
-      if (updateResult.affected === 0) {
-        throw new ConflictException('分集数据已被其他会话修改，请刷新后重试');
+        } as CreatorDramaEpisodeDataEntity;
+      } else {
+        const newRecord = episodeDataRepo.create({
+          episode_id: episodeId,
+          project_id: episode.project_id,
+          member_id: memberId,
+          data: dataToSave,
+          version: 1,
+          edit_count: 1,
+          last_editor_id: memberId,
+          data_size: dataSize,
+        });
+        result = await episodeDataRepo.save(newRecord);
       }
 
-      result = {
-        ...record,
-        data: dataToSave,
-        version: currentVersion + 1,
-        edit_count: record.edit_count + 1,
-        last_editor_id: memberId,
-        data_size: dataSize,
-        updated_at: new Date(),
-      } as CreatorDramaEpisodeDataEntity;
-    } else {
-      const newRecord = this.dramaEpisodeDataRepo.create({
-        episode_id: episodeId,
-        project_id: episode.project_id,
-        member_id: memberId,
-        data: dataToSave,
-        version: 1,
-        edit_count: 1,
-        last_editor_id: memberId,
-        data_size: dataSize,
-      });
-      result = await this.dramaEpisodeDataRepo.save(newRecord);
-    }
+      // 分集元数据的 updated_at：**定向列更新**
+      // （旧实现 `save(episode)` 会把内存里的**整个陈旧实体**写回 ⇒ 见 #9）
+      await episodeRepo.update({ id: episodeId }, { updated_at: new Date() });
 
-    // 同时更新分集元数据的 updated_at
-    episode.updated_at = new Date();
-    await this.dramaEpisodeRepo.save(episode);
-
-    return result;
+      return result;
+    });
   }
 
   /**
@@ -1274,6 +1299,12 @@ const shotDurationSum = (item.shots || []).reduce(
 
       const incomingIds = dto.assets.map((item) => item.id).filter(Boolean);
 
+      // ⚠️ 查询**不过滤软删行**（2026-11-21 复审 #10）：
+      //   旧实现带 `deleted_at: IsNull()` ⇒ 已被回收（软删）的行查不到
+      //   ⇒ 走「新建」分支 ⇒ TypeORM 对**已存在主键**的行是 UPDATE 而非 INSERT，
+      //   且 deleted_at 未在载荷里（undefined，diff 阶段被跳过）⇒ **行仍是软删态**
+      //   ⇒ 前端读资产列表（按 deleted_at: IsNull() 过滤）查不到 ⇒ 用户看到的角色「消失」。
+      //   ⇒ 现在能命中软删行，并在更新分支显式复活（deleted_at: null）。
       const existingAssets =
         incomingIds.length > 0
           ? await assetRepo.find({
@@ -1281,7 +1312,6 @@ const shotDurationSum = (item.shots || []).reduce(
                 project_id: projectId,
                 member_id: memberId,
                 id: In(incomingIds),
-                deleted_at: IsNull(),
               },
             })
           : [];
@@ -1356,6 +1386,10 @@ const shotDurationSum = (item.shots || []).reduce(
               edit_count: existing.edit_count + 1,
               last_editor_id: memberId,
               data_size: dataSize,
+              // ⚠️ 显式**复活**被回收（软删）的行（2026-11-21 复审 #10）：
+              //   不置 deleted_at=null ⇒ 行仍是软删态 ⇒ 前端资产列表查不到 ⇒
+              //   接口 200 但角色「消失」、编辑静默丢失。
+              deleted_at: null,
               updated_at: new Date(),
             },
           );
@@ -1374,6 +1408,7 @@ const shotDurationSum = (item.shots || []).reduce(
                   edit_count: fresh.edit_count + 1,
                   last_editor_id: memberId,
                   data_size: dataSize,
+                  deleted_at: null, // 复活（#10）
                   updated_at: new Date(),
                 },
               );

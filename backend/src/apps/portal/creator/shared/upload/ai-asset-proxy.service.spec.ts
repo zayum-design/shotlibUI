@@ -306,7 +306,7 @@ describe('AiAssetProxyService', () => {
       expect(isAllowed(svc, '/uploads/ai-assets/1/drama/p1/image/a.png')).toBe(true);
     });
 
-    it('同一 URL 多次提交只转存一次(避免重复下载/重复建行)', async () => {
+    it('同一 URL + 同一 assetType 多次提交只转存一次(避免重复下载/重复建行)', async () => {
       const svc = buildService();
       (fetchAssetBuffer as jest.Mock).mockResolvedValue(Buffer.from('FAKE_IMAGE'));
       const uploadSpy = jest
@@ -318,7 +318,7 @@ describe('AiAssetProxyService', () => {
 
       const results = await svc.transferAssets(
         [
-          { url: `${CUSTOM_DOMAIN}/uploads/ai-assets/1/drama/p1/image/a.png`, assetType: 'scene_image' },
+          { url: `${CUSTOM_DOMAIN}/uploads/ai-assets/1/drama/p1/image/a.png`, assetType: 'character_image' },
           { url: `${CUSTOM_DOMAIN}/uploads/ai-assets/1/drama/p1/image/a.png`, assetType: 'character_image' },
         ],
         { userId: 1, projectId: 'new-project' },
@@ -333,6 +333,81 @@ describe('AiAssetProxyService', () => {
       expect(results[0].url).toBe(results[1].url);
     });
 
+    it('同一 URL + 不同 assetType 各自转存并建行（2026-11-21 复审 M18：去重键必须是 assetType+URL）', async () => {
+      // 同一张图被角色/道具/场景以不同 assetType 引用 ⇒ 行上的 asset_type/metadata
+      // （propId/sceneId 等）必须分别落到各自的行 ⇒ 只用 URL 做键会让归属信息丢失
+      const svc = buildService();
+      (fetchAssetBuffer as jest.Mock).mockResolvedValue(Buffer.from('FAKE_IMAGE'));
+      const uploadSpy = jest
+        .spyOn(svc as any, 'uploadBufferToStorage')
+        .mockImplementation(async (_m: string, fileName: string) =>
+          `${CUSTOM_DOMAIN}/uploads/ai-assets/1/drama/new/image/${fileName}`,
+        );
+      let seq = 0;
+      const createSpy = jest
+        .spyOn((svc as any).imageAssetService, 'createFromUrl')
+        .mockImplementation(async () => ({ id: `asset-${++seq}` } as any));
+
+      const url = `${CUSTOM_DOMAIN}/uploads/ai-assets/1/drama/p1/image/a.png`;
+      const results = await svc.transferAssets(
+        [
+          { url, assetType: 'character_image' },
+          { url, assetType: 'prop_image' },
+          { url, assetType: 'scene_image' },
+        ],
+        { userId: 1, projectId: 'new-project' },
+      );
+
+      expect(uploadSpy).toHaveBeenCalledTimes(3);
+      expect(createSpy).toHaveBeenCalledTimes(3);
+      // 每条都拿到**自己的** assetId（不共用一行）
+      expect(results).toHaveLength(3);
+      expect(new Set(results.map((r) => r.assetId)).size).toBe(3);
+      // 每个 assetType 都落到自己的行上（createFromUrl(userId, projectId, url, {asset_type})）
+      const types = createSpy.mock.calls.map((c: any[]) => c[3]?.asset_type);
+      expect(types).toEqual(['character_image', 'prop_image', 'scene_image']);
+    });
+
+    it('自定义域名带路径前缀时，其下的 /uploads/ 应放行，前缀之外不放行（M20）', () => {
+      const PREFIXED = 'https://cdn.example.com/oss';
+      const values: Record<string, any> = {
+        'upload.baseUrl': '',
+        'upload.ossProvider': 'aliyun',
+        'storage.ossSquare': undefined,
+      };
+      const configService = {
+        get: jest.fn((key: string) => values[key]),
+        getOSSConfig: jest.fn(() => ({
+          region: 'oss-cn-beijing',
+          bucket: BUCKET,
+          accessKeyId: 'ak',
+          accessKeySecret: 'sk',
+          endpoint: '',
+          customDomain: PREFIXED,
+          transferSourceOrigins: [],
+          enabled: true,
+        })),
+        getS3Config: jest.fn(() => ({ region: '', bucket: '', endpoint: '' })),
+      } as unknown as AppConfigService;
+      const svc = new AiAssetProxyService(
+        configService,
+        { objectExists: jest.fn() } as unknown as CloudStorageService,
+        { createFromUrl: jest.fn() } as unknown as ImageAssetService,
+        { findOne: jest.fn(), insert: jest.fn() } as unknown as Repository<AiAssetNameAllocationEntity>,
+      );
+      const allowed = (svc as any).getPlatformAssetOrigins();
+      const isAllowed = (u: string) => (svc as any).isPlatformAssetUrl(u, allowed);
+
+      // 前缀下的 uploads ⇒ 放行
+      expect(isAllowed(`${PREFIXED}/uploads/ai-assets/1/drama/p1/image/a.png`)).toBe(true);
+      // 前缀之外（根路径下的 uploads）⇒ 不放行（该 origin 的路径根是 /oss/uploads/）
+      expect(isAllowed(`https://cdn.example.com/uploads/ai-assets/1/drama/p1/image/a.png`)).toBe(false);
+      // 非静态资源路径 ⇒ 不放行
+      expect(isAllowed(`${PREFIXED}/api/creator/projects/x`)).toBe(false);
+      // 路径穿越 ⇒ URL 构造器已归一化 ⇒ 不放行
+      expect(isAllowed(`${PREFIXED}/uploads/../api/secret`)).toBe(false);
+    });
+
     it('非平台地址应返回错误而不是抛异常', async () => {
       const svc = buildService();
       const results = await svc.transferAssets(
@@ -341,6 +416,108 @@ describe('AiAssetProxyService', () => {
       );
       expect(results).toHaveLength(1);
       expect(results[0].error).toContain('非本平台资产地址');
+    });
+
+    describe('重新生成覆盖链（M15 类别校验 / M17 回写失败）', () => {
+      // 旧 URL 必须落在**当前存储根**内（moduleName 默认 'ai-assets'）
+      const OLD_URL = `${CUSTOM_DOMAIN}/uploads/ai-assets/1/drama/p1/ai-assets/old.png`;
+
+      /** 构造一个带 imageAssetService 桩的服务 */
+      const buildOverwriteService = (opts: {
+        oldCategory: string;
+        updateOriginalUrlResult?: boolean | 'throw';
+      }) => {
+        const svc = buildService();
+        const imageAssetService = (svc as any).imageAssetService;
+        imageAssetService.findByAssetKey = jest.fn().mockResolvedValue({
+          id: 'asset-old',
+          category: opts.oldCategory,
+          data: { original_url: OLD_URL },
+        });
+        imageAssetService.updateOriginalUrl = jest.fn(async () => {
+          if (opts.updateOriginalUrlResult === 'throw') {
+            throw new Error('db down');
+          }
+          return opts.updateOriginalUrlResult !== false;
+        });
+        imageAssetService.createFromUrl = jest
+          .fn()
+          .mockResolvedValue({ id: 'asset-new' } as any);
+        imageAssetService.categoryForAssetType = jest.fn((t: string) =>
+          t && t.endsWith('_video') ? 'video_asset' : 'image_asset',
+        );
+        jest
+          .spyOn(svc as any, 'fetchRemoteBuffer')
+          .mockResolvedValue(Buffer.from('FAKE'));
+        jest
+          .spyOn(svc as any, 'uploadBufferToStorage')
+          // ⚠️ 必须与旧 URL **不同** ⇒ 才会走到 updateOriginalUrl 分支
+          //   （同名覆盖写时 URL 通常相同 ⇒ 本就不需要回写）
+          .mockResolvedValue(`${CUSTOM_DOMAIN}/uploads/ai-assets/1/drama/p1/ai-assets/old.png?v=2`);
+        return svc;
+      };
+
+      it('覆盖目标的类别与请求不符 ⇒ 回退新地址（图片不得覆盖视频资产）', async () => {
+        const svc = buildOverwriteService({ oldCategory: 'video_asset' });
+        const asAsset = jest
+          .spyOn(svc as any, 'proxyUrlAsAsset')
+          .mockResolvedValue({ url: 'https://new/url.png', assetId: 'asset-new' });
+
+        const res = await svc.proxyUrlOverwriteAsAsset('https://remote/new.png', {
+          userId: 1,
+          projectType: 'drama',
+          projectId: 'p1',
+          assetType: 'character_image',
+          overwriteAssetId: 'asset-old',
+        });
+
+        expect(asAsset).toHaveBeenCalled(); // 回退新地址
+        expect(res.assetId).toBe('asset-new');
+        // 绝不能覆盖写旧对象
+        expect((svc as any).uploadBufferToStorage).not.toHaveBeenCalled();
+      });
+
+      it('回写 original_url 返回 false ⇒ 回退新地址（不谎报覆盖成功）', async () => {
+        const svc = buildOverwriteService({
+          oldCategory: 'image_asset',
+          updateOriginalUrlResult: false,
+        });
+        const asAsset = jest
+          .spyOn(svc as any, 'proxyUrlAsAsset')
+          .mockResolvedValue({ url: 'https://new/url.png', assetId: 'asset-new' });
+
+        const res = await svc.proxyUrlOverwriteAsAsset('https://remote/new.png', {
+          userId: 1,
+          projectType: 'drama',
+          projectId: 'p1',
+          assetType: 'character_image',
+          overwriteAssetId: 'asset-old',
+        });
+
+        expect(asAsset).toHaveBeenCalled();
+        expect(res.assetId).toBe('asset-new');
+      });
+
+      it('回写 original_url 抛异常 ⇒ 向上抛 ⇒ 外层回退新地址', async () => {
+        const svc = buildOverwriteService({
+          oldCategory: 'image_asset',
+          updateOriginalUrlResult: 'throw',
+        });
+        const asAsset = jest
+          .spyOn(svc as any, 'proxyUrlAsAsset')
+          .mockResolvedValue({ url: 'https://new/url.png', assetId: 'asset-new' });
+
+        const res = await svc.proxyUrlOverwriteAsAsset('https://remote/new.png', {
+          userId: 1,
+          projectType: 'drama',
+          projectId: 'p1',
+          assetType: 'character_image',
+          overwriteAssetId: 'asset-old',
+        });
+
+        expect(asAsset).toHaveBeenCalled();
+        expect(res.assetId).toBe('asset-new');
+      });
     });
   });
 });

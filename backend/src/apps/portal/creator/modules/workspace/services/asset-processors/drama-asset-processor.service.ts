@@ -17,6 +17,16 @@ import { isCloudAssetUrl } from '@/shared/storage/cloud-url';
 const MERGED_VIDEO_TIMEOUT_MS = 5 * 60 * 1000;
 
 /**
+ * 成片下载的**子预算**（2026-11-21 复审 M23）
+ *
+ * 导出任务总预算 15 分钟（export-task.registry 的 PROCESSING_TIMEOUT_MS）；
+ * 成片逐集串行下载（单集上限 5 分钟）⇒ 3 集以上就可能吃光总预算
+ * ⇒ 轮询把任务置 failed，但后台打包**不会被取消**（继续跑完占磁盘）。
+ * ⇒ 给成片阶段单独划 10 分钟，剩余 5 分钟留给其它环节。
+ */
+const MERGED_VIDEO_BUDGET_MS = 10 * 60 * 1000;
+
+/**
  * DramaAssetProcessorService
  * 从 asset-processor.service.ts 拆分出来的 DramaAssetProcessorService 部分
  */
@@ -196,8 +206,9 @@ export class DramaAssetProcessorService {
           if (useRelativePath) {
             character.avatar = `./characters/avatars/${fileName}`;
             savedImages.push(`characters/avatars/${fileName}`);
-          } else if (!this.isCloudUrl(avatarUrl)) {
-            character.avatar = `/api/workspace/${projectId}/characters/avatars/${fileName}`;
+          } else {
+            // ⚠️ 非导出模式：文件落在调用方目录里（不在 workspace 目录）⇒ 不伪造 URL（S4）
+            character.avatar = this.keepOriginalUrlOnNonExport(character.avatar);
             savedImages.push(`characters/avatars/${fileName}`);
           }
         }
@@ -224,8 +235,9 @@ export class DramaAssetProcessorService {
             if (useRelativePath) {
               avatarImage.imageUrl = `./characters/avatars/${fileName}`;
               savedImages.push(`characters/avatars/${fileName}`);
-            } else if (!this.isCloudUrl(imageUrl)) {
-              avatarImage.imageUrl = `/api/workspace/${projectId}/characters/avatars/${fileName}`;
+            } else {
+              // ⚠️ 非导出模式：文件落在调用方目录里（不在 workspace 目录）⇒ 不伪造 URL（S4）
+              avatarImage.imageUrl = this.keepOriginalUrlOnNonExport(avatarImage.imageUrl);
               savedImages.push(`characters/avatars/${fileName}`);
             }
           }
@@ -253,8 +265,9 @@ export class DramaAssetProcessorService {
             if (useRelativePath) {
               multiViewImage.imageUrl = `./characters/views/${fileName}`;
               savedImages.push(`characters/views/${fileName}`);
-            } else if (!this.isCloudUrl(imageUrl)) {
-              multiViewImage.imageUrl = `/api/workspace/${projectId}/characters/views/${fileName}`;
+            } else {
+              // ⚠️ 非导出模式：文件落在调用方目录里（不在 workspace 目录）⇒ 不伪造 URL（S4）
+              multiViewImage.imageUrl = this.keepOriginalUrlOnNonExport(multiViewImage.imageUrl);
               savedImages.push(`characters/views/${fileName}`);
             }
           }
@@ -282,8 +295,9 @@ export class DramaAssetProcessorService {
             if (useRelativePath) {
               fullBodyImage.imageUrl = `./characters/views/${fileName}`;
               savedImages.push(`characters/views/${fileName}`);
-            } else if (!this.isCloudUrl(imageUrl)) {
-              fullBodyImage.imageUrl = `/api/workspace/${projectId}/characters/views/${fileName}`;
+            } else {
+              // ⚠️ 非导出模式：文件落在调用方目录里（不在 workspace 目录）⇒ 不伪造 URL（S4）
+              fullBodyImage.imageUrl = this.keepOriginalUrlOnNonExport(fullBodyImage.imageUrl);
               savedImages.push(`characters/views/${fileName}`);
             }
           }
@@ -338,9 +352,9 @@ export class DramaAssetProcessorService {
             if (useRelativePath) {
               scene.imageUrls[i] = `./scenes/${fileName}`;
               savedImages.push(`scenes/${fileName}`);
-            } else if (!this.isCloudUrl(imageUrl)) {
-              scene.imageUrls[i] =
-                `/api/workspace/${projectId}/scenes/${fileName}`;
+            } else {
+              // ⚠️ 非导出模式：文件落在调用方目录里（不在 workspace 目录）⇒ 不伪造 URL（S4）
+              scene.imageUrls[i] = this.keepOriginalUrlOnNonExport(scene.imageUrls[i]);
               savedImages.push(`scenes/${fileName}`);
             }
           }
@@ -395,6 +409,23 @@ export class DramaAssetProcessorService {
   }
 
   /**
+   * 非导出模式下的 URL 处理（2026-11-21 复审 S4）
+   *
+   * ⚠️ 旧实现在非导出模式下把 URL 改写成 `/api/workspace/{projectId}/dir/fileName`，
+   *   但文件是被复制到**调用方给的 targetPath**（非导出模式 = 导出临时目录）⇒
+   *   该 URL 指向的文件**根本不在那儿** ⇒ 404。
+   *   （当前唯一调用方恒用 useRelativePath=true ⇒ **潜伏**；一旦被非导出模式调用即产生坏 URL。）
+   *
+   * 修法：**绝不伪造 URL** —— 保留原地址（原文件仍在、可访问）+ 告警。
+   */
+  private keepOriginalUrlOnNonExport(originalUrl: string): string {
+    console.warn(
+      `[DramaAssetProcessor] 非导出模式不伪造 workspace URL（文件不在 workspace 目录），保留原地址: ${originalUrl}`,
+    );
+    return originalUrl;
+  }
+
+  /**
    * 处理整集合并成片（分集级 composedVideoUrl）
    *
    * 与片段视频（generatedVideoUrl / generatedVideos，在 episodes 数组内）不同：
@@ -406,6 +437,12 @@ export class DramaAssetProcessorService {
    * 按集号分组后只下载一次，再把所有来源的 URL 统一改写成同一个相对路径。
    *
    * @param targets 每项 = { episodeNumber: 集号, url: 成片 URL, data: 持有该字段的对象 }
+   * @param deadlineAt 剩余预算截止时间戳（2026-11-21 复审 M23）：
+   *   成片单集下载上限 5 分钟，而**导出任务的总预算只有 15 分钟**
+   *   （export-task.registry 的 PROCESSING_TIMEOUT_MS）⇒ 3 集以上就可能吃光预算
+   *   ⇒ 轮询把任务置 failed（提示「打包超时」），但后台 runTask 是 fire-and-forget
+   *   **不会被取消** ⇒ 打包继续跑完并占磁盘；用户重试则并发跑第二份全量导出。
+   *   ⇒ 按**剩余预算**截断：不够就跳过剩余成片并记日志（成片缺失好过整个导出失败）。
    */
   async processDramaMergedVideos(
     projectId: string,
@@ -413,6 +450,7 @@ export class DramaAssetProcessorService {
     targets: Array<{ episodeNumber: number; url: string; data: any }>,
     savedImages: string[],
     useRelativePath: boolean = false,
+    deadlineAt?: number,
   ): Promise<void> {
     if (!Array.isArray(targets) || targets.length === 0) return;
 
@@ -438,19 +476,31 @@ export class DramaAssetProcessorService {
     if (byEpisode.size === 0) return;
 
     const usedFileNames = new Set<string>();
+    // 成片子预算（2026-11-21 复审 M23）：默认 10 分钟（给导出其余环节留 5 分钟）
+    const deadline = deadlineAt ?? Date.now() + MERGED_VIDEO_BUDGET_MS;
     for (const [epNum, group] of byEpisode) {
+      // 剩余预算不足 ⇒ 跳过剩余成片（成片缺失好过整个导出失败）
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        console.warn(
+          `[DramaAssetProcessor] 成片下载预算耗尽，跳过剩余成片（第${epNum}集起）: ` +
+            `已用 ${Math.round((Date.now() - (deadline - MERGED_VIDEO_BUDGET_MS)) / 1000)}s`,
+        );
+        break;
+      }
       const fileName = this.buildMergedVideoFileName(epNum, group.url, usedFileNames);
       const targetPath = path.join(mergedPath, fileName);
       console.log(
         `[DramaAssetProcessor] 下载合并成片 第${epNum}集 -> merged/${fileName} url=${group.url}`,
       );
       // 整集成片体积远大于单个片段视频，放宽下载超时（默认 30s 会掐断大文件）
+      // ⚠️ 但**不超过剩余预算**（否则单集就能吃掉整个导出预算）
       const success = await this.saveImageFile(
         group.url,
         projectId,
         targetPath,
         useRelativePath,
-        MERGED_VIDEO_TIMEOUT_MS,
+        Math.min(MERGED_VIDEO_TIMEOUT_MS, remaining),
       );
       if (!success) {
         // 下载失败：保留原 URL（不改成指向不存在文件的相对路径）
@@ -469,9 +519,9 @@ export class DramaAssetProcessorService {
         if (useRelativePath) {
           d.composedVideoUrl = `./merged/${fileName}`;
           written = true;
-        } else if (!this.isCloudUrl(group.url)) {
-          d.composedVideoUrl = `/api/workspace/${projectId}/merged/${fileName}`;
-          written = true;
+        } else {
+          // ⚠️ 非导出模式：文件落在调用方目录里（不在 workspace 目录）⇒ 不伪造 URL（S4）
+          d.composedVideoUrl = this.keepOriginalUrlOnNonExport(d.composedVideoUrl);
         }
       }
       if (written) {
@@ -546,8 +596,9 @@ export class DramaAssetProcessorService {
           if (useRelativePath) {
             episode.firstFrameImageUrl = `./frames/${fileName}`;
             savedImages.push(`frames/${fileName}`);
-          } else if (!this.isCloudUrl(episode.firstFrameImageUrl)) {
-            episode.firstFrameImageUrl = `/api/workspace/${projectId}/frames/${fileName}`;
+          } else {
+            // ⚠️ 非导出模式：文件落在调用方目录里（不在 workspace 目录）⇒ 不伪造 URL（S4）
+            episode.firstFrameImageUrl = this.keepOriginalUrlOnNonExport(episode.firstFrameImageUrl);
             savedImages.push(`frames/${fileName}`);
           }
         }
@@ -567,8 +618,9 @@ export class DramaAssetProcessorService {
           if (useRelativePath) {
             episode.lastFrameImageUrl = `./frames/${fileName}`;
             savedImages.push(`frames/${fileName}`);
-          } else if (!this.isCloudUrl(episode.lastFrameImageUrl)) {
-            episode.lastFrameImageUrl = `/api/workspace/${projectId}/frames/${fileName}`;
+          } else {
+            // ⚠️ 非导出模式：文件落在调用方目录里（不在 workspace 目录）⇒ 不伪造 URL（S4）
+            episode.lastFrameImageUrl = this.keepOriginalUrlOnNonExport(episode.lastFrameImageUrl);
             savedImages.push(`frames/${fileName}`);
           }
         }
@@ -594,8 +646,9 @@ export class DramaAssetProcessorService {
           if (useRelativePath) {
             episode.generatedVideoUrl = `./${videosRelPrefix}/${fileName}`;
             savedImages.push(`${videosRelPrefix}/${fileName}`);
-          } else if (!this.isCloudUrl(episode.generatedVideoUrl)) {
-            episode.generatedVideoUrl = `/api/workspace/${projectId}/${videosRelPrefix}/${fileName}`;
+          } else {
+            // ⚠️ 非导出模式：文件落在调用方目录里（不在 workspace 目录）⇒ 不伪造 URL（S4）
+            episode.generatedVideoUrl = this.keepOriginalUrlOnNonExport(episode.generatedVideoUrl);
             savedImages.push(`${videosRelPrefix}/${fileName}`);
           }
         }
@@ -624,8 +677,9 @@ export class DramaAssetProcessorService {
             if (useRelativePath) {
               video.url = `./${videosRelPrefix}/${fileName}`;
               savedImages.push(`${videosRelPrefix}/${fileName}`);
-            } else if (!this.isCloudUrl(video.url)) {
-              video.url = `/api/workspace/${projectId}/${videosRelPrefix}/${fileName}`;
+            } else {
+              // ⚠️ 非导出模式：文件落在调用方目录里（不在 workspace 目录）⇒ 不伪造 URL（S4）
+              video.url = this.keepOriginalUrlOnNonExport(video.url);
               savedImages.push(`${videosRelPrefix}/${fileName}`);
             }
           }
@@ -651,8 +705,9 @@ export class DramaAssetProcessorService {
             if (useRelativePath) {
               shot.referenceImageUrl = `./shots/${fileName}`;
               savedImages.push(`shots/${fileName}`);
-            } else if (!this.isCloudUrl(shot.referenceImageUrl)) {
-              shot.referenceImageUrl = `/api/workspace/${projectId}/shots/${fileName}`;
+            } else {
+              // ⚠️ 非导出模式：文件落在调用方目录里（不在 workspace 目录）⇒ 不伪造 URL（S4）
+              shot.referenceImageUrl = this.keepOriginalUrlOnNonExport(shot.referenceImageUrl);
               savedImages.push(`shots/${fileName}`);
             }
           }
@@ -690,8 +745,9 @@ export class DramaAssetProcessorService {
           if (useRelativePath) {
             asset.audioUrl = `./audios/${fileName}`;
             savedImages.push(`audios/${fileName}`);
-          } else if (!this.isCloudUrl(audioUrl)) {
-            asset.audioUrl = `/api/workspace/${projectId}/audios/${fileName}`;
+          } else {
+            // ⚠️ 非导出模式：文件落在调用方目录里（不在 workspace 目录）⇒ 不伪造 URL（S4）
+            asset.audioUrl = this.keepOriginalUrlOnNonExport(asset.audioUrl);
             savedImages.push(`audios/${fileName}`);
           }
         }
@@ -712,8 +768,9 @@ export class DramaAssetProcessorService {
           if (useRelativePath) {
             asset.coverUrl = `./audios/${fileName}`;
             savedImages.push(`audios/${fileName}`);
-          } else if (!this.isCloudUrl(coverUrl)) {
-            asset.coverUrl = `/api/workspace/${projectId}/audios/${fileName}`;
+          } else {
+            // ⚠️ 非导出模式：文件落在调用方目录里（不在 workspace 目录）⇒ 不伪造 URL（S4）
+            asset.coverUrl = this.keepOriginalUrlOnNonExport(asset.coverUrl);
             savedImages.push(`audios/${fileName}`);
           }
         }

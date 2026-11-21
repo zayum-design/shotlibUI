@@ -130,10 +130,19 @@ export function parseScriptBeats(script: string): ScriptBeat[] {
  * 为什么：片段层有一条硬规则「令牌里带了形象照名的角色**严禁再写任何服装/穿搭描述**」
  * （EPISODE_GENERATION.md）。若把剧本里的形象照描述（"——深灰色羊毛西装三件套"）一起塞进
  * 批次提示词，模型看到服装描述却又被禁止写服装 ⇒ 高概率照抄 ⇒ 换装/串装束。
+ *
+ * ⚠️ 正则必须**锚定在「形象照名」之后**（2026-11-21 复审 #12）：
+ *   旧实现 `/(\s*——[^\n]*)/g` 会把**行内任意破折号之后的内容**全部删掉
+ *   ⇒ 用在**节拍正文**上时，台词与动作被整段截断：
+ *     「【片段节拍1】张三推门进来，低声说——你终于回来了。他把包扔在沙发上。」
+ *     → 入批文本只剩「【片段节拍1】张三推门进来，低声说」⇒ **对白与动作静默丢失**。
+ *   ⇒ 现在只剥「形象照名（以「照」结尾）+ 其后的破折号描述」，
+ *     且**只用于场头部**（节拍正文不再调用本函数）。
  */
 export function stripPortraitDescriptions(sceneHeader: string): string {
   if (!sceneHeader) return sceneHeader;
-  return sceneHeader.replace(/(\s*——[^\n]*)/g, '');
+  // 形象照命名恒以「照」结尾（如「东施-乡村劳作照」「夜间睡衣照」）
+  return sceneHeader.replace(/(「[^」]*照」)\s*——[^\n]*/g, '$1');
 }
 
 /**
@@ -160,7 +169,10 @@ export function splitScriptByBeats(script: string, beatsPerBatch: number): Scrip
       if (!headers.some((h) => sceneHeaderKey(h) === key)) headers.push(header);
     }
     batches.push({
-      text: [...headers, ...group.map((b) => stripPortraitDescriptions(b.body))].join('\n\n'),
+      // ⚠️ **节拍正文不再剥形象照**（2026-11-21 复审 #12）：
+      //   剥形象照的正则会截断正文里的破折号后续内容（台词与动作静默丢失）。
+      //   剥形象照只对**场头部**有意义（场头部带服装描述），正文保持原样。
+      text: [...headers, ...group.map((b) => b.body)].join('\n\n'),
       from: group[0].no,
       to: group[group.length - 1].no,
     });
@@ -199,11 +211,30 @@ export function pickBeatsPerBatch(maxOutputTokens?: number): number {
  * 合并多批的 episodes：按批顺序拼接，把 index 重排为 0..N-1
  * （index 由前端在 processGeneratedEpisode 时分配 ⇒ 必须在此处连续），
  * **并重写 title 里的序号前缀**（模型按「本批第几个」编号，合并后会重复错乱）。
+ *
+ * ⚠️ **批次边界的 isDerivative 修正**（2026-11-21 复审 M1）：
+ *   后端按**单次响应内**的下标算衍生标记（`index > 0` 才可能是衍生）⇒
+ *   每批的第 0 个片段被判「非衍生」⇒ 批次边界的「上一片段尾帧 → 本片段首帧」
+ *   变成硬切而非续接转场 —— 恰好是分批要修的「批次边界画面断裂」在视频侧仍在。
+ *   ⇒ 合并时记录每批的起始下标：批次边界那一段若声明 `continuesFromPrevious === true`
+ *   ⇒ 修正为 `isDerivative: true`。
  */
 export function mergeBatchEpisodes(batches: any[][]): any[] {
   const merged: any[] = [];
+  /** 每批在 merged 里的起始下标 */
+  const batchStarts: number[] = [];
   for (const list of batches) {
-    if (Array.isArray(list)) merged.push(...list);
+    if (!Array.isArray(list)) continue;
+    batchStarts.push(merged.length);
+    merged.push(...list);
+  }
+  // 批次边界修正：第 2 批及以后的第 0 个片段
+  for (const start of batchStarts) {
+    if (start <= 0) continue;
+    const ep = merged[start];
+    if (ep && ep.continuesFromPrevious === true) {
+      merged[start] = { ...ep, isDerivative: true };
+    }
   }
   return merged.map((ep, i) => {
     const next = { ...ep, index: i };

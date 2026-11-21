@@ -96,6 +96,8 @@ export function buildRegenerateViewRequestBody(
   async?: boolean,
   episodeNumber?: number,
   overwriteAssetId?: string,
+  styleHint?: string,
+  imagePrompt?: string,
 ): any {
   return {
     index,
@@ -108,6 +110,12 @@ export function buildRegenerateViewRequestBody(
     episodeNumber,
     // 重新生成时携带旧资产 ID：新图覆盖写回同一存储地址（不产生新 URL）
     overwriteAssetId,
+    // 画风锚（step1 画风，2026-11-21 复审 M2）：后端用它判定渲染方式（动漫/写实）
+    // 并把画风片段置尾 ⇒ 漏传 ⇒ 动漫项目「重新生成」出真人写实图（与首次生成两种画风）
+    styleHint,
+    // 用户描述（槽位 prompt）：此前完全没传 ⇒ 重生成只剩「模板 + globalPrompt」，
+    // 角色外观/服装信息全丢
+    imagePrompt,
   };
 }
 
@@ -253,6 +261,8 @@ export async function regenerateViewApi(
   async?: boolean,
   episodeNumber?: number,
   overwriteAssetId?: string,
+  styleHint?: string,
+  imagePrompt?: string,
 ): Promise<ApiResponse<RegenerateViewResponse>> {
   const url = buildUrl(API_ENDPOINTS.CHARACTER_VIEW_REGENERATE, {
     characterId,
@@ -261,7 +271,7 @@ export async function regenerateViewApi(
 
   return apiRequest<ApiResponse<RegenerateViewResponse>>(url, {
     method: 'POST',
-    body: buildRegenerateViewRequestBody(index, model, globalPrompt, aspectRatio, preview, async, episodeNumber, overwriteAssetId),
+    body: buildRegenerateViewRequestBody(index, model, globalPrompt, aspectRatio, preview, async, episodeNumber, overwriteAssetId, styleHint, imagePrompt),
   });
 }
 

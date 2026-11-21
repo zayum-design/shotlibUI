@@ -197,13 +197,18 @@ export function composePromptFromBeats(
   }
 
   const parts: string[] = [];
+  // 前景去重口径与后景统一：**查全部机位段**（不是只查第 1 段）
+  // 模型在第 2 段及以后写「前景：…」时，若只查第 1 段就会重复注入
+  // ⇒ 合成结果里同时出现注入的前景与模型自己写的前景（两份互相矛盾）。
+  const hasInlineForeground = segs.some((s) =>
+    /前景\s*[:：]/.test(trimTail(s.text)),
+  );
   segs.forEach((seg, i) => {
     const text = trimTail(seg.text);
     if (!text) return;
     if (i === 0) {
       // 前景贴在镜头参数之后、主体之前 → 最终正文读作「镜头N：<机位>，前景：…，<主体>」
       // 正文里若已经出现「前景：」（模型照抄旧范文写进正文）就不再注入 —— 避免两份互相矛盾的描述
-      const hasInlineForeground = /前景\s*[:：]/.test(text);
       const fg =
         layers?.foreground && !hasInlineForeground ? `前景：${layers.foreground}` : '';
       parts.push(fg ? `${seg.camera}，${fg}，${text}` : `${seg.camera}，${text}`);

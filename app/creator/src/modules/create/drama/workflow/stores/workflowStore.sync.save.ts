@@ -9,7 +9,7 @@
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import { saveGuard, SaveRiskLevel } from '../utils/workflowSaveGuard';
-import { extractProjectData, extractEpisodeData, stripCharacterImageUrls } from './workflowStore.storage';
+import { extractProjectData, extractEpisodeData, stripCharacterImageUrls, markEpisodeConfirmedGone } from './workflowStore.storage';
 import {
   persistWorkflowState,
   hasValidWorkflowData,
@@ -71,8 +71,35 @@ const episodeDataVersions = new Map<number, number>();
  * 用途：识别「本来有片段、这次却带着空数组来保存」的异常保存。
  * SaveGuard 的快照是全局单份且刷新即失效，挡不住刷新后的第一次保存
  * （生产事故：第1集 12 个片段被空数组载荷物理删除）。
+ *
+ * ⚠️ 键必须是 **projectId:episodeNumber**（2026-11-21 复审 #5）：
+ *   旧实现只按分集号做键（`Map<number, number>`）⇒ **不区分项目、且全文件无任何 clear**
+ *   ⇒ 项目 A 的第 1 集保存过 12 个片段 → 切到项目 B 的第 1 集（尚无片段）
+ *   ⇒ knownCount=12 ⇒ 判「片段数由 12 变为 0」⇒ **拒绝保存**（静默拒存）
+ *   ⇒ 手动保存与自动保存双双失败、allSaved=false ⇒ 本地缓存也不写
+ *   ⇒ 用户在该集写的剧本/梗概**刷新即丢**。
  */
-const knownFragmentCounts = new Map<number, number>();
+const knownFragmentCounts = new Map<string, number>();
+
+/** 片段数基准的键：项目 + 分集号 */
+const fragmentCountKey = (
+  projectId: string | undefined,
+  episodeNumber: number,
+): string => `${projectId ?? 'unknown'}:${episodeNumber}`;
+
+/**
+ * 清除某集「上次成功保存的片段数」基准
+ *
+ * 必须在两处调用（否则同号分集重建后仍被旧基准拦住）：
+ * · 删除分集成功
+ * · 新建分集（同号重建）
+ */
+export function clearKnownFragmentCount(
+  projectId: string | undefined,
+  episodeNumber: number,
+): void {
+  knownFragmentCounts.delete(fragmentCountKey(projectId, episodeNumber));
+}
 
 /** 取当前 store 指向的分集号（用于无参调用的兜底） */
 function getCurrentEpisodeNumberSafe(): number {
@@ -117,6 +144,11 @@ async function saveWithRetry<T>(
     retryOnConflict?: boolean;
     onBeforeRetry?: () => Promise<void | boolean>;
     silentConflict?: boolean;
+    /**
+     * 最终失败时的钩子（2026-11-21 复审 #6）：用于识别「404 = 服务端确认该集已不存在」
+     * ⇒ 登记 confirmed-gone ⇒ 后续对账把该集从清单剔除。
+     */
+    onError?: (err: unknown) => void;
   },
 ): Promise<T | null> {
   const retryOnConflict = options?.retryOnConflict !== false;
@@ -148,6 +180,15 @@ async function saveWithRetry<T>(
         continue;
       }
       break;
+    }
+  }
+
+  // 最终失败：把错误交给调用方的钩子（如 404 → confirmed-gone 登记）
+  if (options?.onError) {
+    try {
+      options.onError(lastError);
+    } catch (hookErr) {
+      console.warn(`[workflowStore] ${label} 失败钩子执行异常:`, hookErr);
     }
   }
 
@@ -432,136 +473,163 @@ export async function saveEpisodeData(
     // SaveGuard 的快照是**全局单份 + 仅会话内**，刷新后即失效，
     // 于是「本该有 12 个片段的集，保存时却带着空数组」这种异常保存会被放行
     // （生产事故：第1集 12 个片段被空数组载荷删除）。
-    // 这里按分集记住「上次成功保存的片段数」：由 N>0 变 0 且没有显式清空意图
-    // → 拒绝保存（真正的清空走 episodesIntent='clear'）。
+    // 这里按**项目+分集**记住「上次成功保存的片段数」：由 N>0 变 0 且没有显式清空意图
+    // → 不发 episodes 段（服务端片段保持不动）。
     const fragCount = Array.isArray(episodeData.episodes) ? episodeData.episodes.length : 0;
-    const knownCount = knownFragmentCounts.get(episodeNumber);
+    const knownCount = knownFragmentCounts.get(
+      fragmentCountKey(projectId, episodeNumber),
+    );
     const isClearIntent = episodeData.episodesIntent === 'clear';
-    if (fragCount === 0 && !isClearIntent && typeof knownCount === 'number' && knownCount > 0) {
+    const fragmentDropBlocked =
+      fragCount === 0 &&
+      !isClearIntent &&
+      typeof knownCount === 'number' &&
+      knownCount > 0;
+    if (fragmentDropBlocked) {
       console.error(
-        `[saveEpisodeData] 拒绝保存：第${episodeNumber}集片段数由 ${knownCount} 变为 0（无清空意图）`,
+        `[saveEpisodeData] 拦截分集数据保存：第${episodeNumber}集片段数由 ${knownCount} 变为 0（无清空意图）` +
+          `⇒ 不发 episodes 段（服务端片段保持不动）；本集其余内容（剧本/梗概）继续保存`,
       );
-      return false;
-    }
-
-    console.log('[导入诊断-E] saveEpisodeData', { episodeNumber, episodeId, dataEps: episodeData.episodes?.length, stateEps: state.episodes?.length, hasDerive: episodeData.episodes?.some((e:any)=>e.title?.includes('衍生')), titles: episodeData.episodes?.map((e:any)=>e.title) });
-    const result = await saveWithRetry(
-      '分集数据',
-      () =>
-        projectSyncApi.saveDramaEpisodeData(episodeId!, {
-          data: episodeData,
-          // 版本基准按分集取（2026-11-15）：全局单份基准会让「用第2集的版本号
-          // 写第1集的行」必然 409，而 409 后的自动重试会把拦截变成盲写
-          expectedVersion: getEpisodeDataVersion(episodeNumber),
-        }),
-      {
-        // 409 时先重新拉取服务端版本号再重试：新建分集后本地可能残留上一集的
-        // 版本基准（如 v88 对服务端 v1），属于本地基准过期，刷新后即可保存成功；
-        // 刷新后仍 409 才是真实跨端冲突，走 conflictCallback（自动保存来源静默抑制）
-        retryOnConflict: true,
-        silentConflict: options?.silentConflict,
-        onBeforeRetry: async () => {
-          // 重试前重新自证载荷归属：归属不符说明这次保存本来就不该发生，
-          // 刷新版本号再重发只会把错误载荷写进别人的行（生产事故的一环）
-          const liveOwner = (getWorkflowStoreSync()?.getState() as any)?.episodeDataOwner;
-          if (typeof liveOwner === 'number' && liveOwner > 0 && liveOwner !== episodeNumber) {
-            throw new Error(
-              `[saveEpisodeData] 拒绝重试：载荷归属第${liveOwner}集 ≠ 目标第${episodeNumber}集`,
-            );
-          }
-          const res = await projectSyncApi.getDramaEpisode(episodeId!);
-          // 响应层级：unpack 后为 { success, data: { episode, episodeData, scenes } }
-          const freshVersion =
-            (res as any)?.data?.episodeData?.version ??
-            (res as any)?.data?.data?.episodeData?.version;
-          if (typeof freshVersion === 'number') {
-            console.warn(
-              `[saveEpisodeData] 409 后刷新版本基准: ${getEpisodeDataVersion(episodeNumber)} -> ${freshVersion}`,
-            );
-            setEpisodeDataVersion(freshVersion, episodeNumber);
-          } else {
-            console.warn(
-              `[saveEpisodeData] 409 后未能取到服务端版本号（响应结构异常），不刷新基准`,
-            );
-          }
-          // ===== 保护服务端「正在生成中」的片段（2026-11-18，关键）=====
-          // 409 = 本页载荷已陈旧（另一标签页/另一端先保存过）。旧逻辑刷新版本号后
-          // **原样重发陈旧载荷** → 静默覆盖对方的修改。实测形态（build 环境）：
-          //   标签页A 点「重新生成」→ 服务端片段状态=生成中(视频URL已清空)；
-          //   标签页B（同一集、内存是旧快照）保存 → 409 → 刷新版本号 → 原样重发
-          //   → 服务端片段被覆盖回「旧视频 + 旧 videoTaskId」；
-          //   标签页A 随后整集重载 → 旧视频复活 → 在途任务被 reconcile 用旧视频
-          //   误判完成（用户观感：重新生成直接生成成功、另一个片段的任务也结束）。
-          // 规则：服务端该片段处于生成中(videoTaskStatus='processing')而本地不是
-          //   → 本次保存**不得改动**该片段的视频运行期字段，保留服务端版本。
-          //   （只保护视频运行期字段，脚本/分镜等其他编辑仍按本页保存。）
-          try {
-            const serverEpisodeData =
-              (res as any)?.data?.episodeData?.data ??
-              (res as any)?.data?.data?.episodeData?.data;
-            const serverEpisodes = Array.isArray(serverEpisodeData?.episodes)
-              ? serverEpisodeData.episodes
-              : [];
-            const localEpisodes = Array.isArray(episodeData.episodes) ? episodeData.episodes : [];
-            let protectedCount = 0;
-            for (const srvEp of serverEpisodes) {
-              if (!srvEp?.id) continue;
-              if (srvEp.videoTaskStatus !== 'processing') continue; // 服务端不在生成中 → 无需保护
-              const localEp = localEpisodes.find((e: any) => e?.id === srvEp.id);
-              if (!localEp) continue; // 本地没有该片段：不凭空新增
-              if (localEp.videoTaskStatus === 'processing') continue; // 本地也在生成中 → 以本地为准
-              // ★ 本地已经是**同一任务**的完成结果 → 必须以本地为准（复核发现）：
-              //   完成写回只清 videoTaskStatus、保留 videoTaskId → 本地(有视频+同一
-              //   videoTaskId)与服务端的「生成中」快照指向同一次生成，本地是**更新的**结果。
-              //   若此时用服务端的「生成中」覆盖本地 → 刚生成的视频被回滚成「生成中且无视频」
-              //   → 产物丢失（服务端保存的是「生成中」状态，刷新后片段回到空视频）。
-              const srvTaskId = srvEp.videoTaskId;
-              const localTaskId = localEp.videoTaskId;
-              if (
-                localEp.generatedVideoUrl &&
-                srvTaskId &&
-                localTaskId &&
-                srvTaskId === localTaskId
-              ) {
-                console.warn(
-                  `[saveEpisodeData] 409 重试：片段 ${srvEp.id} 本地已是同一任务(${String(srvTaskId).slice(0, 8)})的完成结果，保留本地视频（不回滚为服务端「生成中」）`,
-                );
-                continue;
-              }
-              localEp.generatedVideoUrl = srvEp.generatedVideoUrl;
-              localEp.generatedVideoAssetId = srvEp.generatedVideoAssetId;
-              localEp.videoTaskId = srvEp.videoTaskId;
-              localEp.videoTaskStatus = srvEp.videoTaskStatus;
-              localEp.videoTaskError = srvEp.videoTaskError;
-              localEp.isGenerating = srvEp.isGenerating;
-              localEp.videoGenerationProgress = srvEp.videoGenerationProgress;
-              localEp.generatedVideos = Array.isArray(srvEp.generatedVideos)
-                ? srvEp.generatedVideos
-                : localEp.generatedVideos; // 服务端没有历史数组时保留本地（不因 undefined 抹掉历史）
-              protectedCount++;
+      // ⚠️ 只拦截 **episodes 段**，不连带跳过剧本保存（2026-11-21 复审 #5）：
+      //   旧实现直接 `return false` ⇒ 连剧本/梗概也保存不了 ⇒ allSaved=false
+      //   ⇒ 本地缓存也不写 ⇒ 用户在该集写的剧本/梗概**刷新即丢**。
+      //   ⚠️ 但 episodeSaved 仍为 false ⇒ allSaved=false ⇒ **不写本地缓存**：
+      //   本地缓存是导出链路的**优先源**（useWorkflowSync.ts:403 缓存优先、服务端兜底），
+      //   写入 episodes:[] 会让导出丢掉服务端那 12 个片段。
+      episodeSaved = false;
+    } else {
+      console.log('[导入诊断-E] saveEpisodeData', { episodeNumber, episodeId, dataEps: episodeData.episodes?.length, stateEps: state.episodes?.length, hasDerive: episodeData.episodes?.some((e:any)=>e.title?.includes('衍生')), titles: episodeData.episodes?.map((e:any)=>e.title) });
+      const result = await saveWithRetry(
+        '分集数据',
+        () =>
+          projectSyncApi.saveDramaEpisodeData(episodeId!, {
+            data: episodeData,
+            // 版本基准按分集取（2026-11-15）：全局单份基准会让「用第2集的版本号
+            // 写第1集的行」必然 409，而 409 后的自动重试会把拦截变成盲写
+            expectedVersion: getEpisodeDataVersion(episodeNumber),
+          }),
+        {
+          // ⚠️ 404 = 服务端**权威确认**「该集已不存在」（别的端删了 / 本地 id 陈旧）
+          //   ⇒ 登记 confirmed-gone ⇒ 后续对账从清单里剔除（#6）
+          //   否则该集号永久留在 tab 栏 ⇒ 用户点进去 404、保存也 404
+          //   ⇒ allSaved=false ⇒ 本地缓存不写 ⇒ **切集时内存里的编辑被整体覆盖，编辑彻底丢失**。
+          onError: (err) => {
+            const status = (err as any)?.status;
+            if (status === 404) {
+              markEpisodeConfirmedGone(projectId, episodeNumber);
             }
-            if (protectedCount > 0) {
-              console.warn(
-                `[saveEpisodeData] 409 重试：保留服务端 ${protectedCount} 个「生成中」片段的视频运行期状态（防跨标签页旧快照覆盖正在生成的片段）`,
+          },
+          // 409 时先重新拉取服务端版本号再重试：新建分集后本地可能残留上一集的
+          // 版本基准（如 v88 对服务端 v1），属于本地基准过期，刷新后即可保存成功；
+          // 刷新后仍 409 才是真实跨端冲突，走 conflictCallback（自动保存来源静默抑制）
+          retryOnConflict: true,
+          silentConflict: options?.silentConflict,
+          onBeforeRetry: async () => {
+            // 重试前重新自证载荷归属：归属不符说明这次保存本来就不该发生，
+            // 刷新版本号再重发只会把错误载荷写进别人的行（生产事故的一环）
+            const liveOwner = (getWorkflowStoreSync()?.getState() as any)?.episodeDataOwner;
+            if (typeof liveOwner === 'number' && liveOwner > 0 && liveOwner !== episodeNumber) {
+              throw new Error(
+                `[saveEpisodeData] 拒绝重试：载荷归属第${liveOwner}集 ≠ 目标第${episodeNumber}集`,
               );
             }
-          } catch (mergeErr: any) {
-            console.warn(`[saveEpisodeData] 生成中片段保护计算失败（不影响保存）: ${mergeErr?.message}`);
-          }
+            const res = await projectSyncApi.getDramaEpisode(episodeId!);
+            // 响应层级：unpack 后为 { success, data: { episode, episodeData, scenes } }
+            const freshVersion =
+              (res as any)?.data?.episodeData?.version ??
+              (res as any)?.data?.data?.episodeData?.version;
+            if (typeof freshVersion === 'number') {
+              console.warn(
+                `[saveEpisodeData] 409 后刷新版本基准: ${getEpisodeDataVersion(episodeNumber)} -> ${freshVersion}`,
+              );
+              setEpisodeDataVersion(freshVersion, episodeNumber);
+            } else {
+              console.warn(
+                `[saveEpisodeData] 409 后未能取到服务端版本号（响应结构异常），不刷新基准`,
+              );
+            }
+            // ===== 保护服务端「正在生成中」的片段（2026-11-18，关键）=====
+            // 409 = 本页载荷已陈旧（另一标签页/另一端先保存过）。旧逻辑刷新版本号后
+            // **原样重发陈旧载荷** → 静默覆盖对方的修改。实测形态（build 环境）：
+            //   标签页A 点「重新生成」→ 服务端片段状态=生成中(视频URL已清空)；
+            //   标签页B（同一集、内存是旧快照）保存 → 409 → 刷新版本号 → 原样重发
+            //   → 服务端片段被覆盖回「旧视频 + 旧 videoTaskId」；
+            //   标签页A 随后整集重载 → 旧视频复活 → 在途任务被 reconcile 用旧视频
+            //   误判完成（用户观感：重新生成直接生成成功、另一个片段的任务也结束）。
+            // 规则：服务端该片段处于生成中(videoTaskStatus='processing')而本地不是
+            //   → 本次保存**不得改动**该片段的视频运行期字段，保留服务端版本。
+            //   （只保护视频运行期字段，脚本/分镜等其他编辑仍按本页保存。）
+            try {
+              const serverEpisodeData =
+                (res as any)?.data?.episodeData?.data ??
+                (res as any)?.data?.data?.episodeData?.data;
+              const serverEpisodes = Array.isArray(serverEpisodeData?.episodes)
+                ? serverEpisodeData.episodes
+                : [];
+              const localEpisodes = Array.isArray(episodeData.episodes) ? episodeData.episodes : [];
+              let protectedCount = 0;
+              for (const srvEp of serverEpisodes) {
+                if (!srvEp?.id) continue;
+                if (srvEp.videoTaskStatus !== 'processing') continue; // 服务端不在生成中 → 无需保护
+                const localEp = localEpisodes.find((e: any) => e?.id === srvEp.id);
+                if (!localEp) continue; // 本地没有该片段：不凭空新增
+                if (localEp.videoTaskStatus === 'processing') continue; // 本地也在生成中 → 以本地为准
+                // ★ 本地已经是**同一任务**的完成结果 → 必须以本地为准（复核发现）：
+                //   完成写回只清 videoTaskStatus、保留 videoTaskId → 本地(有视频+同一
+                //   videoTaskId)与服务端的「生成中」快照指向同一次生成，本地是**更新的**结果。
+                //   若此时用服务端的「生成中」覆盖本地 → 刚生成的视频被回滚成「生成中且无视频」
+                //   → 产物丢失（服务端保存的是「生成中」状态，刷新后片段回到空视频）。
+                const srvTaskId = srvEp.videoTaskId;
+                const localTaskId = localEp.videoTaskId;
+                if (
+                  localEp.generatedVideoUrl &&
+                  srvTaskId &&
+                  localTaskId &&
+                  srvTaskId === localTaskId
+                ) {
+                  console.warn(
+                    `[saveEpisodeData] 409 重试：片段 ${srvEp.id} 本地已是同一任务(${String(srvTaskId).slice(0, 8)})的完成结果，保留本地视频（不回滚为服务端「生成中」）`,
+                  );
+                  continue;
+                }
+                localEp.generatedVideoUrl = srvEp.generatedVideoUrl;
+                localEp.generatedVideoAssetId = srvEp.generatedVideoAssetId;
+                localEp.videoTaskId = srvEp.videoTaskId;
+                localEp.videoTaskStatus = srvEp.videoTaskStatus;
+                localEp.videoTaskError = srvEp.videoTaskError;
+                localEp.isGenerating = srvEp.isGenerating;
+                localEp.videoGenerationProgress = srvEp.videoGenerationProgress;
+                localEp.generatedVideos = Array.isArray(srvEp.generatedVideos)
+                  ? srvEp.generatedVideos
+                  : localEp.generatedVideos; // 服务端没有历史数组时保留本地（不因 undefined 抹掉历史）
+                protectedCount++;
+              }
+              if (protectedCount > 0) {
+                console.warn(
+                  `[saveEpisodeData] 409 重试：保留服务端 ${protectedCount} 个「生成中」片段的视频运行期状态（防跨标签页旧快照覆盖正在生成的片段）`,
+                );
+              }
+            } catch (mergeErr: any) {
+              console.warn(`[saveEpisodeData] 生成中片段保护计算失败（不影响保存）: ${mergeErr?.message}`);
+            }
+          },
         },
-      },
-    );
-    episodeSaved = result !== null;
-    // 保存成功：用后端返回的新版本号更新本地基准。
-    // 注意 saveDramaEpisodeData 经 unpack 返回 { success, data: 实体 }，version 在 data 层
-    // （读错层级会导致基准永不更新，下一次保存带着过期版本必 409）
-    const savedVersion = (result as any)?.data?.version;
-    if (episodeSaved && result && typeof savedVersion === 'number') {
-      setEpisodeDataVersion(savedVersion, episodeNumber);
-    }
-    // 记住本集「已保存的片段数」（会话内），供下一次保存做骤降拦截
-    if (episodeSaved) {
-      knownFragmentCounts.set(episodeNumber, fragCount);
+      );
+      episodeSaved = result !== null;
+      // 保存成功：用后端返回的新版本号更新本地基准。
+      // 注意 saveDramaEpisodeData 经 unpack 返回 { success, data: 实体 }，version 在 data 层
+      // （读错层级会导致基准永不更新，下一次保存带着过期版本必 409）
+      const savedVersion = (result as any)?.data?.version;
+      if (episodeSaved && result && typeof savedVersion === 'number') {
+        setEpisodeDataVersion(savedVersion, episodeNumber);
+      }
+      // 记住本集「已保存的片段数」（会话内），供下一次保存做骤降拦截
+      if (episodeSaved) {
+        knownFragmentCounts.set(
+          fragmentCountKey(projectId, episodeNumber),
+          fragCount,
+        );
+      }
     }
   }
 

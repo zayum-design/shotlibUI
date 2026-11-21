@@ -271,8 +271,19 @@ export class PromptLoaderService {
     if (!sharedVars) return template;
     let result = template;
     for (const [varName, sharedPath] of Object.entries(sharedVars)) {
-      const content = this.loadSharedTemplate(sharedPath);
       const regex = new RegExp(`{{\\s*${varName}\\s*}}`, 'g');
+      // ⚠️ 注册表声明了共享变量，但模板里**没有对应占位符** ⇒ 该共享合同本次根本没注入
+      //   （replace 是 no-op，且不报错 ⇒ 静默失效）。
+      //   真实发生过：episode-prompt-review 声明了 directingCore，模板只有 {{shotLanguage}}
+      //   ⇒ 审阅模型被指向一份**根本没注入**的《导演核心协议》（模板正文却引用它的「对白容量口径」）。
+      //   ⇒ 这里打 warn，让「声明了却没注入」可见。
+      if (!regex.test(result)) {
+        console.warn(
+          `[PromptLoaderService] 共享变量 ${varName}（${sharedPath}）在模板中没有对应占位符 {{${varName}}} ⇒ 该共享合同本次未注入`,
+        );
+        continue;
+      }
+      const content = this.loadSharedTemplate(sharedPath);
       result = result.replace(regex, content);
     }
     return result;

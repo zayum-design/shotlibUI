@@ -117,8 +117,11 @@ export class ImageAssetService {
    * 资产分类（category）按 asset_type 推导：视频类资产（*_video）归 video_asset，
    * 音色类资产（*_voice）归 voice_asset，与图片（image_asset）平级，其余归 image_asset。
    * instant/generate 项目表无 category 列（asset_type 即分类），本推导仅用于 drama/mv2/ad2。
+   *
+   * ⚠️ public：ai-asset-proxy 的「重新生成覆盖」链需要用它校验**覆盖目标的类别**
+   *   （图片生成不得覆盖视频资产 —— 同名对象被覆盖后视频彻底损坏且不可回滚）。
    */
-  private categoryForAssetType(assetType: string): string {
+  categoryForAssetType(assetType: string): string {
     if (assetType && assetType.endsWith('_video')) return 'video_asset';
     if (assetType && assetType.endsWith('_voice')) return 'voice_asset';
     return 'image_asset';

@@ -9,6 +9,7 @@ import {
   flush as flushSave,
   setEpisodeDataVersion,
   getUnsavedChanges,
+  clearKnownFragmentCount,
 } from '@/modules/create/drama/workflow/stores/workflowStore.sync.save';
 import {
   loadWorkflowFromServer,
@@ -17,7 +18,15 @@ import {
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { isEpisodeInRunningBatchQueue } from '@/modules/create/drama/workflow/stores/workflowStore.batchVideoQueue';
 import { userStorage } from '@/shared/utils/userScopedStorage';
-import { clearEpisodeStorage, markEpisodeDeleted, unmarkEpisodeDeleted, isEpisodeTombstoned, WORKFLOW_TAB_ID } from '@/modules/create/drama/workflow/stores/workflowStore.storage';
+import {
+  clearEpisodeStorage,
+  markEpisodeDeleted,
+  unmarkEpisodeDeleted,
+  isEpisodeTombstoned,
+  clearEpisodeConfirmedGone,
+  getConfirmedGoneEpisodes,
+  WORKFLOW_TAB_ID,
+} from '@/modules/create/drama/workflow/stores/workflowStore.storage';
 import { saveGuard } from '@/modules/create/drama/workflow/utils/workflowSaveGuard';
 import { message } from '../../../../../shared/utils/message';
 
@@ -245,6 +254,39 @@ export function useEpisodeManager(
           // 墓碑集的 id 一并剔除（否则幽灵 id 留在缓存里）
           for (const n of tombstoned) {
             delete mergedIdMap[n];
+          }
+          // ===== 「服务端已确认不存在」的集（2026-11-21 复审 #6 + S2）=====
+          // 保存时后端 404 = 服务端**权威确认**「该集已不存在」⇒ 标记 ⇒ 这里剔除。
+          //
+          // ⚠️ **顺序陷阱**（S2）：上面对账循环已把服务端 id 写进 mergedIdMap，
+          //   若无脑 `delete mergedIdMap[n]`，会把**服务端权威的 id 也删掉**
+          //   ⇒ 清单里有这一集、但没有 id ⇒ 后续保存走 ensureDramaEpisode 兜底
+          //   ⇒ 可能重复建行。
+          // ⚠️ **更要紧的是不能无条件剔除**（复审 R2）：本机 id 陈旧时保存会 404，
+          //   但服务端**可能仍有同号集**（别的端重建过）⇒ 无条件剔除会让用户
+          //   失去一个**仍然存在**的分集。
+          // ⇒ 只有「服务端清单里也没有」的集才算真删除；服务端有 ⇒ 保留并改用服务端新 id。
+          const confirmedGone = getConfirmedGoneEpisodes(pid);
+          const trulyGone = new Set(
+            Array.from(confirmedGone).filter((n) => !serverIdMap[n]),
+          );
+          const rebuilt = Array.from(confirmedGone).filter((n) => serverIdMap[n]);
+          if (rebuilt.length > 0) {
+            console.warn(
+              `[useEpisodeManager] 服务端已有同号集（别的端重建过）⇒ 保留并改用服务端 id: [${rebuilt.join(',')}]`,
+            );
+            // 服务端有 ⇒ 标记作废（该集又存在了）
+            for (const n of rebuilt) clearEpisodeConfirmedGone(pid, n);
+          }
+          if (trulyGone.size > 0) {
+            console.warn(
+              `[useEpisodeManager] 分集清单对账剔除服务端已确认删除的集: [${Array.from(trulyGone).join(',')}]`,
+            );
+            for (const n of trulyGone) {
+              const idx = mergedNumbers.indexOf(n);
+              if (idx >= 0) mergedNumbers.splice(idx, 1);
+              delete mergedIdMap[n];
+            }
           }
           // 对账差异日志：本地缺集（后端有本地没有）= 分集"消失"的根因信号
           const missingLocal = serverNumbers.filter((n) => !localNumbers.includes(n));
@@ -726,6 +768,12 @@ export function useEpisodeManager(
                       // 真正的删除失败必须中止：否则本地已移除而后端残留，
                       // 新建同号分集时后端幂等接口会返回旧行，旧数据借服务端复活
                       console.error('[handleDeleteEpisode] 后端分集删除失败:', e);
+                      // ⚠️ 墓碑必须**回滚**（2026-11-21 复审 #7）：
+                      //   markEpisodeDeleted 是在调用后端删除**之前**登记的；
+                      //   删除失败后不回滚 ⇒ 墓碑把该集永久剔除出清单
+                      //   （墓碑 TTL 30 分钟，但清单已被对账改写成不含该集 ⇒ 不可逆）
+                      //   ⇒ 该集从 tab 消失、后端数据还在 ⇒ 孤儿。
+                      unmarkEpisodeDeleted(pid, episodeNumber);
                       message.error('后端分集删除失败，已取消删除，请重试');
                       return;
                     }
@@ -743,6 +791,8 @@ export function useEpisodeManager(
                         console.log(`[handleDeleteEpisode] 后端分集已删除: ${retryId}`);
                       } catch (e2) {
                         console.error('[handleDeleteEpisode] 后端分集删除失败:', e2);
+                        // ⚠️ 墓碑回滚（2026-11-21 复审 #7）——同上
+                        unmarkEpisodeDeleted(pid, episodeNumber);
                         message.error('后端分集删除失败，已取消删除，请重试');
                         return;
                       }
@@ -766,6 +816,11 @@ export function useEpisodeManager(
                 } catch (e) {
                   console.error('删除分集缓存失败:', e);
                 }
+                // 清除「上次成功保存的片段数」基准（#5）：
+                //   不清 ⇒ 同号重建的新集会被旧基准判成「片段数由 N 变为 0」⇒ 静默拒存
+                clearKnownFragmentCount(pid, episodeNumber);
+                // 清除「服务端已确认不存在」标记（#6）：本机删的集不该再带这个标记
+                clearEpisodeConfirmedGone(pid, episodeNumber);
                 // 广播「分集已删除」：其它标签页/窗口据此清本地缓存 + 刷新分集清单，
                 // 否则它们的旧缓存仍在，刷新后旧分集内容会复活。
                 // 跨标签页由 projectTabGuard 转 BroadcastChannel（window 事件只在
@@ -1073,6 +1128,10 @@ export function useEpisodeManager(
       // 解除「该集刚被删除」标记：新建同号分集后它不再是「已删除」，
       // 否则 beforeunload 会跳过它的缓存回写（刷新后新分集数据丢失）
       unmarkEpisodeDeleted(pid, newEpisodeNumber);
+      // 同号重建 ⇒ 清除「服务端已确认不存在」标记（#6）与「上次成功保存的片段数」基准（#5）：
+      //   否则同号新集会被旧基准判成「片段数由 N 变为 0」⇒ 静默拒存（#5）
+      clearEpisodeConfirmedGone(pid, newEpisodeNumber);
+      clearKnownFragmentCount(pid, newEpisodeNumber);
       const newState = useWorkflowStore.getState();
       try {
         await saveToServer(newState, newEpisodeNumber);

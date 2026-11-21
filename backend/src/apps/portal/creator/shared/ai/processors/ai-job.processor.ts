@@ -153,6 +153,10 @@ interface RegenerateViewJobData {
   index: string;
   model?: string;
   globalPrompt?: string;
+  /** 画风锚（step1 画风）：渲染方式判定 + 提示词置尾都依赖它（2026-11-21 复审 M2） */
+  styleHint?: string;
+  /** 用户描述（槽位 prompt）：重生成链此前完全没传 ⇒ 出图只剩模板+globalPrompt */
+  imagePrompt?: string;
   aspectRatio?: string;
   memberId?: number;
   projectType?: string;
@@ -899,6 +903,8 @@ export class AiJobProcessor {
       index,
       model,
       globalPrompt,
+      styleHint,
+      imagePrompt,
       aspectRatio,
       memberId,
       projectId,
@@ -914,6 +920,10 @@ export class AiJobProcessor {
         {
           model,
           globalPrompt,
+          // ⚠️ 出队重建 body 时必须带上 styleHint/imagePrompt（2026-11-21 复审 M2）：
+          //   漏掉 ⇒ 异步路径判定回落写实模板 + 用户描述丢失。
+          styleHint,
+          imagePrompt,
           aspectRatio,
         },
         memberId,

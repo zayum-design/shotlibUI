@@ -105,6 +105,15 @@ describe('PromptLoaderService', () => {
       const b = loader.loadPromptTemplate('drama', 'drama/episode-generation');
       expect(b).toBe(a);
     });
+
+    it('审阅链注入导演核心协议（2026-11-21 复审 M6：注册表声明了 directingCore，模板曾缺占位符 ⇒ 共享合同静默未注入）', () => {
+      const tpl = loader.loadPromptTemplate('drama', 'drama/episode-prompt-review');
+      // 共享合同被真正注入（占位符已被替换，不是原文残留）
+      expect(tpl).not.toContain('{{directingCore}}');
+      expect(tpl).not.toContain('{{shotLanguage}}');
+      // 导演核心协议里有「对白容量口径」——审阅链要靠它核对
+      expect(tpl).toContain('对白容量口径');
+    });
   });
 
   describe('缓存按文件指纹失效', () => {

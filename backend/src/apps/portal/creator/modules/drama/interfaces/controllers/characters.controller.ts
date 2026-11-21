@@ -415,6 +415,10 @@ export class CharactersController {
           index,
           model: body.model,
           globalPrompt: body.globalPrompt,
+          // ⚠️ 画风锚必须随任务入队透传（2026-11-21 复审 M2）：
+          //   漏一处 ⇒ 异步路径的出图仍回落写实模板 ⇒ 动漫项目重生成出真人。
+          styleHint: body.styleHint,
+          imagePrompt: body.imagePrompt,
           aspectRatio: body.aspectRatio,
         },
         { jobId: randomUUID() },

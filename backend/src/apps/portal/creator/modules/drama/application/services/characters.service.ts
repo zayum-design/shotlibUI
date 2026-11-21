@@ -406,12 +406,54 @@ export class CharactersService {
   private static readonly STYLE_TAIL_RE =
     /([，,；;])\s*整体(?:画面)?呈(?!现)[^；;]*质感[^；;]*$/;
 
+  /**
+   * 风格词白名单（2026-11-21 复审 M3）
+   *
+   * 旧实现用 `STYLE_TAIL_RE` 的贪婪尾部 `[^；;]*$` 一刀切掉「质感」之后的**全部**内容
+   * ⇒ 同一句里跟在风格描述后面的**外观事实**被静默删除：
+   *   「…面部无明显疤痕、痣或胎记；整体呈韩漫条漫动漫画质感，线条精致，全彩高饱和」
+   *   → 剥完只剩「…面部无明显疤痕、痣或胎记；」——痣/疤痕/动作全丢（角色外观被改写）。
+   *
+   * 修法：剥之前先判「尾巴是不是**纯风格描述**」——
+   * 把「质感」之后的尾巴按 `[，,；;。]` 切成小句，**全部命中风格词白名单**才剥；
+   * 只要有一小句不含风格词（说明它写的是事实：痣/皱纹/疤痕/动作…）就**整段不剥**
+   * （宁可留旧风格尾缀，也不丢事实）。
+   */
+  private static readonly STYLE_WORD_RE =
+    /(质感|线条|描边|笔触|上色|渲染|光影|色温|色调|对比|饱和|柔光|硬光|暖调|冷调|暖色|冷色|赛璐璐|平涂|厚涂|写实|卡通|插画|漫画|动漫|胶片|颗粒|清晰|模糊|柔和|明快|暗沉|高光|阴影|精修|留白)/;
+
   private stripStyleTail(prompt: string): string {
     if (!prompt) return prompt;
-    const stripped = prompt.replace(
-      CharactersService.STYLE_TAIL_RE,
-      '$1',
-    );
+    const match = prompt.match(CharactersService.STYLE_TAIL_RE);
+    if (!match) return prompt;
+
+    // 取「整体呈…」之后的第一个「质感」之后的尾巴
+    const markerIdx = prompt.search(/[，,；;]\s*整体(?:画面)?呈(?!现)/);
+    const afterMarker = markerIdx >= 0 ? prompt.indexOf('质感', markerIdx) : -1;
+    if (afterMarker < 0) return prompt;
+    const tail = prompt.slice(afterMarker + '质感'.length);
+    // 尾巴里出现分号 ⇒ 「整体呈…」不是句尾的风格尾缀（与旧正则同口径）
+    if (tail.includes('；') || tail.includes(';')) return prompt;
+
+    // 尾巴按标点切小句：全部命中风格词白名单 ⇒ 判定为纯风格描述 ⇒ 可剥
+    const segments = tail
+      .split(/[，,；;。]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const isPureStyle =
+      segments.length > 0 &&
+      segments.every((s) => CharactersService.STYLE_WORD_RE.test(s));
+    if (!isPureStyle) {
+      console.log(
+        `[CharactersService] 风格尾缀含外观事实，保留不剥: ${prompt.slice(
+          afterMarker,
+          afterMarker + 60,
+        )}`,
+      );
+      return prompt;
+    }
+
+    const stripped = prompt.replace(CharactersService.STYLE_TAIL_RE, '$1');
     if (stripped !== prompt) {
       console.log(
         `[CharactersService] 剥离角色描述末尾风格尾缀: ${prompt.length}字 → ${stripped.length}字`,
@@ -499,7 +541,14 @@ export class CharactersService {
   } {
     const modelId = body.model || this.getDefaultImageModelId();
     // 渲染风格判定一次算好:模板段选择与写实锚点剥离共用同一信号
-    const kind = this.detectRenderKind(body.globalPrompt, body.imagePrompt);
+    // ⚠️ styleHint（step1 画风锚点）必须参与渲染方式判定（2026-11-21 复审 M2）：
+    //   只看 globalPrompt/imagePrompt 时，globalPrompt 通道在剥离旧风格尾缀后
+    //   可能不含任何动漫信号词 ⇒ 判定回落 photo ⇒ 动漫项目出真人写实图。
+    const kind = this.detectRenderKind(
+      body.globalPrompt,
+      body.imagePrompt,
+      body.styleHint,
+    );
     // 按厂商标准化:无负面词通道的厂商(ComfyUI/阿里云部分变体)先剔除模板内嵌负面词行
     const basePrompt = this.stripInlineNegativeFromTemplate(
       this.pickTemplate('FULLBODY', kind).replace('{{variation}}', '1'),
@@ -551,7 +600,12 @@ export class CharactersService {
   } {
     const modelId = body.model || this.getDefaultImageModelId();
     // 渲染风格判定一次算好:模板段选择与写实锚点剥离共用同一信号
-    const kind = this.detectRenderKind(body.globalPrompt, body.imagePrompt);
+    // ⚠️ styleHint 参与渲染方式判定（2026-11-21 复审 M2）——见 buildViewsGenerationSpec 的说明
+    const kind = this.detectRenderKind(
+      body.globalPrompt,
+      body.imagePrompt,
+      body.styleHint,
+    );
     // 按厂商标准化:无负面词通道的厂商(ComfyUI/阿里云部分变体)先剔除模板内嵌负面词行
     // 动漫项目切平行段（写实"毛孔/原相机"硬约束在 2D 段换赛璐璐平涂、3D 段换卡通渲染要求）
     const basePrompt = this.stripInlineNegativeFromTemplate(
@@ -563,7 +617,18 @@ export class CharactersService {
       false,
       this.modelMetadataService.getReferenceNoteStyle(modelId),
     );
-    const userImagePrompt = sanitizeUserPrompt(body.imagePrompt, '重新生成提示词');
+    // ⚠️ 画风片段必须进重生成提示词（2026-11-21 复审 M2）：
+    //   重生成链路此前**完全没有**画风锚（既没进渲染方式判定，也没进提示词片段）
+    //   ⇒ 同一角色的「首次生成」是三渲二、「重新生成」出写实真人（一个角色两种画风）。
+    const styleFragment = this.buildStyleHintFragment(body.styleHint);
+    const rawUserImagePrompt = sanitizeUserPrompt(
+      body.imagePrompt,
+      '重新生成提示词',
+    );
+    // 有画风锚点时：剥离描述末尾的风格尾缀（它是上一次画风的产物，见 stripStyleTail）
+    const userImagePrompt = styleFragment
+      ? this.stripStyleTail(rawUserImagePrompt)
+      : rawUserImagePrompt;
     // 2026-10-22 起并入 globalPrompt（era.globalPrompt 画风词 + step1 子风格/画风 hint）：
     // 历史决策"不拼全局词防污染纯背景"废止——现 globalPrompt 已是画风锚（含"人物动漫写实化"类词），
     // 槽位 prompt（形象照契约）为纯服装描述，无风格词，缺此兜底则重生成出片脱离全片画风。
@@ -574,13 +639,13 @@ export class CharactersService {
     const safeUserImagePrompt = kind !== 'photo'
       ? this.stripPhotorealisticAnchors(userImagePrompt)
       : userImagePrompt;
-    const prompt = safeUserImagePrompt
-      ? safeGlobalPrompt
-        ? `${basePrompt}，${safeGlobalPrompt}，${safeUserImagePrompt}${note}`
-        : `${basePrompt}，${safeUserImagePrompt}${note}`
-      : safeGlobalPrompt
-        ? `${basePrompt}，${safeGlobalPrompt}${note}`
-        : `${basePrompt}${note}`;
+    // 画风片段置尾（权重最高）：模板 → 用户描述 → globalPrompt → **画风锚** → 硬约束尾注
+    const prompt = this.joinPromptParts(
+      basePrompt,
+      safeGlobalPrompt,
+      safeUserImagePrompt,
+      styleFragment,
+    ) + note;
     return {
       prompt,
       negativePrompt:
@@ -622,7 +687,12 @@ export class CharactersService {
     // 动漫项目切平行模板（写实硬约束→2D 赛璐璐 / 3D 卡通渲染质感要求）
     const portraitModelId = body.model || this.getDefaultImageModelId();
     // 渲染风格判定一次算好:模板文件选择与写实锚点剥离共用同一信号
-    const kind = this.detectRenderKind(body.globalPrompt, body.portraitPrompt);
+    // ⚠️ styleHint 参与渲染方式判定（2026-11-21 复审 M2）——见 buildViewsGenerationSpec 的说明
+    const kind = this.detectRenderKind(
+      body.globalPrompt,
+      body.portraitPrompt,
+      body.styleHint,
+    );
     const systemPrompt = this.stripInlineNegativeFromTemplate(
       this.pickPortraitPrompt('CHARACTER_PORTRAIT', kind),
       portraitModelId,
@@ -712,7 +782,11 @@ export class CharactersService {
       // 注入的画风尾缀)+globalPrompt(era+step1 hint,前端已传)——双信号防"角色提示词未
       // 重解析、尾缀缺失"时误走写实段。globalPrompt 仅作检测信号,仍不拼入 prompt
       // (2026-10-22 决策不变,纯面部特写不混装束/场景词)
-      const kind = this.detectRenderKind(avatarPrompt, body.globalPrompt);
+      const kind = this.detectRenderKind(
+        avatarPrompt,
+        body.globalPrompt,
+        body.styleHint,
+      );
       const systemPrompt = this.pickTemplate('AVATAR', kind);
       // 用户输入优先：模板描述与用户的角色描述冲突时，以用户描述为准
       // 动漫项目(2D/3D)剥离存量写实锚点:旧解析写死的"写实摄影质感/真实皮肤纹理/自然毛孔"尾缀

@@ -63,6 +63,22 @@ describe('MiniMaxAdapter transformRequest', () => {
     );
     expect(body.reasoning_effort).toBe('medium');
   });
+
+  it('流式不注入变体默认 reasoning_effort（2026-11-21 复审：深度思考端点要保持上游默认 max）', () => {
+    // 流式路径（streamProcess）会在 transformRequest 之前置 parameters.stream=true
+    const streamed = adapter.transformRequest(
+      makeRequest({ parameters: { stream: true } }),
+    );
+    expect(streamed.reasoning_effort).toBeUndefined();
+    // 非流式仍按变体默认注入（保输出预算的老行为不变）
+    const sync = adapter.transformRequest(makeRequest());
+    expect(sync.reasoning_effort).toBe('low');
+    // 业务显式传参在流式下仍然生效（显式优先于一切）
+    const explicit = adapter.transformRequest(
+      makeRequest({ parameters: { stream: true, reasoning_effort: 'high' } }),
+    );
+    expect(explicit.reasoning_effort).toBe('high');
+  });
 });
 
 describe('MiniMaxAdapter streamProcess（OpenAI 兼容 SSE）', () => {
@@ -142,6 +158,20 @@ describe('MiniMaxAdapter streamProcess（OpenAI 兼容 SSE）', () => {
       { type: 'reasoning', delta: '我在推理' },
       { type: 'content', delta: '正式回答' },
     ]);
+  });
+
+  it('[DONE] 落在 think 缓冲态时尾部不丢（2026-11-21 复审：未闭合 think 的尾巴会被静默丢弃）', async () => {
+    // <think> 打开后只有 3 个字（≤ HOLD=7）⇒ 分流器把尾巴**缓存**等下一片补齐
+    // 上游恰好在这里发 [DONE] ⇒ 旧实现直接 return（不 flush）⇒ 这 3 个字静默丢失
+    stubSse(
+      [
+        'data: {"choices":[{"delta":{"content":"<think>推理中"}}]}\n\n',
+        'data: [DONE]\n\n',
+      ].join(''),
+    );
+
+    const { events } = await collect(adapter.streamProcess(makeRequest()));
+    expect(events).toEqual([{ type: 'reasoning', delta: '推理中' }]);
   });
 
   it('上游断流（无 [DONE]）抛 UPSTREAM_STREAM_CUTOFF 且带诊断信息', async () => {

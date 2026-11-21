@@ -1716,7 +1716,22 @@ parseScript: async (options?: { replace?: boolean; deepThinking?: boolean }) => 
       .filter((c: any) => c.name);
 
     // 在 doGenerate 内部清空后续步骤数据，确保 preview dialog 提交后才执行
-    set({ isParsingScript: true, episodes: [] });
+    //
+    // ⚠️ 「重新分解剧本」（options.replace=true）必须同时置位 episodesClearRequest：
+    //   后端把「episodes 为空数组」判为 keep（**保留**既有片段），只有显式
+    //   episodesIntent:'clear' 才物理删除该集片段 ⇒ 不置位 ⇒ 旧片段与旧角色 id 复活
+    //   （UI 承诺「重新分解剧本将清空已生成的片段数据」）。
+    //   首次解析（replace 未传）不置位：那时本就没有片段，避免多发一个 clear 意图。
+    //
+    // ⚠️ 置位的同时**快照原 episodes**：解析失败时必须还原（见 catch 分支）——
+    //   否则「解析失败 + episodes=[] + clear 意图」会让下一次自动保存把服务端
+    //   **已有片段**清掉（用户看到「片段没了、剧本也没解析出来」，比不点更糟）。
+    const episodesBeforeParse = [...(get().episodes || [])];
+    set({
+      isParsingScript: true,
+      episodes: [],
+      ...(options?.replace ? { episodesClearRequest: true } : {}),
+    });
     const loading = useLoadingStore.getState();
     loading.show({ title: '正在分解剧本...', description: '请稍候，AI 正在解析角色和场景' });
     const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
@@ -2258,6 +2273,14 @@ parseScript: async (options?: { replace?: boolean; deepThinking?: boolean }) => 
       failTask(taskId, error.message || '解析失败');
       console.error('[parseScript] 解析失败:', error);
       message.error(error?.message || '解析剧本失败，请稍后重试');
+      // ⚠️ 解析失败 ⇒ 撤销「主动清空」意图并**还原片段**（2026-11-21 复审 R1/S3）：
+      //   否则残留的「episodes=[] + episodesClearRequest=true」会被下一次自动保存
+      //   发成 episodesIntent:'clear' ⇒ 服务端**已有片段被物理删除**，
+      //   而用户这次什么都没得到（比不点重新分解更糟）。
+      //   片段快照还原 ⇒ 界面继续显示原有片段（服务端也没被清）。
+      if (get().episodesClearRequest) {
+        set({ episodesClearRequest: false, episodes: episodesBeforeParse });
+      }
     } finally {
       set({ isParsingScript: false });
       loading.hide();
