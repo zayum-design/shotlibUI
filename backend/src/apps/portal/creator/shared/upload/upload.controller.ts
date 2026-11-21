@@ -4,14 +4,12 @@ import {
   UseInterceptors,
   UploadedFile,
   Body,
-  UseGuards,
 } from '@nestjs/common';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { diskStorage, memoryStorage } from 'multer';
 import { extname } from 'path';
 import { CurrentUser } from '@core/common/decorators/current-user.decorator';
-import { CreatorAwareJwtAuthGuard } from '@/guards/creator-aware-jwt-auth.guard';
 import { UploadService } from './upload.service';
 import { AiAssetProxyService } from './ai-asset-proxy.service';
 import { OrphanAssetCleanupService } from './orphan-asset-cleanup.service';
@@ -23,7 +21,7 @@ import { CleanupOrphanAssetsRequestDto } from './dto/cleanup-orphan-assets.dto';
 
 @ApiTags('upload')
 @Controller('api/creator')
-@UseGuards(CreatorAwareJwtAuthGuard)
+// 鉴权由根模块注册的全局 MemberJwtGuard 承担（原类级 @UseGuards 已移除，避免重复校验）
 export class UploadController {
   constructor(
     private readonly uploadService: UploadService,

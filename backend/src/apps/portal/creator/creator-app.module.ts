@@ -11,6 +11,7 @@ import { ProjectSyncModule } from '@/modules/workspace/project-sync/project-sync
 import { UploadModule } from './shared/upload/upload.module';
 import { CreatorLlmTaskModule } from './shared/task-history/creator-llm-task.module';
 import { MobileModule } from './modules/mobile/mobile.module';
+import { OssMobileSessionIssuer } from './modules/mobile/application/services/oss-mobile-session-issuer';
 import type { MobileHostResolver } from './modules/mobile/application/services/mobile-host-resolver';
 
 /**
@@ -44,9 +45,9 @@ class LanMobileHostResolver implements MobileHostResolver {
  * CREATOR_EXTRA_MODEL_CONFIG_DIRS 注入 ModelConfigService)。商业版无该目录,
  * 注册自动跳过,不影响商业版构建。
  *
- * MobileModule(手机扫码免登票据)以默认 Noop 会话签发注册:开源版无商业版
- * mobile-bridge 的真实登录态签发实现,兑换票据将返回 SESSION_FAILED,
- * 手机页自动回退为「已有登录态探测 → 跳登录页」,不影响其他功能。
+ * MobileModule(手机扫码免登票据)以 OssMobileSessionIssuer 签发会话:
+ * 开源版已启用全站强制登录,手机端必须持有会员票据才能访问 creator 接口,
+ * 故票据兑换成功后签发 scope=member 的会员票据并种 member_token cookie。
  */
 @Module({})
 export class CreatorAppModule {
@@ -63,8 +64,12 @@ export class CreatorAppModule {
       ProjectSyncModule,
       UploadModule,
       CreatorLlmTaskModule,
-      // 手机扫码免登票据(Noop 会话签发,见文件头注释;扫码主机解析局域网 IP)
-      MobileModule.register({ hostResolver: LanMobileHostResolver }),
+      // 手机扫码免登票据(会话签发 OssMobileSessionIssuer:签发会员票据+种 member_token cookie;
+      // 全站强制登录后手机端必须带登录态,否则 creator 接口全部 401;扫码主机解析局域网 IP)
+      MobileModule.register({
+        hostResolver: LanMobileHostResolver,
+        sessionIssuer: OssMobileSessionIssuer,
+      }),
     ];
 
     return {

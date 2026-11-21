@@ -1,10 +1,12 @@
 /**
- * 开源版应用根组件（由 oss-sync 整文件替换）
+ * 开源版应用根组件
  *
  * 与商业版的差异：
  * - 无 projectId 时渲染开源版短剧项目入口页（DramaEntryPage），
  *   替代商业版聚合页 CreatePage（后者依赖 music/mv2/novel 等商业模块）
  * - 无真人验证回调（useVerificationCallback 为商业功能）
+ * - 会员体系为开源版自建：全站强制登录，未登录只渲染登录页；
+ *   登录后按自己的 uid 拉项目列表（后端按 member_id 过滤）
  */
 import { ConfigProvider, theme, App as AntApp, Modal, message } from 'antd';
 import { useLocation, useNavigate } from 'react-router-dom';
@@ -15,11 +17,15 @@ import { useProjectStore } from '@/shared/stores/projectStore';
 import { WorkflowPage } from '@/modules/create/drama/workflow/pages';
 import { CreativeWorkflowPage } from '@/modules/create/creative/pages/CreativeWorkflowPage';
 import { CreativeEntryPage } from '@/modules/create/creative/pages/CreativeEntryPage';
+import { MembersPage } from '@/modules/create/admin/MembersPage';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { useThemeStore } from '@/shared/stores/themeStore';
+import { useAuthStore, setAuthNavigate } from '@/shared/stores/authStore';
 import { bindMessage } from '@/shared/utils/message';
 import type { Project } from '@/shared/types/project';
 import { DramaProjectList } from '@/modules/create/drama/components/DramaProjectList';
+import { LoginPage } from '@/shared/components/LoginPage';
+import { UserMenu } from '@/shared/components/ui/UserMenu';
 import {
   CreateProjectModal,
   EditProjectModal,
@@ -253,6 +259,8 @@ function DramaEntryPage() {
               >
                 {view === 'trashed' ? '返回项目列表' : '回收站'}
               </Button>
+              {/* 右上角：添加会员（仅超管）+ 我的（用户名 / 注销登录） */}
+              <UserMenu />
             </div>
           </div>
 
@@ -296,10 +304,63 @@ function DramaEntryPage() {
   );
 }
 
+/** 根据当前主题计算 antd 主题（浅/深色） */
+function useAntdTheme() {
+  const { theme: currentTheme } = useThemeStore();
+  return {
+    algorithm:
+      currentTheme === 'dark' ? theme.darkAlgorithm : theme.defaultAlgorithm,
+    token: {
+      colorPrimary: '#6366f1',
+      colorBgContainer: currentTheme === 'dark' ? '#1a1a24' : '#ffffff',
+      colorBgElevated: currentTheme === 'dark' ? '#252532' : '#f1f5f9',
+      colorBorder: currentTheme === 'dark' ? '#2e2e3d' : '#e2e8f0',
+      colorText: currentTheme === 'dark' ? '#f1f1f4' : '#1e293b',
+      colorTextSecondary: currentTheme === 'dark' ? '#9ca3af' : '#64748b',
+      borderRadius: 8,
+    },
+  };
+}
+
+/**
+ * 全局 Provider 外壳（主题 + antd App + message 绑定 + 维护遮罩）
+ * 定义在模块级：避免每次 render 重建组件类型导致子树整体重挂载（丢状态）
+ */
+function AppProviders({ children }: { children: ReactNode }) {
+  const antdTheme = useAntdTheme();
+  return (
+    <>
+      {/* 升级维护全屏遮罩:任意 API 收到 503 MAINTENANCE 时接管界面 */}
+      <MaintenanceOverlay />
+      <ConfigProvider theme={antdTheme}>
+        <AntApp>
+          <MessageBinder>{children}</MessageBinder>
+        </AntApp>
+      </ConfigProvider>
+    </>
+  );
+}
+
+/** 登录态加载中的全屏占位（避免数据方用错 userStorage 前缀取数） */
+function AuthLoadingScreen() {
+  return (
+    <div className="min-h-screen flex flex-col items-center justify-center gap-3 bg-bg-primary text-text-secondary">
+      <div className="w-8 h-8 border-2 border-accent-primary border-t-transparent rounded-full animate-spin" />
+      <p className="text-sm">正在校验登录状态…</p>
+    </div>
+  );
+}
+
 function App() {
   const { currentProjectId, setCurrentProject } = useProjectStore();
-  const { theme: currentTheme } = useThemeStore();
   const location = useLocation();
+  const navigate = useNavigate();
+  const { isAuthenticated, isLoading: isAuthLoading } = useAuthStore();
+
+  // 注册路由跳转函数（登录失效/主动登录时跳 /login）
+  useEffect(() => {
+    setAuthNavigate((path: string) => navigate(path));
+  }, [navigate]);
 
   // 从 pathname 解析 drama/creative workflow 的 projectId（而非 useParams，避免与 zustand 更新竞态）
   const workflowMatch = location.pathname.match(/\/create\/(drama|creative)\/workflow\/([^\/]+)/);
@@ -317,53 +378,63 @@ function App() {
     }
   }, [location.pathname, currentProjectId, setCurrentProject]);
 
-  // 根据当前主题动态设置 Ant Design 主题
-  const antdTheme = {
-    algorithm: currentTheme === 'dark' ? theme.darkAlgorithm : theme.defaultAlgorithm,
-    token: {
-      colorPrimary: '#6366f1',
-      colorBgContainer: currentTheme === 'dark' ? '#1a1a24' : '#ffffff',
-      colorBgElevated: currentTheme === 'dark' ? '#252532' : '#f1f5f9',
-      colorBorder: currentTheme === 'dark' ? '#2e2e3d' : '#e2e8f0',
-      colorText: currentTheme === 'dark' ? '#f1f1f4' : '#1e293b',
-      colorTextSecondary: currentTheme === 'dark' ? '#9ca3af' : '#64748b',
-      borderRadius: 8,
-    },
-  };
-
   // 仅根据 URL 判断：有 projectId 时显示工作流页面，否则显示项目入口页
   // （drama 走短剧入口；/create/creative 前缀走创意短视频入口）
   const showWorkflowPage = !!paramProjectId;
   const isCreativeEntry = location.pathname.startsWith('/create/creative');
+  const isLoginRoute = location.pathname === '/login';
+  const isMembersRoute = location.pathname.startsWith('/admin/members');
+
+  // 登录态未落定：先占位，等 /api/auth/me 返回后再决定渲染哪个页面
+  // （数据加载方需在登录态确定后再用 userStorage，避免读到 sl_uguest_ 前缀）
+  if (isAuthLoading) {
+    return (
+      <AppProviders>
+        <AuthLoadingScreen />
+      </AppProviders>
+    );
+  }
+
+  // 全站强制登录：未登录只渲染登录页
+  if (!isAuthenticated) {
+    return (
+      <AppProviders>
+        <LoginPage />
+      </AppProviders>
+    );
+  }
+
+  // 登录页（已登录时 LoginPage 内部会自动跳回来源页）
+  if (isLoginRoute) {
+    return (
+      <AppProviders>
+        <LoginPage />
+      </AppProviders>
+    );
+  }
+
+  // 成员管理页（仅超级管理员；后端亦有 @Roles('super_admin') 校验）
+  if (isMembersRoute) {
+    return (
+      <AppProviders>
+        <MembersPage />
+      </AppProviders>
+    );
+  }
 
   if (!showWorkflowPage) {
     return (
-      <>
-        <MaintenanceOverlay />
-        <ConfigProvider theme={antdTheme}>
-          <AntApp>
-            <MessageBinder>
-              {isCreativeEntry ? <CreativeEntryPage /> : <DramaEntryPage />}
-            </MessageBinder>
-          </AntApp>
-        </ConfigProvider>
-      </>
+      <AppProviders>
+        {isCreativeEntry ? <CreativeEntryPage /> : <DramaEntryPage />}
+      </AppProviders>
     );
   }
 
   // 有项目时显示 WorkflowPage（creative 项目走创意工作流薄封装，step1 为创意输入面板）
   return (
-    <>
-      {/* 升级维护全屏遮罩:任意 API 收到 503 MAINTENANCE 时接管界面 */}
-      <MaintenanceOverlay />
-      <ConfigProvider theme={antdTheme}>
-        <AntApp>
-          <MessageBinder>
-            {workflowCategory === 'creative' ? <CreativeWorkflowPage /> : <WorkflowPage />}
-          </MessageBinder>
-        </AntApp>
-      </ConfigProvider>
-    </>
+    <AppProviders>
+      {workflowCategory === 'creative' ? <CreativeWorkflowPage /> : <WorkflowPage />}
+    </AppProviders>
   );
 }
 

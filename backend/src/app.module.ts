@@ -8,16 +8,20 @@ import { BullModule } from '@nestjs/bull';
 import { APP_GUARD, APP_FILTER, APP_INTERCEPTOR, APP_PIPE } from '@nestjs/core';
 import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
 import { CreatorAppModule } from './apps/portal/creator/creator-app.module';
-import { CreatorAwareJwtAuthGuard } from './apps/portal/creator/guards/creator-aware-jwt-auth.guard';
+import { AuthModule } from './apps/portal/creator/modules/auth/auth.module';
+import { MemberJwtGuard } from './apps/portal/creator/modules/auth/guards/member-jwt.guard';
+import { RolesGuard } from './apps/portal/creator/modules/auth/guards/roles.guard';
 import { SetAuthCookieInterceptor } from './apps/portal/creator/interceptors/set-auth-cookie.interceptor';
 import { LoggingInterceptor } from './apps/portal/creator/shared/core/interceptors/logging.interceptor';
 import { HttpExceptionFilter } from './core/common/filters/http-exception.filter';
 import { ResponseInterceptor } from './core/common/interceptors/response.interceptor';
 
 /**
- * 开源版根模块（由 oss-sync 整文件替换）
- * 仅挂载 Creator 短剧应用；已剔除 Admin / User / Member / SharedApp / Infrastructure
- * （后台管理、会员、支付等商业功能）
+ * 开源版根模块
+ * 仅挂载 Creator 短剧应用；已剔除 Admin / User / SharedApp / Infrastructure
+ * （商业版的后台管理/支付等）。
+ * 会员体系为开源版自建：AuthModule 提供登录/登出/添加会员，
+ * MemberJwtGuard 全局强制鉴权（uid 即 request.user.id，项目列表按 member_id 过滤）。
  */
 @Module({
   imports: [
@@ -117,6 +121,8 @@ import { ResponseInterceptor } from './core/common/interceptors/response.interce
         limit: 100,
       },
     ]),
+    // 会员模块：登录/登出/当前资料 + 超级管理员添加会员（AuthService 供全局守卫注入）
+    AuthModule,
     // 业务应用层：仅 Creator 短剧创作平台
     CreatorAppModule.registerAsync(),
   ],
@@ -126,9 +132,15 @@ import { ResponseInterceptor } from './core/common/interceptors/response.interce
       provide: APP_GUARD,
       useClass: ThrottlerGuard,
     },
+    // 会员鉴权：非 @Public 接口必须携带有效会员票据（uid 即 request.user.id）
     {
       provide: APP_GUARD,
-      useClass: CreatorAwareJwtAuthGuard,
+      useClass: MemberJwtGuard,
+    },
+    // 角色鉴权：@Roles('super_admin') 等（依赖上一步写入的 request.user.roles）
+    {
+      provide: APP_GUARD,
+      useClass: RolesGuard,
     },
     {
       provide: APP_FILTER,

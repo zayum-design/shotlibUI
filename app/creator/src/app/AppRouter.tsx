@@ -26,6 +26,12 @@ const AppRouter = () => {
         {/* 创意短视频项目入口 */}
         <Route path="/create/creative" element={<App key="creative" />} />
 
+        {/* 会员登录页（未登录时全站都渲染登录页，此路由用于带 redirect 回跳） */}
+        <Route path="/login" element={<App key="login" />} />
+
+        {/* 成员管理页（仅超级管理员：添加会员 + 会员列表） */}
+        <Route path="/admin/members" element={<App key="admin-members" />} />
+
         {/* 短剧即时创作页面 */}
         <Route path="/create/drama/instant" element={<InstantCreatePage key="drama-instant" />} />
         <Route path="/create/drama/instant/:projectId" element={<InstantCreatePage key="drama-instant-with-id" />} />
