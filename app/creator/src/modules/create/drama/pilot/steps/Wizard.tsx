@@ -6,7 +6,7 @@ import {
   PlaySquareOutlined,
 } from '@ant-design/icons'
 import { usePilotStore } from '@/modules/create/drama/pilot/persistence/projectStore'
-import { useIsMobile } from '@/modules/create/drama/pilot/hooks/useIsMobile'
+import { useIsMobile, useIsTablet } from '@/modules/create/drama/pilot/hooks/useIsMobile'
 import PilotHeader from '@/modules/create/drama/pilot/home/PilotHeader'
 import StepProject from './StepProject'
 import StepMode from './StepMode'
@@ -49,19 +49,20 @@ const STEP_COMPONENTS = [
 ]
 
 /** 步骤圆徽标：纯 span 固定宽高 + 50% 圆角（antd Avatar 在 Steps 图标容器内会被挤压成椭圆） */
-function StepBadge(props: { icon: React.ReactNode; active: boolean }) {
+function StepBadge(props: { icon: React.ReactNode; active: boolean; size?: number }) {
   const { token } = antdTheme.useToken()
+  const size = props.size ?? 36
   return (
     <span
       style={{
-        width: 36,
-        height: 36,
+        width: size,
+        height: size,
         borderRadius: '50%',
         display: 'inline-flex',
         alignItems: 'center',
         justifyContent: 'center',
         flex: 'none',
-        fontSize: 18,
+        fontSize: Math.round(size * 0.5),
         background: props.active ? token.colorPrimary : token.colorFillTertiary,
         color: props.active ? '#fff' : token.colorTextSecondary,
       }}
@@ -74,10 +75,22 @@ function StepBadge(props: { icon: React.ReactNode; active: boolean }) {
 export default function Wizard() {
   const { token } = antdTheme.useToken()
   const isMobile = useIsMobile()
+  const isTablet = useIsTablet()
   const { currentStep, maxReachedStep, projectId, projectName, episodeIdMap, gotoStep, backToEpisodes } = usePilotStore()
   const ActiveStep = STEP_COMPONENTS[currentStep] ?? StepProject
 
-  const stepIcon = (i: number) => <StepBadge icon={STEP_ICONS[i]} active={i === currentStep} />
+  /**
+   * 步骤条形态（三档）：
+   *   手机 <768px          → 左侧窄栏 70px，纯图标（文字另起一行提示）
+   *   平板 768~1366px      → 左侧宽栏 180px，图标+文字（**iPad 全部尺寸落这一档**）
+   *   桌面 ≥1367px         → 顶部横向条，图标+文字
+   * 平板宽度足够放带文字的竖排步骤条，且不占顶部横向空间 ⇒ iPad 下也左置。
+   */
+  const useSideBar = isMobile || isTablet
+  const sideBarWidth = isMobile ? 70 : 180
+  const stepIcon = (i: number) => (
+    <StepBadge icon={STEP_ICONS[i]} active={i === currentStep} size={isMobile ? 36 : 28} />
+  )
 
   /** 步骤条跳转门控：上一步完成即可打开（N ≤ maxReached+1，前沿步骤可回点；两种形态共用）
    *  例外：合并预览步（13）是**纯只读复核步**，任何时候都可进入（无片段视频时显示空态） */
@@ -90,11 +103,12 @@ export default function Wizard() {
       <PilotHeader showBackToEpisodes />
 
       <Layout>
-        {/* 手机端：左侧竖排纯图标步骤条（隐藏文字，点击可回跳已完成步骤） */}
-        {isMobile && (
+        {/* 手机端：左侧竖排纯图标步骤条（隐藏文字，点击可回跳已完成步骤）
+         * 平板端（含 iPad）：左侧竖排图标+文字步骤条 */}
+        {useSideBar && (
           <Layout.Sider
-            className="pilot-steps-sider"
-            width={70}
+            className={isMobile ? 'pilot-steps-sider' : 'pilot-steps-sider-tablet'}
+            width={sideBarWidth}
             style={{
               background: token.colorBgContainer,
               borderRight: `1px solid ${token.colorBorder}`,
@@ -109,24 +123,25 @@ export default function Wizard() {
               items={STEP_TITLES.map((t, i) => ({
                 icon: stepIcon(i),
                 disabled: i !== MERGE_PREVIEW_STEP && i > maxReachedStep + 1,
-                // 纯图标展示：title 置空；悬浮/长按经外层 Tooltip 提示步骤名
-                title: '',
+                // 手机端纯图标展示：title 置空（悬浮/长按经外层 Tooltip 提示步骤名）；
+                // 平板端带文字步骤名
+                title: isMobile ? '' : t,
               }))}
-              style={{ padding: '12px 4px 12px 0', position: 'sticky', top: 0 }}
+              style={{ padding: isMobile ? '12px 4px 12px 0' : '12px 8px 12px 8px', position: 'sticky', top: 0 }}
             />
           </Layout.Sider>
         )}
 
         <Layout.Content
           style={{
-            padding: isMobile ? '8px 8px 72px' : '24px 24px 96px',
+            padding: isMobile ? '8px 8px 72px' : isTablet ? '16px 16px 96px' : '24px 24px 96px',
             // 内容区独立滚动：超出高度出滚动条，左侧步骤栏固定顶对齐不动
             overflowY: 'auto',
             height: 'calc(100vh - 56px)',
           }}
         >
           {/* 桌面端：顶部横向步骤条（文字+图标） */}
-          {!isMobile && (
+          {!useSideBar && (
             <Steps
               current={currentStep}
               size="small"

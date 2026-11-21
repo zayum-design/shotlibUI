@@ -31,6 +31,7 @@ import {
   GenerateVideoWithReferencesRequest,
   GenerateVideoWithReferencesResponse,
   MinimaxH3IrPreprocessRequest,
+  MinimaxH3IrCacheCheckRequest,
   ComposeEpisodeVideosRequest,
   RegenerateEpisodeShotsRequest,
   GenerateEpisodeSynopsisRequest,
@@ -717,13 +718,17 @@ export class EpisodesController {
         return;
       }
 
-      // 连续性锚点：非首集注入上集结尾状态（与队列路径同源）
+      // 连续性锚点（分批生成 2026-11-15）：
+      //   批次 0（本集第一批）⇒ 注入「上一集结尾状态」（与队列路径同源）
+      //   批次 >0 ⇒ 注入「上一批末片段的收尾画面」，否则每个批次都去接上集结尾 ⇒ 批次边界画面断裂
       const previousEndingState =
-        await this.episodesService.getPreviousEndingState(
-          memberId,
-          body.projectId,
-          body.episodeNumber,
-        );
+        (body.batchIndex ?? 0) > 0
+          ? body.prevBatchEnding || ''
+          : await this.episodesService.getPreviousEndingState(
+              memberId,
+              body.projectId,
+              body.episodeNumber,
+            );
 
       const systemPrompt = this.aiModelService.buildEpisodeGenerationPrompt(
         modelId,
@@ -1651,6 +1656,36 @@ export class EpisodesController {
     return { success: true, data: result };
   }
 
+  /**
+   * 批量查询片段的 IR 缓存是否仍有效(只读,不触发 IR)
+   *
+   * 批量生成视频前,前端据此决定哪些片段需要重新预热 IR。
+   * 走批量接口而不是逐片段单查:全局限流 100 次/分钟,
+   * 17 段批量逐个查会连同预热/提交/轮询一起撞限(429 → 前端静默降级 → 老问题复发)。
+   */
+  @Post('minimaxh3-ir/check-cache')
+  @ApiOperation({
+    summary: '批量查询片段 H3 Context-IR 缓存有效性(不触发优化)',
+  })
+  async checkMinimaxH3IrCache(
+    @Body() body: MinimaxH3IrCacheCheckRequest,
+  ): Promise<any> {
+    const items = Array.isArray(body?.items) ? body.items.slice(0, 200) : [];
+    const results = await this.minimaxH3Ir.checkIrCacheBatch(
+      items.map((it) => ({
+        episodeId: it.episodeId,
+        modelId: it.model || this.getDefaultVideoModelId(),
+        videoPrompt: it.videoPrompt,
+        duration: it.duration,
+        ratio: it.ratio,
+        firstFrameUrl: it.firstFrameUrl,
+        lastFrameUrl: it.lastFrameUrl,
+        referenceImageUrls: it.referenceImageUrls,
+      })),
+    );
+    return { success: true, data: { results } };
+  }
+
   @Post(':id/minimaxh3-ir-preprocess')
   @ApiOperation({
     summary: '预热片段的 H3 Context-IR 提示词优化',
@@ -1668,6 +1703,21 @@ export class EpisodesController {
     console.log(
       `[API] POST /api/creator/episode/${id}/minimaxh3-ir-preprocess model=${modelId} duration=${body.duration} ratio=${body.ratio || '(未传)'} promptLen=${body.videoPrompt.length} reprocess=${body.reprocess === true}`,
     );
+    // checkOnly:只查后端权威缓存判定(不触发 IR、不写表、不建任务)——
+    // 前端据此在批量生成前就知道「哪些片段的 IR 需要重做」,避免用本地签名猜。
+    if (body.checkOnly === true) {
+      const check = await this.minimaxH3Ir.checkIrCache({
+        episodeId: id,
+        modelId,
+        videoPrompt: body.videoPrompt,
+        duration: body.duration,
+        ratio: body.ratio,
+        firstFrameUrl: body.firstFrameUrl,
+        lastFrameUrl: body.lastFrameUrl,
+        referenceImageUrls: body.referenceImageUrls,
+      });
+      return { success: true, data: check };
+    }
     const status = await this.minimaxH3Ir.preprocessEpisode({
       episodeId: id,
       modelId,

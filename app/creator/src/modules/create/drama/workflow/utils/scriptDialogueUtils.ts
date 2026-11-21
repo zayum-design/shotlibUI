@@ -104,6 +104,91 @@ function matchNameAmong(lineName: string, candidates: string[]): string | null {
 }
 
 /**
+ * 行内多句切分（2026-11-16）：模型不守「一句一行」格式时，把一行里的多句
+ * 「角色名：台词」按**已知角色名**的边界切开。
+ *
+ * 触发场景（实测）：模型把一拍的 5-8 句台词挤成一行且不带引号——
+ *   「相思豆：野姐，韩大炮今天真会来？野花香：不来好说，我把他承认书发广场舞群。」
+ * 逐行正则整行不匹配 ⇒ 台词**凭空消失**（对白预览 / 音色匹配 / TTS 全丢），
+ * 且片段分解会照抄这个排布 ⇒ 成片变成"一句一个镜"的碎片（实测一集 100+ 片段）。
+ *
+ * 保守策略（避免把动作描写误切成台词）：
+ * - 锚点只用**已知角色名**（人物关系段标准名 + 已按标准格式解析出的原始名）
+ * - 只有同一行出现 **≥2 个**「已知角色名 + 冒号」时才切分
+ * - 引号包裹时取引号内，否则取整段（去掉紧跟冒号后的标点）
+ */
+function splitInlineDialogueParts(
+  line: string,
+  knownNames: string[],
+): Array<{ rawName: string; text: string }> {
+  const names = knownNames
+    .filter((n) => n && n.length >= 2 && n.length <= 14)
+    .sort((a, b) => b.length - a.length);
+  if (names.length === 0) return [];
+
+  // 收集所有「已知角色名 + ：」的位置
+  const marks: Array<{ start: number; end: number; name: string }> = [];
+  for (const name of names) {
+    let from = 0;
+    for (;;) {
+      const idx = line.indexOf(name, from);
+      if (idx < 0) break;
+      const after = line.slice(idx + name.length);
+      const colon = after.match(/^\s*[：:]/);
+      if (colon) {
+        marks.push({ start: idx, end: idx + name.length + colon[0].length, name });
+      }
+      from = idx + name.length;
+    }
+  }
+
+  // 已知角色名之外的说话人：启发式识别「2-4 字中文 + ：」，且**必须紧跟在句末标点之后**
+  // （或位于行首）⇒ 才算一句新台词的开头。靠这条把"……发广场舞群。美美：那、那你不难过吗？"
+  // 里的「美美」也切出来（该角色可能不在人物关系段里）。
+  const generic = /([一-龥]{2,4})\s*[：:]/g;
+  let gm: RegExpExecArray | null;
+  while ((gm = generic.exec(line)) !== null) {
+    const start = gm.index;
+    const name = gm[1];
+    if (names.includes(name)) continue; // 已知角色名已收
+    const before = line.slice(0, start).trim();
+    const atLineStart = before === '';
+    const afterSentenceEnd = /[。？！…」"’）)]$/.test(before);
+    if (!atLineStart && !afterSentenceEnd) continue;
+    marks.push({ start, end: start + gm[0].length, name });
+  }
+
+  if (marks.length < 2) return [];
+  marks.sort((a, b) => a.start - b.start);
+
+  // 去掉被更长标记包含的（如「王总」被「王总的老婆」覆盖）
+  const kept = marks.filter(
+    (mk, i) =>
+      !marks.some(
+        (other, j) => j !== i && other.start < mk.start && other.end >= mk.end,
+      ),
+  );
+
+  const out: Array<{ rawName: string; text: string }> = [];
+  for (let i = 0; i < kept.length; i++) {
+    const seg = line
+      .slice(kept[i].end, i + 1 < kept.length ? kept[i + 1].start : line.length)
+      .trim();
+    const text = cleanDialogueText(extractInlineText(seg));
+    if (!text) continue;
+    out.push({ rawName: kept[i].name, text });
+  }
+  return out;
+}
+
+/** 从行内段落里取台词正文：有引号取引号内，否则去首尾标点 */
+function extractInlineText(seg: string): string {
+  const quoted = seg.match(/[「『"“]([^」』"”\n]+)[」』"”]/);
+  if (quoted) return quoted[1];
+  return seg.replace(/^[，,。、：:\s]+/, '').trim();
+}
+
+/**
  * 解析剧本中的对白与说话角色（两遍扫描自举归并）：
  *
  * pass1 收集全部说话人原始名 + 人物关系段标准名；
@@ -119,17 +204,41 @@ export function parseScriptDialogues(script: string): {
   const standardNames = Array.from(relationCharacters.keys());
 
   // ===== pass1：收集对白行（原始名 + 台词）=====
+  // 模型偶尔不守"一句一行 + 直角引号"的格式，把一拍的台词挤成一行（实测：
+  // 「相思豆：野姐，韩大炮今天真会来？野花香：不来好说…」）⇒ 逐行正则整行不匹配，
+  // 台词会**凭空消失**（对白预览/音色匹配/TTS 全部丢）。所以这里加一道行内切分兜底。
   const rawLines: Array<{ rawName: string; text: string }> = [];
+  const pendingLines: string[] = [];
   for (const rawLine of script.split('\n')) {
-    const line = rawLine.trim();
+    // ⚠️ 剥掉行首的节拍标记：模型常把「【片段节拍N】」与该拍的**第一句台词写在同一行**
+    // （实测：`【片段节拍2】相思豆：「野姐…」`）⇒ 不剥则整行不匹配 ⇒ 那一句凭空丢失。
+    const line = rawLine
+      .trim()
+      .replace(/^【\s*片段节拍\s*\d+\s*】\s*/, '')
+      .trim();
     // 跳过列表项与标记行（场景形象照行 `- 角色A：「形象照名称」——描述` 以 - 开头，被正则的角色名字符集排除）
     const m = line.match(DIALOGUE_RE);
-    if (!m) continue;
+    if (!m) {
+      if (line && !/^[-*•·]/.test(line) && !/^\d+[.、)]/.test(line)) pendingLines.push(line);
+      continue;
+    }
     const rawName = m[1].trim();
     const rawText = (m[2] ?? m[3] ?? m[4] ?? m[5] ?? m[6] ?? '').trim();
     const text = cleanDialogueText(rawText);
     if (!rawName || !text) continue;
     rawLines.push({ rawName, text });
+  }
+
+  // ===== pass1b：行内多句切分（模型不守格式时的兜底）=====
+  // 锚点 = 人物关系段标准名 + 已按标准格式解析出的原始名；切分只在**同一行出现 ≥2 个
+  // 已知角色名 + 冒号**时才做（避免把动作描写误切成台词）。
+  const knownNames = Array.from(new Set([...standardNames, ...rawLines.map((l) => l.rawName)]));
+  for (const line of pendingLines) {
+    const parts = splitInlineDialogueParts(line, knownNames);
+    for (const p of parts) {
+      rawLines.push({ rawName: p.rawName, text: p.text });
+      if (!knownNames.includes(p.rawName)) knownNames.push(p.rawName);
+    }
   }
 
   // ===== 自举归并映射：每个原始名 → 规范名 =====

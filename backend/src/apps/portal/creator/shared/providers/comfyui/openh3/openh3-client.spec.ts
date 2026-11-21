@@ -8,6 +8,7 @@ import {
   renumberPictureTags,
   extractOpenH3IrText,
   extractOpenH3Dialogue,
+  extractGroundedSpeech,
   extractOpenH3AssetNotes,
   extractOpenH3BriefMeta,
   extractOpenH3ShotCount,
@@ -349,6 +350,81 @@ describe('extractOpenH3Dialogue(<d> 台词锁定提取)', () => {
     expect(out.dialogue[0].text).toBe('你（还愣着干什么？）倒是说话啊');
     expect(out.dialogue[1].text).toBe('我叫（停顿）巫姑');
     expect(out.dialogue[2].text).toBe('他说（好吧）');
+  });
+});
+
+describe('extractGroundedSpeech(源文可溯口播索引,2026-11-13 片段13 回归)', () => {
+  /**
+   * 真实片段(54aa0bd1 / episode6 / scene 3a89bad3「片段13：我不是时候」)送进 skill 的
+   * 原始提示词节选:分镜1 把两句台词写成散文且 shot.dialogue 留空,分镜2/3 用花括号。
+   */
+  const REAL_SEGMENT_13 = [
+    '- 李莉莉（女）：22岁；专属面部五官长相全程锁定完美复刻 <Picture 4>，绝对不能改动。',
+    '- 吴曼妮（女）：38岁；专属面部五官长相全程锁定完美复刻 <Picture 5>，绝对不能改动。',
+    '- 场景：参考 <Picture 7>（罗大鹏家客厅），图片仅做风格参考。',
+    '【分镜1 | 4s】中景，固定运镜，罗大鹏-正装照接过来笑了笑，说晚上饭局改八点，' +
+      '吴曼妮-诱惑秘书装照「嗯」了一声，侧头看见李莉莉-出行便装照，点头算是招呼，保持面部特征稳定一致',
+    '【分镜2 | 6s】中近景，语气客气地吴曼妮说{李小姐来了，那我先走了。}（音量适中，语调公事公办），' +
+      '声音淡淡{我来的不是时候。}（尾音压得低），保持面部特征稳定一致',
+    '【分镜3 | 5s】中近景，只低声罗大鹏说{莉莉，东西先放门口吧。}（音量平，像在安排一件小事），' +
+      '李莉莉-出行便装照没回答，手指在保温袋提手上越攥越紧，保持面部特征稳定一致',
+  ].join('\n');
+
+  it('真实片段:引号「嗯」与 3 条花括号台词进入独立区域', () => {
+    const { regions } = extractGroundedSpeech(REAL_SEGMENT_13);
+    expect(regions).toEqual(
+      expect.arrayContaining([
+        '李小姐来了，那我先走了。',
+        '我来的不是时候。',
+        '莉莉，东西先放门口吧。',
+        '嗯',
+      ]),
+    );
+  });
+
+  it('真实片段:散文口播「晚上饭局改八点」登记为源文小句的 alt 变体', () => {
+    const { clauses } = extractGroundedSpeech(REAL_SEGMENT_13);
+    const hit = clauses.find((c) => c.alt === '晚上饭局改八点');
+    expect(hit).toBeTruthy();
+    expect(hit!.text).toBe('说晚上饭局改八点');
+  });
+
+  it('「没回答」不产生口播 alt 变体(否则后半个动作句会被当成口播)', () => {
+    const { clauses } = extractGroundedSpeech(REAL_SEGMENT_13);
+    expect(clauses.some((c) => c.alt && c.alt.includes('攥越紧'))).toBe(false);
+  });
+
+  it('词形守卫已移除:宁可多抽无害 alt,也不误杀真实口播', () => {
+    // 2026-11-14 复核:负向后顾会把真实口播一起拦掉
+    // (「他回答今晚不行」「他答应明天去」被当成非口播 → 质量门继续误杀整片段)
+    const { clauses } = extractGroundedSpeech(
+      '小说写完了，味道很香，听说他会来。他回答得很干脆。她提问之后就走了。屋里传来一阵呼喊声。' +
+        '他回答今晚不行。他答应明天去。',
+    );
+    const alts = clauses.filter((c) => c.alt).map((c) => c.alt);
+    // 真实口播必须被抽出(修复前会被负向后顾拦掉)
+    expect(alts).toEqual(expect.arrayContaining(['今晚不行', '明天去']));
+    // 动词残片不得成为 alt(「他低声说道」→ alt 只剩一个「道」)
+    expect(alts.every((a) => a.length >= 2)).toBe(true);
+  });
+
+  it('纯叙述/样板句/禁止项不带口播证据(不能被模型当成台词放行)', () => {
+    const { clauses } = extractGroundedSpeech(
+      '【分镜1 | 4s】中景，固定运镜，罗大鹏接过来笑了笑，说晚上饭局改八点，保持面部特征稳定一致，' +
+        '禁止任何字幕、文字或其他国家语言字母。',
+    );
+    const spokenText = clauses.filter((c) => c.spoken).map((c) => c.text);
+    // 只有含说话动词的小句才是口播
+    expect(spokenText).toContain('说晚上饭局改八点');
+    expect(spokenText).not.toContain('保持面部特征稳定一致');
+    expect(spokenText).not.toContain('禁止任何字幕、文字或其他国家语言字母');
+  });
+
+  it('角色名带冒号的写法也能对上模型只写后半句的情况', () => {
+    const { clauses } = extractGroundedSpeech('罗大鹏-正装照：晚上饭局改八点，保持面部特征稳定一致');
+    expect(clauses.map((c) => c.text)).toEqual(
+      expect.arrayContaining(['罗大鹏-正装照', '晚上饭局改八点']),
+    );
   });
 });
 

@@ -7,6 +7,8 @@
 import type { StoreApi } from 'zustand';
 import * as workflowApi from '../api/workflowApi';
 import { getCurrentProjectAspectRatio, saveWorkflowStateToLocal, generateShotPrompt, parseFramePrompt, filterCharacterPortraitsByEpisode, withStyleGlobalPrompt } from '../utils/workflowUtils';
+import { filterFrameImageModels, resolveFrameImageModel } from '../utils/frameImageModel';
+import { buildFrameImageRequest } from '../utils/frameImageRequest';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { shouldPreview, triggerPreview, setSkipPreview } from './workflowStore';
@@ -45,7 +47,14 @@ export function createEpisodeFrameSlice(set: SetFn, get: GetFn): EpisodeFrameSli
       const { prompt: cleanPrompt, referenceImageUrls } = parseFramePrompt(
         fullPrompt,
         scenes,
-        characters
+        characters,
+        // 用户在本片段手动指定的形象照（主体清单 → 角色 → 形象照 → 修改）同样作用于参考图
+        {
+          overrides: episode.portraitOverrides,
+          // 覆盖解析要**未过滤的原始角色**（历史分集的形象照 URL 在过滤后被清空）
+          characters: get().characters,
+          currentEpisodeNumber: get().currentEpisodeNumber ?? 1,
+        }
       );
 
       const finalPrompt = cleanPrompt;
@@ -243,7 +252,13 @@ export function createEpisodeFrameSlice(set: SetFn, get: GetFn): EpisodeFrameSli
           const { prompt: cleanPrompt, referenceImageUrls } = parseFramePrompt(
             episode.firstFramePrompt,
             scenes,
-            characters
+            characters,
+            // 用户在本片段手动指定的形象照（主体清单 → 角色 → 形象照 → 修改）同样作用于首尾帧
+            {
+              overrides: episode.portraitOverrides,
+              characters: get().characters,
+              currentEpisodeNumber: get().currentEpisodeNumber ?? 1,
+            }
           );
           previewItems.push({
             endpoint: `/api/creator/episode/${episode.id}/first-frame`,
@@ -264,7 +279,13 @@ export function createEpisodeFrameSlice(set: SetFn, get: GetFn): EpisodeFrameSli
           const { prompt: cleanPrompt, referenceImageUrls } = parseFramePrompt(
             episode.lastFramePrompt,
             scenes,
-            characters
+            characters,
+            // 用户在本片段手动指定的形象照（主体清单 → 角色 → 形象照 → 修改）同样作用于首尾帧
+            {
+              overrides: episode.portraitOverrides,
+              characters: get().characters,
+              currentEpisodeNumber: get().currentEpisodeNumber ?? 1,
+            }
           );
           previewItems.push({
             endpoint: `/api/creator/episode/${episode.id}/last-frame`,
@@ -289,7 +310,13 @@ export function createEpisodeFrameSlice(set: SetFn, get: GetFn): EpisodeFrameSli
               const { prompt: cleanPrompt, referenceImageUrls } = parseFramePrompt(
                 fullPrompt,
                 scenes,
-                characters
+                characters,
+                // 用户在本片段手动指定的形象照同样作用于分镜参考图
+                {
+                  overrides: episode.portraitOverrides,
+                  characters: get().characters,
+                  currentEpisodeNumber: get().currentEpisodeNumber ?? 1,
+                }
               );
               previewItems.push({
                 endpoint: '/api/creator/image-processing/generate',
@@ -352,7 +379,13 @@ export function createEpisodeFrameSlice(set: SetFn, get: GetFn): EpisodeFrameSli
             const { prompt: cleanPrompt, referenceImageUrls } = parseFramePrompt(
               fullPrompt,
               scenes,
-              characters
+              characters,
+              // 用户在本片段手动指定的形象照同样作用于分镜参考图
+              {
+                overrides: episode.portraitOverrides,
+                characters: get().characters,
+                currentEpisodeNumber: get().currentEpisodeNumber ?? 1,
+              }
             );
             previewItems.push({
               endpoint: '/api/creator/image-processing/generate',
@@ -402,23 +435,33 @@ export function createEpisodeFrameSlice(set: SetFn, get: GetFn): EpisodeFrameSli
       const episode = get().episodes.find((e) => e.id === episodeId);
       if (!episode) return;
 
-      const frameModel = model || episode.frameModel || imageModel;
+      // 首帧/尾帧各自用自己的模型字段（尾帧读 lastFrameModel，此前误用首帧的 frameModel）
+      // 与单条生成路径同一口径（workflowStore.frame.ts），保证预览 body 与真实提交一致
+      const frameModelOptions = filterFrameImageModels(get().imageModels);
+      const firstFrameModel = model || resolveFrameImageModel(frameModelOptions, 'first', episode, imageModel);
+      const lastFrameModel = model || resolveFrameImageModel(frameModelOptions, 'last', episode, imageModel);
       const tasks: Array<() => Promise<void>> = [];
       const previewItems: Array<{ endpoint: string; body: any }> = [];
 
       if (episode.firstFramePrompt && !episode.firstFrameImageUrl && !episode.isGeneratingFirstFrame) {
-        const { prompt: cleanPrompt, referenceImageUrls } = parseFramePrompt(
-          episode.firstFramePrompt,
+        // 与单条路径**同一套装配**（复用全能参考视频路径的前置提示词 + 参考图），
+        // 保证预览 body 与真实提交逐字一致
+        const firstFrameRequest = buildFrameImageRequest(episode, 'first', {
+          characters,
+          rawCharacters: get().characters,
           scenes,
-          characters
-        );
+          props: get().props,
+          videoModels: get().videoModels,
+          currentEpisodeNumber: get().currentEpisodeNumber ?? 1,
+          episodeMaxDuration: get().episodeMaxDuration || 15,
+        });
         previewItems.push({
           endpoint: `/api/creator/episode/${episodeId}/first-frame`,
               body: workflowApi.buildGenerateFirstFrameRequestBody(
-                cleanPrompt,
-                frameModel,
+                firstFrameRequest.prompt,
+                firstFrameModel,
                 withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]),
-                referenceImageUrls,
+                firstFrameRequest.referenceImageUrls,
                 getCurrentProjectAspectRatio(),
                 true,
                 true,
@@ -428,18 +471,22 @@ export function createEpisodeFrameSlice(set: SetFn, get: GetFn): EpisodeFrameSli
         tasks.push(() => get().generateFirstFrame(episodeId, model));
       }
       if (episode.lastFramePrompt && !episode.lastFrameImageUrl && !episode.isGeneratingLastFrame) {
-        const { prompt: cleanPrompt, referenceImageUrls } = parseFramePrompt(
-          episode.lastFramePrompt,
+        const lastFrameRequest = buildFrameImageRequest(episode, 'last', {
+          characters,
+          rawCharacters: get().characters,
           scenes,
-          characters
-        );
+          props: get().props,
+          videoModels: get().videoModels,
+          currentEpisodeNumber: get().currentEpisodeNumber ?? 1,
+          episodeMaxDuration: get().episodeMaxDuration || 15,
+        });
         previewItems.push({
           endpoint: `/api/creator/episode/${episodeId}/last-frame`,
               body: workflowApi.buildGenerateLastFrameRequestBody(
-                cleanPrompt,
-                frameModel,
+                lastFrameRequest.prompt,
+                lastFrameModel,
                 withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]),
-                referenceImageUrls,
+                lastFrameRequest.referenceImageUrls,
                 getCurrentProjectAspectRatio(),
                 true,
                 true,

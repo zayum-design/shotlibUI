@@ -39,7 +39,7 @@ export default function StepVideo() {
     currentStep, gotoStep, markStepDone,
     projectId, characters, scenes, props, episodes,
     episodeMaxDuration, aspectRatio, subStyleHint, artStylePromptHint, models, videoModel,
-    currentEpisodeNumber,
+    currentEpisodeNumber, creationMode,
     setOption, saveEpisodeData,
   } = usePilotStore()
 
@@ -91,6 +91,17 @@ export default function StepVideo() {
       console.warn('[pilot-step-12] 片段进度落库失败（不阻断推进）', e)
     }
     setIndex(index + 1)
+    setPhase('idle')
+  }
+
+  /** 回退到上一个片段：同样先落库当前片段进度（刚生成完视频就回退也不丢 URL） */
+  const gotoPrev = async () => {
+    try {
+      await saveEpisodeData()
+    } catch (e) {
+      console.warn('[pilot-step-12] 片段进度落库失败（不阻断回退）', e)
+    }
+    setIndex(index - 1)
     setPhase('idle')
   }
 
@@ -186,6 +197,8 @@ export default function StepVideo() {
           maxTotalDuration: episodeMaxDuration,
           aspectRatio,
           styleHints: [subStyleHint, artStylePromptHint],
+          // 创作模式：episode 级对白容量上限按模式取（付费短剧 60 / 故事短片 50）
+          creationMode,
           derivativePrevVideoUrl:
             isVideoRefMode ? (prev?.generatedVideoUrl || '') : '',
           // 预览用途：抑制装配诊断日志，避免每次渲染刷屏
@@ -359,6 +372,8 @@ export default function StepVideo() {
         maxTotalDuration: episodeMaxDuration,
         aspectRatio,
         styleHints: [subStyleHint, artStylePromptHint],
+        // 创作模式：episode 级对白容量上限按模式取
+        creationMode,
         derivativePrevVideoUrl,
       },
       models.video,
@@ -373,6 +388,9 @@ export default function StepVideo() {
       episodeModel: videoModel || ep.model || models.video[0]?.id || '',
       resolution: globalResolution,
       duration: ep.videoDuration,
+      // 项目画幅：必须与片段分解时的 aspectRatio 同源（否则分镜构图与成片画幅不一致）。
+      // 此前未传 → planVideoSubmit 回退硬编码 '9:16'，改画幅即分叉。
+      ratio: aspectRatio,
       // 衍生片段标记：'video' 方式由提交决策注入「向后延续<Video 1>，画面无缝延续，」引导语
       isDerivative: target.isDerivative,
       derivativeRefMode: target.derivativeRefMode,
@@ -480,7 +498,12 @@ export default function StepVideo() {
     // 登记任务面板条目并轮询状态（cached/skipped 即完成，processing 轮询至 irProcessed/error）
     const m = models.video.find((x) => x.id === plan.body.model)
     if (m?.supports?.context_ir) {
-      void trackIrTask(ep, {
+      // ⚠️ 必须 **await**（2026-11-15 修正）：此前是 `void trackIrTask(...)`（不等待），
+      // 视频提交与 IR 预热并发 ⇒ IR 还没算完就提交 ⇒ adapter 在提交内**串行同步跑 IR**，
+      // 每段阻塞 2-3 分钟（11-14 文档描述的退化形态，且缓存判定形同虚设）。
+      // 现在先等 IR 完成再提交：命中缓存则零成本直接返回（后端权威判定）。
+      // 失败不阻断（trackIrTask 内部 catch 并 failTask），降级仍由 adapter 兜底。
+      await trackIrTask(ep, {
         videoPrompt: plan.body.videoPrompt,
         model: plan.body.model,
         duration: plan.body.duration,
@@ -793,9 +816,15 @@ export default function StepVideo() {
         }}
       />
 
-      {/* 底部导航：上一步 / 下一步（下一个片段）；最后一段后进入步骤13 合并预览 */}
+      {/* 底部导航：上一步（步骤级）/ 上一个片段（片段级）/ 下一步（下一个片段）；最后一段后进入步骤13 合并预览 */}
       <Space style={{ marginTop: 16 }}>
         <Button onClick={() => gotoStep(currentStep - 1)}>上一步</Button>
+        {/* 片段级回退：进入下一个片段后仍可回看上一个片段（第 1 个片段无上一片段不显示） */}
+        {index > 0 && (
+          <Tooltip title={`回到片段「${episodes[index - 1]?.title ?? `第 ${index} 段`}」`}>
+            <Button onClick={gotoPrev}>上一个片段</Button>
+          </Tooltip>
+        )}
         {index < episodes.length - 1 && (
           <Button type="primary" onClick={gotoNext}>下一步（下一个片段）</Button>
         )}

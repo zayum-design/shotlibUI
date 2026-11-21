@@ -4,6 +4,7 @@ import { Edit3, Image as ImageIcon, ZoomIn } from 'lucide-react';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
 import type { Episode, Character, Scene } from '../../types';
 import { renderVisualPrompt } from '@/modules/create/drama/workflow/utils/workflowUtils';
+import { resolveFrameImageModel, filterFrameImageModels } from '@/modules/create/drama/workflow/utils/frameImageModel';
 import { stripPromptToText } from '@/modules/create/drama/workflow/stores/workflowStore.episode.utils';
 import { useResolvedImageUrl } from '@/modules/create/drama/workflow/hooks/useWorkflowImageResolver';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
@@ -56,6 +57,28 @@ export const EpisodeFirstLastFrameSection: React.FC<EpisodeFirstLastFrameSection
   sanitizeHtml,
 }) => {
   const currentEpisodeNumber = useWorkflowStore((state) => state.currentEpisodeNumber);
+  // 道具清单：渲染首尾帧提示词里的【道具:名】标记用（2026-11-13）
+  const workflowProps = useWorkflowStore((state) => state.props);
+  // 全局图片模型：首尾帧模型未单独设置时的兜底（与 store 提交路径同一口径）
+  const globalImageModel = useWorkflowStore((state) => state.imageModel);
+  // 下拉框显示值必须与「实际提交给后端的模型」完全一致（2026-11-20 修复）：
+  // 此前显示 imageModels[0]、实际提交全局 imageModel，且尾帧显示 lastFrameModel
+  // 而提交读 frameModel ⇒ 用户选了图生图模型也不生效，参考图被纯文生图工作流丢弃。
+  // 候选列表同样按**图生图口径**过滤：首尾帧画面必须与视频一致（参考形象照/场景图），
+  // 纯文生图模型做不到（实测：尾帧用文生图模型 → 工作流里连参考图槽位都没有，图根本没传）。
+  const frameModelOptions = filterFrameImageModels(imageModels);
+  const firstFrameModelId = resolveFrameImageModel(
+    frameModelOptions,
+    'first',
+    episode,
+    globalImageModel,
+  );
+  const lastFrameModelId = resolveFrameImageModel(
+    frameModelOptions,
+    'last',
+    episode,
+    globalImageModel,
+  );
   const resolvedFirstFrameUrl = useResolvedImageUrl(
     episode.firstFrameImageAssetId,
     episode.firstFrameImageUrl,
@@ -77,9 +100,9 @@ export const EpisodeFirstLastFrameSection: React.FC<EpisodeFirstLastFrameSection
           <div className="flex items-center gap-2">
             <span className="text-xs text-text-muted">图片模型:</span>
             <Select
-              value={episode.frameModel || imageModels[0]?.id}
+              value={firstFrameModelId}
               onChange={handleFrameModelChange}
-              options={imageModels.map((m) => ({
+              options={frameModelOptions.map((m) => ({
                 value: m.id,
                 label: (
                   <Tooltip title={m.description}>
@@ -91,7 +114,7 @@ export const EpisodeFirstLastFrameSection: React.FC<EpisodeFirstLastFrameSection
               size="small"
               popupMatchSelectWidth={false}
             />
-            <ModelPriceTag model={imageModels.find(m => m.id === (episode.frameModel || imageModels[0]?.id))} />
+            <ModelPriceTag model={frameModelOptions.find(m => m.id === firstFrameModelId)} />
             <Button
               size="small"
               type="text"
@@ -144,7 +167,7 @@ export const EpisodeFirstLastFrameSection: React.FC<EpisodeFirstLastFrameSection
                   className="html-content"
                   onClick={handlePromptClick}
                   dangerouslySetInnerHTML={{
-                    __html: sanitizeHtml(renderVisualPrompt(episode.firstFramePrompt, characters, scenes, currentEpisodeNumber))
+                    __html: sanitizeHtml(renderVisualPrompt(episode.firstFramePrompt, characters, scenes, currentEpisodeNumber, workflowProps))
                   }}
                 />
               ) : (
@@ -176,9 +199,9 @@ export const EpisodeFirstLastFrameSection: React.FC<EpisodeFirstLastFrameSection
           <div className="flex items-center gap-2">
             <span className="text-xs text-text-muted">图片模型:</span>
             <Select
-              value={episode.lastFrameModel || imageModels[0]?.id}
+              value={lastFrameModelId}
               onChange={handleLastFrameModelChange}
-              options={imageModels.map((m) => ({
+              options={frameModelOptions.map((m) => ({
                 value: m.id,
                 label: (
                   <Tooltip title={m.description}>
@@ -190,7 +213,7 @@ export const EpisodeFirstLastFrameSection: React.FC<EpisodeFirstLastFrameSection
               size="small"
               popupMatchSelectWidth={false}
             />
-            <ModelPriceTag model={imageModels.find(m => m.id === (episode.lastFrameModel || imageModels[0]?.id))} />
+            <ModelPriceTag model={frameModelOptions.find(m => m.id === lastFrameModelId)} />
             <Button
               size="small"
               type="text"
@@ -243,7 +266,7 @@ export const EpisodeFirstLastFrameSection: React.FC<EpisodeFirstLastFrameSection
                   className="html-content"
                   onClick={handlePromptClick}
                   dangerouslySetInnerHTML={{
-                    __html: sanitizeHtml(renderVisualPrompt(episode.lastFramePrompt, characters, scenes, currentEpisodeNumber))
+                    __html: sanitizeHtml(renderVisualPrompt(episode.lastFramePrompt, characters, scenes, currentEpisodeNumber, workflowProps))
                   }}
                 />
               ) : (
@@ -291,7 +314,7 @@ export const EpisodeFirstLastFrameSection: React.FC<EpisodeFirstLastFrameSection
               className="html-content"
               onClick={handlePromptClick}
               dangerouslySetInnerHTML={{
-                __html: sanitizeHtml(renderVisualPrompt(stripPromptToText(episode.firstLastFrameVideoPrompt || ''), characters, scenes, currentEpisodeNumber))
+                __html: sanitizeHtml(renderVisualPrompt(stripPromptToText(episode.firstLastFrameVideoPrompt || ''), characters, scenes, currentEpisodeNumber, workflowProps))
               }}
             />
           ) : (

@@ -13,6 +13,7 @@ import { BulkSaveProjectAssetsDto } from '../dto/project-assets.dto';
 import { CreatorEpisodeEntity } from '../entities/creator-episode.entity';
 import { CreatorEpisodeDataEntity } from '../entities/creator-episode-data.entity';
 import { CreatorProjectEntity } from '../entities/creator-project.entity';
+import { CreatorProjectDataEntity } from '../entities/creator-project-data.entity';
 import { CreatorProjectSnapshotEntity } from '../entities/creator-project-snapshot.entity';
 import { CreatorLlmTaskEntity } from '../../../../shared/task-history/entities/creator-llm-task.entity';
 
@@ -154,15 +155,28 @@ export class DramaEpisodeService {
     const script = typeof rawScript === 'string' ? rawScript : '';
     if (!script.trim()) return;
 
-    // 关键守卫：已生成剧本但尚未分解的新分集（step=0、无片段）活跃ID为空是正确状态，
-    // 绝非功能上线前的旧数据，禁止回填。续集剧本通常沿用前集角色名，按名匹配会把
-    // 前集角色（含已软删）错误激活并在前端保存后持久化复活（生产事故：删除重建
-    // 第3集后刷新，step2 出现旧分解角色）。只有确实走过分解步骤（currentStep≥1
-    // 或已有片段引用）的旧分集才需要自愈回填。
-    const step = typeof data.currentStep === 'number' ? data.currentStep : 0;
-    const hasFragments =
+    // 关键守卫：活跃ID为空只有「已分解过却没记活跃ID」的旧分集才需要自愈回填；
+    // 没有片段的分集活跃ID为空是正确状态（还没分解），绝不回填。
+    //
+    // 曾经的守卫是 `无片段 && step < 1` 才跳过——但简化模式（第2集起）下
+    // 「已生成剧本、尚未分解」的新分集 currentStep 恰好是 1，守卫放行 →
+    // 按名匹配把项目级资产（含被删分集遗留的角色/场景/道具）激活进新分集，
+    // step2 直接显示旧分集的分解结果（生产事故：删除重建第3集后刷新，
+    // step2 出现旧分解角色；2026-11-14 复现：删除第9集重建第9集后重复数据）。
+    // 改为「必须已有片段」才回填：走过分解的旧分集一定有片段，判定精确无歧义。
+    //
+    // 片段判定用**片段行**（creator_drama_scenes）而不是 episode_data.episodes：
+    // 后者对旧数据可能是空的/缺失的（episodes 键是后来才引入的），
+    // 而片段行只要分解过就一定在 —— 两者取并集，兼顾新旧数据。
+    let hasFragments =
       Array.isArray(data.episodes) && data.episodes.length > 0;
-    if (!hasFragments && step < 1) return;
+    if (!hasFragments) {
+      const sceneCount = await this.episodeRepo.count({
+        where: { episode_id: episode.id },
+      });
+      hasFragments = sceneCount > 0;
+    }
+    if (!hasFragments) return;
 
     // 下一集的创建时间作为首集资产创建时间窗口的上界
     const nextEpisodes = await this.dramaEpisodeRepo.find({
@@ -340,6 +354,243 @@ export class DramaEpisodeService {
     return this.dramaEpisodeRepo.save(episode);
   }
 
+  /**
+   * 回收「只属于被删分集」的项目级资产（角色/场景/道具 + 图片资产）
+   *
+   * 项目级资产（episode_number=0）跨分集共享，正常删分集不动它们；
+   * 但被删分集**独占**的那些（该集引用到、且没有任何存活分集再引用）就成了
+   * 永久残留：删集后它们仍留在资产库里，新建同号分集再分解时又会被「同名合并」
+   * 拉回来，表现为「删了又冒出来 / 重复数据」。
+   *
+   * 候选判定只认一条：**本集数据里引用到**。
+   * 不按「创建时间窗口」兜底 —— 用户会在资产面板里「复制副本」手工建角色/场景/道具，
+   * 那些行也会落在某集的时间窗口里，按窗口回收会把用户手工保留的资产误删。
+   * 误删的代价（用户丢角色）远大于残留的代价（多几行资产），故取保守口径。
+   *
+   * 「无人引用」判定：把存活分集的分集数据 + 存活片段数据 + 存活资产行 +
+   *   存活分集相关的快照/任务里出现的所有 UUID 收集成集合，
+   *   候选行 id/asset_key 不在其中才算无人引用。
+   *
+   * 全部走软删（deleted_at），误判可人工恢复。
+   */
+  private async reclaimEpisodeOwnedAssets(
+    manager: any,
+    memberId: number,
+    projectId: string,
+    episode: CreatorDramaEpisodeEntity,
+    ownSceneData: CreatorEpisodeDataEntity[],
+  ): Promise<{ assetIds: string[]; imageIds: string[] }> {
+    // ---- 1. 本集数据里出现过的所有 uuid → 本集「引用到的资产行」 ----
+    //
+    // 关键：不做逐字段枚举。片段里对图片/视频资产的引用形式很多且在演进
+    // （firstFrameImageAssetId / lastFrameImageAssetId / generatedVideoAssetId /
+    //   generatedVideos[].assetId / shots[].referenceImageAssetId /
+    //   shots[].referenceAssets[].assetKey|assetId …），
+    // 漏掉任何一种都会导致「引用的资产被当成孤儿删掉」或「该回收的没回收」。
+    // 这里直接扫描本集全部数据里出现的 uuid，与实际存在的资产行求交集，
+    // 形式无关、不会漏。
+    const UUID_RE =
+      /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+    const ownUuids = new Set<string>();
+    const collectUuids = (text: string): void => {
+      for (const m of text.matchAll(UUID_RE)) ownUuids.add(m[0].toLowerCase());
+    };
+    for (const sd of ownSceneData) collectUuids(JSON.stringify(sd.data ?? {}));
+    const ownEpisodeDataRows = await manager.find(CreatorDramaEpisodeDataEntity, {
+      where: { episode_id: episode.id },
+    });
+    for (const row of ownEpisodeDataRows) collectUuids(JSON.stringify(row.data ?? {}));
+
+    const ownUuidsList = Array.from(ownUuids);
+    // 分块查询：长剧集的单集片段可能有上千个，uuid 集合上万个，
+    // 一次性塞进 IN() 会撞 Postgres 的 65535 参数上限（且两个 IN 都要算）。
+    const CHUNK = 4000;
+    const findAssetRowsByUuids = async (
+      uuids: string[],
+    ): Promise<CreatorDramaAssetEntity[]> => {
+      const out: CreatorDramaAssetEntity[] = [];
+      for (let i = 0; i < uuids.length; i += CHUNK) {
+        const part = uuids.slice(i, i + CHUNK);
+        out.push(
+          ...(await manager.find(CreatorDramaAssetEntity, {
+            where: [
+              {
+                project_id: projectId,
+                member_id: memberId,
+                id: In(part),
+                deleted_at: IsNull(),
+              },
+              {
+                project_id: projectId,
+                member_id: memberId,
+                asset_key: In(part),
+                deleted_at: IsNull(),
+              },
+            ],
+          })),
+        );
+      }
+      return out;
+    };
+    const referencedRows = await findAssetRowsByUuids(ownUuidsList);
+
+    // 角色/场景/道具：只回收本集引用到、且别的存活分集没引用的
+    const assetCandidatesAll = new Map<string, any>();
+    for (const row of referencedRows) {
+      if (
+        row.category === 'character' ||
+        row.category === 'scene' ||
+        row.category === 'prop'
+      ) {
+        assetCandidatesAll.set(row.id, row);
+      }
+    }
+    // ---- 2. 候选角色/场景/道具行引用的图片资产（肖像、多视图、场景图）也一并纳入 ----
+    for (const row of assetCandidatesAll.values()) {
+      collectUuids(JSON.stringify(row.data ?? {}));
+    }
+    // 只补查新增的 uuid（Set 保序，新增的在尾部），避免把上一轮的整批再查一遍
+    const expandedUuids = Array.from(ownUuids).slice(ownUuidsList.length);
+    const imageRows =
+      expandedUuids.length > 0
+        ? [...referencedRows, ...(await findAssetRowsByUuids(expandedUuids))]
+        : referencedRows;
+    const imageCandidates = imageRows.filter(
+      (r: any) => r.category === 'image_asset' || r.category === 'video_asset',
+    );
+
+    // 候选行自身不算「存活引用」，要从引用扫描里排除（否则每个候选都引用自己）
+    const candidateRowIds = new Set<string>([
+      ...Array.from(assetCandidatesAll.values()).map((r: any) => r.id),
+      ...imageRows.map((r: any) => r.id),
+    ]);
+
+    // ---- 3. 存活引用扫描 ----
+    const otherEpisodes = await manager.find(CreatorDramaEpisodeEntity, {
+      where: {
+        project_id: projectId,
+        member_id: memberId,
+        id: Not(episode.id),
+      },
+    });
+    const otherEpisodeIds = otherEpisodes.map((e: any) => e.id);
+    const otherScenes = otherEpisodeIds.length
+      ? await manager.find(CreatorEpisodeEntity, {
+          where: { episode_id: In(otherEpisodeIds) },
+        })
+      : [];
+    const otherSceneIds = otherScenes.map((s: any) => s.id);
+
+    const liveTexts: string[] = [];
+    if (otherEpisodeIds.length) {
+      const rows = await manager.find(CreatorDramaEpisodeDataEntity, {
+        where: { episode_id: In(otherEpisodeIds) },
+      });
+      for (const row of rows) liveTexts.push(JSON.stringify(row.data ?? {}));
+    }
+    if (otherSceneIds.length) {
+      const rows = await manager.find(CreatorEpisodeDataEntity, {
+        where: { episode_id: In(otherSceneIds) },
+      });
+      for (const row of rows) liveTexts.push(JSON.stringify(row.data ?? {}));
+    }
+    // 存活资产行之间也会互相引用（肖像 assetId 等），一并扫描。
+    // 只看**存活行**：已软删的行不再算「有人引用」，
+    // 否则第一次删集软删掉的行会一直挡着它的图片，回收只生效一次。
+    const allAssetRows = await manager.find(CreatorDramaAssetEntity, {
+      where: {
+        project_id: projectId,
+        member_id: memberId,
+        deleted_at: IsNull(),
+      },
+    });
+    for (const row of allAssetRows) {
+      if (candidateRowIds.has(row.id)) continue;
+      liveTexts.push(JSON.stringify(row.data ?? {}));
+    }
+    // 项目级数据行（creator_drama_project_data）也引用角色 id ——
+    // relationshipNetwork 的 fromCharacterId/toCharacterId 指向角色行。
+    // 漏掉它会把「只进了关系网、没进任何分集活跃列表」的角色误删（连同形象照）。
+    const projectDataRows = await manager.find(CreatorProjectDataEntity, {
+      where: { project_id: projectId, member_id: memberId },
+    });
+    for (const row of projectDataRows) liveTexts.push(JSON.stringify(row.data ?? {}));
+    // 快照与生成任务里也会记录图片资产 id（快照是历史全量数据，任务是审计记录），
+    // 一并计入「存活引用」，避免删掉历史数据仍然引用的图片。
+    // 注意：任务表只增不减（已 1900+ 行 / 近 10MB），全量拉进内存会随项目增长
+    // 把删除操作拖垮——只取「存活分集相关」的任务（sub_id 关联分集或片段）。
+    const snapshotRows = await manager.find(CreatorProjectSnapshotEntity, {
+      where: { project_id: projectId },
+    });
+    for (const row of snapshotRows) liveTexts.push(JSON.stringify(row.data ?? {}));
+    const liveSubIds = [...otherEpisodeIds, ...otherSceneIds];
+    const taskRows = liveSubIds.length
+      ? await manager.find(CreatorLlmTaskEntity, {
+          where: [
+            {
+              project_id: projectId,
+              sub_id: In(liveSubIds),
+            },
+            {
+              project_id: projectId,
+              sub_id: IsNull(),
+            },
+          ],
+        })
+      : [];
+    for (const row of taskRows) {
+      liveTexts.push(JSON.stringify(row.request_data ?? {}));
+      liveTexts.push(JSON.stringify(row.response_data ?? {}));
+      for (const url of row.resource_urls || []) liveTexts.push(url);
+    }
+
+    const liveUuids = new Set<string>();
+    for (const text of liveTexts) {
+      for (const m of text.matchAll(UUID_RE)) liveUuids.add(m[0].toLowerCase());
+    }
+
+    // ---- 4. 判定 + 回收 ----
+    const isReferenced = (row: any): boolean => {
+      if (liveUuids.has(String(row.id).toLowerCase())) return true;
+      if (row.asset_key && liveUuids.has(String(row.asset_key).toLowerCase()))
+        return true;
+      return false;
+    };
+    const deadAssets = Array.from(assetCandidatesAll.values()).filter(
+      (r: any) => !isReferenced(r),
+    );
+    const deadImages = imageCandidates.filter((r: any) => !isReferenced(r));
+
+    if (deadAssets.length > 0) {
+      await manager.update(
+        CreatorDramaAssetEntity,
+        { id: In(deadAssets.map((r: any) => r.id)) },
+        { deleted_at: new Date() },
+      );
+      console.log(
+        `[deleteDramaEpisode] 回收本集独占的项目资产 ${deadAssets.length} 行: ` +
+          deadAssets
+            .map((r: any) => `${r.category}/${(r.data as any)?.name ?? r.id}`)
+            .join(', '),
+      );
+    }
+    if (deadImages.length > 0) {
+      await manager.update(
+        CreatorDramaAssetEntity,
+        { id: In(deadImages.map((r: any) => r.id)) },
+        { deleted_at: new Date() },
+      );
+      console.log(
+        `[deleteDramaEpisode] 回收本集独占的图片资产 ${deadImages.length} 行`,
+      );
+    }
+
+    return {
+      assetIds: deadAssets.map((r: any) => r.id),
+      imageIds: deadImages.map((r: any) => r.id),
+    };
+  }
+
   async deleteDramaEpisode(memberId: number, episodeId: string): Promise<void> {
     const episode = await this.dramaEpisodeRepo.findOne({
       where: { id: episodeId },
@@ -355,10 +606,36 @@ export class DramaEpisodeService {
       });
       const sceneIds = scenes.map((s) => s.id);
 
+      // 0. 回收「只属于本集」的项目级资产（角色/场景/道具 + 图片资产）
+      //    必须在删本集数据之前做：判定「无人引用」时要排除本集自身的数据，
+      //    同时本集片段里的图片资产 id 也只有在本集数据还在时才读得到。
+      const ownSceneData =
+        sceneIds.length > 0
+          ? await manager.find(CreatorEpisodeDataEntity, {
+              where: { episode_id: In(sceneIds) },
+            })
+          : [];
+      try {
+        await this.reclaimEpisodeOwnedAssets(
+          manager,
+          memberId,
+          episode.project_id,
+          episode,
+          ownSceneData,
+        );
+      } catch (e) {
+        // 资产回收失败不应阻断删分集（分集本体删除是用户明确诉求）
+        console.error('[deleteDramaEpisode] 回收本集独占资产失败（继续删分集）:', e);
+      }
+
       // 1. 硬删片段数据（creator_drama_scene_data）
+      //    关键：creator_drama_scene_data.episode_id 存的是「片段(scene)的 id」，
+      //    不是分集 id（见 syncScenesFromEpisodeData 落库与 assembleEpisodesFromRefs 读回）。
+      //    按分集 id 删恒定命中 0 行 → 删分集后该集全部片段数据残留成孤儿行，
+      //    且两表之间无外键/级联，孤儿行永远不会被自动回收（实测每删一集残留 N 行）。
       if (sceneIds.length > 0) {
         await manager.delete(CreatorEpisodeDataEntity, {
-          episode_id: episodeId,
+          episode_id: In(sceneIds),
         });
       }
 
@@ -430,12 +707,41 @@ export class DramaEpisodeService {
     // 保留原始 data 写入 episode_data，以便兼容老数据。
     const dataToSave = { ...dto.data };
 
+    // ===== 片段写入意图（2026-11-15 新增，见 updates/2026-11-15-ep1-fragments-lost.md）=====
+    //
+    // 历史语义：只要请求带 `episodes` 键就同步片段，空数组 = **物理删除该集全部片段**
+    // （creator_drama_scenes / creator_drama_scene_data 行被 delete，episodes 引用键被删）。
+    // 客户端因此无法表达「我只想改元数据，别碰片段」——
+    // 一次「载荷写错分集行 + 空数组」的保存即可让整集片段永久消失
+    // （生产事故：第1集 12 个片段被空数组保存删除，见 updates 文档）。
+    //
+    // 新语义（data.episodesIntent，缺省时按下面规则推断）：
+    //   'replace' —— 用请求里的 episodes 数组替换该集片段（默认；数组非空时）
+    //   'keep'   —— 完全不动该集片段（保留既有场景行与引用键）
+    //   'clear'  —— 显式清空该集片段（删除全部场景行 + 引用键）
+    // 缺省推断：episodes 键缺省 或 值为空数组 → 'keep'（**不再因为空数组就删片段**）；
+    //           episodes 非空数组 → 'replace'。
+    // 前端真正要清空片段的路径（重新分解剧本/重新生成片段）必须显式传 'clear'。
+    const episodesIntent = this.resolveEpisodesIntent(dataToSave);
+    delete dataToSave.episodesIntent;
+
     // 同步片段数据到 creator_drama_scenes，并获取 scene_id 映射
-    // episodes 键缺省 = 部分保存（merge）：保留现有 scenes 与 episodes 引用，防止误清片段；
-    // 仅当显式传入 episodes 数组时才同步（空数组 = 清空该分集片段）
     const hasEpisodesKey =
       dataToSave.episodes !== undefined && dataToSave.episodes !== null;
-    if (hasEpisodesKey) {
+    if (episodesIntent === 'clear') {
+      // 显式清空：删除该集全部片段行与引用键
+      await this.syncScenesFromEpisodeData(
+        memberId,
+        episode.project_id,
+        episodeId,
+        [],
+      );
+      await this.dramaEpisodeRepo.update(
+        { id: episodeId },
+        { scene_count: 0 },
+      );
+      delete dataToSave.episodes;
+    } else if (episodesIntent === 'replace') {
       const scenes = Array.isArray(dataToSave.episodes)
         ? dataToSave.episodes
         : [];
@@ -462,7 +768,7 @@ export class DramaEpisodeService {
         delete dataToSave.episodes;
       }
     } else {
-      // 不带 episodes 键：沿用现有 episodes 引用（如有），避免整体覆盖丢失
+      // keep：沿用现有 episodes 引用（如有），不动场景行，防止误清片段
       const existingRecord = await this.dramaEpisodeDataRepo.findOne({
         where: { episode_id: episodeId },
       });
@@ -473,6 +779,9 @@ export class DramaEpisodeService {
       ) {
         dataToSave.episodes = (existingRecord.data as Record<string, any>)
           .episodes;
+      } else if (hasEpisodesKey) {
+        // 该集本来就没有片段：保持「无 episodes 键」
+        delete dataToSave.episodes;
       }
     }
 
@@ -558,6 +867,31 @@ export class DramaEpisodeService {
       'scene_id' in first &&
       typeof first.scene_id === 'string'
     );
+  }
+
+  /**
+   * 解析「本次保存对片段的意图」（2026-11-15）
+   *
+   * - 显式 data.episodesIntent: 'replace' | 'keep' | 'clear' → 直接采用（非法值按缺省推断）
+   * - 缺省推断：
+   *   · episodes 键缺省 / 非数组 → 'keep'（只改元数据，不碰片段）
+   *   · episodes 为**空数组** → 'keep'
+   *     （历史语义是「物理删除该集全部片段」，一次写错分集行的空数组保存即可毁掉整集片段；
+   *      生产事故：第1集 12 个片段被删，见 updates/2026-11-15-ep1-fragments-lost.md）
+   *   · episodes 非空数组 → 'replace'（用新数组替换该集片段）
+   */
+  private resolveEpisodesIntent(
+    data: Record<string, any>,
+  ): 'replace' | 'keep' | 'clear' {
+    const raw = data?.episodesIntent;
+    if (raw === 'replace' || raw === 'keep' || raw === 'clear') {
+      return raw;
+    }
+    const episodes = data?.episodes;
+    if (!Array.isArray(episodes) || episodes.length === 0) {
+      return 'keep';
+    }
+    return 'replace';
   }
 
   /**
@@ -704,12 +1038,16 @@ const shotDurationSum = (item.shots || []).reduce(
         sceneIdMap.set(sceneNumber, scene.id);
       }
 
-      // 删除该分集下不再存在的 scenes（级联删除会自动清理 scene_data）
+      // 删除该分集下不再存在的 scenes
+      // 关键：creator_drama_scene_data 与 creator_drama_scenes 之间没有外键/级联，
+      // 只删 scene 行会留下孤儿片段数据（片段数变少时同样残留），
+      // 故先按 scene id 删掉对应的 scene_data 行再删 scene 行。
       const existingScenes = await m.find(CreatorEpisodeEntity, {
         where: { episode_id: episodeId },
       });
       for (const scene of existingScenes) {
         if (!validNumbers.has(scene.episode_number)) {
+          await m.delete(CreatorEpisodeDataEntity, { episode_id: scene.id });
           await m.remove(scene);
         }
       }
@@ -1084,6 +1422,15 @@ const shotDurationSum = (item.shots || []).reduce(
           });
           const saved = await assetRepo.save(newRecord);
           results.push(saved);
+          // 关键：把新建行回填进同名映射。
+          // liveRowByCategoryName 是在循环外查库时构建的，循环内新建的行不回填 →
+          // 同一载荷里出现两条同名项时，第二条找不到同名行，会被再 INSERT 一次 →
+          // 库里留下两行同名资产；而且「权威删除」阶段会跳过「名称仍在载荷中」的行，
+          // 这两行永远删不掉，成为永久重复行（前端列表里同名资产出现两次）。
+          // 回填后，第二条同名项会命中 nameMatch 合并到第一行（并产出 idRemap）。
+          if (itemName && item.category && NAME_MERGE_CATEGORIES.has(item.category)) {
+            liveRowByCategoryName.set(`${item.category}::${itemName}`, saved);
+          }
         }
       }
 
@@ -1355,6 +1702,16 @@ const shotDurationSum = (item.shots || []).reduce(
       // 4. 硬删快照
       await manager.delete(CreatorProjectSnapshotEntity, {
         project_id: projectId,
+      });
+      // 4.5 硬删项目级数据行（creator_drama_project_data）
+      //     这行存着画风锚点/era/关系网/audioAssets 等项目级数据，
+      //     其中的 relationshipNetwork.fromCharacterId/toCharacterId 指向角色行——
+      //     角色行已随上面 3 硬删，留着这行就是「悬空引用」，
+      //     导入新数据后关系网会指向不存在的角色。
+      //     （导入流程随后会用导入文件里的项目数据重新写回这一行。）
+      await manager.delete(CreatorProjectDataEntity, {
+        project_id: projectId,
+        member_id: memberId,
       });
       // 5. 软删生成任务（sub_id 关联 episode/scene），保留审计
       if (taskSubIds.length > 0) {

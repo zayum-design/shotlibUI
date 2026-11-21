@@ -396,6 +396,17 @@ export class ModelRouterService implements OnModuleInit {
         continue;
       }
 
+      // 变体级兜底开关:model.json variant.fallback=false 的变体不参与静默改派
+      // (通用机制,由厂商声明——如本地推理模型速度特性与云端差异极大,
+      //  静默改派会让用户遭遇无感知的长时间挂起)
+      const variantConfig = this.modelConfigService.findVariant(modelId);
+      if (variantConfig && variantConfig.fallback === false) {
+        this.logger.log(
+          `[ModelRouter] fallback 候选 ${modelId} 已声明 fallback:false,跳过(不参与静默兜底)`,
+        );
+        continue;
+      }
+
       // 检查能力重叠
       const hasOverlap = reg.adapter.config.capabilities.some((cap) =>
         originalCaps.has(cap),

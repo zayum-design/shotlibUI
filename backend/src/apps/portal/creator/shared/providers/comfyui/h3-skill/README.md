@@ -13,6 +13,26 @@
 上游仓库无 LICENSE 文件(仅随仓库发布),此处仅作内部提示词素材使用并保留出处标注。
 上游更新后如需跟进,对比上述两个 references 文件差异后同步替换即可。
 
+## 本项目补充的护栏(非上游原文)
+
+以下文件是**本项目自己加的护栏**,不改官方指南原文,只在其后追加(近因效应):
+
+| 文件 | 作用 | 生效路径 |
+|---|---|---|
+| `overlay-voiceover-guard.md` | 画外音结构(固定句式 + 全员闭嘴声明 + 声源路由) | skill / direct |
+| `overlay-voice-timbre.md` | **角色音色保留**:源提示词角色行里的音色描述必须写进该角色的 `<Subject N>` 定义句,不得只挂在说话镜头上 | skill(`minimaxh3-ir.service.ts` 的 `callSkillRewriteOnce`) |
+| `overlay-direct-semantics.md` | direct 专属语义一致性(Subject/speaker 编号、参考图绑定、牌面事实) | direct(`openh3/openh3-direct.ts`) |
+
+音色护栏的由来:官方 REF2V 指南把 `<Subject N>` 定义为「可复用的**可见**内容」,
+音色只在其余位置有槽位(① `<Audio N>` 音频参考 —— H3 r2v 的 ComfyUI 节点
+`MiniMaxH3ReferenceToVideo` 没有音频输入口;② detailed_description 里说话人首次出现)。
+实测(skill 后端 292 条真实改写):音色在 `subject_definitions` 里只有 170 条保留(58%),
+其余被降级挪进说话镜头;**该片段没有台词的角色,音色在最终提示词里彻底消失**。
+
+> ⚠️ 新增 `.md` 资产后必须让后端**重启**一次:`nest start --watch` 只在**文件变更**时
+> 拷贝已存在的资产,**新增文件不会被自动拷进 dist**(会报「h3-skill 文件缺失」)。
+> `nest-cli.json` / `nest-cli.stable.json` 的 assets 已含 `h3-skill/*.md` 通配,构建产物会带上。
+
 ## 用途
 
 `MINIMAXH3_IR_BACKEND=skill` 时,`minimaxh3-ir.service.ts` 不再调 MiniMax 云端

@@ -222,6 +222,8 @@ export const useCreativeStore = create<CreativeState>((set, get) => ({
           taskEntryId: taskId,
           interval: 2000,
           maxWaitTime: 10 * 60 * 1000,
+          // 模型 ID：慢速模型（本机 oMLX 推理）按后端声明的 requestTimeoutMs 预算放宽轮询上限
+          model: textModel,
           onPoll: () => {
             incrementPollCount(taskId);
           },

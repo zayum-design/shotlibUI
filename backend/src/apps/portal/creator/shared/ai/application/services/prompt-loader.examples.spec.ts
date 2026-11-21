@@ -9,7 +9,7 @@
  * - 秒数差异化（最长与最短 ≥ 1.5 秒）
  * - 单 shot 3-10 秒；episode 总时长 ≤ 15 秒
  * - 无对白 shot ≤ 3 秒（且不连续超过 2 个）
- * - 对白时长硬匹配（字数 ÷ 2.5 + 1 ≤ duration）
+ * - 对白时长硬匹配（字数 ÷ 语速 + 1 ≤ duration，语速口径见《导演核心协议》「对白容量口径」）
  * - 台词占比 ≥ 0.7（drama 模式阈值）
  * - 结束帧必须带表情/情绪落点（禁止纯动作收尾）
  * - dialogue 字段与 prompt 内 {} 文字逐字一致，且有对白必填 dialogue
@@ -110,11 +110,16 @@ describe('提示词内 JSON 范文自洽性（范文即示范，示范必须合�
         }
       });
 
-      it('对白时长硬匹配：字数 ÷ 2.5 + 1 ≤ duration', () => {
+      it('对白时长硬匹配：字数 ÷ 5 + 1 ≤ duration（语速 5 字/秒，字数不含说话人前缀）', () => {
         for (const s of shots) {
-          const n = (s.dialogue || '').length;
+          // 字数口径（《导演核心协议》「对白容量口径」）：台词正文含标点，不含"说话人："前缀
+          const n = (s.dialogue || '')
+            .split('\n')
+            .map((line: string) => line.replace(/^[^：:]{1,12}[：:]\s*/, ''))
+            .join('')
+            .length;
           if (n > 0) {
-            expect(s.duration).toBeGreaterThanOrEqual(n / 2.5 + 1);
+            expect(s.duration).toBeGreaterThanOrEqual(n / 5 + 1);
           }
         }
       });
@@ -378,6 +383,25 @@ describe('提示词内 JSON 范文自洽性（范文即示范，示范必须合�
       });
     },
   );
+
+  /**
+   * 形状守卫（2026-11-15）：镜头时长与台词量有**两种形态**，范文必须同时演示。
+   * - 快节奏对白镜：台词按「字数 ÷ 5 + 1」取时长（商业短剧默认形态）
+   * - 静默对白镜：台词极短、时长留白（刻意的情绪节点）
+   * 只演一种 ⇒ 模型只学一种（要么全塞满字念经，要么全空着念不动）。
+   */
+  it('形状守卫：范文必须同时演示「快节奏对白镜」与「静默对白镜」', () => {
+    const rates: number[] = [];
+    for (const ep of episodes) {
+      for (const s of ep.shots || []) {
+        const n = (s.dialogue || '').length;
+        if (n > 0 && s.duration > 0) rates.push(n / s.duration);
+      }
+    }
+    expect(rates.length).toBeGreaterThan(0);
+    expect(rates.some((r) => r >= 2.5)).toBe(true); // 快节奏形态
+    expect(rates.some((r) => r < 1.5)).toBe(true); // 静默形态
+  });
 
   it('形状守卫（全局）：范文必须演示「过肩正反打」（两人同框对话）', () => {
     const hasOTS = episodes.some((ep: any) =>

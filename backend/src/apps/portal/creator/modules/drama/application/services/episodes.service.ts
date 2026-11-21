@@ -226,12 +226,19 @@ export class EpisodesService {
 
     const { script, characters, scenes, model } = body;
 
-    // 连续性锚点：非首集时注入上集结尾状态（查分集数据，失败降级为空）
-    const previousEndingState = await this.resolvePreviousEndingState(
-      memberId,
-      body.projectId,
-      body.episodeNumber,
-    );
+    // 连续性锚点（分批生成 2026-11-15，与流式端点同源）：
+    //   批次 0（本集第一批）⇒ 注入「上一集结尾状态」（查分集数据，失败降级为空）
+    //   批次 >0 ⇒ 注入「上一批末片段的收尾画面」，否则每个批次都去接上集结尾 ⇒ 批次边界画面断裂
+    // ⚠️ 队列路径此前**丢掉了** batchIndex/prevBatchEnding（processor 手工挑字段），
+    //    导致异步分批永远退化成「每批都接上集」——2026-11-15 已随 processor 一并补齐。
+    const previousEndingState =
+      (body.batchIndex ?? 0) > 0
+        ? body.prevBatchEnding || ''
+        : await this.resolvePreviousEndingState(
+            memberId,
+            body.projectId,
+            body.episodeNumber,
+          );
 
     const { episodes, truncated, repairStrategy } =
       await this.aiModelService.generateEpisodes(

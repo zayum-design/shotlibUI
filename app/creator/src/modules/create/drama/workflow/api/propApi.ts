@@ -119,11 +119,12 @@ export function buildPropFullPrompt(
   prop: { imagePrompt?: string },
   artStylePromptHint?: string,
 ): string {
-  let fullPrompt = prop.imagePrompt || '';
-  if (artStylePromptHint) {
-    fullPrompt = fullPrompt ? `${fullPrompt},${artStylePromptHint}` : artStylePromptHint;
-  }
-  return `${fullPrompt},纯道具特写,无人物,无人手,简洁纯色背景,产品级打光。画风仅作为整体色调/光影/质感参考，不改变道具本身的结构、功能形态与材质本质，严禁出现融化的时钟、漂浮的物体、不可能几何等艺术家标志性符号`;
+  // 画风置尾（2026-11-14）：同 buildSceneFullPrompt——避免画风被"仅供参考"降级
+  const constraint = `纯道具特写,无人物,无人手,简洁纯色背景,产品级打光。画风仅作为整体色调/光影/质感参考，不改变道具本身的结构、功能形态与材质本质，严禁出现融化的时钟、漂浮的物体、不可能几何等艺术家标志性符号`;
+  const base = prop.imagePrompt || '';
+  return artStylePromptHint
+    ? `${base ? `${base},` : ''}${constraint},${artStylePromptHint}`
+    : `${base ? `${base},` : ''}${constraint}`;
 }
 
 // 类型补充：ApiResponse 重导出（与 sceneApi 对齐，便于调用方统一引用）

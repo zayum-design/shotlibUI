@@ -6,7 +6,7 @@ import type { Episode, CameraMovement, ShotType, CameraAngle, LightingType, Mood
 import { CAMERA_MOVEMENTS, SHOT_TYPES, CAMERA_ANGLES, LIGHTING_TYPES, MOOD_TYPES } from '../../types';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { useResolvedImageUrls } from '@/modules/create/drama/workflow/hooks/useWorkflowImageResolver';
-import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
+import { useTaskQueueStore, findActiveVideoTask } from '@/shared/stores/taskQueueStore';
 import { useShotEditor } from './hooks/useShotEditor';
 import { useFrameEditor } from './hooks/useFrameEditor';
 import { useImagePreview } from './hooks/useImagePreview';
@@ -25,13 +25,14 @@ import { generateShotPrompt, renderVisualPrompt, filterCharacterPortraitsByEpiso
 import { checkEpisodeVideoCompliance } from '@/modules/create/drama/workflow/utils/videoComplianceCheck';
 import { stripPromptToText } from '@/modules/create/drama/workflow/stores/workflowStore.episode.utils';
 import { generateEpisodeSynopsisApi } from '@/modules/create/drama/workflow/api/episodeApi';
-import { hasDerivativeFirstFrameRef, getPrevVisibleEpisode, isDerivativeVideoRefMode } from '@/modules/create/drama/workflow/stores/workflowStore.episode.video';
+import { hasDerivativeFirstFrameRef, getPrevVisibleEpisode, isDerivativeVideoRefMode, isEpisodeVideoChainActive } from '@/modules/create/drama/workflow/stores/workflowStore.episode.video';
 import { captureDerivativeFrameAsset } from '@/modules/create/drama/workflow/stores/workflowStore.episode.derive';
 import { getComplianceHelpers, readAnyCompliance } from '@/modules/create/drama/workflow/providers/compliance-factory';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { useProjectStore } from '../../stores/projectStore';
 import { buildUrl, getMemberTokenFromCookie } from '@/shared/config/api';
 import { message } from '../../utils/message';
+import { supportsFirstLastFrameVideo } from '@/shared/utils/videoModelCapability';
 
 interface EpisodeCardProps {
   episode: Episode;
@@ -464,6 +465,19 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
   };
 
   const handleGenerate = async () => {
+    // 重复「重新生成」自检（2026-11-18）：该片段已有在途任务时再次提交会被后端
+    // 防重 429 拦截（该片段已有视频生成任务在运行），前端随后只能把在途旧任务
+    // 接管成本次条目 → 旧任务一完成界面就显示「生成成功」（用的其实是上一轮的
+    // 视频），同片段还会多出一条重复条目（2026-11-18 build 实测）。
+    // 这里提前拦住：不提交、不清空当前视频、不新建条目，只明确提示。
+    const activeVideoTask = findActiveVideoTask(episode.id);
+    // 只有「轮询链还活着」的在途任务才拦截：条目卡在 polling 但链已死（用户清过历史/
+    // 链异常终止）时不应永久挡住重新生成（复核发现）。
+    if (activeVideoTask && isEpisodeVideoChainActive(episode.id)) {
+      const state = activeVideoTask.status === 'pending' ? '已排队，等待生成' : '已有生成任务在进行中';
+      message.warning(`「${episode.title || '该片段'}」${state}，请等待完成后再重新生成`);
+      return;
+    }
     try {
       // 衍生片段前置守卫：上一片段必须已生成视频，且生成前自动截其末帧注入分镜1首帧参照
       if (episode.isDerivative) {
@@ -860,7 +874,7 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
     if (currentGenerationMode === 'reference_image') {
       return m.supports?.reference_image === true;
     }
-    return m.supports?.first_frame === true && m.supports?.last_frame === true;
+    return supportsFirstLastFrameVideo(m.supports);
   });
 
   // 若当前模型不在过滤后的列表中，自动回退到第一个可用模型；否则保持之前选过的
@@ -964,7 +978,7 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
       if (mode === 'reference_image') {
         return m.supports?.reference_image === true;
       }
-      return m.supports?.first_frame === true && m.supports?.last_frame === true;
+      return supportsFirstLastFrameVideo(m.supports);
     });
     const nextModelId = nextFiltered.some((m) => m.id === episode.model)
       ? episode.model
@@ -1308,6 +1322,7 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
         onOk={handleFirstLastFramePromptConfirm}
         onCancel={handleFirstLastFramePromptCancel}
         characters={characters}
+        currentEpisodeNumber={currentEpisodeNumber ?? 1}
         scenes={scenes}
         placeholder="描述首尾帧视频生成的内容..."
         plainText
@@ -1322,6 +1337,7 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
         onOk={handleFirstFrameConfirm}
         onCancel={handleFirstFrameCancel}
         characters={characters}
+        currentEpisodeNumber={currentEpisodeNumber ?? 1}
         scenes={scenes}
         referenceAssets={propAssets}
         placeholder="描述视频首帧画面内容，输入 @ 插入角色，输入 # 插入场景，输入 ! 引用道具..."
@@ -1337,6 +1353,7 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
         onOk={handleLastFrameConfirm}
         onCancel={handleLastFrameCancel}
         characters={characters}
+        currentEpisodeNumber={currentEpisodeNumber ?? 1}
         scenes={scenes}
         referenceAssets={propAssets}
         placeholder="描述视频尾帧画面内容，输入 @ 插入角色，输入 # 插入场景，输入 ! 引用道具..."
@@ -1367,6 +1384,7 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
         shotReferenceAssets={shotReferenceAssets}
         setShotReferenceAssets={setShotReferenceAssets}
         characters={characters}
+        currentEpisodeNumber={currentEpisodeNumber ?? 1}
         scenes={scenes}
         propAssets={propAssets}
         onSave={handleSaveShot}

@@ -18,11 +18,19 @@ import {
   type RawRefBinding,
   type SubjectEntry,
 } from '../utils/subjectManifest';
+import {
+  resolvePortraitOverride,
+  type PortraitOverrides,
+} from '../utils/portraitOverride';
+import { buildPortraitIndexMaps, resolvePortraitIndexByName } from '../utils/portraitSlots';
+
 import { getComplianceHelpers, readAnyCompliance } from '../providers/compliance-factory';
+import { checkEpisodeDialogueCapacity, checkShotDialogueTiming, formatDialogueTimingWarning, formatEpisodeCapacityWarning } from '../utils/dialogueTiming';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { buildUrl } from '@/shared/config/api';
 import {
   convertCharacterTokens,
+  normalizeSubjectMarkerColons,
   parseCharacterTokenBody,
   protectDialogueSegments,
   restoreDialogueSegments,
@@ -103,6 +111,16 @@ export function withVideoPromptSuffix(prompt: string): string {
 }
 
 /**
+ * 三渲二（cel-shading）风格信号词（与后端 characters.service detectRenderKind 同源，2026-11-14）：
+ * 条漫韩漫/Q版萌系/现代番剧类画风升级为 3D 后走三渲二锚定句——通用 3D 锚定句的
+ * 「3D渲染动画电影质感」偏皮克斯级全 3D CG，会把块面明暗的三渲二质感稀释掉。
+ * 检测顺序必须先于通用 3D 词表——「三渲二/cel-shading」同时含两类信号词。
+ */
+const ANIME_3D_CEL_STYLE_SIGNALS = [
+  '三渲二', 'cel-shading', 'cel-shaded', 'Cel-Shading', 'cel shading', 'Cel Shading',
+];
+
+/**
  * 3D 动漫风格信号词（与后端 characters.service detectRenderKind 同源，2026-10-25）：
  * 检测画风 hint 是否为 3D 动画电影/二次元3D类（皮克斯/梦工厂/迪士尼/照明娱乐/国漫3D/原神式）。
  * 检测顺序必须先于 2D 词表——「3D动漫/二次元3D」同时含两类信号词，3D 优先才不被 2D 吞掉。
@@ -166,6 +184,14 @@ const ANIME_3D_VIDEO_ANCHOR =
   '画面为3D渲染动画电影质感，三维角色造型圆润饱满，卡通渲染材质细腻，人物与场景严格保持参考图的3D动漫画风，非真人实拍，非写实仿真人';
 
 /**
+ * 三渲二动漫项目视频提示词的画风锚定句（2026-11-14）：
+ * 与 3D 锚定句互斥——3D 句锚「3D渲染动画电影质感」（皮克斯级全 3D CG 渲染），
+ * 会把块面明暗的三渲二稀释成全 3D；本句锚「3D模型基底 + 块面明暗 + 干净轮廓线」。
+ */
+const ANIME_3D_CEL_VIDEO_ANCHOR =
+  '画面为3D卡通渲染（三渲二）质感，3D模型基底加块面明暗，干净轮廓线，柔和体积阴影，人物与场景严格保持参考图的3D动漫画风，非真人实拍，非写实仿真人，非2D平面插画';
+
+/**
  * 绘画系项目视频提示词的画风锚定句（2026-10-25 painting 第四态）：
  * 与动漫锚定同理——H3 写实先验对绘画系同样存在（提示词无显式绘画锚时回退写实真人），
  * 锚定手绘绘画质感并排除照片写实；画种（水彩/油画/水墨）由画风 hint 主导，锚句不写死。
@@ -198,14 +224,16 @@ export function withVisualStyleSuffix(
   const missing = parts.filter((p) => !prompt.includes(p));
   if (missing.length === 0) return prompt;
   const joined = missing.join('，');
-  // 四态互斥检测：顺序即优先级（3D → 2D → painting）
-  const anchor = ANIME_3D_STYLE_SIGNALS.some((s) => joined.includes(s))
-    ? ANIME_3D_VIDEO_ANCHOR
-    : ANIME_STYLE_SIGNALS.some((s) => joined.includes(s))
-      ? ANIME_VIDEO_ANCHOR
-      : PAINTING_STYLE_SIGNALS.some((s) => joined.includes(s))
-        ? PAINTING_VIDEO_ANCHOR
-        : '';
+  // 四态互斥检测：顺序即优先级（三渲二 → 3D → 2D → painting）
+  const anchor = ANIME_3D_CEL_STYLE_SIGNALS.some((s) => joined.includes(s))
+    ? ANIME_3D_CEL_VIDEO_ANCHOR
+    : ANIME_3D_STYLE_SIGNALS.some((s) => joined.includes(s))
+      ? ANIME_3D_VIDEO_ANCHOR
+      : ANIME_STYLE_SIGNALS.some((s) => joined.includes(s))
+        ? ANIME_VIDEO_ANCHOR
+        : PAINTING_STYLE_SIGNALS.some((s) => joined.includes(s))
+          ? PAINTING_VIDEO_ANCHOR
+          : '';
   const styleText =
     anchor && !prompt.includes(anchor)
       ? `${joined}，${anchor}`
@@ -284,6 +312,11 @@ export function normalizePortraitLookupName(name: string): string {
 export function convertPromptToHtml(prompt: string, characters: Character[], scenes: Scene[], props?: { id: string; name: string; imageUrls?: string[]; resolvedImageUrls?: string[] }[], currentEpisodeNumber?: number): string {
   if (!prompt) return prompt;
 
+  // ⓪ 主体标记冒号归一（2026-11-13）：LLM 常把【道具:】【角色:】【形象照:】写成全角「：」，
+  //    而第 4 步 replaceExplicitTags 只认半角 ⇒ 全角标记转不成标签：
+  //    【道具：请柬】不转 !<ref> ⇒ 道具图不提交、道具主体从「主体清单」消失。
+  const promptNormalized = normalizeSubjectMarkerColons(prompt);
+
   // 0. 对白区域处理（自愈 + 保护）——必须最先：
   //    0.1 自愈：把 {…} 里已被注入的标签剥回纯文本
   //         （存量脏数据：修复前生成的片段，台词里被塞进了 @<role>/【角色:】；
@@ -291,7 +324,7 @@ export function convertPromptToHtml(prompt: string, characters: Character[], sce
   //    0.2 保护：{…} 整段占位，后续第 4/5/5a/6/6b 步的替换链一律不进入
   //    ——后端已 protect 过一次，但前端是最后一公里，必须再 protect 一次，
   //      否则后端的保护会被前端第 6 步（裸角色名替换）抵消。
-  const dialogueHealed = stripMarkersInDialogue(prompt);
+  const dialogueHealed = stripMarkersInDialogue(promptNormalized);
   const { text: dialogueProtected, segments: dialogueSegments } =
     protectDialogueSegments(dialogueHealed);
 
@@ -360,23 +393,11 @@ export function convertPromptToHtml(prompt: string, characters: Character[], sce
   //    - portraitMap：形象照名 -> { charId, portraitIndex }，全局兜底（同名取第一个）
   //    分集过滤：传入 currentEpisodeNumber 时只收录本集与未标记分集的形象照，
   //    未来分集（episodeNumber > 当前集）一律不收——防第 N 集分镜解析出第 N+k 集装束照标签
-  const portraitByChar = new Map<string, Map<string, number>>();
-  const portraitMap = new Map<string, { charId: string; portraitIndex: number }>();
-  for (const char of characters) {
-    const portraits = char.fullBodyImages || [];
-    for (let i = 0; i < portraits.length; i++) {
-      const p = portraits[i];
-      if (!p?.name) continue;
-      if (currentEpisodeNumber !== undefined && p.episodeNumber !== undefined && p.episodeNumber > currentEpisodeNumber) {
-        continue;
-      }
-      if (!portraitByChar.has(char.id)) portraitByChar.set(char.id, new Map());
-      portraitByChar.get(char.id)!.set(p.name, i);
-      if (!portraitMap.has(p.name)) {
-        portraitMap.set(p.name, { charId: char.id, portraitIndex: i });
-      }
-    }
-  }
+  //    关键修复（2026-11-19）：同一个角色的同名形象照会**跨集共存**（如"苏杰-晚间男装照"
+  //    在第 10~18 集各一条），按数组先后取"最后一个命中"会解析到别的分集的槽位 ⇒ 串装束。
+  //    改为按 (名字 + 分集) 精确定位：优先本集自己的同名槽位，其次未标记分集的旧数据，
+  //    最后回退到分集号 ≤ 当前集的最近一条（历史集兜底）。
+  const { portraitByChar, portraitMap } = buildPortraitIndexMaps(characters, currentEpisodeNumber);
 
   // 3b. 多视图托底照可解析的角色集合（有可用多视图图集）：清单「可用形象照: 多视图(多视图托底)」
   //     的契约名「多视图」不在 portraitMap（其只收 fullBodyImages 名），需单独回退解析
@@ -796,8 +817,10 @@ export function injectPortraitMarkers(
     }
     // 形象照在 fullBodyImages 中的下标（视频提交端按 portrait-index 取图）；
     // 「多视图」托底照不在 fullBodyImages 中 → 下标 0 + multi-view 标记
+    // 关键修复（2026-11-19）：同名形象照跨集共存时，按名字 findIndex 会取到数组里
+    // 位置最靠后的那条（可能是别的分集的槽位）⇒ 串装束。改为按 (名字 + 分集) 精确定位。
     const allPortraits = char.fullBodyImages || [];
-    let portraitIndex = allPortraits.findIndex((img) => img?.name === portraitName);
+    let portraitIndex = resolvePortraitIndexByName(allPortraits, portraitName, currentEpisodeNumber);
     const isMultiView = portraitIndex === -1;
     if (portraitIndex === -1) portraitIndex = 0;
     const portraitTag =
@@ -1035,6 +1058,50 @@ export interface UniversalReferenceData {
   refBindings?: RawRefBinding[];
   /** 渲染后的前置提示词(含 [图N]/[音频N]),已按当前绑定重编号 */
   subjectPrefix?: string;
+  /**
+   * 正文（主体名形态，不含前置提示词）
+   *
+   * 图片链路（首帧/尾帧）取这一段 + `subjectPrefix` 拼成图片提示词：
+   * 前置提示词承载主体锁定（面部/装束/场景/道具 + [图N] 绑定），正文只留主体名。
+   */
+  body?: string;
+}
+
+/**
+ * 图片链路复用选项（2026-11-20：首帧/尾帧复用全能参考视频路径的装配）
+ *
+ * 背景：首尾帧图片生成此前自己写了一套参考图收集（`parseFramePrompt`），
+ * 与全能参考视频路径（`buildUniversalReferenceRequest`）**各搞一套**：
+ *   - 参考图集合不同（图片侧只挂形象照/多视图，视频侧还挂头像/道具/附件）；
+ *   - 提示词形态不同（图片侧把 [图片N] 内联在正文里，视频侧放在前置提示词并带
+ *     「面部必须严格参考 [图N]」「服装与配饰严格遵守 [图N]」等锁定语义）。
+ * ⇒ 首帧与视频第 1 镜的画面天然对不上（同一角色两套装束/两套脸）。
+ *
+ * 复用方式：**同一个函数、同一套装配结果**——参考图数组与前置提示词完全共用，
+ * 编号自然一致（图片侧提示词里的 [图N] 与提交的参考图下标一一对应）。
+ */
+export interface UniversalReferenceOptions {
+  /**
+   * 正文来源（首帧/尾帧正文）
+   *
+   * 传入时：正文由这段文本产出（与视频正文**同一条处理链**：标记→主体名、
+   * 剥离身份信息、附件标签占位），且**不套用**视频分镜时间线 formatter。
+   * 参考图收集与主体清单**完全不变** ⇒ 参考图数组与视频路径同一套。
+   */
+  bodyText?: string;
+  /**
+   * 禁用合规 asset:// 替换（图片链路用）
+   *
+   * 视频路径在合规厂商（Seedance）下会把参考图换成 `asset://xxx` ——
+   * 图片厂商不认识该协议，必须原样提交公网 URL。
+   */
+  disableCompliance?: boolean;
+  /**
+   * 不收集角色音色音频（图片链路用）
+   *
+   * 音频不随图片提交 ⇒ 前置提示词里不能出现 [音频N]（否则是悬空引用）。
+   */
+  disableVoiceRefs?: boolean;
 }
 
 /**
@@ -1106,6 +1173,8 @@ export function buildUniversalReferenceRequest(
    *  UI 侧「参考图数量预览」复用本函数取真实装配结果（避免复刻计数逻辑漂移），
    *  但预览不该刷 10 条装配日志——提交路径不传此参数，日志行为不变。 */
   silent = false,
+  /** 图片链路复用选项（首帧/尾帧）：正文来源 + 关闭合规 asset:// / 关闭音色音频 */
+  options?: UniversalReferenceOptions,
 ): UniversalReferenceData {
   // 静默模式(UI 预览复用本函数时):抑制诊断日志,提交路径行为不变
   const log = (...args: unknown[]) => { if (!silent) console.log(...args); };
@@ -1174,11 +1243,34 @@ export function buildUniversalReferenceRequest(
   const usedTempCharacterNames: string[] = [];
   const usedSceneIds: string[] = [];
   const usedPropIds: string[] = [];
-  /** 道具 URL → 道具(道具图与分镜附件图都走 !<ref> 通道,靠这个区分) */
+  /**
+   * 道具 URL → 道具(道具图与分镜附件图都走 !<ref> 通道,靠这个区分)
+   *
+   * **索引道具的全部图片**(不是只有第一张):一个道具可以有多张图(重新生成/多变体),
+   * 分镜里引用的可能是第二张 —— 只索引 [0] 会把这类引用误判成「分镜附件」。
+   */
   const propUrlToProp = new Map<string, { id: string; name: string }>();
+  /**
+   * 道具名 → 道具(**道具的稳定身份**)。
+   *
+   * 道具与分镜的绑定**不能只靠图片 URL**:道具图重新生成后 URL 就变了
+   * (assetId 变 → 路径变),而分镜正文里存的是生成那一刻的旧 URL ⇒ 匹配不上 ⇒
+   * 该 `!<ref>` 被降级成「分镜附件图」⇒ **道具主体从「主体清单」消失**
+   * (线上验收项目实测:请柬/产检记录/手机/结婚证等道具的 shot URL ≠ 当前道具 URL)。
+   * 名字才是道具的稳定身份 ⇒ URL 失配时按名字兜底。
+   */
+  const propNameToProp = new Map<string, { id: string; name: string }>();
   for (const prop of props || []) {
-    const url = prop.resolvedImageUrls?.[0] || prop.imageUrls?.[0];
-    if (prop.id && prop.name && url && !propUrlToProp.has(url)) propUrlToProp.set(url, { id: prop.id, name: prop.name });
+    const urls = [prop.resolvedImageUrls?.[0], ...(prop.imageUrls || [])].filter(
+      (u): u is string => !!u,
+    );
+    if (!prop.id || !prop.name) continue;
+    const entry = { id: prop.id, name: prop.name };
+    for (const url of urls) {
+      if (!propUrlToProp.has(url)) propUrlToProp.set(url, entry);
+    }
+    // 只登记「有可用图」的道具:没图的道具不该把分镜附件图抢过来
+    if (urls.length > 0 && !propNameToProp.has(prop.name)) propNameToProp.set(prop.name, entry);
   }
   /** 登记一条参考媒体绑定(同一 key+编号 只登记一次) */
   const addRefBinding = (b: Omit<RawRefBinding, 'subjectKey'>) => {
@@ -1212,7 +1304,9 @@ export function buildUniversalReferenceRequest(
   // 判断当前模型是否需要资产合规检查（由厂商 helper 读取自有 model.json 标志判定）
   const currentModelConfig = videoModels.find((m) => m.id === episode.model);
   const complianceHelpers = getComplianceHelpers(currentModelConfig?.provider);
-  const needsCompliance = complianceHelpers?.isComplianceRequired(currentModelConfig) ?? false;
+  const needsCompliance =
+    !options?.disableCompliance &&
+    (complianceHelpers?.isComplianceRequired(currentModelConfig) ?? false);
 
   // 视频/音频参考附件的模型能力判断（与下方 referenceModel 回退逻辑保持一致的目标模型选择）：
   // 不支持时 !<ref> 标签降级为纯名称文本，避免提示词出现「参照视频1[视频1]」但请求中无对应媒体
@@ -1238,14 +1332,21 @@ export function buildUniversalReferenceRequest(
       const trimmed = name.trim();
       if (!url) return trimmed;
       if (type === 'image') {
-        // 合规模型：附件图替换为厂商 asset://（无映射时 resolveReferenceUrl 原样返回）
-        const refUrl = needsCompliance && complianceHelpers
-          ? complianceHelpers.resolveReferenceUrl(url, undefined, passThroughAssetIdMap)
-          : url;
-        const num = addImageUrl(refUrl);
-        // 道具判定:存量片段一律按道具处理;IR 路径下**只有清单内的道具**才是主体,
+        /**
+         * 道具判定：**名字是稳定身份，URL 不是**。
+         *
+         * ① URL 命中道具清单(分镜引用的是该道具现有的某张图)—— 老口径;
+         * ② URL 没命中(道具图重新生成过 / 分镜引用的是历史图)→ **按名字兜底**:
+         *    名字逐字命中道具清单 ⇒ 仍判为该道具,并改用**道具当前的第一张图**提交
+         *    (提交旧图 = 把过时的道具造型锁进画面)。
+         *
+         * 命中不了两条 ⇒ 是用户在分镜里上传的参考附件(图号引用留在正文)。
+         */
+        const urlProp = propUrlToProp.get(url);
+        const nameProp = propUrlToProp.has(url) ? undefined : propNameToProp.get(trimmed);
+        const rawProp = urlProp || nameProp;
+        // 存量片段一律按道具处理;IR 路径下**只有清单内的道具**才是主体,
         // 清单外的道具按分镜附件处理(图号留在正文)—— 否则会提交一张清单没声明的图(孤儿图)
-        const rawProp = propUrlToProp.get(url);
         const prop = !rawProp
           ? undefined
           : !hasIrSubjects
@@ -1257,11 +1358,28 @@ export function buildUniversalReferenceRequest(
               : undefined;
         if (prop) {
           // 道具图:主体是「道具」→ 图号引用搬到前置提示词的道具行,正文只留道具名。
-          // (道具图与分镜附件图都走 !<ref> 通道,靠 URL 是否命中道具清单区分)
+          // (道具图与分镜附件图都走 !<ref> 通道,靠 URL/名字是否命中道具清单区分)
           markUsed(usedPropIds, prop.id);
+          // URL 失配(按名字兜底命中)⇒ 用道具当前的图,不用分镜里的旧图
+          const propUrl = urlProp
+            ? url
+            : (props || []).find((p) => p.id === prop.id)?.resolvedImageUrls?.[0] ||
+              (props || []).find((p) => p.id === prop.id)?.imageUrls?.[0] ||
+              url;
+          // 合规模型：道具图替换为厂商 asset://（无映射时 resolveReferenceUrl 原样返回）
+          const refUrl = needsCompliance && complianceHelpers
+            ? complianceHelpers.resolveReferenceUrl(propUrl, undefined, passThroughAssetIdMap)
+            : propUrl;
+          const num = addImageUrl(refUrl);
+          if (!urlProp) {
+            log(
+              `[buildUniversalReferenceRequest] 道具按名字兜底命中(分镜里的图 URL 已失效,道具图重新生成过): ` +
+                `道具=${prop.name} 分镜旧图=${url} 改用当前图=${propUrl}`,
+            );
+          }
           addRefBinding({
             key: `prop:${prop.id}:img`,
-            displayUrl: url,
+            displayUrl: propUrl,
             submitUrl: refUrl,
             kind: 'image',
             role: 'prop',
@@ -1272,6 +1390,11 @@ export function buildUniversalReferenceRequest(
           return trimmed;
         }
         // 分镜附件图:不是主体(用户上传的参考附件),图号引用留在正文
+        // 合规模型：附件图替换为厂商 asset://（无映射时 resolveReferenceUrl 原样返回）
+        const refUrl = needsCompliance && complianceHelpers
+          ? complianceHelpers.resolveReferenceUrl(url, undefined, passThroughAssetIdMap)
+          : url;
+        const num = addImageUrl(refUrl);
         addRefBinding({
           key: `attach:${url}:img`,
           displayUrl: url,
@@ -1342,6 +1465,35 @@ export function buildUniversalReferenceRequest(
     return m ? parseInt(m[1], 10) : undefined;
   };
 
+  // ── 用户手动指定的形象照覆盖(2026-11-13)────────────────────────────────
+  // episode.portraitOverrides:characterId → { name, episodeNumber }。
+  // 用户在「主体清单 → 角色 → 形象照 → 修改」里选的照,**优先于**:
+  //   ① IR 主体清单里的 portraitName
+  //   ② 分镜提示词里的 @<portrait portrait-index="N"> 标记
+  //   ③「本集第一张形象照」默认值
+  // 三条优先级在下面三个落点统一生效(addCharImages 默认值 / IR 清单预绑定 / 提示词标记扫描)。
+  //
+  // 解析口径统一走 utils/portraitOverride.ts(纯函数,首尾帧通道共用同一份)——
+  // 这里不另写一套查找逻辑,避免两条通道解析出不同的图。
+  const portraitOverrides: PortraitOverrides =
+    episode.portraitOverrides && typeof episode.portraitOverrides === 'object'
+      ? (episode.portraitOverrides as PortraitOverrides)
+      : {};
+  /**
+   * 取某角色的形象照覆盖(名字+分集 → 槽位)。
+   * - 走**未过滤的原始角色**:分集过滤会把其它分集的形象照 URL 清空,
+   *   但用户是 deliberate 选的 ⇒ 与「显式 @<portrait> 引用可跨集」同款语义;
+   * - 未来分集的形象照一律不选(本集提交端用不了);
+   * - 名字对不上 / 照被删 / 没有可用图 → 返回 null,调用方回退系统自动选择。
+   */
+  const findPortraitOverride = (charId: string) =>
+    resolvePortraitOverride(
+      charId,
+      portraitOverrides,
+      unfilteredCharacters || characters,
+      currentEpisodeNumber,
+    );
+
   const addCharImages = (charId: string) => {
     if (charIdToFaceImageNum.has(charId)) return;
     const char = characters.find((c) => c.id === charId);
@@ -1377,17 +1529,25 @@ export function buildUniversalReferenceRequest(
     // 每个片段的出场角色都必须带装束参照，否则只有首片段有形象照、后续片段服装漂移：
     // 1. prompt 显式 @<portrait> 标记的形象照已在前面优先收集（charIdToPortraitCostumeUrl 已有值），不重复
     // 2. 有形象照但未显式标记：默认提交当前分集第一张形象照作为装束参照
+    //    （2026-11-13：用户在主体清单里手动指定的形象照覆盖优先于「第一张」）
     // 3. 完全没有形象照：回退多视图（right/back 视图）作为基础装束参照
     const portraits = (char.fullBodyImages || []).filter((img) => !!img.imageUrl);
     const hasExplicitPortrait = charIdToPortraitCostumeUrl.has(charId);
-    if (portraits.length > 0 && !hasExplicitPortrait) {
-      const defaultPortraitUrl = resolveCharImageUrl(char, portraits[0].imageUrl!);
+    // 用户手动指定的形象照（episode.portraitOverrides）优先于「本集第一张」默认值
+    const override = findPortraitOverride(charId);
+    const pickedPortrait: { imageUrl: string; name?: string } | null = override
+      ? { imageUrl: override.imageUrl, name: override.name }
+      : portraits[0]
+        ? { imageUrl: portraits[0].imageUrl!, name: portraits[0].name }
+        : null;
+    if (pickedPortrait && !hasExplicitPortrait) {
+      const defaultPortraitUrl = resolveCharImageUrl(char, pickedPortrait.imageUrl);
       const imgNum = addImageUrl(defaultPortraitUrl);
       charIdToPortraitCostumeUrl.set(charId, defaultPortraitUrl);
       charIdToPortraitImageNum.set(charId, imgNum);
       addRefBinding({
         key: `char:${charId}:portrait`,
-        displayUrl: portraits[0].imageUrl!,
+        displayUrl: pickedPortrait.imageUrl,
         submitUrl: defaultPortraitUrl,
         kind: 'image',
         role: 'portrait',
@@ -1395,10 +1555,13 @@ export function buildUniversalReferenceRequest(
         ownerKind: 'char',
         num: imgNum,
       });
+      if (override) {
+        log(`[buildUniversalReferenceRequest] 形象照覆盖生效 character=${charId} 形象照=${override.name}`);
+      }
       // 默认形象照同样可能是年龄变体（名称含"N岁"），记录供头像匹配
-      const ageVariant = extractAgeVariant(portraits[0].name);
+      const ageVariant = extractAgeVariant(pickedPortrait.name);
       if (ageVariant !== undefined) charIdToAgeVariant.set(charId, ageVariant);
-    } else if (portraits.length === 0 && !hasExplicitPortrait) {
+    } else if (!pickedPortrait && !hasExplicitPortrait) {
       // 多视图托底作装束参照。优先 right/back 单视图;无 viewType 的复合三视图 sheet
       // (正/侧/背整图,DB 记录形态:{"name":"人物多视图", assetId} 无 viewType 字段)同样是
       // 合法装束参照——旧判断只认 right/back,复合 sheet 永远落空,多视图托底角色
@@ -1428,7 +1591,7 @@ export function buildUniversalReferenceRequest(
     // 返回该音色的缓存 MP3，厂商可直接抓取作为 reference_audio / reference_voice 提交）。
     // 模型不支持音频参考时不收集（避免提示词引用不存在的 [音频N]）
     const vocalAudio = char.characterAudios?.find((a: any) => a.audioType === 'vocal');
-    if ((char.ttsSpeakerId || vocalAudio?.cosUrl) && supportsRefAudio) {
+    if ((char.ttsSpeakerId || vocalAudio?.cosUrl) && supportsRefAudio && !options?.disableVoiceRefs) {
       const audioUrl =
         vocalAudio?.cosUrl ||
         buildUrl(`/api/creator/tts/preview/${encodeURIComponent(char.ttsSpeakerId!)}`);
@@ -1544,7 +1707,7 @@ export function buildUniversalReferenceRequest(
       // 意义:分镜提示词里**不必再携带**「(年龄,形象照名)」括注(编辑器可以只显示主体名),
       //       装束参考依然指向 IR 选的那张形象照。
       for (const spec of irSubjects) {
-        if (spec.kind !== 'char' || !spec.portraitName) continue;
+        if (spec.kind !== 'char') continue;
         // 基名兜底:IR 可能给清单里没有年龄阶段的角色擅自加「-青年」等后缀,
         // 精确匹配失败 → 该角色的头像/形象照绑定丢失 → 参考图不提交
         const char =
@@ -1552,18 +1715,25 @@ export function buildUniversalReferenceRequest(
           characters.find((c) => c.name === spec.name) ||
           characters.find((c) => stripAgeStageSuffix(c.name) === stripAgeStageSuffix(spec.name));
         if (!char) continue;
+        // 2026-11-13:用户手动指定的形象照覆盖优先于 IR 清单里的 portraitName
+        const override = findPortraitOverride(char.id);
+        if (!override && !spec.portraitName) continue;
         const portraits = (char.fullBodyImages || []).filter((p: any) => !!p.imageUrl);
         let url: string | undefined = '';
-        let portraitName: string = spec.portraitName;
-        const idx = portraits.findIndex((p: any) => p.name === spec.portraitName);
-        if (idx >= 0) {
-          url = portraits[idx].imageUrl;
-          portraitName = portraits[idx].name || spec.portraitName;
+        let portraitName: string = override?.name || spec.portraitName || '';
+        if (override) {
+          url = override.imageUrl;
         } else {
-          // 多视图托底:IR 令牌里的照名固定写「多视图」三个字
-          const mv = (char.multiViewImages || []).find((m: any) => !!m.imageUrl);
-          if (mv && (spec.portraitName === '多视图' || portraits.length === 0)) {
-            url = mv.imageUrl;
+          const idx = portraits.findIndex((p: any) => p.name === spec.portraitName);
+          if (idx >= 0) {
+            url = portraits[idx].imageUrl;
+            portraitName = portraits[idx].name || spec.portraitName || '';
+          } else {
+            // 多视图托底:IR 令牌里的照名固定写「多视图」三个字
+            const mv = (char.multiViewImages || []).find((m: any) => !!m.imageUrl);
+            if (mv && (spec.portraitName === '多视图' || portraits.length === 0)) {
+              url = mv.imageUrl;
+            }
           }
         }
         if (!url) continue;
@@ -1607,17 +1777,34 @@ export function buildUniversalReferenceRequest(
     } else {
       // 存量兜底:没有 IR 主体清单的片段,按分镜文本反解主体(旧口径)
       shots.forEach((shot) => {
-        for (const m of shot.prompt.matchAll(/@<portrait\s+[^>]*?character-id="([^"]+)"[^>]*?portrait-index="(\d+)"([^>]*)>/g)) {
+        for (const m of shot.prompt.matchAll(/@<portrait\s+[^>]*?character-id="([^"]+)"[^>]*?portrait-index="(\d+)"([^>]*)>([^<]*)/g)) {
           const charId = m[1];
           if (charIdToPortraitCostumeUrl.has(charId)) continue;
-          const portraitIdx = parseInt(m[2], 10);
+          // 2026-11-13:用户手动指定的形象照覆盖优先于提示词里的 @<portrait portrait-index>
+          // （用户是 deliberate 选的;覆盖命中时多视图托底标记也不再生效 —— 覆盖一定指向真实形象照）
+          const override = findPortraitOverride(charId);
+          const tagPortraitName = (m[4] || '').trim();
           // multi-view="1"：多视图托底标注，portrait-index 指向 multiViewImages 而非 fullBodyImages
-          const isMultiViewTag = /multi-view="1"/.test(m[3] || '');
+          const isMultiViewTag = !override && /multi-view="1"/.test(m[3] || '');
           const char = characters.find((c) => c.id === charId);
-          let portraitUrl = isMultiViewTag
-            ? (char?.multiViewImages?.[portraitIdx] || char?.multiViewImages?.[0])?.imageUrl || ''
-            : char?.fullBodyImages?.[portraitIdx]?.imageUrl || '';
-          let resolvedChar = char;
+          // 关键修复（2026-11-19）：portrait-index 是**数组下标**，形象照槽位增删后会漂移
+          // （实测历史数据 34% 的已存提示词已指向错位槽位）。名字才是稳定身份
+          // （见 utils/portraitOverride.ts 的同名多槽说明）⇒ 优先按 (名字 + 分集) 定位，
+          // 定位不到才回退到标签里的下标。
+          const nameIdx = isMultiViewTag
+            ? -1
+            : resolvePortraitIndexByName(char?.fullBodyImages, tagPortraitName, currentEpisodeNumber);
+          const portraitIdx = nameIdx >= 0 ? nameIdx : parseInt(m[2], 10);
+          let portraitUrl = override
+            ? override.imageUrl
+            : isMultiViewTag
+              ? (char?.multiViewImages?.[portraitIdx] || char?.multiViewImages?.[0])?.imageUrl || ''
+              : char?.fullBodyImages?.[portraitIdx]?.imageUrl || '';
+          // 覆盖命中时用**原始角色**做合规解析(形象照可能被分集过滤清空过 URL,
+          // 原始角色里才是真实值);未命中时沿用原有逻辑
+          let resolvedChar = override
+            ? (unfilteredCharacters || characters).find((c) => c.id === charId) || char
+            : char;
           // 显式引用的形象照被分集过滤清空时，从原始角色列表兜底解析
           if (!portraitUrl && unfilteredCharacters) {
             const rawChar = unfilteredCharacters.find((c) => c.id === charId);
@@ -1648,10 +1835,14 @@ export function buildUniversalReferenceRequest(
               ownerKind: 'char',
               num: imgNum,
             });
+            if (override) {
+              log(`[buildUniversalReferenceRequest] 形象照覆盖生效 character=${charId} 形象照=${override.name}(覆盖提示词里的 portrait-index=${portraitIdx})`);
+            }
             // 记录本片使用的形象照年龄变体（供 addCharImages 切换同年龄头像参考）；
             // 多视图托底无年龄语义，跳过
             if (!isMultiViewTag) {
-              const portraitName = char?.fullBodyImages?.[portraitIdx]?.name
+              const portraitName = override?.name
+                || char?.fullBodyImages?.[portraitIdx]?.name
                 || unfilteredCharacters?.find((c) => c.id === charId)?.fullBodyImages?.[portraitIdx]?.name;
               const ageVariant = extractAgeVariant(portraitName);
               if (ageVariant !== undefined) charIdToAgeVariant.set(charId, ageVariant);
@@ -1810,7 +2001,7 @@ export function buildUniversalReferenceRequest(
     return canonicalName;
   };
 
-  let processedPrompt = episode.videoPrompt || '';
+  let processedPrompt = options?.bodyText ?? (episode.videoPrompt || '');
   if (processedPrompt) {
     // 先统一转换 videoPrompt 中的显式标记（【角色:】/【场景:】/【形象照:】/【道具:】）为结构化标签，
     // 确保后续正则链能正确识别角色、场景、形象照、道具引用
@@ -1904,7 +2095,33 @@ export function buildUniversalReferenceRequest(
     subjectPrefix = rendered.text;
   }
 
-  const totalDuration = Math.min(shots.reduce((sum, s) => sum + s.duration, 0), maxTotalDuration);
+  // 分镜时长之和（参考模式口径）。对白时长体检(2026-11-15)：分镜 duration 是 LLM 给的，
+  // 可能装不下台词（实测 104 字塞 8 秒 = 13 字/秒 = 成片念经）——
+  // 按《导演核心协议》「对白容量口径」(5 字/秒 + 1 秒)逐镜复算并告警。
+  // ⚠️ **只体检，不改时长**：分镜提示词内嵌了单镜秒数（【分镜N | Xs】），真正约束台词
+  // 时长的是提示词里的单镜秒数；顶总时长治不了念经，反而造成五处口径分叉。
+  const totalDuration = Math.min(
+    shots.reduce((sum, s) => sum + (Number(s.duration) || 0), 0),
+    maxTotalDuration,
+  );
+  const timingChecks = checkShotDialogueTiming(
+    shots,
+    (characters || []).map((c) => c?.name).filter(Boolean),
+  );
+  const timingWarning = formatDialogueTimingWarning(timingChecks, '本片段');
+  if (timingWarning) {
+    warn(timingWarning);
+  }
+  const capacityWarning = formatEpisodeCapacityWarning(
+    checkEpisodeDialogueCapacity(
+      shots,
+      (characters || []).map((c) => c?.name).filter(Boolean),
+    ),
+    '本片段',
+  );
+  if (capacityWarning) {
+    warn(capacityWarning);
+  }
   let referenceModel = episode.model || videoModels.find((m) => m.type === 'video')?.id || '';
   if (!supportsReferenceImage) { const fallbackR2v = videoModels.find((m) => m.supports?.reference_image); referenceModel = fallbackR2v?.id || referenceModel; }
   const effectiveModel = referenceModel || episode.model || '';
@@ -1914,8 +2131,9 @@ export function buildUniversalReferenceRequest(
   // 分镜正文：厂商 formatter 路径用「【分镜时间线】镜头N:」形态，
   // 兜底路径用 episode.videoPrompt 的「【分镜N | Xs】」形态。
   // 两条路径的前置提示词统一由上面渲染 —— 主体描述只有一份事实源。
+  // 图片链路（options.bodyText）：正文由首帧/尾帧正文产出，**不套用**视频分镜时间线 formatter。
   let body: string;
-  if (formatter) {
+  if (!options?.bodyText && formatter) {
     body = formatter({
       shots,
       characters,
@@ -1979,6 +2197,8 @@ export function buildUniversalReferenceRequest(
     subjects: subjectEntries,
     refBindings,
     subjectPrefix,
+    // 正文单独返回：图片链路（首帧/尾帧）用它 + subjectPrefix 拼图片提示词
+    body,
   };
 }
 

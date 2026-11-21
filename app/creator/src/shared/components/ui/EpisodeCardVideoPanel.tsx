@@ -8,6 +8,7 @@ import { message } from '@/shared/utils/message';
 import type { Episode, ModelConfig } from '../../types';
 import { getVideoResolutionOptions } from '@/shared/utils/videoResolution';
 import { parseVideoNamingFromUrl } from '@/modules/create/drama/workflow/stores/workflowStore.episode.video-naming';
+import { checkShotDialogueTiming, checkEpisodeDialogueCapacity, getEpisodeDialogueMaxChars } from '@/modules/create/drama/workflow/utils/dialogueTiming';
 
 /**
  * 视频真实像素 → 标准分辨率标签:与本平台生成侧尺寸表(comfyui-shared.ts 的
@@ -157,6 +158,28 @@ export const EpisodeCardVideoPanel: React.FC<EpisodeCardVideoPanelProps> = ({
     const max = durationConfig?.max ?? 15;
     return Math.min(Math.max(shotTotalDuration || min, min), max, episodeMaxDuration);
   }, [shotTotalDuration, durationConfig, episodeMaxDuration]);
+  // 对白时长体检(2026-11-15)：分镜 duration 是 LLM 给的，可能装不下台词
+  // ⇒ 成片念经（加速念白）。口径与《导演核心协议》「对白容量口径」同源(5 字/秒 + 每镜 1 秒)。
+  const characters = useWorkflowStore((s) => s.characters);
+  // 创作模式：episode 级对白容量上限按模式取（付费短剧 60 / 故事短片 50），与后端提示词同源
+  const creationMode = useWorkflowStore((s) => s.creationMode);
+  const overDialogueShots = useMemo(() => {
+    const checks = checkShotDialogueTiming(
+      (episode.shots || []) as any,
+      (characters || []).map((c: any) => c?.name).filter(Boolean),
+    );
+    return checks.filter((c) => c.over);
+  }, [episode.shots, characters]);
+  // 片段级体检：整个片段的对白装不装得进一个 15 秒片段（超了 ⇒ 这一拍需要拆成几个片段）
+  const episodeCapacity = useMemo(
+    () =>
+      checkEpisodeDialogueCapacity(
+        (episode.shots || []) as any,
+        (characters || []).map((c: any) => c?.name).filter(Boolean),
+        getEpisodeDialogueMaxChars(creationMode),
+      ),
+    [episode.shots, characters, creationMode],
+  );
   const [deriving, setDeriving] = useState(false);
   const handleDerive = async () => {
     setDeriving(true);
@@ -401,6 +424,26 @@ export const EpisodeCardVideoPanel: React.FC<EpisodeCardVideoPanelProps> = ({
               <AlertTriangle size={12} className="flex-shrink-0 mt-0.5" />
               <span>
                 分镜时长之和 {shotTotalDuration} 秒 超过模型上限 {durationConfig?.max} 秒,已按上限截断,尾部镜头可能被裁掉
+              </span>
+            </div>
+          )}
+          {overDialogueShots.length > 0 && (
+            <div className="flex items-start gap-1.5 text-[11px] text-amber-500">
+              <AlertTriangle size={12} className="flex-shrink-0 mt-0.5" />
+              <span>
+                {overDialogueShots.length} 个分镜的台词装不进时长（{overDialogueShots
+                  .slice(0, 3)
+                  .map((c) => `镜${c.index} ${c.chars}字/${c.duration}s`)
+                  .join('、')}
+                {overDialogueShots.length > 3 ? ' 等' : ''}）——成片会出现加速念白，请拆分该节拍或精简对白
+              </span>
+            </div>
+          )}
+          {episodeCapacity.over && (
+            <div className="flex items-start gap-1.5 text-[11px] text-amber-500">
+              <AlertTriangle size={12} className="flex-shrink-0 mt-0.5" />
+              <span>
+                本片段对白共 {episodeCapacity.chars} 字，超过单个 15 秒片段的 {episodeCapacity.maxChars} 字上限 —— 这一拍需要拆成 {episodeCapacity.needEpisodes} 个片段才装得下，不拆会念经
               </span>
             </div>
           )}

@@ -1,7 +1,11 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { Button, Input, Select, Spin, Tooltip } from 'antd';
 import { Image as ImageIcon, ZoomIn, Upload, Check, Bookmark, Copy } from 'lucide-react';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
+import {
+  filterImageModelsByMode,
+  resolveImageModelForMode,
+} from '@/shared/utils/imageModelCapability';
 import { createCharacterComplianceAsset } from '@/shared/api/userMaterialApi';
 import { message } from '@/shared/utils/message';
 import type { Character } from '@/shared/types';
@@ -26,6 +30,11 @@ interface ImageModel {
   name: string;
   description?: string;
   disabled?: boolean;
+  supports?: {
+    text_to_image?: boolean;
+    image_to_image?: boolean;
+    reference_image_max_count?: number;
+  };
 }
 
 interface CharacterAvatarSectionProps {
@@ -64,6 +73,18 @@ export const CharacterAvatarSection: React.FC<CharacterAvatarSectionProps> = ({
 
   const currentAvatarUrl = character.avatarImages?.[firstAvatarIndex]?.imageUrl;
   const resolvedAvatarUrl = useResolvedImageUrl(undefined, currentAvatarUrl);
+
+  // 头像 = 纯文生图（不消费参考图）：下拉框只列文生图模型，
+  // 避免用户选到图生图编辑模型（无参考图时会走参考图分支直接报错）。
+  const text2ImageModels = useMemo(
+    () => filterImageModelsByMode(imageModels, 'text2image'),
+    [imageModels],
+  );
+  // 实际生效的模型：存量数据的 character.model 可能是图生图模型，需回退到文生图首个可用模型
+  const effectiveModel = useMemo(
+    () => resolveImageModelForMode(imageModels, 'text2image', character.avatarModel || character.model),
+    [imageModels, character.avatarModel, character.model],
+  );
 
   // 将当前头像添加到个人素材库
   const handleAddToAssetLibrary = async () => {
@@ -238,9 +259,9 @@ export const CharacterAvatarSection: React.FC<CharacterAvatarSectionProps> = ({
         <div className="flex items-center gap-2 flex-wrap">
           <span className="text-xs text-text-muted whitespace-nowrap">图片模型:</span>
           <Select
-            value={character.model}
+            value={effectiveModel}
             onChange={onModelChange}
-            options={imageModels.map((m) => ({
+            options={text2ImageModels.map((m) => ({
               value: m.id,
               label: (
                 <Tooltip title={m.description}>
@@ -250,7 +271,7 @@ export const CharacterAvatarSection: React.FC<CharacterAvatarSectionProps> = ({
               disabled: m.disabled,
             }))}
             size="small" popupMatchSelectWidth={false} />
-          <ModelPriceTag model={imageModels.find(m => m.id === character.model)} />
+          <ModelPriceTag model={imageModels.find(m => m.id === effectiveModel)} />
           <Button
             onClick={onGenerateAvatar}
             loading={character.isGeneratingAvatar}

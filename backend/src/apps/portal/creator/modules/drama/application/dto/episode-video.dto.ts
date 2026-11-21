@@ -137,6 +137,59 @@ export class GenerateVideoResponse {
 /**
  * MiniMax H3 Context-IR 提示词预热请求 DTO(批量生成前置,不扣积分不建任务)
  */
+/** 单个片段的 IR 缓存判定入参(与预热请求同口径) */
+export class MinimaxH3IrCacheCheckItem {
+  @ApiProperty({ description: '片段 id' })
+  @IsString()
+  episodeId: string;
+
+  @ApiProperty({ description: '视频生成提示词(与提交视频时一致)' })
+  @IsString()
+  videoPrompt: string;
+
+  @ApiProperty({ description: '使用的视频模型', required: false })
+  @IsOptional()
+  @IsString()
+  model?: string;
+
+  @ApiProperty({ description: '视频时长（秒）', required: false })
+  @IsOptional()
+  @IsNumber()
+  duration?: number;
+
+  @ApiProperty({ description: '视频比例', required: false })
+  @IsOptional()
+  @IsString()
+  ratio?: string;
+
+  @ApiProperty({ description: '首帧图片URL', required: false })
+  @IsOptional()
+  @IsString()
+  firstFrameUrl?: string;
+
+  @ApiProperty({ description: '尾帧图片URL', required: false })
+  @IsOptional()
+  @IsString()
+  lastFrameUrl?: string;
+
+  @ApiProperty({ description: '参考图URL列表', required: false })
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  referenceImageUrls?: string[];
+}
+
+/**
+ * MiniMax H3 IR 缓存判定请求(批量一次问完,不触发 IR)
+ */
+export class MinimaxH3IrCacheCheckRequest {
+  @ApiProperty({ description: '待判定的片段列表', type: [MinimaxH3IrCacheCheckItem] })
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => MinimaxH3IrCacheCheckItem)
+  items: MinimaxH3IrCacheCheckItem[];
+}
+
 export class MinimaxH3IrPreprocessRequest {
   @ApiProperty({ description: '视频生成提示词(与提交视频时一致)' })
   @IsString()
@@ -151,6 +204,15 @@ export class MinimaxH3IrPreprocessRequest {
   @IsOptional()
   @IsBoolean()
   reprocess?: boolean;
+
+  @ApiProperty({
+    description:
+      '只查缓存不优化:返回 cached/stale/absent,用于批量生成前判定哪些片段需要重做 IR(不触发模型调用)',
+    required: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  checkOnly?: boolean;
 
   @ApiProperty({ description: '视频时长（秒）', required: false })
   @IsOptional()

@@ -2,6 +2,7 @@ import { useState, useCallback, useEffect, useMemo } from 'react';
 import { shouldPreview } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { uploadFile } from '@/shared/utils/upload';
+import { resolveImageModelForMode, filterImageModelsByMode } from '@/shared/utils/imageModelCapability';
 import type { Character, ModelConfig } from '../../../types';
 import { message } from '../../../utils/message';
 
@@ -13,8 +14,8 @@ interface UseCharacterPortraitOptions {
   projectId: string;
   episodeNumber: number;
   syncToCloud: () => Promise<void>;
-  /** 模型选择写回(即时持久化到 character.model);不传则仅本地 state */
-  onModelChange?: (model: string) => void;
+  /** 形象照模型选择写回(即时持久化到 character.portraitModel);不传则仅本地 state */
+  onPortraitModelChange?: (model: string) => void;
   /** 可用图片模型列表(用于过滤出参考图模型,形象照只准选参考图模型) */
   imageModels?: ModelConfig[];
 }
@@ -27,7 +28,7 @@ export function useCharacterPortrait({
   projectId,
   episodeNumber,
   syncToCloud,
-  onModelChange,
+  onPortraitModelChange,
   imageModels,
 }: UseCharacterPortraitOptions) {
   const [portraitDialogOpen, setPortraitDialogOpen] = useState(false);
@@ -37,24 +38,31 @@ export function useCharacterPortrait({
   const [portraitName, setPortraitName] = useState('');
   const [generatedPortraitUrl, setGeneratedPortraitUrl] = useState<string>('');
   const [generatedPortraitAssetId, setGeneratedPortraitAssetId] = useState<string>('');
-  const [selectedPortraitModel, setSelectedPortraitModel] = useState(character.model);
+  const [selectedPortraitModel, setSelectedPortraitModel] = useState(character.portraitModel || character.model);
 
-  // 下拉框恢复全量图片模型(文生图+图生图):纯文生图模型不支持消费头像参考
-  // (adapter 按 supports.image_to_image 静默丢弃),由调用方在选项上标注提示
-  const refImageModels = useMemo(() => imageModels || [], [imageModels]);
-  const effectivePortraitModel = selectedPortraitModel;
+  // 形象照 = 图生图编辑:必须消费头像参考图,只列支持参考图的模型
+  const refImageModels = useMemo(
+    () => filterImageModelsByMode(imageModels, 'image2image'),
+    [imageModels],
+  );
+  // 实际生效的模型:存量数据的 character.model 可能是纯文生图模型,需回退到图生图首个可用模型
+  // ——保证「下拉框显示」与「实际提交给后端」始终是同一个模型
+  const effectivePortraitModel = useMemo(
+    () => resolveImageModelForMode(imageModels, 'image2image', selectedPortraitModel),
+    [imageModels, selectedPortraitModel],
+  );
 
   // 初值竞态修复:characters 从缓存/后端异步加载后 character.model 才有值,
   // useState 初值不会跟随更新——用 effect 同步,否则下拉显示空/旧模型
   useEffect(() => {
-    setSelectedPortraitModel(character.model);
-  }, [character.model]);
+    setSelectedPortraitModel(character.portraitModel || character.model);
+  }, [character.portraitModel, character.model]);
 
   /** 选择形象照模型:写本地 state 并即时写回保存(随角色数据持久化) */
   const handlePortraitModelChange = useCallback((model: string) => {
     setSelectedPortraitModel(model);
-    onModelChange?.(model);
-  }, [onModelChange]);
+    onPortraitModelChange?.(model);
+  }, [onPortraitModelChange]);
   const [uploadPreviewUrls, setUploadPreviewUrls] = useState<string[]>([]);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [isGeneratingPortrait, setIsGeneratingPortrait] = useState(false);
@@ -80,7 +88,7 @@ export function useCharacterPortrait({
         setEditingPortraitIndex(null);
         setGeneratedPortraitUrl('');
       }
-      setSelectedPortraitModel(character.model);
+      setSelectedPortraitModel(character.portraitModel || character.model);
       setUploadPreviewUrls([]);
       setPortraitDialogOpen(true);
     },

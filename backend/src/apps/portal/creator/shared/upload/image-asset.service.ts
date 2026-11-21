@@ -517,6 +517,10 @@ export class ImageAssetService {
       category: filters.asset_type
         ? this.categoryForAssetType(filters.asset_type)
         : 'image_asset',
+      // 软删的行（deleted_at 非空）不应再出现在素材列表里——
+      // 该表 deleted_at 是普通列（软删语义），不过滤的话「已删除的图片」
+      // 仍会列出来，表现为删了还在（分集删除后的图片回收也依赖这个过滤生效）
+      deleted_at: IsNull(),
     };
     if (filters.episode_number !== undefined)
       where.episode_number = filters.episode_number;

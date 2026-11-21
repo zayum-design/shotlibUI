@@ -11,6 +11,7 @@ import { EraDisplay } from '@/shared/components/ui/EraDisplay';
 import { RelationshipNetworkDisplay } from '@/shared/components/ui/RelationshipNetworkDisplay';
 import { ImagePreview } from '@/shared/components/ui/ImagePreview';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
+import { filterImageModelsByMode } from '@/shared/utils/imageModelCapability';
 import { EpisodeDeepThinkingSwitch } from './ScriptInput';
 import { useResolvedImageUrls } from '../../hooks/useWorkflowImageResolver';
 import { filterEpisodeProps } from '../../utils/workflowUtils';
@@ -56,6 +57,18 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
   const [activeTab, setActiveTab] = useState('characters');
   const [batchModel, setBatchModel] = useState(imageModel);
 
+  // 批量模型下拉框按当前标签页的批量用途收窄候选：
+  //   - 场景页 / 道具页：批量任务只有一种用途（纯文生图）→ 只列文生图模型
+  //   - 角色页：批量头像(文生图)与批量形象照(图生图编辑)共用这一个下拉框，
+  //     两种能力都要，单一模型无法同时满足 → 列出全部模型，
+  //     由 store 在实际生成时按用途各自解析（resolvePurposeImageModel）
+  const batchModelOptions = useMemo(() => {
+    if (activeTab === 'scenes' || activeTab === 'props') {
+      return filterImageModelsByMode(imageModels, 'text2image');
+    }
+    return imageModels;
+  }, [activeTab, imageModels]);
+
   // 模型列表异步加载完成后同步批量模型：
   // 优先级 之前选中的（batchModel 仍在列表中则保留）→ 推荐模型 → 当前 imageModel → 列表第一个
   useEffect(() => {
@@ -65,6 +78,16 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
     const fallback = imageModels.find((m) => m.id === imageModel && !m.disabled) || imageModels.find((m) => !m.disabled);
     setBatchModel(recommended?.id || fallback?.id || imageModel);
   }, [imageModels]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 候选列表随标签页变化后，当前选中值可能已不在候选内 → 重新解析到合法值
+  useEffect(() => {
+    if (!batchModelOptions.length) return;
+    if (batchModelOptions.some((m) => m.id === batchModel && !m.disabled)) return;
+    const preferred = batchModelOptions.find((m) => m.id === imageModel && !m.disabled)
+      || batchModelOptions.find((m) => m.recommended && !m.disabled)
+      || batchModelOptions.find((m) => !m.disabled);
+    if (preferred) setBatchModel(preferred.id);
+  }, [batchModelOptions, batchModel, imageModel]);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmLoading, setConfirmLoading] = useState(false);
 
@@ -264,7 +287,7 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
                 <Select
                   value={batchModel}
                   onChange={setBatchModel}
-                  options={imageModels.map((m) => ({
+                  options={batchModelOptions.map((m) => ({
                     value: m.id,
                     label: m.name,
                     disabled: m.disabled,

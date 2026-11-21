@@ -14,6 +14,17 @@ const SKILL_DIR = __dirname;
 /** skill 改写模式:由 IR 输入的参考媒体角色推导(见 minimaxh3-ir.service) */
 export type H3SkillMode = 'T2V' | 'FL2V' | 'REF2V';
 
+/**
+ * 角色音色保留护栏(本项目补充规则,非官方原文)。
+ *
+ * 官方 REF2V 指南把 `<Subject N>` 定义为「可复用的可见内容」,音色只在其余位置有槽位
+ * (① `<Audio N>` 音频参考 —— H3 r2v 无音频输入口;② detailed_description 里说话人首次出现)。
+ * 实测(skill 后端 292 条真实改写):音色在 subject_definitions 里只有 170 条保留(58%),
+ * 其余被降级挪进说话镜头;该片段没有台词的角色,音色在最终提示词里彻底消失。
+ * 该护栏把音色钉回「身份定义」层,仅作用于 **skill 改写路径**(direct 路径有自己的语义护栏)。
+ */
+export const VOICE_TIMBRE_OVERLAY_FILE = 'overlay-voice-timbre.md';
+
 const templateCache = new Map<string, string>();
 
 function loadFile(file: string): string {
@@ -36,6 +47,8 @@ function loadFile(file: string): string {
  * @param ratio    画幅(adaptive 时为空串)
  * @param referenceList 参考媒体清单文本(标签/角色/用途说明;无参考图时为空串)
  * @param extraOverlayFile 可选的调用模式专属护栏;仅 direct 传入,skill 保持原提示词
+ * @param extraOverlayFiles 追加护栏(按数组顺序拼在 extraOverlayFile 之后);
+ *        skill 路径用它在末尾追加《角色音色保留护栏》(近因效应)
  */
 export function buildH3SkillSystemPrompt(
   mode: H3SkillMode,
@@ -43,6 +56,7 @@ export function buildH3SkillSystemPrompt(
   ratio: string,
   referenceList: string,
   extraOverlayFile?: string,
+  extraOverlayFiles?: string[],
 ): string {
   const tpl = loadFile('skill-system-prompt.md');
   const baseGuide = loadFile('references-base-en.txt');
@@ -51,17 +65,24 @@ export function buildH3SkillSystemPrompt(
   // 画外音护栏(本项目补充规则,不改动官方 skill 原文):追加在系统提示词末尾,
   // 利用近因效应让护栏优先级高于官方指南示例
   const voiceoverGuard = loadFile('overlay-voiceover-guard.md');
-  const prompt =
-    tpl
+  // 占位符填充:模板与追加护栏共用(护栏里也允许写 {{MODE}} 等参数)
+  const fill = (text: string) =>
+    text
       .replaceAll('{{MODE}}', mode)
       .replaceAll('{{DURATION}}', String(duration))
       .replaceAll('{{RATIO}}', ratio || 'adaptive')
-      .replaceAll('{{REFERENCE_LIST}}', referenceList || '(无参考媒体)')
+      .replaceAll('{{REFERENCE_LIST}}', referenceList || '(无参考媒体)');
+  const overlays = [
+    ...(extraOverlayFile ? [extraOverlayFile] : []),
+    ...(extraOverlayFiles || []),
+  ];
+  const prompt =
+    fill(tpl)
       .replaceAll('{{BASE_GUIDE}}', baseGuide)
       .replaceAll('{{REF_GUIDE}}', refGuide) +
     '\n\n---\n\n' +
     voiceoverGuard +
-    (extraOverlayFile ? '\n\n---\n\n' + loadFile(extraOverlayFile) : '');
+    overlays.map((file) => '\n\n---\n\n' + fill(loadFile(file))).join('');
   return prompt;
 }
 

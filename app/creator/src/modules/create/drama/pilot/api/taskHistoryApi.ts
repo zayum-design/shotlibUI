@@ -75,6 +75,14 @@ export async function updateLlmTaskApi(
     status?: string
     error_message?: string
     duration_ms?: number
+    /**
+     * 请求上下文（整列替换）。
+     * 回写远端 videoTaskId / jobId 用它——后端 checkDuplicateVideoTask 的远端核验
+     * 与刷新后 backendTaskToEntry 的「可恢复」判定都靠它（见 creator 同款实现
+     * workflowStore.episode.video.ts syncEpisodeVideoRemoteIds）。
+     */
+    request_data?: Record<string, unknown>
+    response_data?: Record<string, unknown>
   },
 ): Promise<boolean> {
   console.log('[pilot-api] PUT /api/creator/llm-tasks/{id} id:', taskId, 'status:', dto.status)

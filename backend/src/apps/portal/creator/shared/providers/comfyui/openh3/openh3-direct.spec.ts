@@ -227,6 +227,7 @@ describe('validateOpenH3DirectOutput(输出校验)', () => {
       duplicateCount: 1,
       markerLeakCount: 0,
       unlockedCount: 0,
+      groundedCount: 0,
       malformedDialogueTagCount: 0,
       bareLanguageTagCount: 0,
       voiceoverCount: 0,

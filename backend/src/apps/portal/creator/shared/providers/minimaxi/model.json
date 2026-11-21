@@ -169,7 +169,7 @@
    "credit_price": 2,
    "rpm": 100,
    "priceType": "per_1k_tokens",
-   "maxOutputTokens": 32768,
+   "maxOutputTokens": 131072,
    "supports": {
     "context_window": 1000000,
     "multimodal_input": true,
@@ -191,11 +191,12 @@
    "description": "MiniMax M3.1 Flash Preview，最新 M 系列语言模型：原生多模态、1M 上下文，面向 Agent 推理、工具调用、代码与长上下文任务优化；思考深度可调（effort: low/medium/high/xhigh/max，默认 max）；暂时仅通过 M Plan 和 MiniMax Code 订阅提供",
    "enabled": true,
    "reasoning": true,
+   "reasoningEffort": "low",
    "price": 0.15,
    "credit_price": 2,
    "rpm": 100,
    "priceType": "per_1k_tokens",
-   "maxOutputTokens": 32768,
+   "maxOutputTokens": 131072,
    "supports": {
     "context_window": 1000000,
     "multimodal_input": true,

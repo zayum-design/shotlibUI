@@ -3,6 +3,7 @@
  * 轮询任务状态
  */
 import { buildUrl, apiRequest } from '@/shared/config/api';
+import { resolveRequestTimeout } from '@/shared/utils/modelTimeout';
 import type { ApiResponse } from './types';
 
 // 后端统一队列接口
@@ -125,6 +126,13 @@ export async function clearVideoQueueApi(): Promise<
 export interface PollOptions {
   interval?: number;      // 轮询间隔（毫秒），默认 3000
   maxWaitTime?: number;   // 最大等待时间（毫秒），默认 10分钟
+  /**
+   * 本次任务使用的模型 ID（文本模型必传）。
+   * 慢速模型（如本机 oMLX 推理，实测整集剧本 28 分钟）在后端声明了
+   * requestTimeoutMs 预算——轮询上限按该预算放宽，否则前端会先放弃、
+   * 误报「任务轮询超时」，而后端其实已把结果生成好了。
+   */
+  model?: string;
   onPoll?: (attempt: number, state: string, queue?: JobQueueInfo) => void;  // 每次轮询回调
   /** 任务抽屉条目 ID：传入后把 Bull jobId 写入条目 metadata，
    *  供「请求超时」后的重试按钮反查任务状态/解析 ComfyUI promptId */
@@ -135,7 +143,9 @@ export async function pollJobStatus<T = any>(
   jobId: string | number,
   options: PollOptions = {},
 ): Promise<{ success: boolean; data?: T; error?: string }> {
-  const { interval = 3000, maxWaitTime = 10 * 60 * 1000, onPoll, taskEntryId } = options;
+  const { interval = 3000, maxWaitTime = 10 * 60 * 1000, model, onPoll, taskEntryId } = options;
+  // 模型级超时预算：慢速模型按后端声明的预算放宽轮询上限（公共层不含厂商知识）
+  const effectiveMaxWaitTime = resolveRequestTimeout(model, maxWaitTime);
   const startTime = Date.now();
   let attempt = 0;
 
@@ -153,7 +163,7 @@ export async function pollJobStatus<T = any>(
     }
   }
 
-  while (Date.now() - startTime < maxWaitTime) {
+  while (Date.now() - startTime < effectiveMaxWaitTime) {
     await new Promise((resolve) => setTimeout(resolve, interval));
     attempt++;
 

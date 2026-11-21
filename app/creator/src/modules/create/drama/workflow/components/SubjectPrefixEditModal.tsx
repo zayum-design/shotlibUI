@@ -20,8 +20,6 @@ interface SubjectPrefixEditModalProps {
   subjects: SubjectEntry[];
   /** 当前参考媒体绑定（护栏 B 定位占位符用） */
   bindings: RawRefBinding[];
-  /** 打开时聚焦到第几行（点某一行的编辑按钮时定位到该主体那行） */
-  focusLine?: number;
   onCancel: () => void;
   /** 保存：回传占位符模板 + 本次自动修复/剔除的提示 */
   onSave: (template: string, notices: string[]) => void;
@@ -44,7 +42,6 @@ export const SubjectPrefixEditModal: React.FC<SubjectPrefixEditModalProps> = ({
   numMap,
   subjects,
   bindings,
-  focusLine,
   onCancel,
   onSave,
 }) => {
@@ -58,24 +55,6 @@ export const SubjectPrefixEditModal: React.FC<SubjectPrefixEditModalProps> = ({
   useEffect(() => {
     if (open) setValue(openTextRef.current);
   }, [open]);
-
-  // 打开时把光标定位到目标行(点某一行的编辑按钮 → 定位到该主体那行)
-  useEffect(() => {
-    if (!open || focusLine === undefined || !textAreaRef.current?.resizableTextArea?.textArea) return;
-    const ta = textAreaRef.current.resizableTextArea.textArea as HTMLTextAreaElement;
-    const lines = (openTextRef.current || '').split('\n');
-    let offset = 0;
-    for (let i = 0; i < Math.min(focusLine, lines.length); i++) offset += lines[i].length + 1;
-    const end = offset + (lines[focusLine]?.length || 0);
-    requestAnimationFrame(() => {
-      try {
-        ta.focus();
-        ta.setSelectionRange(offset, end);
-      } catch {
-        /* 选区定位失败不影响编辑 */
-      }
-    });
-  }, [open, focusLine]);
 
   /** 实时预告：保存时会被自动处理的内容 */
   const preview = useMemo(() => {

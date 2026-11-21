@@ -67,6 +67,28 @@ class IndexedDbStorage {
     }
   }
 
+  /**
+   * 删除数据（连同 guest 回退副本）
+   *
+   * getItem 读取时会 fallback 到 `sl_uguest_` 前缀的旧数据（未登录态写入的），
+   * 但 removeItem 只删当前用户前缀的 key —— 于是「登出态写入 → 登录后清除」这条
+   * 路径永远删不掉那份副本，旧数据仍会被 getItem 读回来。
+   * 分集删除等「必须彻底失效」的场景必须用本方法。
+   */
+  async removeItemAll(key: string): Promise<void> {
+    const prefixed = prefixKey(key);
+    try {
+      await del(prefixed);
+    } catch (e) {
+      console.error('[IndexedDbStorage] removeItemAll (user) failed:', e);
+    }
+    try {
+      await del(`sl_uguest_${key}`);
+    } catch (e) {
+      console.error('[IndexedDbStorage] removeItemAll (guest) failed:', e);
+    }
+  }
+
   /** 清除当前用户的所有数据 */
   async clearUserData(): Promise<void> {
     const prefix = getPrefix();

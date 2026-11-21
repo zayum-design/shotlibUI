@@ -18,6 +18,7 @@ import {
   MusicGenerationStatus,
 } from '@/shared/processing/dto/music-processing.dto';
 import { PollingMode } from '@/shared/ai/domain/types/task-status.enum';
+import { AudioQualityError, detectWhiteNoise, normalizeAudioLoudness, trimAudioTail } from './audio-quality';
 
 @Injectable()
 export class MusicProcessingService {
@@ -42,9 +43,29 @@ export class MusicProcessingService {
     if (ct.includes('jpeg') || ct.includes('jpg')) return 'jpg';
     if (ct.includes('mpeg') || ct.includes('mp3')) return 'mp3';
     if (ct.includes('wav')) return 'wav';
-    if (ct.includes('ogg')) return 'ogg';
+    if (ct.includes('flac')) return 'flac';
+    if (ct.includes('ogg') || ct.includes('opus')) return 'ogg';
     if (ct.includes('m4a') || ct.includes('aac')) return 'm4a';
     return fallback;
+  }
+
+  /**
+   * 按**文件头**嗅探音频格式（比 content-type 可靠）
+   *
+   * 为什么需要：ComfyUI 的 /view 常返回 application/octet-stream（无类型），
+   * 此时只能靠扩展名猜；而不同厂商产出的容器不同（ComfyUI ACE-Step 出 FLAC，
+   * Suno 出 MP3）——若把 FLAC 内容存成 .mp3，浏览器按扩展名解码会失败。
+   */
+  private sniffAudioExt(buffer: Buffer): string | null {
+    if (buffer.length < 4) return null;
+    const head = buffer.subarray(0, 4);
+    if (head.toString('latin1') === 'fLaC') return 'flac';
+    if (head.toString('latin1') === 'OggS') return 'ogg';
+    if (head.toString('latin1') === 'ID3') return 'mp3';
+    // MP3 帧头：11 位同步位全 1（0xFF Ex/Fx）
+    if (head[0] === 0xff && (head[1] & 0xe0) === 0xe0) return 'mp3';
+    if (head.toString('latin1').startsWith('RIFF')) return 'wav';
+    return null;
   }
 
   /**
@@ -67,7 +88,14 @@ export class MusicProcessingService {
     this.logger.log(
       `[persistMusicAsset] 下载完成: ${(buffer.length / 1024 / 1024).toFixed(2)}MB`,
     );
-    const ext = this.extFromContentType(contentType, fallbackExt);
+    // 扩展名优先级：文件头嗅探 > content-type > 调用方兜底
+    const sniffed = this.sniffAudioExt(buffer);
+    const ext = sniffed || this.extFromContentType(contentType, fallbackExt);
+    if (sniffed && sniffed !== fallbackExt) {
+      this.logger.log(
+        `[persistMusicAsset] 按文件头识别音频格式为 .${sniffed}(content-type=${contentType || '空'})`,
+      );
+    }
     fs.writeFileSync(`${baseName}.${ext}`, buffer);
     return ext;
   }
@@ -82,7 +110,17 @@ export class MusicProcessingService {
     memberId: number | undefined,
     projectId: string | undefined,
     audioId: string,
-  ): Promise<{ audioUrl: string; coverUrl: string; localFilename: string }> {
+  ): Promise<{
+    audioUrl: string;
+    coverUrl: string;
+    localFilename: string;
+    /** 有效时长（秒）——裁掉尾部无效段后的实际长度 */
+    durationSec?: number;
+    /** 是否裁掉了尾部无效段 */
+    trimmedTail?: boolean;
+    /** 质量提示（单一乐器/长延音贯穿等） */
+    warning?: string;
+  }> {
     const fallback = { audioUrl, coverUrl, localFilename: '' };
     if (!audioUrl) return fallback;
 
@@ -107,8 +145,50 @@ export class MusicProcessingService {
         'mp3',
       );
       const audioKey = `${audioId}.${audioExt}`;
+      let localAudioPath = path.join(workDir, `audio.${audioExt}`);
+
+      // 主音频质量自检:服务器端音乐模型部署异常时会产出恒定白噪声(听感"1 秒杂音"),
+      // 这里在入库前拦下来并给出真实原因,免得用户拿到一个看似成功实则不可用的音频。
+      const qc = await detectWhiteNoise(localAudioPath);
+      if (qc.suspectedWhiteNoise) {
+        throw new AudioQualityError(
+          `音乐生成结果疑似白噪声(包络CV=${qc.envelopeCv.toFixed(3)}, 零交叉率=${qc.zcr.toFixed(2)}, ` +
+            `时长=${qc.durationSec.toFixed(1)}s):服务器端音乐模型权重/节点组合无效,` +
+            `请检查该实例的模型文件完整性(ACE-Step 需 DiT + 双文本编码器 + VAE 同版本)或改用其它音乐模型`,
+        );
+      }
+
+      // 尾部无效段(LLM 音频码规划长度不足 → 尾部退化成无结构噪声/静音,听感"后面是忙音"):
+      // 自动裁掉,只保留有音乐结构的有效部分。
+      let trimmedTail = false;
+      if (qc.noiseTailStartSec !== undefined && qc.noiseTailStartSec > 1) {
+        const trimmedPath = path.join(workDir, `audio_trimmed.${audioExt}`);
+        const ok = await trimAudioTail(
+          localAudioPath,
+          qc.noiseTailStartSec,
+          trimmedPath,
+        );
+        if (ok) {
+          localAudioPath = trimmedPath;
+          trimmedTail = true;
+          this.logger.warn(
+            `[persistMusicAsset] 尾部 ${(qc.durationSec - qc.noiseTailStartSec).toFixed(1)}s 无音乐结构,已裁剪` +
+              `(保留 ${qc.noiseTailStartSec.toFixed(1)}s)`,
+          );
+        }
+      }
+
+      // 响度归一化：ACE-Step 输出电平不稳（实测 -17dB ~ -55dB），
+      // 电平过低时底噪被放大 → 听感"刺耳的沙沙声"。统一到 -18 LUFS。
+      const normalizedPath = path.join(workDir, `audio_norm.${audioExt}`);
+      const normalized = await normalizeAudioLoudness(localAudioPath, normalizedPath);
+      if (normalized) {
+        localAudioPath = normalizedPath;
+        this.logger.log(`[persistMusicAsset] 已做响度归一化(-18 LUFS): ${normalizedPath}`);
+      }
+
       const files: Array<{ localPath: string; key: string }> = [
-        { localPath: path.join(workDir, `audio.${audioExt}`), key: audioKey },
+        { localPath: localAudioPath, key: audioKey },
       ];
 
       let coverKey: string | null = null;
@@ -181,8 +261,16 @@ export class MusicProcessingService {
         audioUrl: finalAudioUrl,
         coverUrl: finalCoverUrl,
         localFilename: audioKey,
+        durationSec: trimmedTail ? qc.noiseTailStartSec : qc.durationSec,
+        trimmedTail,
+        warning: qc.sustainedTone
+          ? '疑似单一乐器/长延音贯穿全曲（听感会有乐器尾音一直拖着）：' +
+            '建议在提示词里写明短衰减/干混响并用多件乐器织体，或降低时长后重试'
+          : undefined,
       };
     } catch (error) {
+      // 质量致命错误(白噪声等)不回退原地址:结果根本不可用,必须让任务失败并暴露原因
+      if (error instanceof AudioQualityError) throw error;
       this.logger.warn(
         `[persistMusicAsset] 持久化失败，回退原始地址: ${error instanceof Error ? error.message : error}`,
       );
@@ -220,6 +308,9 @@ export class MusicProcessingService {
         ...item,
         audioUrl: result.audioUrl,
         coverUrl: result.coverUrl,
+        // 裁剪后用有效时长（未裁剪则沿用原值）
+        duration: result.durationSec ?? item.duration,
+        ...(result.warning ? { warning: result.warning } : {}),
       });
     }
     return persisted;
@@ -231,8 +322,11 @@ export class MusicProcessingService {
     this.logger.log(
       `[MusicProcessingService] 开始音乐生成，使用模型: ${request.model || 'suno-v4'}`,
     );
+    // modelId = 选中的音乐模型**变体 id**(如 V6 / ace-step-1.5-xl-sft):
+    // 由 ModelRouter 按变体路由到对应厂商适配器(公共层不感知厂商差异)。
+    const modelId = request.model || 'suno';
     const response = await this.modelSDK.submit({
-      modelId: 'suno',
+      modelId,
       taskType: 'music',
       operation: 'generate',
       input: { text: request.prompt },
@@ -295,23 +389,21 @@ export class MusicProcessingService {
         lyrics: request.instrumental ? undefined : response.data.extra?.lyrics,
       }));
     } else if (response.data.urls?.length) {
-      // 兼容旧格式：urls 数组只有一首
-      task.result = [
-        {
-          id: taskId,
-          title: response.data.extra?.title || 'AI生成音乐',
-          prompt: request.prompt,
-          style: request.style,
-          mood: request.mood,
-          audioUrl: response.data.urls[0],
-          coverUrl: response.data.extra?.coverUrl || '',
-          duration: response.data.extra?.duration || 0,
-          createdAt: now,
-          lyrics: request.instrumental
-            ? undefined
-            : response.data.extra?.lyrics,
-        },
-      ];
+      // 通用分支:适配器直接给出音频地址(Suno 单曲 / ComfyUI 音频产物)
+      task.result = response.data.urls.map((url: string, index: number) => ({
+        id: index === 0 ? taskId : `${taskId}-${index}`,
+        title: response.data.extra?.title || 'AI生成音乐',
+        prompt: request.prompt,
+        style: request.style,
+        mood: request.mood,
+        audioUrl: url,
+        coverUrl: response.data.extra?.coverUrl || '',
+        duration: response.data.extra?.duration || 0,
+        createdAt: now,
+        lyrics: request.instrumental
+          ? undefined
+          : response.data.extra?.lyrics,
+      }));
     }
 
     this.logger.log(
@@ -320,8 +412,11 @@ export class MusicProcessingService {
     return task;
   }
 
-  async getTaskStatus(taskId: string): Promise<MusicGenerationTask | null> {
-    const response = await this.modelSDK.query(taskId, 'suno');
+  async getTaskStatus(
+    taskId: string,
+    modelId: string = 'suno',
+  ): Promise<MusicGenerationTask | null> {
+    const response = await this.modelSDK.query(taskId, modelId);
 
     if (!response.success) {
       return null;
@@ -364,20 +459,18 @@ export class MusicProcessingService {
           createdAt: now,
         }));
       } else if (response.data.urls?.length) {
-        // 兼容旧格式
-        task.result = [
-          {
-            id: taskId,
-            title: response.data.extra?.title || 'AI生成音乐',
-            prompt: task.request.prompt,
-            style: task.request.style,
-            mood: task.request.mood,
-            audioUrl: response.data.urls[0],
-            coverUrl: response.data.extra?.coverUrl || '',
-            duration: response.data.extra?.duration || 0,
-            createdAt: now,
-          },
-        ];
+        // 通用分支:适配器直接给出音频地址
+        task.result = response.data.urls.map((url: string, index: number) => ({
+          id: index === 0 ? taskId : `${taskId}-${index}`,
+          title: response.data.extra?.title || 'AI生成音乐',
+          prompt: task.request.prompt,
+          style: task.request.style,
+          mood: task.request.mood,
+          audioUrl: url,
+          coverUrl: response.data.extra?.coverUrl || '',
+          duration: response.data.extra?.duration || 0,
+          createdAt: now,
+        }));
       }
     }
 

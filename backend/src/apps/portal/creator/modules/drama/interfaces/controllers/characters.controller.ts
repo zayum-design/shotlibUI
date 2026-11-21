@@ -149,6 +149,8 @@ export class CharactersController {
           referenceAvatarUrl: body.referenceAvatarUrl,
           model: body.model,
           globalPrompt: body.globalPrompt,
+          // 画风提示词：异步队列载荷必须显式透传（出队重建 body 时不会自动带上）
+          styleHint: body.styleHint,
           width: body.width,
           height: body.height,
         },
@@ -279,6 +281,8 @@ export class CharactersController {
           model: body.model,
           referenceAvatarUrl: body.referenceAvatarUrl,
           globalPrompt: body.globalPrompt,
+          // 画风提示词：异步队列载荷必须显式透传（出队重建 body 时不会自动带上）
+          styleHint: body.styleHint,
           imagePrompt: body.imagePrompt,
           aspectRatio: body.aspectRatio,
         },
@@ -674,6 +678,8 @@ export class CharactersController {
           count: body.count,
           aspectRatio: body.aspectRatio,
           globalPrompt: body.globalPrompt,
+          // 画风提示词：异步队列载荷必须显式透传（出队重建 body 时不会自动带上）
+          styleHint: body.styleHint,
         },
         { jobId: randomUUID() },
       );

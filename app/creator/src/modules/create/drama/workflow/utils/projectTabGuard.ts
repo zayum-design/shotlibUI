@@ -19,6 +19,10 @@ export interface ProjectTabGuardOptions {
   onRemoteSaved: () => void;
   /** 检测到同项目多开 */
   onDuplicateDetected: () => void;
+  /** 收到其他标签页的「分集已删除」广播 */
+  onRemoteEpisodeDeleted?: (episodeNumber: number) => void;
+  /** 收到其他标签页的「分集已新建」广播（刷新本页的分集清单） */
+  onRemoteEpisodeCreated?: (episodeNumber: number) => void;
 }
 
 export interface ProjectTabGuard {
@@ -33,6 +37,8 @@ export function createProjectTabGuard(
   const tabId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   let channel: BroadcastChannel | null = null;
   let onWindowSaved: ((e: Event) => void) | null = null;
+  let onWindowEpisodeDeleted: ((e: Event) => void) | null = null;
+  let onWindowEpisodeCreated: ((e: Event) => void) | null = null;
 
   try {
     channel = new BroadcastChannel(`shotlib-wf-tab-${projectId}`);
@@ -43,7 +49,7 @@ export function createProjectTabGuard(
 
   if (channel) {
     channel.onmessage = (ev: MessageEvent) => {
-      const msg = ev.data as { type: string; id: string };
+      const msg = ev.data as { type: string; id: string; episodeNumber?: number };
       if (!msg || msg.id === tabId) return; // 忽略自己的消息
       if (msg.type === 'hello') {
         // 已有标签页在编辑同一项目:回应 ack 并提示本页用户
@@ -53,6 +59,17 @@ export function createProjectTabGuard(
         options.onDuplicateDetected();
       } else if (msg.type === 'saved') {
         options.onRemoteSaved();
+      } else if (msg.type === 'episode-deleted') {
+        // 其他标签页删了分集:本页清缓存 + 切走(否则本页的保存会把分集重建出来)
+        if (typeof msg.episodeNumber === 'number') {
+          options.onRemoteEpisodeDeleted?.(msg.episodeNumber);
+        }
+      } else if (msg.type === 'episode-created') {
+        // 其他标签页新建了分集:本页刷新分集清单(否则 tab 栏缺集,
+        // 且本页后续保存会用旧清单覆盖缓存,把新集抹掉)
+        if (typeof msg.episodeNumber === 'number') {
+          options.onRemoteEpisodeCreated?.(msg.episodeNumber);
+        }
       }
     };
     // 进入握手:已打开的同项目页面会回 ack
@@ -67,10 +84,47 @@ export function createProjectTabGuard(
   };
   window.addEventListener('shotlib:project-saved', onWindowSaved);
 
+  // 本页删了分集(window 事件桥接自删除链路)→ 广播给其他标签页。
+  // 注意:window 事件只在当前 document 派发,跨标签页必须走 BroadcastChannel。
+  onWindowEpisodeDeleted = (e: Event) => {
+    const detail = (e as CustomEvent).detail as
+      | { projectId?: string; episodeNumber?: number }
+      | undefined;
+    if (detail?.projectId !== projectId) return;
+    if (typeof detail?.episodeNumber !== 'number') return;
+    channel?.postMessage({
+      type: 'episode-deleted',
+      id: tabId,
+      episodeNumber: detail.episodeNumber,
+    });
+  };
+  window.addEventListener('shotlib:episode-deleted', onWindowEpisodeDeleted);
+
+  // 本页新建了分集(window 事件桥接自新建流程)→ 广播给其他标签页
+  onWindowEpisodeCreated = (e: Event) => {
+    const detail = (e as CustomEvent).detail as
+      | { projectId?: string; episodeNumber?: number }
+      | undefined;
+    if (detail?.projectId !== projectId) return;
+    if (typeof detail?.episodeNumber !== 'number') return;
+    channel?.postMessage({
+      type: 'episode-created',
+      id: tabId,
+      episodeNumber: detail.episodeNumber,
+    });
+  };
+  window.addEventListener('shotlib:episode-created', onWindowEpisodeCreated);
+
   return {
     destroy: () => {
       if (onWindowSaved) {
         window.removeEventListener('shotlib:project-saved', onWindowSaved);
+      }
+      if (onWindowEpisodeDeleted) {
+        window.removeEventListener('shotlib:episode-deleted', onWindowEpisodeDeleted);
+      }
+      if (onWindowEpisodeCreated) {
+        window.removeEventListener('shotlib:episode-created', onWindowEpisodeCreated);
       }
       try {
         channel?.close();

@@ -64,6 +64,7 @@ const taskTypeLabels: Record<string, string> = {
   'shot-reference': '分镜参考图',
   'shot-generation': '分镜生成',
   'music-generate': '音乐生成',
+  'music-prompt-generate': '音乐提示词生成',
   'lyrics-generate': '歌词生成',
   'mv2-script': 'MV2剧本',
   'mv2-asset-prompts': 'MV2资产提示词',
@@ -589,6 +590,18 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
                     {modelLabel}{videoResolution ? ` · ${videoResolution}` : ''}
                   </Tag>
                 )}
+                {/* 接回既有任务（2026-11-18）：本次提交被后端防重 429 拒绝，
+                    条目代表的是「接回的在途任务」，不是本次新发起的生成——
+                    不加标记会让用户以为「重新生成」已成功（实际用的是上一轮产物）。 */}
+                {task.metadata?.adoptedExistingTask === true && (
+                  <Tag
+                    color="orange"
+                    className="text-xs px-1.5 py-0"
+                    title="本次提交被后端防重拦截（该片段已有生成任务在运行），此条目接回的是既有任务，未发起新生成"
+                  >
+                    接回既有任务
+                  </Tag>
+                )}
               </div>
 
               {/* 时间 + 轮询次数/耗时 */}
@@ -916,6 +929,27 @@ export const UserTaskPanel: React.FC = () => {
           >
             {historyLoading ? '载入中…' : '刷新历史'}
           </button>
+          {/* 清除全部历史任务（2026-11-18）：
+              清空本地任务缓存 + 后端历史行 + 批量队列持久化缓存，
+              避免「清除完刷新，任务又回来」。页脚也有同一入口（清除全部）。 */}
+          <Popconfirm
+            title="清除全部历史任务？"
+            description={
+              hasInflightTasks
+                ? '将清空本地任务缓存、服务器历史记录与批量队列缓存。有任务正在生成中：清除后前端会失去对这些任务的跟踪（批量生成队列会停止，片段需重新生成）。已提交到模型的任务仍会继续执行（部分阶段的产物仍会自动回填到片段）。'
+                : '将清空本地任务缓存、服务器历史记录与批量队列缓存。'
+            }
+            okText="清除"
+            cancelText="取消"
+            onConfirm={clearAll}
+          >
+            <button
+              className="px-2 py-1 text-xs rounded border border-border text-text-muted hover:text-accent-error hover:border-accent-error/50 transition-colors flex-shrink-0"
+              title="清空缓存中的所有任务（本地缓存 + 服务器历史 + 批量队列缓存）"
+            >
+              清除全部历史
+            </button>
+          </Popconfirm>
         </div>
       }
       placement="left"
@@ -1017,8 +1051,8 @@ export const UserTaskPanel: React.FC = () => {
               title="清除全部任务记录？"
               description={
                 hasInflightTasks
-                  ? '有任务正在生成中：清除后前端会失去对这些任务的跟踪（批量队列会把对应片段判为失败并继续后续片段）。后端已提交的任务仍会继续执行，若该片段尚在第二阶段轮询，视频仍会自动回填。'
-                  : undefined
+                  ? '将清空本地任务缓存、服务器历史记录与批量队列缓存。有任务正在生成中：清除后前端会失去对这些任务的跟踪（批量生成队列会停止，片段需重新生成）。已提交到模型的任务仍会继续执行（部分阶段的产物仍会自动回填到片段）。'
+                  : '将清空本地任务缓存、服务器历史记录与批量队列缓存。'
               }
               okText="清除"
               cancelText="取消"

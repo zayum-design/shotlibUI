@@ -84,7 +84,7 @@ check_node() {
 
 check_postgres() {
   if ! nc -z localhost 5432 2>/dev/null; then
-    die "PostgreSQL 未运行(需 5432)。macOS: brew services start postgresql@16"
+    die "PostgreSQL 未运行(需 5432)。macOS: brew services start postgresql@14"
   fi
   if psql -h localhost -lqt 2>/dev/null | cut -d'|' -f1 | grep -qw "$DB_NAME"; then
     log "数据库 $DB_NAME 已存在"
@@ -93,6 +93,71 @@ check_postgres() {
     createdb -h localhost "$DB_NAME" || die "建库失败(检查 psql 连通性)"
     log "数据库 $DB_NAME 已创建(首次启动自动建表)"
   fi
+}
+
+# ---------- PG 集群指纹自检(防「双 Postgres 实例抢 5432 → 静默连到空库」) ----------
+# 背景(2026-11-16 事故):本机同时装了两套 Postgres(PG14 存真实数据 / PG16 是空壳),
+#   PG16 的 launchd KeepAlive 在 PG14 停机瞬间抢走 5432,应用随即静默连到
+#   「有表结构、0 行」的空集群——接口全 200 不报错,前端只表现为「项目全没了」。
+#   这里用集群指纹(pg_control_system().system_identifier)锁住「5432 背后该是哪个集群」:
+#   集群被换掉时直接中止启动,而不是让人对着空库排查几小时。
+#   指纹文件:<RUN_DIR>/pg-cluster.id;确实要换集群时删掉该文件(或加 SKIP_PG_CLUSTER_CHECK=1)。
+PG_CLUSTER_ID_FILE="$RUN_DIR/pg-cluster.id"
+
+pg_cluster_id() {
+  psql -h localhost -d postgres -tAc "select system_identifier from pg_control_system();" 2>/dev/null | tr -d '[:space:]' || true
+}
+
+pg_server_version() {
+  psql -h localhost -d postgres -tAc "show server_version;" 2>/dev/null | tr -d '[:space:]' || true
+}
+
+check_pg_cluster() {
+  [[ "${SKIP_PG_CLUSTER_CHECK:-0}" == "1" ]] && { warn "已按 SKIP_PG_CLUSTER_CHECK=1 跳过 PG 集群指纹自检"; return 0; }
+  local cur expect
+  cur="$(pg_cluster_id)"
+  if [[ -z "$cur" ]]; then
+    warn "读不到 PG 集群指纹(PG 未运行或权限不足),跳过自检"
+    return 0
+  fi
+  if [[ -f "$PG_CLUSTER_ID_FILE" ]]; then
+    expect="$(tr -d '[:space:]' < "$PG_CLUSTER_ID_FILE")"
+    if [[ "$expect" != "$cur" ]]; then
+      die "5432 背后的 PG 集群已被更换(期望指纹 $expect,当前 $cur / 版本 $(pg_server_version))!
+   本机若同时装了多套 Postgres,launchd 的 KeepAlive 会在旧实例停机时抢走 5432,
+   应用会静默连到「有表结构没有数据」的另一个集群,表现为项目/分集突然全空。
+   排查: psql -h localhost -tAc \"select version()\"   /   brew services list | grep postgresql
+   确认无误后: rm $PG_CLUSTER_ID_FILE  再启动(或加 SKIP_PG_CLUSTER_CHECK=1 跳过)"
+    fi
+    log "PG 集群指纹校验通过: $cur (版本 $(pg_server_version))"
+  else
+    mkdir -p "$RUN_DIR"
+    echo "$cur" > "$PG_CLUSTER_ID_FILE"
+    log "已记录 PG 集群指纹: $cur (版本 $(pg_server_version)) → $PG_CLUSTER_ID_FILE"
+  fi
+  # 多实例共存 = 本次事故的根因,顺手提示
+  if command -v brew >/dev/null 2>&1; then
+    local pg_list pg_running
+    pg_list="$(brew services list 2>/dev/null | grep postgresql || true)"
+    pg_running="$(printf '%s\n' "$pg_list" | grep -c 'started' || true)"
+    if [[ "${pg_running:-0}" -gt 1 ]]; then
+      warn "检测到 $pg_running 个 Postgres 服务同时在跑(抢 5432 隐患): $(printf '%s\n' "$pg_list" | awk '{print $1}' | tr '\n' ' ')"
+    fi
+  fi
+  return 0
+}
+
+# 只读版:status 时打印指纹与目标库数据量,不写指纹文件
+pg_cluster_report() {
+  local cur expect rows
+  cur="$(pg_cluster_id)"
+  if [[ -z "$cur" ]]; then echo "PG集群   未运行或读不到指纹"; return 0; fi
+  expect="(未记录)"; [[ -f "$PG_CLUSTER_ID_FILE" ]] && expect="$(tr -d '[:space:]' < "$PG_CLUSTER_ID_FILE")"
+  echo "PG集群   指纹 $cur / 版本 $(pg_server_version) / 期望 $expect"
+  [[ "$expect" != "$cur" ]] && echo "PG⚠     期望 $expect,当前 $cur —— 集群被换过,数据可能不在这个集群!"
+  rows="$(psql -h localhost -d "$DB_NAME" -tAc "select count(*) from creator_drama_projects;" 2>/dev/null | tr -d '[:space:]' || true)"
+  [[ -n "$rows" ]] && echo "数据量   $DB_NAME.creator_drama_projects = $rows 行"
+  return 0
 }
 
 # 生产模式(NODE_ENV=production)读取 backend/.env;缺省时从 .env.development 复制,
@@ -201,6 +266,7 @@ wait_ready() {
 
 cmd_start() {
   check_node
+  check_pg_cluster
   check_postgres
   mkdir -p "$RUN_DIR"
   ensure_backend_env
@@ -223,6 +289,7 @@ cmd_start() {
 # 跳过构建,直接运行已有产物(验证构建结果或快速重启用)
 cmd_run() {
   check_node
+  check_pg_cluster
   check_postgres
   mkdir -p "$RUN_DIR"
   ensure_backend_env
@@ -249,6 +316,7 @@ cmd_status() {
   pid_alive "$bp" && echo "后端   运行中 (pid=$bp, :$BACKEND_PORT)" || echo "后端   未运行 (:$BACKEND_PORT $(port_pid "$BACKEND_PORT" | grep -q . && echo '被其他进程占用' || echo '空闲'))"
   pid_alive "$fp" && echo "前端   运行中 (pid=$fp, :$FRONTEND_PORT)" || echo "前端   未运行 (:$FRONTEND_PORT $(port_pid "$FRONTEND_PORT" | grep -q . && echo '被其他进程占用' || echo '空闲'))"
   psql -h localhost -lqt 2>/dev/null | cut -d'|' -f1 | grep -qw "$DB_NAME" && echo "数据库 $DB_NAME 已存在" || echo "数据库 $DB_NAME 不存在"
+  pg_cluster_report
 }
 
 cmd_logs() {

@@ -40,6 +40,12 @@ export interface Character {
   fullBodyImages?: CharacterImage[];  // 形象照数组（仅保存 assetId，isPortrait=true）
   multiViewImages?: CharacterImage[]; // 人物多视图数组（仅保存 assetId，isPortrait=false）
   model: string;
+  /** 头像生成模型（文生图口径）：纯提示词出图，不消费参考图 */
+  avatarModel?: string;
+  /** 形象照生成模型（图生图编辑口径）：以头像为参考图出图，保证人物一致性 */
+  portraitModel?: string;
+  /** 全身照/多视图生成模型（图生图编辑口径）：以头像为参考图出图，保证人物一致性 */
+  viewsModel?: string;
   isGenerating?: boolean;
   isGeneratingAvatar?: boolean;
   isGeneratingViews?: boolean;
@@ -232,6 +238,35 @@ export interface Episode {
    * 缺省（存量片段）时前端按分镜文本兜底反解，新片段一律以本字段为准。
    */
   subjects?: EpisodeSubjectSpec[];
+  /**
+   * 角色形象照覆盖（2026-11-13）：用户在「全能参考生成 → 主体清单 → 角色 → 形象照 →
+   * 修改」里手动指定的**本片段**形象照。key = 角色 id，value = 形象照身份（名字 + 所属分集）。
+   *
+   * 优先级高于：① IR 主体清单的 portraitName ② 分镜提示词里的
+   * `@<portrait portrait-index>` 标记 ③「本集第一张形象照」默认值
+   * （三条都在 buildUniversalReferenceRequest 里落地，解析逻辑见 utils/portraitOverride.ts）。
+   *
+   * 存「名 + 分集」不存「下标」：增删形象照后下标会漂移，名字才是稳定身份；
+   * 单靠名字在「同名多槽」时会选错图（见 PortraitOverrideSpec 的说明）。
+   */
+  portraitOverrides?: Record<string, PortraitOverrideSpec>;
+}
+
+/**
+ * 角色形象照覆盖项（2026-11-13）
+ *
+ * 用户在「全能参考生成 → 主体清单 → 角色 → 形象照 → 修改」里为本片段手动指定的形象照。
+ *
+ * **为什么带 episodeNumber**：同一角色可能出现**同名多槽** ——
+ * 「剧本分解 → 角色 → 复用历史形象照」会把历史照复制一份**同名**条目到本集，
+ * 于是「正装照」既指第 1 集那张、也指本集重新生成的那张。
+ * 只按名字取第一个匹配会选错图 ⇒ 名字 + 所属分集才是完整身份。
+ */
+export interface PortraitOverrideSpec {
+  /** 形象照名（提交侧的身份标识：IR 清单 portraitName / 提示词 @<portrait> 都按名字引用） */
+  name: string;
+  /** 所属分集；undefined = 未标记分集的旧数据 */
+  episodeNumber?: number;
 }
 
 /**
@@ -426,6 +461,12 @@ export interface ModelSupports {
   reference_image?: boolean;
   reference_video?: boolean;
   reference_audio?: boolean;
+  /** 文生图能力（纯提示词出图，不消费参考图）——图片模型下拉框按此分流 */
+  text_to_image?: boolean;
+  /** 图生图编辑能力（可消费参考图）——形象照/多视图下拉框按此分流 */
+  image_to_image?: boolean;
+  /** 可消费参考图数量上限 */
+  reference_image_max_count?: number;
   /** 首尾帧生视频(fl2v)能力位——IR 输入族判定用(前端 irModelClassOf) */
   first_last_frame?: boolean;
   /** H3 Context-IR 提示词优化能力位——前端所有 IR 入口按此判定(与后端 isH3IrModel 同口径) */
@@ -454,6 +495,7 @@ export interface ModelConfig {
   ipm?: number; // 每分钟图片数限制（图片模型）
   recommended?: boolean; // 推荐模型（默认选中优先级：之前选中的 → 推荐的 → 列表第一个）
   reasoning?: boolean; // 深度思考模型（剧本生成走流式并展示思考过程）
+  requestTimeoutMs?: number; // 单次请求最小时长预算（后端 model.json 变体级配置，慢速模型据此放宽前端超时）
 }
 
 // 无可用模型占位符
@@ -586,4 +628,45 @@ export interface AudioAsset {
   coverUrl?: string;
   duration?: number;
   source: 'library' | 'upload';
+}
+
+/**
+ * 单条配乐提示词记录（项目级持久化）
+ *
+ * 用途：让「音乐配乐」弹窗在刷新/切项目后仍能看到之前生成的提示词与已生成的配乐，
+ * 不再只活在弹窗的临时 state 里。
+ */
+export interface MusicPromptItemRecord {
+  /** 配乐类型 id（对应后端类型目录） */
+  id: string;
+  /** 类型中文名 */
+  name?: string;
+  /** 基调提示词：该类型在本剧中的基调定位（配器/调性/速度/音色/空间），可编辑 */
+  basis?: string;
+  /** 音乐提示词：在基调之上的具体化，可编辑 */
+  prompt: string;
+  /** 已生成的音频地址 */
+  audioUrl?: string;
+  /** 音频标题 */
+  title?: string;
+  /** 音频封面 */
+  coverUrl?: string;
+  /** 音频时长（秒） */
+  duration?: number;
+  /** 最后更新时间（unix ms） */
+  updatedAt?: number;
+}
+
+/** 项目级音乐提示词数据（随项目落库/导出/导入） */
+export interface MusicPromptProjectState {
+  /** 本剧音乐基调（时代/国别/题材对齐后的总纲，可编辑后重新生成） */
+  styleAxis?: string;
+  /** 本剧音乐参数建议（调性/速度/语言）——与提示词同源，避免模型收到两套调性导致刺耳 */
+  music?: {
+    bpm?: number;
+    keyscale?: string;
+    language?: string;
+  };
+  /** 逐类提示词与已生成的音频 */
+  items: MusicPromptItemRecord[];
 }

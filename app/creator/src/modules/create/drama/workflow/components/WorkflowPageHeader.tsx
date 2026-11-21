@@ -1,10 +1,14 @@
 import React, { useState } from 'react';
 import { Button, Tooltip } from 'antd';
-import { X, Film, Upload, Download, Loader2, Folder, LayoutGrid } from 'lucide-react';
+import { X, Film, Upload, Download, Loader2, Folder, BarChart3, Combine, Music4 } from 'lucide-react';
 import { ThemeToggle } from '@/shared/components/ui/ThemeToggle';
 import { WorkflowProjectAssetDrawer } from './WorkflowProjectAssetDrawer';
+import { EpisodeStatsDialog } from './EpisodeStatsDialog';
+import { EpisodeMergeGalleryDialog } from './EpisodeMergeGalleryDialog';
 import { MobileQRButton } from './MobileQRButton';
+import { MusicPromptDialog } from './MusicPromptDialog';
 import { PilotQRButton } from '@/modules/create/drama/pilot/components/PilotQRButton';
+import { UserMenu } from '@/shared/components/ui/UserMenu';
 
 interface WorkflowPageHeaderProps {
   projectName?: string;
@@ -35,6 +39,9 @@ export const WorkflowPageHeader: React.FC<WorkflowPageHeaderProps> = ({
   isImporting = false,
 }) => {
   const [assetDrawerOpen, setAssetDrawerOpen] = useState(false);
+  const [statsOpen, setStatsOpen] = useState(false);
+  const [mergeGalleryOpen, setMergeGalleryOpen] = useState(false);
+  const [musicOpen, setMusicOpen] = useState(false);
   return (
     <header className="border-b border-border bg-bg-secondary/80 backdrop-blur-sm sticky top-0 z-50">
       <div className="w-full px-6 py-4 max-md:px-3 max-md:py-2">
@@ -118,10 +125,73 @@ export const WorkflowPageHeader: React.FC<WorkflowPageHeaderProps> = ({
               </span>
             </button>
 
+            {/* 音乐配乐：按当前创作信息生成各类型音乐提示词，并用音乐模型生成配乐 */}
+            <Tooltip title="音乐配乐">
+              <span>
+                <button
+                  onClick={() => setMusicOpen(true)}
+                  aria-label="音乐配乐"
+                  className="flex items-center justify-center w-9 h-9 rounded-lg text-text-secondary hover:text-text-primary hover:bg-bg-tertiary transition-colors"
+                  type="button"
+                >
+                  <Music4 size={18} />
+                </button>
+              </span>
+            </Tooltip>
+            <MusicPromptDialog
+              open={musicOpen}
+              onClose={() => setMusicOpen(false)}
+            />
 
-            {/* 项目资产库 */}
-            <Button icon={<Folder size={16} />} onClick={() => setAssetDrawerOpen(true)}>
-              项目资产库
+
+            {/* 生成统计（每集成功视频数 / 合计时长 / 最新生成时间） */}
+            {/* disabled 的原生 button 不派发鼠标事件 → 用 span 包一层，Tooltip 才有提示 */}
+            <Tooltip title="生成统计">
+              <span>
+                <button
+                  onClick={() => setStatsOpen(true)}
+                  aria-label="生成统计"
+                  disabled={!projectId || projectId === 'default'}
+                  className="flex items-center justify-center w-9 h-9 rounded-lg text-text-secondary hover:text-text-primary hover:bg-bg-tertiary transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                  type="button"
+                >
+                  <BarChart3 size={18} />
+                </button>
+              </span>
+            </Tooltip>
+            <EpisodeStatsDialog
+              open={statsOpen}
+              onClose={() => setStatsOpen(false)}
+              projectId={projectId}
+            />
+
+            {/* 全集合并成片（每集片段合并后的成片，未合并的自动合并） */}
+            <Tooltip title="全集合并成片">
+              <span>
+                <button
+                  onClick={() => setMergeGalleryOpen(true)}
+                  aria-label="全集合并成片"
+                  disabled={!projectId || projectId === 'default'}
+                  className="flex items-center justify-center w-9 h-9 rounded-lg text-text-secondary hover:text-text-primary hover:bg-bg-tertiary transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                  type="button"
+                >
+                  <Combine size={18} />
+                </button>
+              </span>
+            </Tooltip>
+            <EpisodeMergeGalleryDialog
+              open={mergeGalleryOpen}
+              onClose={() => setMergeGalleryOpen(false)}
+              projectId={projectId}
+            />
+
+            {/* 项目资产库（小屏只留图标，避免页头右侧控件溢出） */}
+            <Button
+              icon={<Folder size={16} />}
+              onClick={() => setAssetDrawerOpen(true)}
+              aria-label="项目资产库"
+            >
+              <span className="max-md:hidden">项目资产库</span>
             </Button>
             <WorkflowProjectAssetDrawer
               open={assetDrawerOpen}
@@ -134,6 +204,9 @@ export const WorkflowPageHeader: React.FC<WorkflowPageHeaderProps> = ({
 
             {/* pilot 全流程创作（与手机二维码并列，扫码打开 /pilot/:projectId） */}
             <PilotQRButton projectId={projectId} />
+
+            {/* 右上角「我的」/「添加会员」（紧凑模式，页头控件密集只留图标） */}
+            <UserMenu compact />
 
             {/* 关闭项目（返回项目列表，onBack 内含返回前保存逻辑） */}
             <button

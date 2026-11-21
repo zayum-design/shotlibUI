@@ -1,16 +1,76 @@
 import React, { useMemo, useState } from 'react';
-import { Button, Tooltip } from 'antd';
-import { Edit3, RefreshCw, User, MapPin, Package } from 'lucide-react';
-import type { Character, Episode, Scene } from '@/shared/types/index';
+import { Button, Modal, Tooltip } from 'antd';
+import { Edit3, RefreshCw, User, MapPin, Package, Images } from 'lucide-react';
+import type { Character, Episode, PortraitOverrideSpec, Scene } from '@/shared/types/index';
 import { message } from '@/shared/utils/message';
 import { useWorkflowStore } from '../stores/workflowStore';
 import { buildUniversalReferenceRequest } from '../stores/workflowStore.episode.utils';
 import { getVideoPromptFormatter } from '../providers/video-prompt-factory';
 import { filterCharacterPortraitsByEpisode } from '../utils/workflowUtils';
-import { buildPrefixNumberMap, type SubjectEntry } from '../utils/subjectManifest';
+import {
+  buildPrefixNumberMap,
+  type RefBinding,
+  type RefRole,
+  type SubjectEntry,
+} from '../utils/subjectManifest';
+import { listSelectablePortraits } from '../utils/portraitOverride';
 import { SubjectPrefixEditModal } from './SubjectPrefixEditModal';
+import {
+  SubjectPortraitPickerModal,
+  type SubjectPortraitItem,
+} from './SubjectPortraitPickerModal';
 import { HoverImagePreview } from '@/shared/components/ui/HoverImagePreview';
 import type { HoverPreviewState } from '@/shared/components/ui/HoverImagePreview';
+
+/**
+ * 换形象照后提示重跑 H3 IR 优化（2026-11-13）
+ *
+ * H3 的 IR 产物里 `subject_definitions` 会**描述参考图里的人物服装**，
+ * 而后端 2026-11-10 起缓存复用只判「提示词快照逐字一致」（参考图签名已不参与判定），
+ * 换形象照又不改变 `[图N]` 编号 ⇒ 快照逐字不变 ⇒ 不主动重跑就会被静默复用旧 IR 文本
+ * （描述的还是旧装束，与新参考图矛盾）。
+ *
+ * 重跑要花钱（约 ¥5-7/次）⇒ 这里**问一次**，不擅自替用户消费额度。
+ *
+ * @param doneText 已经做了什么（提示条文案）
+ * @param detail  弹窗里说明「改成了什么」的那一行
+ */
+function promptIrRefreshIfNeeded(episodeId: string, doneText: string, detail: string) {
+  message.success(doneText);
+  const state = useWorkflowStore.getState();
+  const ep = state.episodes.find((e) => e.id === episodeId);
+  const model = state.videoModels.find((m) => m.id === ep?.model);
+  // 非 H3 模型没有 IR 缓存，不需要重跑
+  if (model?.supports?.context_ir !== true) return;
+  Modal.confirm({
+    title: '形象照已换，要重跑 H3 IR 优化吗？',
+    content: (
+      <div className="text-xs text-text-secondary space-y-1">
+        <div>{detail}</div>
+        <div>
+          H3 的 IR 优化产物是<b>看着参考图</b>写的（会描述人物服装），
+          换图后旧产物里的装束描述会与新图矛盾。
+        </div>
+        <div>重跑约消耗 ¥5-7/次；不重跑则本次生成会沿用旧 IR 文本。</div>
+      </div>
+    ),
+    okText: '重跑 IR 优化',
+    cancelText: '先不重跑',
+    onOk: async () => {
+      try {
+        const taskId = await useWorkflowStore.getState().retryIrTask(episodeId);
+        message.success(
+          taskId
+            ? '已提交 IR 重新优化（进度见任务面板）'
+            : 'IR 重新优化未受理，可在「IR 优化详情」里手动重试',
+        );
+      } catch (e) {
+        console.warn('[SubjectManifestPanel] IR 重跑失败:', e);
+        message.warning('IR 重新优化发起失败，可在「IR 优化详情」里手动重试');
+      }
+    },
+  });
+}
 
 /**
  * 局部错误边界
@@ -82,6 +142,114 @@ const ROLE_LABEL: Record<string, string> = {
   attachment: '附件',
 };
 
+/* ==================== 展示层：主图选取与缩略图组件 ==================== */
+
+/**
+ * 角色主图优先级
+ *
+ * 一个角色最多挂 3 张参考图（面部 / 形象照 / 装束兜底），主图 = 放大展示的那张。
+ * 取**形象照优先** —— 它是出镜时的全身+装束，最接近观众看到的画面；
+ * 没有形象照时退回面部（锁脸用），再没有才用装束兜底。
+ */
+const CHAR_MAIN_ROLE_ORDER: RefRole[] = ['portrait', 'face', 'costume'];
+
+/**
+ * 取主体的主图下标（-1 = 无图）
+ *
+ * - 角色：按 CHAR_MAIN_ROLE_ORDER 优先级挑（见上）
+ * - 场景/道具：取第一张图（采集端一个场景/道具只登记一条图绑定）
+ *
+ * ⚠️ 主图只是**展示层**的选择：refs 数组本身没动 ⇒ [图N] 编号、提交顺序完全不变。
+ *
+ * ⚠️ 用**下标**而不是 key 做身份：同一主体可能登记多条**同 key 不同编号**的绑定
+ * （例如分镜里两处 @<portrait> 指向不同形象照）⇒ 按 key 过滤会把那条重复项一起滤掉，
+ * 导致参考图凭空少一张。下标定位不会。
+ */
+function pickMainRefIndex(subject: SubjectEntry): number {
+  const imageRefs = (subject.refs || []).filter((r) => r.kind === 'image');
+  if (imageRefs.length === 0) return -1;
+  if (subject.kind !== 'char') return 0;
+  for (const role of CHAR_MAIN_ROLE_ORDER) {
+    const idx = imageRefs.findIndex((r) => r.role === role);
+    if (idx >= 0) return idx;
+  }
+  return 0;
+}
+
+/**
+ * 形象照（角色装束参照）可点更换；别的用途（面部/装束兜底/场景/道具）不提供改入口。
+ */
+function isPortraitRef(binding: RefBinding, subject: SubjectEntry): boolean {
+  return binding.role === 'portrait' && subject.kind === 'char' && !subject.isTemp;
+}
+
+/**
+ * 参考图缩略图（**模块级**组件）
+ *
+ * 定义在 render 体内会每次渲染重建组件类型 ⇒ React 卸载重挂、hover 预览坐标被重置，
+ * 所以提到模块级统一复用。
+ *
+ * 尺寸由外部 class 决定（外框只是定位/hover 容器，**边框画在图片上** ⇒ 边框贴着画面，不会围出一圈空框）：
+ * - 大图（主图）：外框 `h-16 w-auto`（或 `h-20 w-full`）+ 图片 `h-full w-auto object-contain`
+ *   ⇒ **高度固定、宽度按原图比例自适应**（不裁切、不压扁）
+ * - 小徽标：固定方框 + `object-cover`
+ */
+const RefThumb: React.FC<{
+  binding: RefBinding;
+  subject: SubjectEntry;
+  /** 外框尺寸类 */
+  frameClass: string;
+  /** 图片尺寸类 */
+  imgClass: string;
+  /** 可点（形象照可更换） */
+  clickable?: boolean;
+  onOpen?: () => void;
+  onPreviewEnter: (
+    e: React.MouseEvent<HTMLDivElement>,
+    binding: RefBinding,
+    subject: SubjectEntry,
+  ) => void;
+  onPreviewMove: (e: React.MouseEvent<HTMLDivElement>) => void;
+  onPreviewLeave: () => void;
+}> = ({
+  binding,
+  subject,
+  frameClass,
+  imgClass,
+  clickable,
+  onOpen,
+  onPreviewEnter,
+  onPreviewMove,
+  onPreviewLeave,
+}) => (
+  <Tooltip
+    title={`${ROLE_LABEL[binding.role] || binding.role}参考图${clickable ? '（点击可更换）' : ''}`}
+  >
+    <div
+      className={`relative flex items-center justify-center overflow-hidden cursor-zoom-in ${frameClass}`}
+      onClick={clickable ? onOpen : undefined}
+      onMouseEnter={(e) => onPreviewEnter(e, binding, subject)}
+      onMouseMove={onPreviewMove}
+      onMouseLeave={onPreviewLeave}
+    >
+      <img
+        src={binding.displayUrl}
+        alt={`${subject.name} ${ROLE_LABEL[binding.role] || ''}`}
+        // 边框画在**图片**上（不是外框）⇒ 边框贴着画面。
+        // 不用 ring：ring 画在图片边框之外，会被外框的 overflow-hidden 裁掉。
+        className={`${imgClass} rounded border ${
+          clickable
+            ? 'border-accent-primary cursor-pointer'
+            : 'border-border/60'
+        }`}
+        onError={(e) => {
+          (e.target as HTMLImageElement).style.display = 'none';
+        }}
+      />
+    </div>
+  </Tooltip>
+);
+
 /**
  * 主体清单面板（全能参考 Tab 顶部）
  *
@@ -96,9 +264,11 @@ export const SubjectManifestPanel: React.FC<SubjectManifestPanelProps> = ({
   scenes,
 }) => {
   const updateEpisode = useWorkflowStore((s) => s.updateEpisode);
+  const currentEpisodeNumber = useWorkflowStore((s) => s.currentEpisodeNumber);
   const [editOpen, setEditOpen] = useState(false);
-  const [focusLine, setFocusLine] = useState<number | undefined>(undefined);
   const [hoverPreview, setHoverPreview] = useState<HoverPreviewState | null>(null);
+  // 形象照选择弹窗（2026-11-13）：记录正在改哪个角色的形象照
+  const [portraitTarget, setPortraitTarget] = useState<{ charId: string; charName: string } | null>(null);
 
   // 与提交同口径的装配结果（主体清单 + 参考图绑定 + 前置提示词）
   const manifest = useMemo(() => {
@@ -150,16 +320,13 @@ export const SubjectManifestPanel: React.FC<SubjectManifestPanelProps> = ({
     ].filter((g) => g.list.length > 0);
   }, [manifest.subjects]);
 
-  // 前置提示词行号（点某一行的编辑按钮 → 弹窗定位到该行）
-  const prefixLines = useMemo(() => (manifest.prefix || '').split('\n'), [manifest.prefix]);
-
-  const openEditor = (subject?: SubjectEntry) => {
-    let line: number | undefined;
-    if (subject) {
-      const idx = prefixLines.findIndex((l) => l.includes(subject.name));
-      line = idx >= 0 ? idx : undefined;
-    }
-    setFocusLine(line);
+  /**
+   * 打开前置提示词编辑弹窗
+   *
+   * 2026-11-20：条目上的「编辑」图标已移除 ⇒ 不再需要「定位到该主体所在行」的
+   * focusLine 能力（prefixLines / focusLine 一并删除），只保留头部这一个入口。
+   */
+  const openEditor = () => {
     setEditOpen(true);
   };
 
@@ -178,6 +345,139 @@ export const SubjectManifestPanel: React.FC<SubjectManifestPanelProps> = ({
     updateEpisode(episode.id, { subjectPrefix: undefined });
     message.success('已恢复为系统自动生成的前置提示词');
   };
+
+  /* ================= 形象照修改（2026-11-13） ================= */
+
+  /**
+   * 某角色当前生效的形象照（名字 + 所属分集）。
+   * ① 用户手动指定的覆盖（episode.portraitOverrides）优先；
+   * ② 否则按主体清单里 role='portrait' 的绑定反查（绑定表存的是图片 URL，名字在角色身上）。
+   */
+  const currentPortraitOf = (charId: string): PortraitOverrideSpec | undefined => {
+    const override = episode.portraitOverrides?.[charId];
+    if (override) return override;
+    const subject = manifest.subjects.find((s) => s.kind === 'char' && s.id === charId);
+    const binding = (subject?.refs || []).find((r) => r.role === 'portrait');
+    if (!binding?.displayUrl) return undefined;
+    const char = characters.find((c) => c.id === charId);
+    const cnum = currentEpisodeNumber ?? 1;
+    // 同一张图可能被「复用历史形象照」复制出**同名同 URL** 的多个槽
+    // ⇒ 反查要优先本集那张（提交端也是按本集优先解析的），否则会标错「当前使用」
+    const hits = (char?.fullBodyImages || []).filter((p) => p?.imageUrl === binding.displayUrl);
+    const pick =
+      hits.find((p) => p?.episodeNumber === undefined || p?.episodeNumber === cnum) || hits[0];
+    return pick?.name ? { name: pick.name, episodeNumber: pick.episodeNumber } : undefined;
+  };
+
+  /**
+   * 某角色可用的形象照候选项。
+   * 过滤规则集中在 utils/portraitOverride.ts（与提交端同一份口径）：
+   * 剔除非形象照条目 / 未来分集 / **没有可用图**的槽位（选了也提交不了 → 静默失效）。
+   */
+  const portraitItemsOf = (charId: string): SubjectPortraitItem[] => {
+    const char = characters.find((c) => c.id === charId);
+    return listSelectablePortraits(char, currentEpisodeNumber ?? 1).map((it) => ({
+      key: `${charId}-${it.index}`,
+      name: it.name,
+      imageUrl: it.imageUrl,
+      assetId: it.assetId,
+      episodeNumber: it.episodeNumber,
+    }));
+  };
+
+  const openPortraitPicker = (subject: SubjectEntry) => {
+    if (subject.kind !== 'char' || subject.isTemp) return;
+    setPortraitTarget({ charId: subject.id, charName: subject.name });
+  };
+
+  /** 选定形象照 → 写进 episode.portraitOverrides，提交时由装配层解析成参考图 */
+  const applyPortraitOverride = (
+    charId: string,
+    charName: string,
+    spec: PortraitOverrideSpec,
+  ) => {
+    // 选的就是**当前生效**的那张 ⇒ 什么都不用改。
+    // ⚠️ 必须跟「生效中的」比,而不是只跟「已存的覆盖」比:
+    //    没有覆盖时(常态),点当前正在用的那张也是无变化 —— 若照旧写覆盖并触发 IR 重跑,
+    //    会白花一次 ¥5-7 的 IR 额度(输入逐字相同,结果也相同)。
+    const effective = currentPortraitOf(charId);
+    if (
+      effective &&
+      effective.name === spec.name &&
+      effective.episodeNumber === spec.episodeNumber
+    ) {
+      setPortraitTarget(null);
+      message.info(`「${charName}」本片段已经用的是「${spec.name}」`);
+      return;
+    }
+    const overrides = { ...(episode.portraitOverrides || {}) };
+    overrides[charId] = spec;
+    updateEpisode(episode.id, { portraitOverrides: overrides });
+    setPortraitTarget(null);
+    console.info('[SubjectManifestPanel] 形象照覆盖已写入:', {
+      episodeId: episode.id,
+      charId,
+      portrait: spec,
+    });
+    // H3 的 IR 产物是**看着参考图**写的（subject_definitions 会描述人物服装）——
+    // 换了形象照却不重跑 IR,提交时会复用按旧形象照生成的 IR 文本(新旧装束描述矛盾)。
+    // 后端 2026-11-10 起缓存复用只判「提示词快照一致」(参考图签名已不参与),
+    // 而换形象照不改变 [图N] 编号 ⇒ 快照逐字不变 ⇒ 不主动重跑就会被静默复用。
+    // 这里显式问一次(重跑要花钱),不擅自替用户消费额度。
+    promptIrRefreshIfNeeded(
+      episode.id,
+      `已把「${charName}」在本片段的形象照改为「${spec.name}」`,
+      `「${charName}」本片段的形象照已改为「${spec.name}」。`,
+    );
+  };
+
+  /** 恢复自动选择 → 清除该角色的覆盖，回到系统挑选（IR 清单 / 提示词标记 / 本集第一张） */
+  const clearPortraitOverride = (charId: string, charName: string) => {
+    const overrides = { ...(episode.portraitOverrides || {}) };
+    if (!(charId in overrides)) {
+      setPortraitTarget(null);
+      return;
+    }
+    delete overrides[charId];
+    updateEpisode(episode.id, { portraitOverrides: overrides });
+    setPortraitTarget(null);
+    console.info('[SubjectManifestPanel] 形象照覆盖已清除:', { episodeId: episode.id, charId });
+    // 恢复自动选择同样换了图(回到系统自动挑的那张) ⇒ IR 产物也可能与新图不一致,
+    // 同样要问一次(不重跑就会沿用按覆盖那张写的 IR 文本)。
+    promptIrRefreshIfNeeded(
+      episode.id,
+      `已恢复「${charName}」的形象照为系统自动选择`,
+      `「${charName}」本片段的形象照已恢复为系统自动选择。`,
+    );
+  };
+
+  /* ==================== hover 大图预览 ==================== */
+
+  /** 鼠标进入缩略图 → 打开大图预览（fixed 定位，避免被 overflow 裁剪） */
+  const handlePreviewEnter = (
+    e: React.MouseEvent<HTMLDivElement>,
+    binding: RefBinding,
+    subject: SubjectEntry,
+  ) => {
+    setHoverPreview({
+      src: binding.displayUrl,
+      name: `${subject.name} · ${ROLE_LABEL[binding.role] || binding.role}`,
+      type:
+        subject.kind === 'scene'
+          ? 'scene'
+          : subject.kind === 'prop'
+            ? 'portrait'
+            : 'role',
+      x: e.clientX,
+      y: e.clientY,
+    });
+  };
+
+  const handlePreviewMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    setHoverPreview((prev) => (prev ? { ...prev, x: e.clientX, y: e.clientY } : prev));
+  };
+
+  const handlePreviewLeave = () => setHoverPreview(null);
 
   if (grouped.length === 0) {
     return (
@@ -222,132 +522,198 @@ export const SubjectManifestPanel: React.FC<SubjectManifestPanelProps> = ({
         </div>
       )}
 
-      {/* 主体分组 */}
+      {/* 主体分组
+          角色 = 横排大图行式（一行一个角色）；场景/道具 = 竖版卡片（图上、文字下）。
+          两种形态刻意分开：角色是「文字信息 + 形象」并重，场景/道具是「图信息」为主。 */}
       {grouped.map((group) => {
         const meta = KIND_META[group.kind] || FALLBACK_KIND_META;
+        const isChar = group.kind === 'char';
         return (
           <div key={group.kind} className="space-y-1.5">
             <div className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] ${meta.cls}`}>
               {meta.icon}
               {meta.label}
             </div>
-            {/* 一行多个:紧凑卡片网格(2026-11-12)
-                列数由**面板容器宽度**决定:面板在分集卡片左栏 flex-1 里,右侧还占着 320-384px 的视频面板,
-                且视频面板在 lg 断点从「下方」变「右侧」⇒ 容器宽**非单调**(1023px 视口 → 757px 容器,
-                1024px 视口 → 422px 容器)⇒ 任何 viewport 断点都会错,必须用 auto-fill 自适应。 */}
-            <div className="grid grid-cols-[repeat(auto-fill,minmax(184px,1fr))] gap-1.5">
-            {group.list.map((subject, subjectIdx) => {
-              // 防御:主体数据异常时不让面板抛错(面板在页面主干上,抛错会整页白屏)
-              const refs = subject.refs || [];
-              // 只认图片绑定(音色等音频不占缩略图位)
-              const imageRefs = refs.filter((r) => r.kind === 'image');
-              // 一个角色最多挂 3 张(面部/形象照/装束兜底),全渲染会把格子挤扁、
-              // 名称被压没 ⇒ 最多显示 3 张,其余用 +N 徽标
-              const shownRefs = imageRefs.slice(0, 3);
-              return (
-              <div
-                // key 用 key+下标:场景/道具 id 为空时 key 会退化成 "scene:"/"prop:" 而撞车
-                // (只改 React 的 key,不改 subject.key 的值——弹窗的护栏按它反查主体)
-                key={`${subject.key}-${subjectIdx}`}
-                className="group/sub flex items-start gap-1.5 rounded bg-bg-secondary/60 px-1.5 py-1.5 min-w-0"
-              >
-                <div className="flex items-center gap-1 shrink-0">
-                  {shownRefs.length === 0 ? (
-                    <div className="w-7 h-7 rounded bg-bg-tertiary flex items-center justify-center text-[9px] text-text-muted">
-                      无图
-                    </div>
-                  ) : (
-                    <>
-                    {shownRefs.map((r) => (
-                        <Tooltip key={r.key} title={`${ROLE_LABEL[r.role] || r.role}参考图`}>
-                          <div
-                            className="relative w-7 h-7 rounded overflow-hidden border border-border/60 cursor-zoom-in"
-                            onMouseEnter={(e) =>
-                              setHoverPreview({
-                                src: r.displayUrl,
-                                name: `${subject.name} · ${ROLE_LABEL[r.role] || r.role}`,
-                                type:
-                                  subject.kind === 'scene'
-                                    ? 'scene'
-                                    : subject.kind === 'prop'
-                                      ? 'portrait'
-                                      : 'role',
-                                x: e.clientX,
-                                y: e.clientY,
-                              })
-                            }
-                            onMouseMove={(e) =>
-                              setHoverPreview((prev) =>
-                                prev ? { ...prev, x: e.clientX, y: e.clientY } : prev,
-                              )
-                            }
-                            onMouseLeave={() => setHoverPreview(null)}
-                          >
-                            <img
-                              src={r.displayUrl}
-                              alt={`${subject.name} ${ROLE_LABEL[r.role] || ''}`}
-                              className="w-full h-full object-cover"
-                              onError={(e) => {
-                                (e.target as HTMLImageElement).style.display = 'none';
-                              }}
-                            />
+
+            {isChar ? (
+              /* ===== 角色：横排大图行式（一行多个角色）=====
+                 格子内：左侧主图（形象照优先，无则面部图）**高度固定、宽度按原图比例自适应**，
+                 其余参考图缩略成小徽标排在其后；右侧名称 + 性别/年龄。
+                 网格列数随**容器宽度**自适应:面板在分集卡片左栏 flex-1 里,右侧还占着 320-384px
+                 的视频面板,且视频面板在 lg 断点从「下方」变「右侧」⇒ 容器宽**非单调**
+                 (1023px 视口 → 757px 容器,1024px 视口 → 422px 容器)⇒ 任何 viewport 断点都会错。
+                 轨道下限 232px:主图最宽(16:9 形象照 64px 高 ⇒ 约 113px 宽)+ 名称/形象照按钮
+                 需要约 100px,再留 16px 内边距 ⇒ 窄于此会把名称压没。 */
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(232px,1fr))] gap-1.5">
+                {group.list.map((subject, subjectIdx) => {
+                  // 防御:主体数据异常时不让面板抛错(面板在页面主干上,抛错会整页白屏)
+                  const refs = subject.refs || [];
+                  // 只认图片绑定(音色等音频不占缩略图位)
+                  const imageRefs = refs.filter((r) => r.kind === 'image');
+                  const mainIdx = pickMainRefIndex(subject);
+                  const mainRef = mainIdx >= 0 ? imageRefs[mainIdx] : undefined;
+                  // 主图之外还剩的图(面部/装束兜底):最多再显示 2 张,其余用 +N 徽标
+                  const restRefs = imageRefs.filter((_, i) => i !== mainIdx);
+                  const shownRest = restRefs.slice(0, 2);
+                  return (
+                    <div
+                      // key 用 key+下标:场景/道具 id 为空时 key 会退化成 "scene:"/"prop:" 而撞车
+                      // (只改 React 的 key,不改 subject.key 的值——弹窗的护栏按它反查主体)
+                      key={`${subject.key}-${subjectIdx}`}
+                      className="flex items-center gap-2 rounded bg-bg-secondary/60 px-2 py-1.5 min-w-0"
+                    >
+                      <div className="flex items-center gap-1 shrink-0">
+                        {mainRef ? (
+                          <RefThumb
+                            binding={mainRef}
+                            subject={subject}
+                            frameClass="h-16 w-auto max-w-full"
+                            imgClass="h-full w-auto object-contain"
+                            clickable={isPortraitRef(mainRef, subject)}
+                            onOpen={() => openPortraitPicker(subject)}
+                            onPreviewEnter={handlePreviewEnter}
+                            onPreviewMove={handlePreviewMove}
+                            onPreviewLeave={handlePreviewLeave}
+                          />
+                        ) : (
+                          <div className="h-16 w-12 rounded bg-bg-tertiary flex items-center justify-center text-[9px] text-text-muted">
+                            无图
                           </div>
-                        </Tooltip>
-                    ))}
-                    {imageRefs.length > shownRefs.length && (
-                      <div
-                        className="w-7 h-7 rounded bg-bg-tertiary flex items-center justify-center text-[9px] text-text-muted"
-                        // 「参考图」Tab 是禁用的 ⇒ 这里是唯一能看到主体参考图的地方,
-                        // 藏起来的图至少要告诉用户「还有哪几张」
-                        title={`还有 ${imageRefs.length - shownRefs.length} 张参考图：${imageRefs
-                          .slice(shownRefs.length)
-                          .map((r) => ROLE_LABEL[r.role] || r.role)
-                          .join('、')}`}
-                      >
-                        +{imageRefs.length - shownRefs.length}
+                        )}
+                        {shownRest.map((r, rIdx) => (
+                          <RefThumb
+                            key={`${r.key}-${rIdx}`}
+                            binding={r}
+                            subject={subject}
+                            frameClass="h-7 w-7 shrink-0"
+                            imgClass="w-full h-full object-cover"
+                            clickable={isPortraitRef(r, subject)}
+                            onOpen={() => openPortraitPicker(subject)}
+                            onPreviewEnter={handlePreviewEnter}
+                            onPreviewMove={handlePreviewMove}
+                            onPreviewLeave={handlePreviewLeave}
+                          />
+                        ))}
+                        {restRefs.length > shownRest.length && (
+                          <div
+                            className="h-7 w-7 rounded bg-bg-tertiary flex items-center justify-center text-[9px] text-text-muted"
+                            // 「参考图」Tab 是禁用的 ⇒ 这里是唯一能看到主体参考图的地方,
+                            // 藏起来的图至少要告诉用户「还有哪几张」
+                            title={`还有 ${restRefs.length - shownRest.length} 张参考图：${restRefs
+                              .slice(shownRest.length)
+                              .map((r) => ROLE_LABEL[r.role] || r.role)
+                              .join('、')}`}
+                          >
+                            +{restRefs.length - shownRest.length}
+                          </div>
+                        )}
                       </div>
-                    )}
-                    </>
-                  )}
-                </div>
-                <div className="min-w-0 flex-1">
-                  {/* 名称独占一行(名字可能带"-青年"这类后缀),过长省略号截断。
-                      leading-4 必须显式写:text-[10px] 这类任意字号不带 line-height,
-                      退回 normal 会让 grid 行高参差。 */}
-                  <div
-                    className="text-xs text-text-secondary truncate leading-4"
-                    title={subject.name}
-                  >
-                    {subject.name}
-                  </div>
-                  {/* 第二行:性别/年龄 + 编辑按钮(放流内、不绝对定位——绝对定位会盖住名称尾部)。
-                      按钮恒在 ⇒ 这一行高度恒定 ⇒ 所有卡片等高(场景/道具没有性别年龄也不塌行)。 */}
-                  <div className="flex items-center gap-1 mt-0.5">
-                    <span className="text-[10px] text-text-muted truncate min-w-0 leading-4">
-                      {subject.gender ? `（${subject.gender}）` : ''}
-                      {subject.age ? ` ${subject.age}` : ''}
-                    </span>
-                    {subject.isTemp && (
-                      <span className="text-[10px] text-amber-500 shrink-0 leading-4">
-                        临时
-                      </span>
-                    )}
-                    <Tooltip title="编辑前置提示词">
-                      <Button
-                        size="small"
-                        type="text"
-                        icon={<Edit3 size={12} />}
-                        // max-md:opacity-100 —— 触屏没有 hover,按钮默认全隐就永远点不到
-                        className="opacity-0 group-hover/sub:opacity-100 focus-visible:opacity-100 max-md:opacity-100 transition-opacity shrink-0"
-                        onClick={() => openEditor(subject)}
-                      />
-                    </Tooltip>
-                  </div>
-                </div>
+                      <div className="min-w-0 flex-1">
+                        {/* 名称独占一行(名字可能带"-青年"这类后缀),过长省略号截断。
+                            leading-4 必须显式写:text-[10px] 这类任意字号不带 line-height,
+                            退回 normal 会让行高参差。
+                            右侧挂「修改形象照」入口(2026-11-13):角色卡里的形象照本来不可改,
+                            这里给一个常驻按钮 → 弹窗列出该角色所有形象照供点选。 */}
+                        <div className="flex items-center gap-1 min-w-0">
+                          <div
+                            className="text-xs font-medium text-text-primary truncate leading-4 flex-1 min-w-0"
+                            title={subject.name}
+                          >
+                            {subject.name}
+                          </div>
+                          {subject.kind === 'char' && !subject.isTemp && (
+                            <Tooltip title="修改本片段使用的形象照">
+                              <Button
+                                size="small"
+                                type="text"
+                                icon={<Images size={12} />}
+                                className="shrink-0 text-text-muted hover:text-accent-primary"
+                                onClick={() => openPortraitPicker(subject)}
+                              />
+                            </Tooltip>
+                          )}
+                        </div>
+                        {/* 第二行:性别/年龄 + 临时标记(放流内、不绝对定位——绝对定位会盖住名称尾部)。
+                            2026-11-20:条目上的「编辑前置提示词」图标已移除 ⇒ 这一行不再有按钮。 */}
+                        <div className="flex items-center gap-1 mt-0.5">
+                          <span className="text-[10px] text-text-muted truncate min-w-0 leading-4">
+                            {subject.gender ? `（${subject.gender}）` : ''}
+                            {subject.age ? ` ${subject.age}` : ''}
+                          </span>
+                          {subject.isTemp && (
+                            <span className="text-[10px] text-amber-500 shrink-0 leading-4">
+                              临时
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
-              );
-            })}
-            </div>
+            ) : (
+              /* ===== 场景/道具：竖版卡片(图上、文字下) =====
+                 图片**高度固定(128px)、宽度按原图比例自适应**(不裁切、不压扁)。
+                 场景/道具图多为 **9:16 竖图** ⇒ 128px 高只有 72px 宽,若卡片按轨道宽铺开,
+                 两侧会各留一条空白(用户反馈)。⇒ 改成 **flex-wrap 自适应宽度**:
+                   · 卡片 w-fit ⇒ **卡片贴着图片**,两侧没有空白;
+                   · 名称限宽 96px 并允许折行 ⇒ 名称不会把卡片撑宽(卡片宽 = max(图宽, 名宽));
+                   · 极端宽图(21:9)由 max-w-full 收窄,object-contain 留白兜底(不裁画面)。 */
+              <div className="flex flex-wrap items-start gap-2">
+                {group.list.map((subject, subjectIdx) => {
+                  const refs = subject.refs || [];
+                  const imageRefs = refs.filter((r) => r.kind === 'image');
+                  const mainIdx = pickMainRefIndex(subject);
+                  const mainRef = mainIdx >= 0 ? imageRefs[mainIdx] : undefined;
+                  // 场景/道具通常只有 1 张图;真有多张时把其余缩略图排在名称下方
+                  const extraRefs = imageRefs.filter((_, i) => i !== mainIdx);
+                  return (
+                    <div
+                      key={`${subject.key}-${subjectIdx}`}
+                      className="flex w-fit max-w-full flex-col items-center gap-1 min-w-0"
+                    >
+                      {mainRef ? (
+                        <RefThumb
+                          binding={mainRef}
+                          subject={subject}
+                          frameClass="h-32 w-fit max-w-full"
+                          imgClass="h-full w-auto max-w-full object-contain"
+                          onPreviewEnter={handlePreviewEnter}
+                          onPreviewMove={handlePreviewMove}
+                          onPreviewLeave={handlePreviewLeave}
+                        />
+                      ) : (
+                        <div className="h-32 w-[72px] rounded bg-bg-tertiary border border-border/60 flex items-center justify-center text-[9px] text-text-muted">
+                          无图
+                        </div>
+                      )}
+                      <div
+                        className="max-w-[96px] break-words text-center text-[11px] text-text-secondary leading-4"
+                        title={subject.name}
+                      >
+                        {subject.name}
+                      </div>
+                      {extraRefs.length > 0 && (
+                        <div className="flex items-center gap-1 flex-wrap justify-center">
+                          {extraRefs.map((r, rIdx) => (
+                            <RefThumb
+                              key={`${r.key}-${rIdx}`}
+                              binding={r}
+                              subject={subject}
+                              frameClass="h-6 w-6 shrink-0"
+                              imgClass="w-full h-full object-cover"
+                              onPreviewEnter={handlePreviewEnter}
+                              onPreviewMove={handlePreviewMove}
+                              onPreviewLeave={handlePreviewLeave}
+                            />
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         );
       })}
@@ -374,9 +740,26 @@ export const SubjectManifestPanel: React.FC<SubjectManifestPanelProps> = ({
         numMap={buildPrefixNumberMap(manifest.bindings)}
         subjects={manifest.subjects}
         bindings={manifest.bindings}
-        focusLine={focusLine}
         onCancel={() => setEditOpen(false)}
         onSave={handleSave}
+      />
+
+      {/* 形象照选择弹窗（2026-11-13）：点选即改本片段该角色的形象照 */}
+      <SubjectPortraitPickerModal
+        open={!!portraitTarget}
+        characterName={portraitTarget?.charName || ''}
+        items={portraitTarget ? portraitItemsOf(portraitTarget.charId) : []}
+        current={portraitTarget ? currentPortraitOf(portraitTarget.charId) : undefined}
+        hasOverride={!!portraitTarget && !!episode.portraitOverrides?.[portraitTarget.charId]}
+        onCancel={() => setPortraitTarget(null)}
+        onSelect={(spec) => {
+          if (portraitTarget) {
+            applyPortraitOverride(portraitTarget.charId, portraitTarget.charName, spec);
+          }
+        }}
+        onReset={() => {
+          if (portraitTarget) clearPortraitOverride(portraitTarget.charId, portraitTarget.charName);
+        }}
       />
     </div>
     </PanelErrorBoundary>

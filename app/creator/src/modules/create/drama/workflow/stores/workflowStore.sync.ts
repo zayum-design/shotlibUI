@@ -41,7 +41,7 @@ export {
 } from './workflowStore.sync.episode';
 
 // 静态导入用于 beforeunload 同步写 localStorage（纯函数，无循环依赖）
-import { extractProjectData, extractEpisodeData } from './workflowStore.storage';
+import { extractProjectData, extractEpisodeData, isEpisodeRecentlyDeleted } from './workflowStore.storage';
 import { getProjectAssetsKey, getEpisodeDataKey, getScriptAssetKey } from '../utils/workflowUtils';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 
@@ -117,11 +117,20 @@ if (typeof window !== 'undefined') {
           assetsData.characters = state.characters;
           assetsData.scenes = state.scenes;
           assetsData.props = state.props;
-          const episodeData = extractEpisodeData(state, episodeNumber);
           // 同步写入 localStorage（beforeunload 中不能用 async/IndexedDB）
           // 必须用 userStorage（带用户前缀 sl_u{id}_），与读取方 loadProjectAssetsFromStorage 一致，
           // 否则备份写到无前缀裸 key 永远读不回来
           userStorage.setItem(getProjectAssetsKey(projectId), JSON.stringify(assetsData));
+          // 关键：刚被删除的分集不再回写分集级缓存——
+          // 删除流程的异步窗口内 store 还指向被删分集，此时关页会把旧数据写回缓存，
+          // 该分集下次加载就会「复活」（删了又冒出来 / 重复数据）。
+          if (isEpisodeRecentlyDeleted(projectId, episodeNumber)) {
+            console.warn(
+              `[workflowStore] beforeunload: 第${episodeNumber}集刚被删除，跳过分集缓存回写`,
+            );
+            return;
+          }
+          const episodeData = extractEpisodeData(state, episodeNumber);
           userStorage.setItem(getEpisodeDataKey(projectId, episodeNumber), JSON.stringify(episodeData));
           if (state.script) {
             userStorage.setItem(getScriptAssetKey(projectId, episodeNumber), JSON.stringify({ script: state.script }));

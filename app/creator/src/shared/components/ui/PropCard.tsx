@@ -1,5 +1,9 @@
 import { Card, Input, Select, Spin, Tooltip } from 'antd';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
+import {
+  filterImageModelsByMode,
+  resolveImageModelForMode,
+} from '@/shared/utils/imageModelCapability';
 import { Image as ImageIcon, ChevronLeft, ChevronRight, Sparkles, ZoomIn, Upload, Bookmark, Trash2, Copy } from 'lucide-react';
 import type { Prop } from '../../types';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
@@ -82,6 +86,17 @@ export const PropCard: React.FC<PropCardProps> = ({ prop }) => {
   const handleModelChange = (model: string) => {
     updateProp(prop.id, { model });
   };
+
+  // 道具 = 纯文生图（不消费参考图）：下拉框只列文生图模型
+  const text2ImageModels = useMemo(
+    () => filterImageModelsByMode(imageModels, 'text2image'),
+    [imageModels],
+  );
+  // 实际生效的模型：存量数据的 prop.model 可能是图生图模型，需回退到文生图首个可用模型
+  const effectiveModel = useMemo(
+    () => resolveImageModelForMode(imageModels, 'text2image', prop.model),
+    [imageModels, prop.model],
+  );
 
   // 本地上传道具图（由 AvatarUploadDialog 的 local tab 调用）
   const handlePropFileConfirm = async (file: File) => {
@@ -253,9 +268,9 @@ export const PropCard: React.FC<PropCardProps> = ({ prop }) => {
         </div>
         <div className="flex items-center gap-1.5 min-w-0 flex-1">
           <Select
-            value={prop.model}
+            value={effectiveModel}
             onChange={handleModelChange}
-            options={imageModels.map((m) => ({
+            options={text2ImageModels.map((m) => ({
               value: m.id,
               label: (
                 <Tooltip title={m.description}>
@@ -265,7 +280,7 @@ export const PropCard: React.FC<PropCardProps> = ({ prop }) => {
               disabled: m.disabled,
             }))}
             size="small" className="flex-1 min-w-0" popupMatchSelectWidth={false} />
-          <ModelPriceTag model={imageModels.find(m => m.id === prop.model)} className="whitespace-nowrap" />
+          <ModelPriceTag model={imageModels.find(m => m.id === effectiveModel)} className="whitespace-nowrap" />
         </div>
       </div>
 

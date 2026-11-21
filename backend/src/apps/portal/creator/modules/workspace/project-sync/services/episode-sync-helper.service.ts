@@ -506,12 +506,15 @@ export class EpisodeSyncHelperService {
       }
     }
 
-    // 删除该分集下不再存在的 scenes（级联删除会自动清理 scene_data）
+    // 删除该分集下不再存在的 scenes
+    // 关键：creator_drama_scene_data 与 creator_drama_scenes 之间没有外键/级联，
+    // 只删 scene 行会留下孤儿片段数据，故先按 scene id 删掉对应的 scene_data 行。
     const existingScenes = await manager.find(CreatorEpisodeEntity, {
       where: { episode_id: episodeId },
     });
     for (const scene of existingScenes) {
       if (!validNumbers.has(scene.episode_number)) {
+        await manager.delete(CreatorEpisodeDataEntity, { episode_id: scene.id });
         await manager.remove(scene);
       }
     }

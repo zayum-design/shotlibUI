@@ -8,16 +8,24 @@ import { VisualPromptEditor } from '@/shared/components/ui/VisualPromptEditor'
 import { normalizePromptMarkers } from './pilotPromptUtils'
 import { generateEpisodesApi } from '@/modules/create/drama/pilot/api/episodeApi'
 import type { GenerateEpisodesData } from '@/modules/create/drama/pilot/api/episodeApi'
+import { buildPilotEpisodeAssetPayloads } from '@/modules/create/drama/pilot/utils/assetPayload'
+import { mergeBatchEpisodes, pickBeatsPerBatch, splitScriptByBeats } from '@/modules/create/drama/workflow/utils/episodeBatching'
+import { buildEpisodeOutlineText } from '@/modules/create/drama/workflow/utils/episodeOutline'
 
 /**
  * 步骤11：片段分解（整集 episodes 生成 → 逐个 Card 展示 → 确认门落库）
  * 确认门：「确认并保存」→ nextStep（片段数组 saveEpisodeData + 模型选择 saveProjectData）
+ *
+ * ⚠️ 2026-11-15 起改为**分批生成**（与 creator 同源）：
+ * 恢复「第 1-4 集」节奏后一集有 24-36 个 15 秒片段，整集一次调用 =
+ * 15 万-23 万 tokens（32k 输出预算的模型必炸）+ 单次调用逼近 300 秒静默断流线。
  */
 export default function StepEpisodes() {
   const {
     currentStep, gotoStep, nextStep,
     script, characters, scenes, props, textModel, episodeMaxDuration, currentEpisodeNumber,
     creationMode, agentType, subStyle, artStyle, projectId, models, aspectRatio, genre,
+    episodeOutlines,
     episodes, setEpisodes, setOption,
   } = usePilotStore()
   const [generating, setGenerating] = useState(false)
@@ -25,7 +33,7 @@ export default function StepEpisodes() {
 
   console.log('[pilot-step-11] 片段分解, 已有片段数:', episodes.length)
 
-  /** 开始片段分解：整集生成（async 恒 true，任务系统轮询 jobId） */
+  /** 开始片段分解：按剧本节拍分批生成 → 合并（async 恒 true，任务系统轮询 jobId） */
   const startGenerate = async () => {
     if (!script) {
       message.warning('缺少剧本，请先完成剧本生成')
@@ -33,47 +41,79 @@ export default function StepEpisodes() {
     }
     setGenerating(true)
     try {
-      const data = await runTask<GenerateEpisodesData>({
-        type: 'episode-generate',
-        // 条目名/模型/提示词与 PC 同口径（任务面板两端长得一样，2026-11-07）
-        name: '生成片段',
-        modelVariant: textModel,
-        prompt: script?.substring(0, 200),
-        submit: () =>
-          generateEpisodesApi({
-            script,
-            characters,
-            scenes,
-            props,
-            model: textModel,
-            episodeNumber: currentEpisodeNumber,
-            maxEpisodeDuration: episodeMaxDuration,
-            creationMode,
-            // 剧本类型（项目级）：注入片段分解题材指引块，不同题材 → 不同分镜
-            genre,
-            agentType,
-            subStyle,
-            artStyle,
-            // 项目画幅：与 StepVideo 提交视频用的是同一个 store 值 → 分镜与成片画幅必然一致
-            aspectRatio,
-            projectId: projectId ?? undefined,
-            async: true,
-          }),
-      })
+      // 资产载荷过滤（后端 DTO 是强类型 + forbidNonWhitelisted ⇒ 多传一个字段就 400）
+      const { filteredCharacters, filteredScenes, filteredProps } =
+        buildPilotEpisodeAssetPayloads(characters, scenes, props, currentEpisodeNumber)
+      // 事件分桶（事件密度防火墙：防提前表演未来情节）
+      const episodeOutline = buildEpisodeOutlineText(episodeOutlines, currentEpisodeNumber)
+      // 分批（按剧本节拍切；场头部与形象照描述处理见 workflow/utils/episodeBatching）
+      const beatsPerBatch = pickBeatsPerBatch()
+      const batches = splitScriptByBeats(script, beatsPerBatch)
+      console.log(
+        '[pilot-step-11] 分批生成:',
+        batches.length, '批 × ≤' + beatsPerBatch, '拍',
+        '节拍', batches[0]?.from, '-', batches[batches.length - 1]?.to,
+        '| 角色', filteredCharacters.length, '场景', filteredScenes.length, '道具', filteredProps.length,
+      )
+
+      const batchResults: any[][] = []
+      let prevBatchEnding = ''
+      for (let bi = 0; bi < batches.length; bi++) {
+        const batch = batches[bi]
+        const data = await runTask<GenerateEpisodesData>({
+          type: 'episode-generate',
+          // 条目名/模型/提示词与 PC 同口径（任务面板两端长得一样，2026-11-07）
+          // 分批时带上批号，便于在任务面板分辨哪一批
+          name: batches.length > 1 ? `生成片段（第${bi + 1}/${batches.length}批）` : '生成片段',
+          modelVariant: textModel,
+          prompt: script?.substring(0, 200),
+          submit: () =>
+            generateEpisodesApi({
+              script: batch.text,
+              characters: filteredCharacters,
+              scenes: filteredScenes,
+              props: filteredProps,
+              model: textModel,
+              episodeNumber: currentEpisodeNumber,
+              maxEpisodeDuration: episodeMaxDuration,
+              creationMode,
+              // 剧本类型（项目级）：注入片段分解题材指引块，不同题材 → 不同分镜
+              genre,
+              agentType,
+              subStyle,
+              artStyle,
+              // 项目画幅：与 StepVideo 提交视频用的是同一个 store 值 → 分镜与成片画幅必然一致
+              aspectRatio,
+              // 分批锚点：第 2 批起用「上一批末片段收尾」承接，避免批次边界画面断裂
+              batchIndex: bi,
+              prevBatchEnding,
+              projectId: projectId ?? undefined,
+              async: true,
+            }),
+        })
+        const list = (data?.episodes ?? []) as any[]
+        batchResults.push(list)
+        const lastEp = list[list.length - 1]
+        prevBatchEnding = (lastEp?.lastFramePrompt || lastEp?.description || '') as string
+        console.log(`[pilot-step-11] 第 ${bi + 1}/${batches.length} 批完成, 本批片段数:`, list.length)
+      }
+
+      // 合并各批并把 index 重排为 0..N-1（+ 重写 title 序号前缀，模型按批内编号会重复）
+      const merged = mergeBatchEpisodes(batchResults)
       // 补默认值：id/model/视频参数缺省值 + shots 元素 id（契约 §8 生成产物字段可能缺失）
-      const eps: Episode[] = (data?.episodes ?? []).map((ep, i) => ({
+      const eps: Episode[] = (merged ?? []).map((ep: any, i: number) => ({
         ...ep,
         id: ep.id || crypto.randomUUID(),
         model: ep.model || models.video[0]?.id || '',
         videoGenerationMode: ep.videoGenerationMode || 'reference_image',
         videoResolution: ep.videoResolution || '480p',
         videoDuration: ep.videoDuration || episodeMaxDuration,
-        index: ep.index ?? i,
-        shots: (ep.shots ?? []).map((s) => ({ ...s, id: s.id || crypto.randomUUID() })),
+        index: i,
+        shots: (ep.shots ?? []).map((s: any) => ({ ...s, id: s.id || crypto.randomUUID() })),
       }))
       setEpisodes(eps)
-      message.success(`片段分解完成，共 ${eps.length} 个片段`)
-      console.log('[pilot-step-11] 片段分解完成, 片段数:', eps.length)
+      message.success(`片段分解完成，共 ${eps.length} 个片段（${batches.length} 批）`)
+      console.log('[pilot-step-11] 片段分解完成, 片段数:', eps.length, '批数:', batches.length)
     } catch (e) {
       message.error(`片段分解失败：${e instanceof Error ? e.message : String(e)}`)
     } finally {

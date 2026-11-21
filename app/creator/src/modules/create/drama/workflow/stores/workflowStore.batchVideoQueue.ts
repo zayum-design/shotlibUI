@@ -252,6 +252,26 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
   };
 
   /**
+   * 「清除全部历史任务」联动（2026-11-18）：
+   * 任务抽屉清空全部历史时广播该事件——批量队列必须停下，否则：
+   * ① 队列下一拍 persist 又把队列缓存写回 localStorage（清除完刷新，任务又回来）；
+   * ② 队列继续给后续片段建新任务条目（清空后立刻又冒出一批）。
+   * 只停本地队列循环，**不**清后端队列（不取消已在生成的远端任务，避免副作用）。
+   */
+  if (typeof window !== 'undefined') {
+    window.addEventListener('shotlib:clear-all-task-history', () => {
+      const q = get().batchVideoQueue;
+      const remaining = q ? q.items.length - q.currentIndex : 0;
+      console.log(
+        `[batchVideoQueue] 收到「清除全部历史任务」事件，停止本地队列（status=${q?.status ?? '无队列'} 剩余=${remaining} 条）`,
+      );
+      if (!q || q.status !== 'running') return;
+      runToken++; // 运行循环在下一个检查点退出
+      persist({ ...q, status: 'stopped' });
+    });
+  }
+
+  /**
    * 续跑一条持久化队列（页面刷新/恢复确认后统一出口，2026-11-08）。
    *
    * @param mode 'auto' = 刚刚还在跑，刷新是误操作 → 自动续跑并告知用户
@@ -482,6 +502,16 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
     const runtimeSkipped: string[] = [];
     const advance = () => {
       queue.currentIndex++;
+      // 令牌失效（被「停止」/「清除全部历史」停掉）后不得再回写队列缓存：
+      // 否则内存里的 queue.status 仍是 'running'，persist 会把 running 写回 localStorage
+      // → 用户刷新后 resumeBatchVideoQueueIfNeeded 判定「刚刚还在跑」→ 自动续跑一批提交
+      // （幻影批量提交，本仓库历史确诊根因之一）。
+      if (token !== runToken) {
+        console.warn(
+          `[batchVideoQueue] 令牌失效，advance 不再回写队列缓存（status=${queue.status}）`,
+        );
+        return;
+      }
       persist({ ...queue });
     };
     // 异常兜底：任何未预期异常都不能让队列残留 running（批量生成按钮 loading 卡死根因）

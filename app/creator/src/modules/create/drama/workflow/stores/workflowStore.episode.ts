@@ -8,9 +8,12 @@ import { Modal } from 'antd';
 import type { StoreApi } from 'zustand';
 import * as workflowApi from '../api/workflowApi';
 import { resetMinimaxH3IrApi, buildGenerateEpisodesBody } from '../api/episodeApi';
+import { buildEpisodeAssetPayloads } from '../utils/episodeAssets';
 import { invalidateIrPrewarm } from './workflowStore.irEntry';
 import { saveWorkflowStateToLocal, getCurrentProjectAspectRatio } from '../utils/workflowUtils';
+import { mergeBatchEpisodes, pickBeatsPerBatch, splitScriptByBeats } from '../utils/episodeBatching';
 import { userStorage } from '@/shared/utils/userScopedStorage';
+import { supportsFirstFrameVideo } from '@/shared/utils/videoModelCapability';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { useLoadingStore } from '@/shared/stores/useLoadingStore';
 import { createThinkingSink } from './workflowStore.script';
@@ -51,6 +54,8 @@ function processGeneratedEpisode(
   const preservedModel = existing?.model || opts.fallbackVideoModel || ep.model;
   const preservedVideoDuration = existing?.videoDuration || ep.videoDuration || 5;
   const preservedFrameModel = existing?.frameModel;
+  // 尾帧图片模型同样要保留（此前只保留首帧的 ⇒ 片段重建后尾帧下拉框的选择丢失）
+  const preservedLastFrameModel = existing?.lastFrameModel;
   const preservedVideoGenerationMode = existing?.videoGenerationMode || ep.videoGenerationMode || 'reference_image';
   const preservedFirstFramePrompt = existing?.firstFramePrompt || ep.firstFramePrompt || '';
   const preservedLastFramePrompt = existing?.lastFramePrompt || ep.lastFramePrompt || '';
@@ -117,6 +122,7 @@ function processGeneratedEpisode(
     model: preservedModel,
     videoDuration: preservedVideoDuration,
     frameModel: preservedFrameModel,
+    lastFrameModel: preservedLastFrameModel,
     videoGenerationMode: preservedVideoGenerationMode,
     shots: processedShots,
     firstFramePrompt: firstFramePrompt ? convertPromptToHtml(injectPortraitMarkers(firstFramePrompt, characters, episodeNumber), characters, scenes, props, episodeNumber) : '',
@@ -263,119 +269,160 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
             ` → useDeepThinking=${useDeepThinking}（${useDeepThinking ? 'SSE 流式+思考行' : '普通队列模式'}）`,
           );
 
-          let data: any;
+          // ===== 分批生成（2026-11-15）=====
+          // 恢复"第 1-4 集"节奏后，一集会有 30-45 个 15 秒片段 ⇒ 整集一次生成 =
+          // 15 万-23 万 tokens（32k 模型必炸）+ 单次调用逼近 300 秒静默断流线。
+          // ⇒ 按剧本节拍切批 → 逐批调用 → 合并（后端零改动，批次只在前端切）。
+          const beatsPerBatch = pickBeatsPerBatch();
+          const batches = splitScriptByBeats(script, beatsPerBatch);
+          console.log(
+            `[generateEpisodes] 分批生成: ${batches.length} 批 × ≤${beatsPerBatch} 拍` +
+            `（节拍 ${batches[0]?.from}-${batches[batches.length - 1]?.to}）`,
+          );
 
-          if (useDeepThinking) {
-            loading.show({ title: '深度思考生成片段...', description: '思考过程将逐行显示...' });
-            const thinking = createThinkingSink(loading.appendThinkingLine);
-            const streamResult: { episodes?: any[]; truncated?: boolean } = {};
-            let streamError: string | null = null;
+          /** 生成一批（流式 or 队列），返回该批的 episodes 数组 */
+          const generateOneBatch = async (batchText: string, batchIndex: number, prevBatchEnding: string): Promise<any[]> => {
+            let data: any;
 
-            await workflowApi.generateEpisodesStreamApi(
-              script, characters, scenes, textModel,
-              episodeNumberAtStart, get().episodeMaxDuration || 15, props,
-              {
-                onEvent: (ev) => {
-                  if (ev.type === 'reasoning') {
-                    thinking.push(ev.delta);
-                  } else if (ev.type === 'done') {
-                    streamResult.episodes = ev.episodes;
-                    streamResult.truncated = ev.truncated;
-                  } else if (ev.type === 'error') {
-                    streamError = ev.message;
-                  }
+            if (useDeepThinking) {
+              loading.show({ title: '深度思考生成片段...', description: '思考过程将逐行显示...' });
+              const thinking = createThinkingSink(loading.appendThinkingLine);
+              const streamResult: { episodes?: any[]; truncated?: boolean } = {};
+              let streamError: string | null = null;
+
+              await workflowApi.generateEpisodesStreamApi(
+                batchText, characters, scenes, textModel,
+                episodeNumberAtStart, get().episodeMaxDuration || 15, props,
+                {
+                  onEvent: (ev) => {
+                    if (ev.type === 'reasoning') {
+                      thinking.push(ev.delta);
+                    } else if (ev.type === 'done') {
+                      streamResult.episodes = ev.episodes;
+                      streamResult.truncated = ev.truncated;
+                    } else if (ev.type === 'error') {
+                      streamError = ev.message;
+                    }
+                  },
+                  onError: (e) => {
+                    streamError = e.message || '网络异常';
+                  },
                 },
-                onError: (e) => {
-                  streamError = e.message || '网络异常';
-                },
-              },
-              // 项目级创作模式：后端据此注入片段分解的模式叠加层
-              get().creationMode,
-            );
-            thinking.flush();
+                // 项目级创作模式：后端据此注入片段分解的模式叠加层
+                get().creationMode,
+                // 分批生成：批次 0 注入「上集结尾状态」，>0 注入「上一批末片段收尾画面」
+                batchIndex,
+                prevBatchEnding,
+              );
+              thinking.flush();
 
-            if (streamError) {
-              failTask(taskId, streamError);
-              // 统一抛到 catch 分支弹失败弹窗（含重试按钮），不再用一闪而过的 toast
-              throw new Error(`生成片段失败: ${streamError}`);
-            }
-            if (!Array.isArray(streamResult.episodes) || streamResult.episodes.length === 0) {
-              failTask(taskId, '流式返回未包含片段数据');
-              throw new Error('生成片段失败：未生成分段');
-            }
-            // 截断透明化：JSON 半截被后端修复管线截到最后一个完整片段时，
-            // 保留结果但明确告警——「静默不全」变可见，用户可决定重新生成
-            if (streamResult.truncated) {
-              message.warning(`模型输出被截断，本次仅生成 ${streamResult.episodes.length} 个片段，建议重新生成或检查内容完整性`);
-            }
-            data = { episodes: streamResult.episodes };
-          } else {
-            // 期望落空可见提示：开关开着却因模型不支持走了普通模式——静默降级会让用户以为"思考过程没显示"
-            if (episodeDeepThinkingFlag && !modelReasoningFlag) {
-              message.warning(`当前文本模型(${textModel})不支持深度思考，已按普通模式生成；切换推理模型后重新生成可显示思考过程`);
-            }
-            const response = await workflowApi.generateEpisodesApi(script, characters, scenes, textModel, undefined, true, episodeNumberAtStart, get().episodeMaxDuration || 15, props, get().creationMode);
+              if (streamError) {
+                failTask(taskId, streamError);
+                // 统一抛到 catch 分支弹失败弹窗（含重试按钮），不再用一闪而过的 toast
+                throw new Error(`生成片段失败: ${streamError}`);
+              }
+              if (!Array.isArray(streamResult.episodes) || streamResult.episodes.length === 0) {
+                failTask(taskId, '流式返回未包含片段数据');
+                throw new Error('生成片段失败：未生成分段');
+              }
+              // 截断透明化：JSON 半截被后端修复管线截到最后一个完整片段时，
+              // 保留结果但明确告警——「静默不全」变可见，用户可决定重新生成
+              if (streamResult.truncated) {
+                message.warning(`模型输出被截断，本批仅生成 ${streamResult.episodes.length} 个片段，建议重新生成或检查内容完整性`);
+              }
+              data = { episodes: streamResult.episodes };
+            } else {
+              // 期望落空可见提示：开关开着却因模型不支持走了普通模式——静默降级会让用户以为"思考过程没显示"
+              if (episodeDeepThinkingFlag && !modelReasoningFlag) {
+                message.warning(`当前文本模型(${textModel})不支持深度思考，已按普通模式生成；切换推理模型后重新生成可显示思考过程`);
+              }
+              const response = await workflowApi.generateEpisodesApi(batchText, characters, scenes, textModel, undefined, true, episodeNumberAtStart, get().episodeMaxDuration || 15, props, get().creationMode, batchIndex, prevBatchEnding);
 
-            if (!response.success) {
-              failTask(taskId, '提交失败');
-              throw new Error('提交生成任务失败');
-            }
-
-            const jobData = response.data as any;
-
-            if (jobData?.jobId) {
-              const jobId = jobData.jobId;
-
-              const pollResult = await workflowApi.pollJobStatus(jobId, {
-
-                taskEntryId: taskId,
-                interval: 3000,
-                // 60 分钟：与图片任务统一上限（后端单模型超时已提升至 600s，32000 token
-                // 长文生成约需 5-10 分钟；排队场景留足余量）
-                maxWaitTime: 60 * 60 * 1000,
-                onPoll: (attempt) => {
-                  incrementPollCount(taskId);
-                },
-              });
-
-              if (!pollResult.success) {
-                failTask(taskId, pollResult.error || '执行失败');
-                throw new Error(`生成片段失败: ${pollResult.error || '未知错误'}`);
+              if (!response.success) {
+                failTask(taskId, '提交失败');
+                throw new Error('提交生成任务失败');
               }
 
-              data = pollResult.data;
-            } else {
-              data = response.data;
+              const jobData = response.data as any;
+
+              if (jobData?.jobId) {
+                const jobId = jobData.jobId;
+
+                const pollResult = await workflowApi.pollJobStatus(jobId, {
+
+                  taskEntryId: taskId,
+                  interval: 3000,
+                  // 60 分钟：与图片任务统一上限（后端单模型超时已提升至 600s，32000 token
+                  // 长文生成约需 5-10 分钟；排队场景留足余量）
+                  maxWaitTime: 60 * 60 * 1000,
+                  // 模型 ID：慢速模型按后端声明的 requestTimeoutMs 预算放宽轮询上限
+                  model: textModel,
+                  onPoll: (attempt) => {
+                    incrementPollCount(taskId);
+                  },
+                });
+
+                if (!pollResult.success) {
+                  failTask(taskId, pollResult.error || '执行失败');
+                  throw new Error(`生成片段失败: ${pollResult.error || '未知错误'}`);
+                }
+
+                data = pollResult.data;
+              } else {
+                data = response.data;
+              }
             }
+
+            const resultWrapper = data as any;
+            if (resultWrapper?.success === false) {
+              const errorMsg = resultWrapper?.error || '生成片段失败';
+              console.error('[generateEpisodes] 后端返回业务错误:', resultWrapper);
+              throw new Error(errorMsg);
+            }
+
+            // 截断透明化（队列路径）：后端修复管线把半截 JSON 裁到最后一个完整片段时
+            // data.truncated=true——与流式分支同文案告警，「静默不全」变可见
+            if ((data as any)?.truncated) {
+              message.warning(`模型输出被截断，本批仅生成 ${((data as any)?.episodes || []).length} 个片段，建议重新生成或检查内容完整性`);
+              console.warn(
+                `[generateEpisodes] 队列路径截断告警: truncated=true, repairStrategy=${(data as any)?.repairStrategy}`,
+              );
+            }
+
+            const raw = (data as any)?.episodes || data;
+            if (!Array.isArray(raw)) {
+              console.error('[generateEpisodes] 后端返回的 data.episodes 不是数组:', data);
+              throw new Error('生成片段失败：后端返回数据格式错误');
+            }
+            if (raw.length === 0) {
+              console.error('[generateEpisodes] 后端返回的 episodes 为空数组:', data);
+              throw new Error('生成片段失败：未生成分段');
+            }
+            return raw;
+          };
+
+          // 逐批生成（任一批失败 ⇒ 整体失败，不落半集状态）
+          // 批次衔接：第 N+1 批的第一个片段要承接第 N 批末片段的收尾画面（否则批次边界画面断裂）
+          const batchResults: any[][] = [];
+          let prevBatchEnding = '';
+          for (let bi = 0; bi < batches.length; bi++) {
+            const batch = batches[bi];
+            if (batches.length > 1) {
+              loading.show({
+                title: `正在生成片段...（第 ${bi + 1}/${batches.length} 批 · 节拍 ${batch.from}-${batch.to}）`,
+                description: 'AI 正在将剧本分解为片段',
+              });
+            }
+            const eps = await generateOneBatch(batch.text, bi, prevBatchEnding);
+            batchResults.push(eps);
+            const lastEp = eps[eps.length - 1];
+            prevBatchEnding = (lastEp?.lastFramePrompt || lastEp?.description || '') as string;
           }
 
-          const resultWrapper = data as any;
-          if (resultWrapper?.success === false) {
-            const errorMsg = resultWrapper?.error || '生成片段失败';
-            console.error('[generateEpisodes] 后端返回业务错误:', resultWrapper);
-            throw new Error(errorMsg);
-          }
-
-          // 截断透明化（队列路径）：后端修复管线把半截 JSON 裁到最后一个完整片段时
-          // data.truncated=true——与流式分支同文案告警，「静默不全」变可见
-          if ((data as any)?.truncated) {
-            message.warning(`模型输出被截断，本次仅生成 ${((data as any)?.episodes || []).length} 个片段，建议重新生成或检查内容完整性`);
-            console.warn(
-              `[generateEpisodes] 队列路径截断告警: truncated=true, repairStrategy=${(data as any)?.repairStrategy}`,
-            );
-          }
+          // 合并各批并把 index 重排为 0..N-1（index 由前端在 processGeneratedEpisode 分配）
+          const rawEpisodes = mergeBatchEpisodes(batchResults);
 
           // 将角色名和场景名替换为 HTML 格式的标记
-          const rawEpisodes = (data as any)?.episodes || data;
-          if (!Array.isArray(rawEpisodes)) {
-            console.error('[generateEpisodes] 后端返回的 data.episodes 不是数组:', data);
-            throw new Error('生成片段失败：后端返回数据格式错误');
-          }
-          if (rawEpisodes.length === 0) {
-            console.error('[generateEpisodes] 后端返回的 episodes 为空数组:', data);
-            throw new Error('生成片段失败：未生成分段');
-          }
-
           const episodesWithHtml = rawEpisodes.map((ep: any, index: number) =>
             processGeneratedEpisode(ep, characters, scenes, props, episodeNumberAtStart, {
               maxShotDuration: get().episodeMaxDuration || 15,
@@ -385,7 +432,13 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
             }),
           );
 
-          set({ episodes: episodesWithHtml, isGeneratingEpisodes: false, composedVideoUrl: '' });
+          // 新片段已就位：解除「主动清空」标记（后续保存按 replace 走，不再带 clear）
+          set({
+            episodes: episodesWithHtml,
+            isGeneratingEpisodes: false,
+            composedVideoUrl: '',
+            episodesClearRequest: false,
+          });
 
           const projectId = get().currentProjectId;
           if (projectId && projectId !== 'default') {
@@ -588,9 +641,14 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
             'lastFrameImageUrl',
             'lastFrameImageAssetId',
           ];
+          // r2v 判定：**首帧能力位两套口径都认**（单标志 first_last_frame / 双标志 first_frame）
+          // —— ComfyUI 的 fl2v 变体（H3/Pika 首尾帧）声明的是单标志 first_last_frame，
+          //    只认 first_frame 会把 **fl2v 误判成 r2v** ⇒ 首/尾帧字段变化被按 r2v 豁免
+          //    （不重置 IR）⇒ IR 快照与实际首尾帧不一致（fl2v 的首尾帧是**进 IR 输入**的，
+          //    见后端 assembleMinimaxH3IrInputs 的 imageUrls=[firstFrameUrl,lastFrameUrl]）。
           const isR2vContextIr =
             model?.supports?.context_ir === true &&
-            !model?.supports?.first_frame;
+            !supportsFirstFrameVideo(model?.supports);
           const r2vFrameFieldsOnly =
             isR2vContextIr &&
             PROMPT_INVALIDATE_FIELDS.every(
@@ -713,7 +771,7 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
 
       // LLM 清单：按当前分集 activeIds 收窄（空则全量兜底），避免引用其它分集资产
       const buildPayloads = () =>
-        workflowApi.buildEpisodeAssetPayloads(
+        buildEpisodeAssetPayloads(
           get().characters,
           get().scenes,
           get().props,
@@ -819,6 +877,8 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
               taskEntryId: taskId,
               interval: 3000,
               maxWaitTime: 60 * 60 * 1000,
+              // 模型 ID：慢速模型按后端声明的 requestTimeoutMs 预算放宽轮询上限
+              model,
               onPoll: () => incrementPollCount(taskId),
             },
           );

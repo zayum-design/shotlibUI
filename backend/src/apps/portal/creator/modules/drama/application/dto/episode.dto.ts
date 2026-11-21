@@ -6,6 +6,8 @@ import {
   IsOptional,
   IsBoolean,
   IsIn,
+  IsInt,
+  Min,
   IsNotEmpty,
   ValidateNested,
 } from 'class-validator';
@@ -30,6 +32,8 @@ export {
   GenerateVideoWithReferencesRequest,
   GenerateVideoWithReferencesResponse,
   MinimaxH3IrPreprocessRequest,
+  MinimaxH3IrCacheCheckRequest,
+  MinimaxH3IrCacheCheckItem,
 } from './episode-video.dto';
 
 // 角色信息 DTO（包含头像）
@@ -400,6 +404,30 @@ export class GenerateEpisodeRequest {
   @IsOptional()
   @IsString()
   creationMode?: string;
+
+  @ApiProperty({
+    example: 1,
+    description:
+      '分批生成标识：0 = 本集第一批（后端注入「上一集结尾状态」作承接锚点）；>0 = 本集第 N+1 批' +
+      '（后端改为注入 prevBatchEnding —— 上一批末片段的收尾画面），避免每个批次都去接「上集结尾」' +
+      '导致批次边界画面断裂。缺省视为 0。',
+    required: false,
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  batchIndex?: number;
+
+  @ApiProperty({
+    example: '镜头1：中近景固定，苏杰站在门口，暖黄灯光从门缝泄入。',
+    description:
+      '上一批最后一个片段的收尾画面（lastFramePrompt）：batchIndex > 0 时注入，' +
+      '作为本批第一个片段的承接锚点',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  prevBatchEnding?: string;
 
   @ApiProperty({
     example: 'urban-sweet',

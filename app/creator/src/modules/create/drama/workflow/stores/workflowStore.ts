@@ -14,7 +14,7 @@
  */
 import { create } from 'zustand';
 import { TEXT_MODELS, IMAGE_MODELS, VIDEO_MODELS } from '@/shared/types/index';
-import type { Character, Episode, Scene, Prop, Era, RelationshipNetwork, ModelConfig, AudioAsset } from '@/shared/types/index';
+import type { Character, Episode, Scene, Prop, Era, RelationshipNetwork, ModelConfig, AudioAsset, MusicPromptProjectState, MusicPromptItemRecord } from '@/shared/types/index';
 import { setApiPreviewEnabled, getApiPreviewEnabled } from '@/shared/stores/apiPreviewStore';
 import { persistWorkflowState } from './workflowStore.sync';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
@@ -148,6 +148,36 @@ export interface WorkflowState {
 
   // 片段相关
   episodes: Episode[];
+  /**
+   * 「主动清空片段」请求标记（2026-11-15）
+   *
+   * 背景：后端把「保存时 episodes 为空数组」解释为**物理删除该集全部片段**，
+   * 而前端在「加载未完成 / 载荷写错分集行」等异常态下也会短暂持有空数组 ——
+   * 一次这样的保存即可让整集片段永久消失（生产事故：第1集 12 个片段被删）。
+   *
+   * 语义：只有「用户明确重新生成/重置」造成的空数组才允许清空服务端片段。
+   * · resetAfterStep1 / resetAfterStep2 / resetAfterStep3 → 置 true
+   * · 片段重新生成成功 / 载入分集数据 → 复位 false
+   * 存量为 true 且 episodes 为空数组时，保存会带 `episodesIntent: 'clear'`；
+   * 否则后端按 'keep' 处理（空数组不再删片段）。
+   */
+  episodesClearRequest: boolean;
+  /**
+   * 「当前 store 里的分集数据属于第几集」（2026-11-15）
+   *
+   * 为什么需要它：`currentEpisodeNumber` 只是「当前指向哪一集」的指针，它与
+   * 「store 里装的是哪一集的数据」是**两件事**，且历史上会被独立改写
+   * （WorkflowPage 的 setStoreEpisodeNumber 只改指针、不换数据）。
+   * 一旦指针与数据错位（指针=1、数据=第2集），保存路径就会把第2集的载荷
+   * 写进第1集的行 —— 而后端把「空 episodes 数组」解释为**物理删除整集片段**，
+   * 于是第1集的 12 个片段被一次错位保存永久删除（生产事故）。
+   *
+   * 约定：
+   * · 所有「装载某集数据」的路径都必须同时写入 episodeDataOwner = 该集号
+   * · 保存路径必须校验 episodeDataOwner === 目标分集号，不一致一律拒绝
+   * · 0 表示「当前没有归属任何分集的数据」（清库/未加载）→ 任何分集保存都被拒绝
+   */
+  episodeDataOwner: number;
   videoModel: string;
   // 片段时长上限（秒）:15 或 30,30s 仅 seedance2.5 等长片段模型支持
   episodeMaxDuration: number;
@@ -196,6 +226,12 @@ export interface WorkflowState {
 
   // 音频资产
   audioAssets: AudioAsset[];
+
+  /**
+   * 音乐配乐提示词（项目级持久化）
+   * 让「音乐配乐」弹窗刷新/切项目后仍能恢复提示词与已生成的配乐
+   */
+  musicPrompts: MusicPromptProjectState;
 
   // 合规缓存版本：+1 触发订阅组件重渲染，从 projectSyncApi.getCachedImageData 读取最新合规状态
   imageComplianceVersion: number;
@@ -372,6 +408,11 @@ export interface WorkflowState {
   removeAudioAsset: (id: string) => void;
   setAudioAssets: (assets: AudioAsset[]) => void;
 
+  /** 音乐提示词：整体覆盖（生成提示词后写回） */
+  setMusicPrompts: (data: MusicPromptProjectState) => void;
+  /** 音乐提示词：单条更新（编辑提示词 / 生成音乐后写回） */
+  updateMusicPrompt: (id: string, patch: Partial<MusicPromptItemRecord>) => void;
+
   /** 合规缓存版本 +1，触发订阅组件重渲染 */
   bumpImageComplianceVersion: () => void;
 }
@@ -412,6 +453,8 @@ export const useWorkflowStore = create<WorkflowState>()(
     summary: '',
     previousEpisodeSummary: '',
     episodes: [],
+    episodesClearRequest: false,
+    episodeDataOwner: 0,
     videoModel: VIDEO_MODELS[0].id,
     episodeMaxDuration: 15,
     episodeDeepThinking: false,
@@ -443,6 +486,7 @@ export const useWorkflowStore = create<WorkflowState>()(
     activeSceneIds: [],
     activePropIds: [],
     audioAssets: [],
+    musicPrompts: { styleAxis: '', items: [] },
     imageComplianceVersion: 0,
 
     setCurrentProjectId: (currentProjectId) => set({ currentProjectId }),
@@ -774,6 +818,40 @@ export const useWorkflowStore = create<WorkflowState>()(
 
     setAudioAssets: (assets) => set({ audioAssets: assets }),
 
+    setMusicPrompts: (data) => {
+      // 局部更新语义：只覆盖传入的字段，避免「存基调」把「音乐参数」清掉
+      set((state) => ({
+        musicPrompts: {
+          ...state.musicPrompts,
+          ...(data.styleAxis !== undefined ? { styleAxis: data.styleAxis } : {}),
+          ...(data.music !== undefined ? { music: data.music } : {}),
+          ...(data.items !== undefined ? { items: data.items } : {}),
+        },
+      }));
+      // 与 addAudioAsset 同例：立即落本地缓存（不等防抖窗口），云端保存由 store 订阅触发
+      const { currentProjectId: pid, currentEpisodeNumber: epNum } = get();
+      if (pid && pid !== 'default') {
+        persistWorkflowState(pid, epNum ?? 1);
+      }
+    },
+
+    updateMusicPrompt: (id, patch) => {
+      set((state) => {
+        const items = [...(state.musicPrompts?.items || [])];
+        const idx = items.findIndex((i) => i.id === id);
+        if (idx >= 0) {
+          items[idx] = { ...items[idx], ...patch, updatedAt: Date.now() };
+        } else {
+          items.push({ id, prompt: patch.prompt || '', updatedAt: Date.now(), ...patch });
+        }
+        return { musicPrompts: { ...state.musicPrompts, items } };
+      });
+      const { currentProjectId: pid, currentEpisodeNumber: epNum } = get();
+      if (pid && pid !== 'default') {
+        persistWorkflowState(pid, epNum ?? 1);
+      }
+    },
+
     bumpImageComplianceVersion: () => set((s) => ({ imageComplianceVersion: s.imageComplianceVersion + 1 })),
 
     setCurrentStep: (step) => set((state) => ({ currentStep: Math.max(state.currentStep, step) })),
@@ -833,6 +911,8 @@ export const useWorkflowStore = create<WorkflowState>()(
         previousEpisodeSummary: '',
         previousEpisodeFragments: [],
         episodes: [],
+        episodesClearRequest: false,
+        episodeDataOwner: 0,
         episodeMaxDuration: 15,
         isEnding: false,
         isSimplifiedMode: false,
@@ -892,6 +972,8 @@ export const useWorkflowStore = create<WorkflowState>()(
         scenes: [],
         props: [],
         episodes: [],
+        // 主动清空：本次保存允许把该集片段真正清掉（后端默认按 keep 处理空数组）
+        episodesClearRequest: true,
         activeCharacterIds: [],
         activeSceneIds: [],
         activePropIds: [],
@@ -903,6 +985,7 @@ export const useWorkflowStore = create<WorkflowState>()(
     resetAfterStep2: () =>
       set({
         episodes: [],
+        episodesClearRequest: true,
         composedVideoUrl: '',
       }),
 
@@ -910,6 +993,7 @@ export const useWorkflowStore = create<WorkflowState>()(
     resetAfterStep3: () =>
       set({
         episodes: [],
+        episodesClearRequest: true,
         composedVideoUrl: '',
       }),
 

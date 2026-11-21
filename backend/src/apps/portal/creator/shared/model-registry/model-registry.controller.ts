@@ -79,6 +79,7 @@ export class ModelRegistryController {
             ipm: (variant as any)?.ipm,
             recommended: (variant as any)?.recommended === true || undefined,
             reasoning: (variant as any)?.reasoning === true || undefined,
+            requestTimeoutMs: (variant as any)?.requestTimeoutMs,
             isVariant: !!variant,
           };
         })
@@ -127,6 +128,7 @@ export class ModelRegistryController {
       ipm: variant.ipm,
       recommended: (variant as any).recommended === true || undefined,
       reasoning: (variant as any).reasoning === true || undefined,
+      requestTimeoutMs: (variant as any).requestTimeoutMs,
       provider: this.modelConfigService.findProviderByVariantId(variant.id),
     }));
 

@@ -389,6 +389,8 @@ export function useWorkflowSync(projectId: string | undefined) {
         videoModels: state.videoModels,
         voiceModels: state.voiceModels,
         audioAssets: state.audioAssets,
+        // 音乐提示词（项目级）：导出后再导入，弹窗仍能看到提示词与已生成配乐
+        musicPrompts: state.musicPrompts,
         // script 是项目级别数据，放在 projectAssets 中以便导入/导出时正确保留
         script: state.script,
       };
@@ -651,6 +653,7 @@ export function useWorkflowSync(projectId: string | undefined) {
           videoModels: data.projectAssets.videoModels ?? prev.videoModels,
           voiceModels: data.projectAssets.voiceModels ?? prev.voiceModels,
           audioAssets: data.projectAssets.audioAssets ?? prev.audioAssets ?? [],
+          musicPrompts: data.projectAssets.musicPrompts ?? prev.musicPrompts ?? { styleAxis: '', items: [] },
         }));
         if (data.episodeList && Array.isArray(data.episodeList)) {
           setEpisodeList(data.episodeList);
@@ -695,6 +698,7 @@ export function useWorkflowSync(projectId: string | undefined) {
           videoModels: data.videoModels ?? prev.videoModels,
           voiceModels: data.voiceModels ?? prev.voiceModels,
           audioAssets: data.audioAssets ?? prev.audioAssets ?? [],
+          musicPrompts: data.musicPrompts ?? prev.musicPrompts ?? { styleAxis: '', items: [] },
         }));
       }
       const assets = extractDramaAssets(data, projectId!);

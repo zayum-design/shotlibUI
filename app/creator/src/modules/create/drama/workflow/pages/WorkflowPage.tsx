@@ -9,7 +9,7 @@ import { useWorkflowStore, setWorkflowPreviewRequestCallback, loadWorkflowFromSe
 import { sanitizeCachedEpisodes } from '@/modules/create/drama/workflow/stores/workflowStore.episode.video';
 import { setEpisodeDataVersion } from '@/modules/create/drama/workflow/stores/workflowStore.sync.save';
 import { flush as flushSave, clearEpisodeDataVersion } from '@/modules/create/drama/workflow/stores/workflowStore.sync.save';
-import { loadWorkflowFromCache } from '@/modules/create/drama/workflow/stores/workflowStore.storage';
+import { loadWorkflowFromCache, clearEpisodeStorage, WORKFLOW_TAB_ID } from '@/modules/create/drama/workflow/stores/workflowStore.storage';
 import { saveGuard } from '@/modules/create/drama/workflow/utils/workflowSaveGuard';
 import { getEpisodeVideoUrl } from '@/modules/create/drama/workflow/utils/workflowUtils';
 import { useEpisodeManager } from '@/modules/create/drama/workflow/hooks/useEpisodeManager';
@@ -139,6 +139,7 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
     handleCreateNewEpisode,
     getProjectEpisodeInfo,
     saveProjectEpisodeInfo,
+    persistLatestEpisodeList,
     refreshCurrentEpisode,
   } = useEpisodeManager(projectId, { setSearchParams });
 
@@ -166,6 +167,12 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'unsaved'>('saved');
 
 
+  // 「其它标签页删了分集」回调的最新引用（守卫只在 projectId 变化时重建，
+  // 直接把 useCallback 传进去会捕获首次渲染的闭包 → currentEpisode/episodeList 过期）
+  const remoteEpisodeDeletedRef = useRef<
+    ((episodeNumber: number) => void) | null
+  >(null);
+
   // 同项目多标签页协同:多开提示 + 他页保存后同步最新数据
   // (项目级数据无版本控制,旧标签页的保存会静默覆盖另一标签页的修改)
   useEffect(() => {
@@ -187,6 +194,24 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
       },
       onDuplicateDetected: () => {
         message.warning('该项目已在另一标签页打开,请勿同时在两端编辑,否则后保存的一端会覆盖另一端的修改');
+      },
+      onRemoteEpisodeDeleted: (episodeNumber: number) => {
+        // 守卫只在 projectId 变化时重建，这里必须走 ref 取最新的回调，
+        // 否则闭包里捕获的是首次渲染时的 currentEpisode/episodeList（已过期）
+        remoteEpisodeDeletedRef.current?.(episodeNumber);
+      },
+      onRemoteEpisodeCreated: (episodeNumber: number) => {
+        // 其它标签页新建了分集：本页刷新分集清单，tab 立刻出现新集
+        console.log(`[WorkflowPage] 收到其它标签页的新建分集广播: 第${episodeNumber}集`);
+        const pid = projectId;
+        if (!pid) return;
+        void (async () => {
+          try {
+            await loadDramaEpisodesFromServer(pid);
+          } catch (err) {
+            console.warn('[WorkflowPage] 刷新分集清单失败:', err);
+          }
+        })();
       },
     });
     return () => guard.destroy();
@@ -235,7 +260,24 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
     }
   }, [projectId, storeProjectId, setStoreProjectId]);
 
+  // 同步 store 的分集号
+  //
+  // 关键（2026-11-15）：**不能无条件**把 React 的 currentEpisode 写进 store。
+  // React 的 currentEpisode 在挂载初值是 1（URL 里的 episode 参数要等加载 effect
+  // 异步读出），而 store 里可能还留着上一轮会话的**别的集**的数据。
+  // 无条件改写会让「指针(=1)」与「数据归属(=第2集)」错位，
+  // 随后的自动保存就把第2集的载荷写进第1集的行 —— 而后端把「空 episodes 数组」
+  // 解释为物理删除整集片段，于是第1集的 12 个片段被一次错位保存永久删除
+  // （生产事故，见 updates/2026-11-15-ep1-fragments-lost.md）。
+  // 现在：载荷归属与目标分集不一致时**不改**指针（交给加载路径原子地改指针+换数据）。
   useEffect(() => {
+    const owner = (useWorkflowStore.getState() as any).episodeDataOwner;
+    if (typeof owner === 'number' && owner > 0 && owner !== currentEpisode) {
+      console.warn(
+        `[WorkflowPage] 跳过同步分集号：store 当前数据归属第${owner}集，与目标第${currentEpisode}集不一致`,
+      );
+      return;
+    }
     setStoreEpisodeNumber(currentEpisode);
   }, [currentEpisode, setStoreEpisodeNumber]);
 
@@ -466,24 +508,42 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
         await flushSave();
       }
 
-      // 尝试读取该项目的分集信息
+      // 尝试读取该项目的分集信息（本地缓存，用于秒开渲染）
       const episodeInfo = getProjectEpisodeInfo(projectId);
       const hasValidIdMap = episodeInfo && episodeInfo.episodeIdMap && Object.keys(episodeInfo.episodeIdMap).length > 0;
 
       // 确定目标分集号
-      const targetEpisode = urlEpisodeParam ? initialEpisode : currentEpisode;
+      let targetEpisode = urlEpisodeParam ? initialEpisode : currentEpisode;
 
       if (episodeInfo && hasValidIdMap && Array.isArray(episodeInfo.episodes) && episodeInfo.episodes.length > 0) {
         setEpisodeList(episodeInfo.episodes);
         setEpisodeIdMap(episodeInfo.episodeIdMap || {});
-        setCurrentEpisode(targetEpisode);
-      } else {
-        const loadedIdMap = await loadDramaEpisodesFromServer(projectId);
-        setCurrentEpisode(targetEpisode);
-        if (Object.keys(loadedIdMap).length > 0) {
-          setEpisodeIdMap(loadedIdMap);
-        }
       }
+
+      // ========== 与后端对账（必须无条件执行） ==========
+      // 旧行为：只有本地缓存缺失（无 idMap 或列表为空）时才拉后端分集清单。
+      // 缓存一旦陈旧（漏了别端新建 / 后端补建的分集），分集 tab 就永久少显示，
+      // 而且因为「缓存优先」再没有机会纠正——刷新也恢复不了
+      // （生产事故：后端 10 集，页面长期只显示 8 集）。
+      // 新行为：缓存负责秒开，后端负责权威，两者并集后写回缓存与页面状态。
+      const { idMap: loadedIdMap, serverIdMap } = await loadDramaEpisodesFromServer(projectId);
+      if (Object.keys(loadedIdMap).length > 0) {
+        setEpisodeIdMap(loadedIdMap);
+      }
+
+      // 兜底：URL 指定的分集在**后端**不存在（该集已被删除）
+      // → 退到后端清单内最大的一集，避免停在不存在的集上（页面空白 / 保存 404）。
+      // ★ 必须用 serverIdMap（纯后端）判定，不能用合并后的 idMap：
+      //   合并后的 idMap 含「只存在于本地」的集号（含已删集的残留 id），
+      //   用它判定会把已删集判为「存在」→ 不兜底；用它算 fallback 还会退到幽灵集。
+      if (Object.keys(serverIdMap).length > 0 && !(targetEpisode in serverIdMap)) {
+        const fallback = Math.max(...Object.keys(serverIdMap).map((k) => Number(k)));
+        console.warn(
+          `[WorkflowPage] 第${targetEpisode}集后端不存在，回退到第${fallback}集`,
+        );
+        targetEpisode = fallback;
+      }
+      setCurrentEpisode(targetEpisode);
 
       // 先从缓存读取（秒开）
       const cachedData = await loadWorkflowFromCache(projectId, targetEpisode);
@@ -505,6 +565,10 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
           episodes: sanitizeCachedEpisodes((cachedData as any).episodes || []),
           currentProjectId: projectId,
           currentEpisodeNumber: targetEpisode,
+          // 载荷归属：本次载入的是第 targetEpisode 集的数据
+          // （保存时据此校验，杜绝「把别集的载荷写进本集的行」）
+          episodeDataOwner: targetEpisode,
+          episodesClearRequest: false,
           isSimplifiedMode: targetEpisode !== 1,
           // 第1集特殊处理
           previousEpisodeScript: targetEpisode === 1 ? '' : (cachedData.previousEpisodeScript ?? ''),
@@ -523,23 +587,26 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
           // eslint-disable-next-line no-console
           console.log(`[LOAD-TRACE] 服务端返回 episodes: ${Array.isArray(srvEps) ? `${srvEps.length} 个（带taskId ${srvEps.filter((e: any) => e?.videoTaskId).length} 个）` : '缺失(undefined)——缓存 episodes 将残留!'}`);
         }
-        // 关键防线：服务端未返回 episodes 时，缓存残留的 episodes 里的在途标记
-        // （videoTaskId/isGenerating）必须剥离——否则 checkPendingVideoTasks 会把
-        // 旧 taskId 恢复成幽灵生成，从 ComfyUI history 把旧视频写回（实测根因）
+        // 关键防线：服务端未返回 episodes（=该集没有片段，服务端会删掉 episodes 键）时，
+        // 缓存里残留的 episodes 属于「已删除分集」的旧片段，必须整体清空——
+        // 只剥离在途标记会留下条目本身，导致删集后刷新/新建同号分集时旧片段复活
+        // （生产事故：删除第9集再新建第9集，页面出现旧第9集的重复片段）。
+        // 注意：切集/新建走 useEpisodeManager.buildSetStateFromLoadResult，本就显式
+        // `episodes: ep.episodes ?? []`，这里与之对齐，避免两条加载路径行为不一致。
         if (!(result.episodeData as any)?.episodes) {
-          const eps = (useWorkflowStore.getState().episodes || []).map((e: any) =>
-            e.videoTaskId || e.isGenerating
-              ? { ...e, videoTaskId: undefined, isGenerating: false, videoTaskStatus: undefined, videoTaskError: undefined, videoGenerationProgress: 0 }
-              : e,
-          );
-          useWorkflowStore.setState({ episodes: eps });
+          const cachedEps = useWorkflowStore.getState().episodes || [];
+          // 清空动作由下面 setState 里的 `episodes: ... ?? []` 统一完成
+          // （这里再 setState 一次是重复写，且会多一次 store 通知）
           // eslint-disable-next-line no-console
-          console.warn('[WorkflowPage] 服务端未返回 episodes，已剥离缓存 episodes 的在途生成标记（防幽灵恢复）');
+          console.warn(
+            `[WorkflowPage] 服务端未返回 episodes，将清空缓存残留的 ${cachedEps.length} 个片段（防删除分集后旧片段复活）`,
+          );
         }
         // 恢复乐观锁版本基准：否则刷新后首次保存不带 expectedVersion 盲写，
         // 服务端中间版本变化无法感知（本会话被其他写入污染时尤为危险）
         if (typeof result.episodeDataVersion === 'number') {
-          setEpisodeDataVersion(result.episodeDataVersion);
+          // 版本基准按分集隔离（2026-11-15）
+          setEpisodeDataVersion(result.episodeDataVersion, targetEpisode);
         }
         useWorkflowStore.setState({
           ...result.projectData,
@@ -549,9 +616,15 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
           ...result.episodeData,
           // 旧数据无 activePropIds 时显式置空，防止上一分集/项目的活跃ID残留导致道具被错误过滤
           activePropIds: result.episodeData.activePropIds ?? [],
+          // 显式覆盖 episodes：服务端无该键时也要把缓存里的旧片段清掉
+          // （浅合并 `...result.episodeData` 不会覆盖没有的键）
+          episodes: (result.episodeData as any)?.episodes ?? [],
           script: result.script,
           currentProjectId: projectId,
           currentEpisodeNumber: targetEpisode,
+          // 载荷归属：服务端数据属于第 targetEpisode 集
+          episodeDataOwner: targetEpisode,
+          episodesClearRequest: false,
           isSimplifiedMode: targetEpisode !== 1,
           previousEpisodeScript: targetEpisode === 1 ? '' : (result.episodeData.previousEpisodeScript ?? ''),
           previousEpisodeSummary: targetEpisode === 1 ? '' : (result.episodeData.previousEpisodeSummary ?? ''),
@@ -639,6 +712,71 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
   useEffect(() => {
     resetLoadingStates();
   }, [currentProjectId, resetLoadingStates]);
+
+  // 跨标签页/跨窗口协同：其它标签页删了分集时，本页清掉该集的本地缓存并刷新分集清单。
+  // 不做这一步的话，其它标签页的旧缓存仍在，刷新后被删分集的内容会复活
+  // （表现为「删除分集后其它窗口又出现旧数据 / 重复数据」）。
+  //
+  // 跨标签页必须走 BroadcastChannel（见 projectTabGuard）：
+  // window 的 CustomEvent 只在当前 document 派发，其它标签页收不到。
+  const handleRemoteEpisodeDeleted = useCallback(
+    (deletedEpisodeNumber: number) => {
+      console.log(
+        `[WorkflowPage] 收到其它标签页的分集删除广播: 第${deletedEpisodeNumber}集`,
+      );
+      const pid = projectId;
+      if (!pid) return;
+      void (async () => {
+        try {
+          await clearEpisodeStorage(pid, deletedEpisodeNumber);
+        } catch (err) {
+          console.warn('[WorkflowPage] 清除被删分集的本地缓存失败:', err);
+        }
+        // ★ 先把已删集号从本页状态里摘掉（防御）：
+        //   clearEpisodeStorage 只删 id 映射、不动 episodes 列表；若本页状态里还留着
+        //   该集号，后续对账的「本地 ∪ 服务端」会把它并回来 → 删除被撤销
+        //   （幽灵集：点进去 404 空白、再点删除因后端 404 而删不掉）。
+        setEpisodeList((prev) => prev.filter((n) => n !== deletedEpisodeNumber));
+        setEpisodeIdMap((prev) => {
+          if (!(deletedEpisodeNumber in prev)) return prev;
+          const next = { ...prev };
+          delete next[deletedEpisodeNumber];
+          return next;
+        });
+        // 本页正停在被删的分集上：切走。
+        // 必须切 —— 停在被删分集上时，本页的自动保存会走 ensureDramaEpisode 兜底，
+        // 把刚删的分集在后端重新建出来（删除后残留）。
+        if (currentEpisode === deletedEpisodeNumber) {
+          const fallback = episodeList
+            .filter((n) => n !== deletedEpisodeNumber)
+            .pop();
+          if (fallback && fallback !== currentEpisode) {
+            console.warn(
+              `[WorkflowPage] 本页停在被删的第${deletedEpisodeNumber}集，切到第${fallback}集`,
+            );
+            await handleSwitchEpisode(fallback, { skipFlush: true });
+          }
+        }
+        // 刷新分集清单（列表 + id 映射），本页的 tab 立刻反映删除结果
+        try {
+          const { idMap: newIdMap } = await loadDramaEpisodesFromServer(pid);
+          if (newIdMap && Object.keys(newIdMap).length > 0) {
+            setEpisodeIdMap(newIdMap);
+          }
+        } catch (err) {
+          console.warn('[WorkflowPage] 刷新分集清单失败:', err);
+        }
+      })();
+    },
+    [
+      projectId,
+      currentEpisode,
+      episodeList,
+      handleSwitchEpisode,
+      loadDramaEpisodesFromServer,
+    ],
+  );
+  remoteEpisodeDeletedRef.current = handleRemoteEpisodeDeleted;
 
   // 页面加载后检查未完成的视频任务（刷新后恢复轮询）
   // 同时根据实际数据校准 currentStep（只在组件挂载时执行一次）
@@ -729,7 +867,9 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
           message.error('返回前保存失败，请重试');
           return;
         }
-        saveProjectEpisodeInfo(projectId, episodeList, currentEpisode, episodeIdMap);
+        // 写回分集清单必须用「最新值」：上面 await 保存期间清单可能被刷新
+        // （后端对账补齐 / 其它标签页新建分集），用旧快照写回会抹掉新分集
+        persistLatestEpisodeList(projectId, currentEpisode);
       } catch (e) {
         console.error('[WorkflowPage] 返回前保存失败:', e);
         message.error('返回前保存失败，请重试');

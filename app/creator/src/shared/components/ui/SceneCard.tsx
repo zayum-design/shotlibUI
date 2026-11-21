@@ -1,5 +1,9 @@
 import { Card, Input, Select, Spin, Tooltip, Tag, Modal, Checkbox } from 'antd';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
+import {
+  filterImageModelsByMode,
+  resolveImageModelForMode,
+} from '@/shared/utils/imageModelCapability';
 import { MapPin, Sun, Cloud, RefreshCw, Image as ImageIcon, ChevronLeft, ChevronRight, Sparkles, ZoomIn, Upload, Eye, Bookmark, Trash2, Copy } from 'lucide-react';
 import type { Scene } from '../../types';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
@@ -91,6 +95,17 @@ export const SceneCard: React.FC<SceneCardProps> = ({ scene }) => {
   const handleModelChange = (model: string) => {
     updateScene(scene.id, { model });
   };
+
+  // 场景 = 纯文生图（不消费参考图）：下拉框只列文生图模型
+  const text2ImageModels = useMemo(
+    () => filterImageModelsByMode(imageModels, 'text2image'),
+    [imageModels],
+  );
+  // 实际生效的模型：存量数据的 scene.model 可能是图生图模型，需回退到文生图首个可用模型
+  const effectiveModel = useMemo(
+    () => resolveImageModelForMode(imageModels, 'text2image', scene.model),
+    [imageModels, scene.model],
+  );
 
   const handleRegenerateImage = async () => {
     await regenerateSceneImage(scene.id, currentImageIndex);
@@ -316,9 +331,9 @@ export const SceneCard: React.FC<SceneCardProps> = ({ scene }) => {
         </div>
         <div className="flex items-center gap-1.5 min-w-0 flex-1">
           <Select
-            value={scene.model}
+            value={effectiveModel}
             onChange={handleModelChange}
-            options={imageModels.map((m) => ({
+            options={text2ImageModels.map((m) => ({
               value: m.id,
               label: (
                 <Tooltip title={m.description}>
@@ -328,7 +343,7 @@ export const SceneCard: React.FC<SceneCardProps> = ({ scene }) => {
               disabled: m.disabled,
             }))}
             size="small" className="flex-1 min-w-0" popupMatchSelectWidth={false} />
-          <ModelPriceTag model={imageModels.find(m => m.id === scene.model)} className="whitespace-nowrap" />
+          <ModelPriceTag model={imageModels.find(m => m.id === effectiveModel)} className="whitespace-nowrap" />
         </div>
       </div>
 

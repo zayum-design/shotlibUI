@@ -5,6 +5,7 @@ import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import { idbStorage } from '@/shared/utils/indexedDbStorage';
 import { getEpisodeDataKey } from '../utils/workflowUtils';
+import { isEpisodeTombstoned } from './workflowStore.storage';
 
 /** 自动创建后端分集（如果不存在） */
 export async function ensureDramaEpisode(
@@ -19,6 +20,17 @@ export async function ensureDramaEpisode(
         console.log(`[workflowStore] 分集已存在: episodeNumber=${episodeNumber}, id=${existing.id}`);
         return existing.id;
       }
+    }
+
+    // 关键：刚被删除的分集不得在此被重建。
+    // 删除分集后它的 episodeId 会从分集清单移除，于是任何一次针对该分集的保存
+    // 都会落到本函数（兜底自动创建）—— 若不拦一道，别的标签页停在被删分集上时
+    // 其自动保存会把刚删掉的分集在后端重新建出来（删除后残留）。
+    if (isEpisodeTombstoned(projectId, episodeNumber)) {
+      console.warn(
+        `[workflowStore] 第${episodeNumber}集已被删除（墓碑期内），拒绝自动重建（请切到其它分集）`,
+      );
+      return null;
     }
 
     const createRes = await projectSyncApi.createDramaEpisode({

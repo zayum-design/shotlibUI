@@ -141,6 +141,14 @@ export class ModelItem {
     required: false,
   })
   reasoning?: boolean;
+
+  @ApiProperty({
+    example: 3600000,
+    description:
+      '该模型单次请求的最小时长预算（毫秒，model.json variant.requestTimeoutMs）：慢速模型（如本机 oMLX 推理）不被默认超时提前掐断；前端据此放大该模型的请求超时',
+    required: false,
+  })
+  requestTimeoutMs?: number;
 }
 
 export class GetModelsResponse {

@@ -10,15 +10,21 @@ import { ModelException } from '@/shared/ai/domain/exceptions/model.exception';
 import { UnifiedModelRequest } from '@/shared/ai/domain/types/unified-request.type';
 import type { ComfyWorkflowTemplate } from './comfyui-workflow';
 
-/** 工作流模板缓存(workflow key → 模板) */
-const templateCache = new Map<string, ComfyWorkflowTemplate>();
+/** 工作流模板缓存(workflow key → {模板, 文件 mtime 指纹}) */
+const templateCache = new Map<
+  string,
+  { template: ComfyWorkflowTemplate; fingerprint: string }
+>();
 
-/** 按 workflow key 装载工作流模板(workflows/<key>.json,经 nest-cli assets 拷入 dist) */
+/**
+ * 按 workflow key 装载工作流模板(workflows/<key>.json,经 nest-cli assets 拷入 dist)
+ *
+ * 缓存按**文件 mtime 指纹**失效:改模板文件后无需重启进程即可生效
+ * (模板改动通常伴随参数契约变化,重启生效太慢)。
+ */
 export function loadWorkflowTemplate(
   workflowKey: string,
 ): ComfyWorkflowTemplate {
-  const cached = templateCache.get(workflowKey);
-  if (cached) return cached;
   const file = path.resolve(__dirname, 'workflows', `${workflowKey}.json`);
   if (!fs.existsSync(file)) {
     throw new ModelException(
@@ -28,10 +34,18 @@ export function loadWorkflowTemplate(
       false,
     );
   }
+  let fingerprint = '-';
+  try {
+    fingerprint = String(fs.statSync(file).mtimeMs);
+  } catch {
+    /* ignore */
+  }
+  const cached = templateCache.get(workflowKey);
+  if (cached && cached.fingerprint === fingerprint) return cached.template;
   const template = JSON.parse(
     fs.readFileSync(file, 'utf-8'),
   ) as ComfyWorkflowTemplate;
-  templateCache.set(workflowKey, template);
+  templateCache.set(workflowKey, { template, fingerprint });
   return template;
 }
 
@@ -64,15 +78,42 @@ export function getComfyBaseUrl(): string {
   return raw.replace(/\/+$/, '');
 }
 
+/**
+ * 重新读取 model.json 里的变体列表(自愈用:model.json 改了但进程未重启)
+ */
+export function reloadVariantsFromModelJson(
+  type: 'image' | 'video' | 'music',
+): Array<Record<string, any>> {
+  const configPath = path.resolve(__dirname, 'model.json');
+  try {
+    if (!fs.existsSync(configPath)) return [];
+    const modelConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+    return (
+      modelConfig.variants?.filter(
+        (v: any) => v.enabled !== false && v.type === type,
+      ) || []
+    );
+  } catch {
+    return [];
+  }
+}
+
 /** 按变体 id 取变体配置与对应工作流模板 */
 export function resolveVariantWorkflow(
   variants: Array<Record<string, any>> | undefined,
   modelId: string,
+  options?: { type?: 'image' | 'video' | 'music' },
 ): {
   variant: Record<string, any>;
   template: ComfyWorkflowTemplate;
 } {
-  const variant = (variants || []).find((v) => v.id === modelId);
+  let variant = (variants || []).find((v) => v.id === modelId);
+  // 自愈:目标变体不在进程启动时读入的列表里(model.json 刚改过、进程未重启)
+  // → 重读一次 model.json 再试,免去"改配置必须重启进程"的运维负担
+  if (!variant && options?.type) {
+    const reloaded = reloadVariantsFromModelJson(options.type);
+    variant = reloaded.find((v) => v.id === modelId);
+  }
   const workflowKey = variant?.workflow as string | undefined;
   if (!variant || !workflowKey) {
     throw new ModelException(

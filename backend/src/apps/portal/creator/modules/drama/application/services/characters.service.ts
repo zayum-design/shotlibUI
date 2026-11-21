@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import type { Request } from 'express';
+import { IMAGE_USER_PRIORITY_NOTE } from '@/shared/ai/application/model-sdk.service';
 import * as fs from 'fs';
 import * as path from 'path';
 import { ImageProcessingService } from '@/shared/processing/image/image-processing.service';
@@ -22,7 +23,6 @@ import {
   ImageProcessingRequest,
   ImageGenerationRequest,
 } from '@/shared/processing/dto/image-processing.dto';
-import { IMAGE_USER_PRIORITY_NOTE } from '@/shared/ai/application/model-sdk.service';
 
 function loadPrompts(): Record<string, string> {
   // 优先加载 workflow 目录下的提示词，不存在则回退到 instant 目录
@@ -231,11 +231,19 @@ export class CharactersService {
   // generate* 与 controller 的 buildPreview 调用。
 
   /**
-   * 渲染风格四态检测（词表与前端 withVisualStyleSuffix 的 ANIME_3D/STYLE/PAINTING_SIGNALS 同源）。
+   * 渲染风格五态检测（词表与前端 withVisualStyleSuffix 的 ANIME_3D_CEL/ANIME_3D/
+   * ANIME_STYLE/PAINTING_SIGNALS 同源）。
    * 2026-10-25 起分 2D/3D 两态：动漫风格下新增 6 个 3D 动画画风（皮克斯/梦工厂/迪士尼/
    * 照明娱乐/国漫3D/二次元3D），其质感与 2D 赛璐璐锚定（"严禁3D渲染"）正面冲突，
    * 必须走 _3D 平行模板段。检测顺序先 3D 后 2D——"二次元3D/3D动漫"等 hint 同时含
    * 两类信号词，3D 优先才不被 2D 吞掉。
+   * 2026-11-14 新增三渲二子态（anime3d_cel）：条漫韩漫/Q版萌系/现代番剧类 11 个画风
+   * 升级为 3D 后，_3D 段（皮克斯级全 3D CG 渲染 + 全局光照）与目标（3D 模型基底 +
+   * 块面明暗 + 干净轮廓线的三渲二）不是一回事，需独立 _3D_CEL 模板段。
+   * 检测顺序 三渲二 → 通用 3D → 2D → 绘画："三渲二/cel-shading"两词同时命中
+   * 3D 与 cel 两张表，cel 必须最先判，否则被通用 3D 吞掉退回皮克斯级全 3D。
+   * 连带影响：anime_3dcg（hint 含"三渲二 cel-shading"）与 anime_3d_animegame
+   * （hint 含"cel-shading"）本就是三渲二渲染，改走 _3D_CEL 段属修正而非回归。
    * 2026-10-25 修复漂移：原 2D 词表缺「漫画/动画/卡通」等，导致条漫韩漫（anime_webtoon，
    * hint="韩漫Webtoon风格，条漫画风……"）全不命中——webtoon 不含 anime 子串、
    * 条漫画风不含动漫——头像/多视图/形象照全部误走写实模板（用户实测出真人头像）。
@@ -246,7 +254,11 @@ export class CharactersService {
    */
   private detectRenderKind(
     ...texts: (string | undefined)[]
-  ): 'anime3d' | 'anime2d' | 'painting' | 'photo' {
+  ): 'anime3d_cel' | 'anime3d' | 'anime2d' | 'painting' | 'photo' {
+    // 三渲二（cel-shading）信号：3D 模型基底 + 块面明暗 + 干净轮廓线的卡通渲染
+    const ANIME_3D_CEL_SIGNALS = [
+      '三渲二', 'cel-shading', 'cel-shaded', 'cel shading',
+    ];
     const ANIME_3D_SIGNALS = [
       '3d动漫', '3d动画', '3d动', '皮克斯', 'pixar', '梦工厂', 'dreamworks',
       '迪士尼3d', '照明娱乐', 'illumination', '原神', '星穹铁道',
@@ -278,9 +290,13 @@ export class CharactersService {
       '手绘',
     ];
     const joined = texts.filter(Boolean).join(' ').toLowerCase();
-    // 检测顺序即优先级:3D → 2D → painting → photo。
+    // 检测顺序即优先级:三渲二 → 3D → 2D → painting → photo。
     // 动漫分类下的 sketch/ink_wash 等含绘画词(蜡笔/水墨)的画风被 2D 先命中(设计意图:动漫系);
-    // 3D 词表先于 2D(「二次元3D/3D动漫」双命中时不被吞)
+    // 3D 词表先于 2D(「二次元3D/3D动漫」双命中时不被吞);三渲二先于通用 3D
+    // (「三渲二/cel-shading」双命中时不被吞成皮克斯级全 3D)
+    if (ANIME_3D_CEL_SIGNALS.some((s) => joined.includes(s.toLowerCase()))) {
+      return 'anime3d_cel';
+    }
     if (ANIME_3D_SIGNALS.some((s) => joined.includes(s.toLowerCase()))) {
       return 'anime3d';
     }
@@ -331,22 +347,113 @@ export class CharactersService {
     return out;
   }
 
+  /**
+   * 画风提示词片段（拼在**角色描述之后、提示词末尾**）。
+   *
+   * 为什么单独传 styleHint 而不是复用 globalPrompt：globalPrompt = era.globalPrompt
+   * + step1 hint，含时代/场景/氛围词（"足疗会所""长袍襦裙"），拼进纯白背景面部特写
+   * 会污染画面（2026-10-22 决策废止"拼全局词"）。但 step1 画风 hint 是**纯风格词**
+   * （MAPPA风格/三渲二/块面明暗…），不含场景与装束，正是角色图缺的那块拼图——
+   * 此前它随 globalPrompt 一起被丢弃，头像/全身照/形象照只拿到通用模板段，
+   * 出图与所选画风完全无关（2026-11-14 用户实测：选 MAPPA 出图不像 MAPPA）。
+   *
+   * 为什么必须置尾：SCRIPT_PARSING 契约规定"step1 选定的画风是全片唯一锚点，
+   * 剧本内容只提供事实、不提供画风"，但 LLM 仍在角色/道具提示词末尾附加了
+   * **上一次画风**的风格措辞（"整体呈韩漫条漫动漫画质感，线条精致，全彩高饱和"）——
+   * 画风改了它不会自动更新，且位于提示词末尾权重最高，会把出图拉回旧画风
+   * （2026-11-14 实测：选 MAPPA 三渲二，提示词已带画风仍出 2D 韩漫）。
+   * 画风片段置尾 + 显式覆盖语，使当前选定的画风成为末位与权威信号。
+   */
+  /**
+   * 提示词分片拼接：统一用「，」连接，去掉各片尾部的多余分隔符。
+   *
+   * 为什么需要：剥离风格尾缀后描述可能以「；」结尾，而画风片段以「，」开头，
+   * 直接拼接会产出「；，」双分隔符（2026-11-14 二次核查发现）。
+   */
+  private joinPromptParts(...parts: (string | undefined)[]): string {
+    return parts
+      .map((p) => (p || '').trim().replace(/[，,；;、\s]+$/, ''))
+      .filter(Boolean)
+      .join('，');
+  }
+
+  private buildStyleHintFragment(styleHint?: string): string {
+    const hint = sanitizeUserPrompt(styleHint, '画风提示词');
+    return hint
+      ? `，${hint}（本句的渲染方式为准，与前文的渲染风格措辞冲突时以本句为准）`
+      : '';
+  }
+
+  /**
+   * 剥离角色描述末尾的「风格质感尾缀」。
+   *
+   * SCRIPT_PARSING 契约规定：step1 选定的画风是全片唯一锚点，提示词字段只提供
+   * 人物/服装/场景**事实**，不提供画风。但 LLM 仍在 avatarPrompt 末尾附加了
+   * **上一次画风**的风格措辞（实证："…面部无明显疤痕、痣或胎记；整体呈韩漫条漫
+   * 动漫画质感，线条精致，全彩高饱和，柔和暖调。"）——画风改了它不会更新，
+   * 且位于提示词末尾权重最高，会把出图拉回旧画风（2026-11-14 实测：
+   * 选 MAPPA 三渲二，提示词已带画风仍出 2D 韩漫）。
+   *
+   * 触发条件极窄，避免误伤正常外观描述：
+   * - 只认「整体呈 / 整体画面呈」开头（「整体呈现…」语义不同，不匹配）
+   * - 片段必须含「质感」
+   * - 片段不得跨「；」（分号后属新段落，不是风格尾缀）
+   * - 必须位于字符串末尾
+   *
+   * 仅在 styleHint 非空（存在 step1 画风锚点）时调用；否则尾缀是唯一的风格来源，
+   * 剥了会丢风格。
+   */
+  private static readonly STYLE_TAIL_RE =
+    /([，,；;])\s*整体(?:画面)?呈(?!现)[^；;]*质感[^；;]*$/;
+
+  private stripStyleTail(prompt: string): string {
+    if (!prompt) return prompt;
+    const stripped = prompt.replace(
+      CharactersService.STYLE_TAIL_RE,
+      '$1',
+    );
+    if (stripped !== prompt) {
+      console.log(
+        `[CharactersService] 剥离角色描述末尾风格尾缀: ${prompt.length}字 → ${stripped.length}字`,
+      );
+    }
+    return stripped;
+  }
+
+  /**
+   * 角色图提示词尾注（模板 / 角色描述 / 画风 三者优先级，2026-11-14）。
+   *
+   * 不用共享的 IMAGE_USER_PRIORITY_NOTE（"以最后用户描述为准"）：画风片段置尾后，
+   * "最后用户描述"会指向画风句，把「模板 vs 角色描述」的优先级反转
+   * （模板明写"严禁表情描述"，而角色描述里的表情本应压过模板）。
+   * 改为显式分别声明两条优先级，语义无歧义。
+   * 注：多视图/形象照走 buildFacelessViewsNote，其尾注已显式限定
+   * "服装与外观描述如有冲突以用户描述为准"，不受画风置尾影响，无需改。
+   */
+  private static readonly CHARACTER_STYLE_PRIORITY_NOTE =
+    '（若模板描述与角色描述冲突，以角色描述为准；若前文的渲染风格措辞与画风句冲突，以画风句的渲染方式为准）';
+
   /** 渲染风格 → 模板段后缀映射（photo 为空串即基础段） */
   private static readonly KIND_SUFFIX: Record<string, string> = {
+    anime3d_cel: '_3D_CEL',
     anime3d: '_3D',
     anime2d: '_ANIME',
     painting: '_PAINTING',
     photo: '',
   };
 
-  /** 按渲染风格选 PROMPTS.md 模板段：3D 用 _3D 段、2D 用 _ANIME 段、绘画用 _PAINTING 段，段缺失时逐级回退（兼容旧部署） */
+  /** 按渲染风格选 PROMPTS.md 模板段：三渲二用 _3D_CEL 段、3D 用 _3D 段、2D 用 _ANIME 段、绘画用 _PAINTING 段，段缺失时逐级回退（兼容旧部署） */
   private pickTemplate(
     baseKey: string,
-    kind: 'anime3d' | 'anime2d' | 'painting' | 'photo',
+    kind: 'anime3d_cel' | 'anime3d' | 'anime2d' | 'painting' | 'photo',
   ): string {
     const suffix = CharactersService.KIND_SUFFIX[kind] || '';
     if (suffix && this.prompts[`${baseKey}${suffix}`]) {
       return this.prompts[`${baseKey}${suffix}`];
+    }
+    // 三渲二缺 _3D_CEL 段时回退 _3D（3D 锚定优于 2D 锚定）
+    if (kind === 'anime3d_cel' && this.prompts[`${baseKey}_3D`]) {
+      return this.prompts[`${baseKey}_3D`];
     }
     // 3D 缺 _3D 段时回退 _ANIME（同属动漫大系，2D 锚定优于写实锚定）
     if (kind === 'anime3d' && this.prompts[`${baseKey}_ANIME`]) {
@@ -357,10 +464,10 @@ export class CharactersService {
     return this.prompts[baseKey] || '';
   }
 
-  /** 按渲染风格选 instant 目录形象照模板文件：3D 用 _3D 平行文件、2D 用 _ANIME、绘画用 _PAINTING，缺失逐级回退 */
+  /** 按渲染风格选 instant 目录形象照模板文件：三渲二用 _3D_CEL 平行文件、3D 用 _3D、2D 用 _ANIME、绘画用 _PAINTING，缺失逐级回退 */
   private pickPortraitPrompt(
     baseName: string,
-    kind: 'anime3d' | 'anime2d' | 'painting' | 'photo',
+    kind: 'anime3d_cel' | 'anime3d' | 'anime2d' | 'painting' | 'photo',
   ): string {
     const existsParallel = (suffix: string) => {
       const src = path.join(process.cwd(), 'src/assets/prompts/drama/instant', `${baseName}${suffix}.md`);
@@ -370,6 +477,11 @@ export class CharactersService {
     const suffix = CharactersService.KIND_SUFFIX[kind] || '';
     if (suffix && existsParallel(suffix)) {
       return this.loadPortraitPrompt(`${baseName}${suffix}`);
+    }
+    // 三渲二缺 _3D_CEL 文件时回退 _3D；不回退 _ANIME（_ANIME 段写"严禁3D渲染质感"，
+    // 与三渲二正面冲突，命中即出 2D 平面）
+    if (kind === 'anime3d_cel' && existsParallel('_3D')) {
+      return this.loadPortraitPrompt(`${baseName}_3D`);
     }
     if (kind === 'anime3d' && existsParallel('_ANIME')) {
       return this.loadPortraitPrompt(`${baseName}_ANIME`);
@@ -408,12 +520,19 @@ export class CharactersService {
     );
     // 组装顺序:模板 → 用户描述 → 参考图说明+无脸+构图硬约束尾注(末尾权重最高)
     // 动漫项目(2D/3D)剥离存量写实锚点(旧解析写死的"写实摄影质感"尾缀与动漫模板直接冲突)
-    const userImagePrompt = kind !== 'photo'
-      ? this.stripPhotorealisticAnchors(sanitizeUserPrompt(body.imagePrompt, '全身照提示词'))
+    const styleFragment = this.buildStyleHintFragment(body.styleHint);
+    // 有画风锚点时：剥离描述末尾的风格尾缀（它是上一次画风的产物，见 stripStyleTail）
+    const rawImagePrompt = styleFragment
+      ? this.stripStyleTail(sanitizeUserPrompt(body.imagePrompt, '全身照提示词'))
       : sanitizeUserPrompt(body.imagePrompt, '全身照提示词');
-    const prompt = userImagePrompt
-      ? `${basePrompt}，${userImagePrompt}${note}`
-      : `${basePrompt}${note}`;
+    const userImagePrompt = kind !== 'photo'
+      ? this.stripPhotorealisticAnchors(rawImagePrompt)
+      : rawImagePrompt;
+    const prompt = `${this.joinPromptParts(
+      basePrompt,
+      userImagePrompt,
+      styleFragment,
+    )}${note}`;
     return {
       prompt,
       negativePrompt:
@@ -521,18 +640,27 @@ export class CharactersService {
       !!referenceImages,
       this.modelMetadataService.getReferenceNoteStyle(portraitModelId),
     );
+    const styleFragment = this.buildStyleHintFragment(body.styleHint);
     const userPortraitPrompt = sanitizeUserPrompt(
       body.portraitPrompt,
       '形象图提示词',
     );
+    // 有画风锚点时：剥离描述末尾的风格尾缀（见 stripStyleTail）
+    const safeUserPortraitPromptBase = styleFragment
+      ? this.stripStyleTail(userPortraitPrompt)
+      : userPortraitPrompt;
     // 与多视图(buildViewsGenerationSpec)对齐：globalPrompt 仅作 detectRenderKind 画风
     // 检测信号(L506 不变)，不拼入最终 prompt——2026-10-22 "画风锚拼入"决策废止：
     // 跨时代变体角色（复制出的现代角色+古装项目 era）会被时代词污染
     // （实测"黑西装"vs"长袍襦裙"冲突、出图混乱），用户输入词即唯一事实源
     const safeUserPortraitPrompt = kind !== 'photo'
-      ? this.stripPhotorealisticAnchors(userPortraitPrompt)
-      : userPortraitPrompt;
-    const prompt = `${systemPrompt}，${safeUserPortraitPrompt}${note}`;
+      ? this.stripPhotorealisticAnchors(safeUserPortraitPromptBase)
+      : safeUserPortraitPromptBase;
+    const prompt = `${this.joinPromptParts(
+      systemPrompt,
+      safeUserPortraitPrompt,
+      styleFragment,
+    )}${note}`;
 
     return {
       prompt,
@@ -589,12 +717,28 @@ export class CharactersService {
       // 用户输入优先：模板描述与用户的角色描述冲突时，以用户描述为准
       // 动漫项目(2D/3D)剥离存量写实锚点:旧解析写死的"写实摄影质感/真实皮肤纹理/自然毛孔"尾缀
       // 与动漫模板的"严禁照片质感"直接冲突,不剥离则模板切了也会被拉回写实
-      const effectiveAvatarPrompt = kind !== 'photo'
-        ? this.stripPhotorealisticAnchors(avatarPrompt)
+      // 画风片段（纯风格词）：此前画风随 globalPrompt 被丢弃，头像只拿到通用模板段，
+      // 出的是"通用模板质感"而非所选画风（2026-11-14 用户实测）
+      const styleFragment = this.buildStyleHintFragment(body.styleHint);
+      // 有画风锚点时：剥离描述末尾的风格尾缀（它是上一次画风的产物，见 stripStyleTail）
+      const avatarPromptBase = styleFragment
+        ? this.stripStyleTail(avatarPrompt)
         : avatarPrompt;
-      const finalPrompt = `${systemPrompt}，${effectiveAvatarPrompt}${IMAGE_USER_PRIORITY_NOTE}`;
+      const effectiveAvatarPrompt = kind !== 'photo'
+        ? this.stripPhotorealisticAnchors(avatarPromptBase)
+        : avatarPromptBase;
+      // 尾注：有画风锚点用显式三优先级版本；无画风锚点（instant/无画风项目）保持原
+      // IMAGE_USER_PRIORITY_NOTE 原文，非目标路径零改动
+      const priorityNote = styleFragment
+        ? CharactersService.CHARACTER_STYLE_PRIORITY_NOTE
+        : IMAGE_USER_PRIORITY_NOTE;
+      const finalPrompt = `${this.joinPromptParts(
+        systemPrompt,
+        effectiveAvatarPrompt,
+        styleFragment,
+      )}${priorityNote}`;
       console.log(
-        `[CharactersService] 头像生成提示词: 模板=${kind === 'anime3d' ? 'AVATAR_3D' : kind === 'anime2d' ? 'AVATAR_ANIME' : kind === 'painting' ? 'AVATAR_PAINTING' : 'AVATAR'} prompt=${finalPrompt}`,
+        `[CharactersService] 头像生成提示词: 模板=${kind === 'anime3d_cel' ? 'AVATAR_3D_CEL' : kind === 'anime3d' ? 'AVATAR_3D' : kind === 'anime2d' ? 'AVATAR_ANIME' : kind === 'painting' ? 'AVATAR_PAINTING' : 'AVATAR'} 画风片段=${styleFragment ? `${styleFragment.length}字` : '无'} prompt=${finalPrompt}`,
       );
 
       for (let i = 0; i < 1; i++) {
@@ -672,7 +816,7 @@ export class CharactersService {
 
       const spec = this.buildViewsGenerationSpec(body);
       const prompt = spec.prompt;
-      console.log(`[CharactersService] 三视图生成提示词: ${prompt}`);
+      console.log(`[CharactersService] 三视图生成提示词: 画风片段=${body.styleHint ? `${body.styleHint.length}字` : '无'} ${prompt}`);
 
       const request: ImageProcessingRequest = {
         modelId,
@@ -850,7 +994,7 @@ export class CharactersService {
     const portraitUrls: string[] = [];
 
     try {
-      console.log(`[CharactersService] 形象图生成提示词: ${finalPrompt}`);
+      console.log(`[CharactersService] 形象图生成提示词: 画风片段=${body.styleHint ? `${body.styleHint.length}字` : '无'} ${finalPrompt}`);
       // 无脸模式:形象照不使用头像参考
       void avatarUrl;
       console.log(

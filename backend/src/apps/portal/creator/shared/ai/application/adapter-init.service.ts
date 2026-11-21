@@ -13,6 +13,7 @@ import { MiniMaxAdapter } from '@/shared/providers/minimaxi/minimaxi.adapter';
 import { MiniMaxVideoAdapter } from '@/shared/providers/minimaxi/minimaxi-video.adapter';
 import { SunoAdapter } from '@/shared/providers/suno/suno.adapter';
 import { H3CVideoAdapter } from '@/shared/providers/h3c/h3c-video.adapter';
+import { OmlxAdapter } from '@/shared/providers/omlx/omlx.adapter';
 import { MinimaxH3IrService } from '@/shared/providers/comfyui/minimaxh3-ir.service';
 import type { BaseAdapter } from '@/shared/ai/domain/adapters/base.adapter';
 
@@ -39,6 +40,7 @@ export class AdapterInitService implements OnModuleInit {
     private readonly miniMaxVideoAdapter: MiniMaxVideoAdapter,
     private readonly sunoAdapter: SunoAdapter,
     private readonly h3cVideoAdapter: H3CVideoAdapter,
+    private readonly omlxAdapter: OmlxAdapter,
     private readonly minimaxH3Ir: MinimaxH3IrService,
   ) {}
 
@@ -59,6 +61,7 @@ export class AdapterInitService implements OnModuleInit {
       this.miniMaxVideoAdapter,
       this.sunoAdapter,
       this.h3cVideoAdapter,
+      this.omlxAdapter,
     ];
 
     for (const adapter of adapters) {
@@ -126,11 +129,25 @@ export class AdapterInitService implements OnModuleInit {
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const videoModule = require(path.join(comfyDir, 'comfyui-video.adapter'));
       const ComfyUIVideoAdapter = videoModule.ComfyUIVideoAdapter;
+      // 音乐(ACE-Step 1.5 XL-SFT):厂商专属适配器,失败不影响图片/视频注册
+      let ComfyUIMusicAdapter: any = null;
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const musicModule = require(path.join(comfyDir, 'comfyui-music.adapter'));
+        ComfyUIMusicAdapter = musicModule.ComfyUIMusicAdapter;
+      } catch (musicLoadError: any) {
+        this.logger.warn(
+          `[AdapterInit] ComfyUI 音乐适配器加载失败(跳过,不影响图片/视频): ${musicLoadError?.message}`,
+        );
+      }
       const adapters: BaseAdapter[] = [
         new ComfyUIImageAdapter(),
         // 注入 MinimaxH3IrService:H3 Context-IR 本地化处理(minimaxh3_prompt_cache 专用表)
         new ComfyUIVideoAdapter(this.minimaxH3Ir),
       ];
+      if (ComfyUIMusicAdapter) {
+        adapters.push(new ComfyUIMusicAdapter());
+      }
       for (const adapter of adapters) {
         try {
           await adapter.initialize();

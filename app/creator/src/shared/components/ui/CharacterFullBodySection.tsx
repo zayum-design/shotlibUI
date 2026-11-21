@@ -1,8 +1,12 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { Button, Select, Tooltip, Spin } from 'antd';
 import { RefreshCw, Image as ImageIcon, ZoomIn, Upload, Check } from 'lucide-react';
 import type { Character } from '@/shared/types';
 import { FULL_BODY_LABELS } from '@/shared/types';
+import {
+  filterImageModelsByMode,
+  resolveImageModelForMode,
+} from '@/shared/utils/imageModelCapability';
 import { useResolvedImageUrl } from '@/modules/create/drama/workflow/hooks/useWorkflowImageResolver';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { readAnyCompliance } from '@/modules/create/drama/workflow/providers/compliance-factory';
@@ -20,7 +24,12 @@ interface ImageModel {
   name: string;
   description?: string;
   disabled?: boolean;
-  supports?: { image_to_image?: boolean; [key: string]: unknown };
+  supports?: {
+    text_to_image?: boolean;
+    image_to_image?: boolean;
+    reference_image_max_count?: number;
+    [key: string]: unknown;
+  };
 }
 
 interface CharacterFullBodySectionProps {
@@ -58,10 +67,16 @@ export const CharacterFullBodySection: React.FC<CharacterFullBodySectionProps> =
   const resolvedFullBodyUrl = useResolvedImageUrl(fullBodyImage?.assetId, fullBodyImage?.imageUrl);
   const hasFullBodyResolved = !!resolvedFullBodyUrl;
 
-  // 下拉框恢复全量图片模型(文生图+图生图):纯文生图模型不支持消费头像参考
-  // (adapter 按 supports.image_to_image 静默丢弃),选择时给出提示,由用户自行权衡
-  const refImageModels = imageModels;
-  const effectiveViewsModel = selectedViewsModel;
+  // 全身照/多视图 = 图生图编辑：必须以头像为参考图（保证人物一致性），
+  // 下拉框只列支持参考图的模型，避免选到纯文生图模型导致参考图被 adapter 静默丢弃。
+  const refImageModels = useMemo(
+    () => filterImageModelsByMode(imageModels, 'image2image'),
+    [imageModels],
+  );
+  const effectiveViewsModel = useMemo(
+    () => resolveImageModelForMode(imageModels, 'image2image', selectedViewsModel),
+    [imageModels, selectedViewsModel],
+  );
 
   return (
     <>
@@ -127,19 +142,8 @@ export const CharacterFullBodySection: React.FC<CharacterFullBodySectionProps> =
           options={refImageModels.map((m) => ({
             value: m.id,
             label: (
-              <Tooltip
-                title={
-                  m.supports?.image_to_image === true
-                    ? m.description
-                    : `${m.description || m.name}（文生图：不使用头像参考，仅按描述生成）`
-                }
-              >
-                <span>
-                  {m.name}
-                  {m.supports?.image_to_image !== true && (
-                    <span className="text-text-muted text-xs ml-1">·文生图</span>
-                  )}
-                </span>
+              <Tooltip title={m.description}>
+                <span>{m.name}</span>
               </Tooltip>
             ),
             disabled: m.disabled,

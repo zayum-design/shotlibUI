@@ -3,6 +3,7 @@ import type { StoreApi } from 'zustand';
 import * as workflowApi from '../api/workflowApi';
 import { buildGenerateSceneImageRequestBody, buildGenerateSceneViewRequestBody } from '../api/sceneApi';
 import { getCurrentProjectAspectRatio, parseFramePrompt, saveWorkflowStateToLocal, syncEpisodePromptImages } from '../utils/workflowUtils';
+import { resolvePurposeImageModel } from '../utils/imageModelSelection';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { useAuthStore } from '@/shared/stores/authStore';
@@ -24,23 +25,26 @@ regenerateSceneImage: async (sceneId: string, index: number) => {
   // 只使用场景提示词,不再拼接 location/timeOfDay/season/weather/description 等场景描述字段
   let fullPrompt = scene.imagePrompt || '';
 
-  // 将画风提示词加入场景提示词
-  if (artStylePromptHint) {
-    fullPrompt = fullPrompt ? `${fullPrompt},${artStylePromptHint}` : artStylePromptHint;
-  }
-
   // 添加纯场景提示词,避免生成人物
-  fullPrompt = `${fullPrompt},纯场景画面,无人物,无角色,空镜头,环境特写。画风仅作为整体色调/光影/质感参考，不改变场景本身的结构、空间关系与物体形态，严禁出现融化的时钟、漂浮的物体、不可能几何等艺术家标志性符号`;
+  const sceneConstraint = `纯场景画面,无人物,无角色,空镜头,环境特写。画风仅作为整体色调/光影/质感参考，不改变场景本身的结构、空间关系与物体形态，严禁出现融化的时钟、漂浮的物体、不可能几何等艺术家标志性符号`;
+  // 画风置尾（2026-11-14）：与 buildSceneFullPrompt 同口径——画风片段若夹在
+  // "画风仅作为…参考"降级句之前，模型会把画风当参考而非渲染方式（3D/2D 不生效）
+  fullPrompt = artStylePromptHint
+    ? `${fullPrompt ? `${fullPrompt},` : ''}${sceneConstraint},${artStylePromptHint}`
+    : `${fullPrompt ? `${fullPrompt},` : ''}${sceneConstraint}`;
 
   const referenceImageUrl = scene.imageUrls?.find((url, i) => i !== index && !!url);
 
   // 比例：env 下发（sceneImageAspectRatio）优先，回退项目比例；预览与提交共用（args 单点）
   const aspectRatio = get().sceneImageAspectRatio || getCurrentProjectAspectRatio();
 
+  // 场景 = 文生图口径：解析出实际生效的模型（存量数据的 scene.model 可能是图生图模型）
+  const effectiveModel = resolvePurposeImageModel(get().imageModels, 'scene', scene.model);
+
   const doGenerate = async () => {
     // 检查积分余额（重新生成1张图片）
     const { member } = useAuthStore.getState();
-    const modelConfig = get().imageModels.find((m) => m.id === scene.model);
+    const modelConfig = get().imageModels.find((m) => m.id === effectiveModel);
     const creditPrice = modelConfig?.creditPrice || 0;
     if (creditPrice > 0 && (member?.score ?? 0) < creditPrice) {
       message.warning(`积分不足，当前积分: ${member?.score ?? 0}，需要扣除: ${creditPrice}`);
@@ -57,12 +61,12 @@ regenerateSceneImage: async (sceneId: string, index: number) => {
       }),
     }));
     const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
-    const taskId = addTask({ type: 'scene-image', name: `生成场景图片: ${scene.name}`, status: 'running', prompt: fullPrompt, modelVariant: scene.model, metadata: { kind: 'scene-view', sceneId, index } });
+    const taskId = addTask({ type: 'scene-image', name: `生成场景图片: ${scene.name}`, status: 'running', prompt: fullPrompt, modelVariant: effectiveModel, metadata: { kind: 'scene-view', sceneId, index } });
 
     try {
       const response = await workflowApi.generateSceneViewApi(
         fullPrompt,
-        scene.model,
+        effectiveModel,
         index,
         referenceImageUrl,
         era?.sceneStylePrompt || undefined,
@@ -234,23 +238,25 @@ generateSceneImages: async (sceneId: string, model?: string, selectedViews?: num
   // 只使用场景提示词,不再拼接 location/timeOfDay/season/weather/description 等场景描述字段
   let fullPrompt = scene.imagePrompt || '';
 
-  // 将画风提示词加入场景提示词
-  if (artStylePromptHint) {
-    fullPrompt = fullPrompt ? `${fullPrompt},${artStylePromptHint}` : artStylePromptHint;
-  }
-
   // 添加纯场景提示词,避免生成人物
-  fullPrompt = `${fullPrompt},纯场景画面,无人物,无角色,空镜头,环境特写。画风仅作为整体色调/光影/质感参考，不改变场景本身的结构、空间关系与物体形态，严禁出现融化的时钟、漂浮的物体、不可能几何等艺术家标志性符号`;
+  const sceneConstraint = `纯场景画面,无人物,无角色,空镜头,环境特写。画风仅作为整体色调/光影/质感参考，不改变场景本身的结构、空间关系与物体形态，严禁出现融化的时钟、漂浮的物体、不可能几何等艺术家标志性符号`;
+  // 画风置尾（2026-11-14）：与 buildSceneFullPrompt 同口径——画风片段若夹在
+  // "画风仅作为…参考"降级句之前，模型会把画风当参考而非渲染方式（3D/2D 不生效）
+  fullPrompt = artStylePromptHint
+    ? `${fullPrompt ? `${fullPrompt},` : ''}${sceneConstraint},${artStylePromptHint}`
+    : `${fullPrompt ? `${fullPrompt},` : ''}${sceneConstraint}`;
 
   // 比例：env 下发（sceneImageAspectRatio）优先，回退项目比例；预览与提交共用（args 单点）
   const aspectRatio = get().sceneImageAspectRatio || getCurrentProjectAspectRatio();
-  const sceneModelConfig = imageModels.find((m) => m.id === (model || scene.model));
+  // 场景 = 文生图口径：解析出实际生效的模型（显式传入 → scene.model → 首个可用文生图模型）
+  const effectiveModel = resolvePurposeImageModel(imageModels, 'scene', model, scene.model);
+  const sceneModelConfig = imageModels.find((m) => m.id === effectiveModel);
   const sceneMultiView = sceneModelConfig?.supports?.sequential_image_generation;
 
   const doGenerate = async () => {
     // 检查积分余额（按生成数量计费）
     const { member } = useAuthStore.getState();
-    const sceneModel = imageModels.find((m) => m.id === (model || scene.model));
+    const sceneModel = imageModels.find((m) => m.id === effectiveModel);
     const creditPrice = sceneModel?.creditPrice || 0;
     const totalPrice = creditPrice * numImages;
     if (totalPrice > 0 && (member?.score ?? 0) < totalPrice) {
@@ -266,18 +272,18 @@ generateSceneImages: async (sceneId: string, model?: string, selectedViews?: num
     }));
     const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
     const viewNames = views.map(v => ['正面', '左侧', '右侧', '背面'][v]).join('+');
-    const taskId = addTask({ type: 'scene-image', name: `生成场景图片: ${scene.name} (${viewNames})`, status: 'running', prompt: fullPrompt, modelVariant: model || scene.model, metadata: { kind: 'scene-image', sceneId } });
+    const taskId = addTask({ type: 'scene-image', name: `生成场景图片: ${scene.name} (${viewNames})`, status: 'running', prompt: fullPrompt, modelVariant: effectiveModel, metadata: { kind: 'scene-image', sceneId } });
 
     try {
       console.log(`[generateSceneImages] 开始生成场景图片，场景: ${scene.name}，选中视角: ${viewNames}，共${numImages}张`);
-      console.log(`[generateSceneImages] 使用模型: ${model || scene.model}`);
+      console.log(`[generateSceneImages] 使用模型: ${effectiveModel}`);
       console.log(`[generateSceneImages] 完整提示词: ${fullPrompt}`);
 
       // 调用多视角生成API
       // 后端会根据模型类型决定使用链式生成（即梦）还是普通生成
       const response = await workflowApi.generateSceneImageApi(
         fullPrompt,
-        model || scene.model,
+        effectiveModel,
         numImages,
         era?.sceneStylePrompt || undefined,
         aspectRatio,
@@ -436,7 +442,7 @@ generateSceneImages: async (sceneId: string, model?: string, selectedViews?: num
         endpoint: '/api/creator/image-processing/generate',
         body: buildGenerateSceneImageRequestBody(
           fullPrompt,
-          model || scene.model,
+          effectiveModel,
           numImages,
           era?.sceneStylePrompt || undefined,
           aspectRatio,

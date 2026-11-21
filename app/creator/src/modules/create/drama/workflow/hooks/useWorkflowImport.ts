@@ -15,6 +15,7 @@ import { getEpisodeDataKey, getProjectAssetsKey } from '@/modules/create/drama/w
 import { saveGuard } from '@/modules/create/drama/workflow/utils/workflowSaveGuard';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import { remapImportedIds } from '@/modules/create/drama/workflow/utils/importIdRemapUtils';
+import { unmarkEpisodeDeleted } from '@/modules/create/drama/workflow/stores/workflowStore.storage';
 import {
   importMinimaxH3IrApi,
   type IrExportRow,
@@ -889,8 +890,12 @@ async function ensureEpisodeVideoAudioAssets(
   cleanedEpisodesData: Record<number, any>,
   onProgress?: (done: number, total: number) => void,
   extraEpisodeData?: any,
-): Promise<{ transferred: number; failed: number }> {
-  const summary = { transferred: 0, failed: 0 };
+): Promise<{ transferred: number; failed: number; clearedVideos: number }> {
+  const summary = { transferred: 0, failed: 0, clearedVideos: 0 };
+  // 因转存失败而被清空视频的**片段数**（按片段 id 去重）：
+  // 同一批片段可能被访问两次（episodesData[当前集] 与 currentEpisodeData 是同一份），
+  // 直接累加会把提示数字翻倍（实测 92 = 80 + 12）。
+  const clearedVideoIds = new Set<string>();
   // 收集所有视频/音频 URL（sourceUrl -> 转存请求元数据）
   type VideoAudioItem = { url: string; assetType: string; episodeNumber?: number; metadata?: Record<string, any> };
   const toTransfer = new Map<string, VideoAudioItem>();
@@ -983,6 +988,7 @@ async function ensureEpisodeVideoAudioAssets(
   summary.failed = transferFailures.length;
 
   // 回写：片段视频（命中换新 URL+assetId，未命中清空避免残留旧项目 URL）
+  // clearedVideoCount：因转存失败而被清空视频的片段数（导入后需提示用户重新生成）
   const rewriteEpisode = (ep: any) => {
     if (!ep || typeof ep !== 'object') return;
     const cur = ep.generatedVideoUrl;
@@ -995,6 +1001,18 @@ async function ensureEpisodeVideoAudioAssets(
         // 转存失败/非本平台 URL：清空当前视频（用户重新生成），否则残留旧项目地址错串
         ep.generatedVideoUrl = undefined;
         ep.generatedVideoAssetId = undefined;
+        // ★ 必须连带清掉 videoTaskId / videoTaskStatus / videoTaskError（2026-11-15）：
+        //   只清视频地址会留下「有任务号、无视频」的片段 —— 加载时会被判定为
+        //   「待恢复的生成任务」→ 恢复机制在本机找不到该任务 → 把片段标记为失败
+        //   并弹「部分片段的视频任务无法在本机恢复」（用户看到的报错）。
+        //   该任务号属于旧项目/旧机器，本就永远恢复不了，正确口径是「视频没带过来，
+        //   该片段需重新生成」，与 stripGeneratedVideos 的处理保持一致。
+        ep.videoTaskId = undefined;
+        ep.videoTaskStatus = undefined;
+        ep.videoTaskError = undefined;
+        ep.isGenerating = false;
+        ep.videoGenerationProgress = 0;
+        clearedVideoIds.add(String(ep.id ?? ep.title ?? clearedVideoIds.size));
       }
     }
     if (Array.isArray(ep.generatedVideos)) {
@@ -1048,6 +1066,7 @@ async function ensureEpisodeVideoAudioAssets(
       a?.url && transferred.has(a.url) ? { ...a, url: transferred.get(a.url)!.url } : a,
     );
   }
+  summary.clearedVideos = clearedVideoIds.size;
   return summary;
 }
 
@@ -1231,6 +1250,15 @@ export function useWorkflowImport(options: UseWorkflowImportOptions) {
           if (result.transferFailed > 0) {
             message.warning(
               `有 ${result.transferFailed} 个附件未能转存到当前项目（仍指向原项目地址），可能与原项目串图/串视频，请检查浏览器控制台的 [ensureCharacterImageAssets] 日志`,
+            );
+          }
+          // 片段视频转存失败 → 视频已被清空（该片段需重新生成）。
+          // 与上面的「附件仍指向原项目」是两回事，必须分开告知：
+          // 混在一起会让用户以为视频还在，实际播放的是 404。
+          if ((result.clearedVideos ?? 0) > 0) {
+            message.warning(
+              `有 ${result.clearedVideos} 个片段的视频未能转存到当前项目（已清空视频地址），这些片段需要重新生成视频；` +
+              `请检查浏览器控制台的 [ensureEpisodeVideoAudioAssets] 日志`,
             );
           }
         } else {
@@ -1437,7 +1465,7 @@ async function applyV2ProjectData(
     /** 导入完成后是否清理本项目已废弃的旧资产文件（默认不清理） */
     cleanupOrphanAssets?: boolean;
   },
-): Promise<{ failedEpisodes: number[]; transferFailed: number } | null> {
+): Promise<{ failedEpisodes: number[]; transferFailed: number; clearedVideos: number } | null> {
   const {
     projectId, currentEpisode, setEpisodeList, setEpisodeIdMap, setCurrentEpisode,
     saveProjectEpisodeInfo, onProgress, onEpisodeStatus,
@@ -1446,7 +1474,7 @@ async function applyV2ProjectData(
 
   if (!projectId) {
     message.error('导入失败：当前项目 ID 为空');
-    return { failedEpisodes: [], transferFailed: 0 };
+    return { failedEpisodes: [], transferFailed: 0, clearedVideos: 0 };
   }
 
   // 捕获导入开始时的项目 ID，用于后续关键操作前校验项目上下文
@@ -1615,7 +1643,13 @@ async function applyV2ProjectData(
   }
 
   // 关键修复：先把 store 中的分集号切换到目标分集，确保后续 setState 触发的自动保存也落到正确分集
-  useWorkflowStore.setState({ currentProjectId: projectId, currentEpisodeNumber: targetEpisodeNum });
+  // episodeDataOwner 同步切换：导入期间 store 承载的就是目标分集的数据，
+  // 保存路径据此校验载荷归属（否则「指针=目标集、数据=别集」会写错行）
+  useWorkflowStore.setState({
+    currentProjectId: projectId,
+    currentEpisodeNumber: targetEpisodeNum,
+    episodeDataOwner: targetEpisodeNum,
+  });
 
   onProgress?.(44, '写入本地缓存…');
   // 同步到后端的分集总数（目标分集 + 其余分集），用于按分集推进进度（50% → 100%）
@@ -1656,6 +1690,8 @@ async function applyV2ProjectData(
       videoModels: cleanedAssets.videoModels ?? useWorkflowStore.getState().videoModels,
       voiceModels: cleanedAssets.voiceModels ?? useWorkflowStore.getState().voiceModels,
       audioAssets: cleanedAssets.audioAssets ?? [],
+      // 音乐提示词（项目级）：导入后弹窗仍能看到之前生成的提示词与配乐
+      musicPrompts: cleanedAssets.musicPrompts ?? { styleAxis: '', items: [] },
       // 关键修复：使用目标分集的专属剧本，而非项目级剧本
       script: targetScript,
       // 当前分集数据（currentStep 根据实际数据校准，避免有片段但 step 不可点击）
@@ -1699,7 +1735,13 @@ async function applyV2ProjectData(
 
     // 恢复分集列表信息
     if (data.episodeList && Array.isArray(data.episodeList)) {
-      setEpisodeList(data.episodeList);
+      // 去重：导入文件里的分集号清单若含重复号，分集 tab 会渲染出两个「第N集」
+      // （localStorage 侧写回时已去重，两边不一致 → 导入后当场出现重复 tab，
+      //   刷新才对账修好）
+      const uniqueForState = Array.from(new Set(data.episodeList as number[])).sort(
+        (a: number, b: number) => a - b,
+      );
+      setEpisodeList(uniqueForState);
     }
     setEpisodeIdMap(remappedEpisodeIdMap);
     if (data.currentEpisode && typeof data.currentEpisode === 'number') {
@@ -1745,8 +1787,26 @@ async function applyV2ProjectData(
     }
     onProgress?.(48, '本地缓存写入完成，准备同步后端…');
 
-    if (data.episodeList) {
-      saveProjectEpisodeInfo(projectId, data.episodeList, data.currentEpisode ?? currentEpisode, remappedEpisodeIdMap);
+    if (Array.isArray(data.episodeList)) {
+      // 去重：导入文件里的分集号清单若含重复号，分集 tab 会渲染出两个「第N集」，
+      // 且写回缓存后变成粘性重复（每次刷新都重复）
+      // 必须先判 Array.isArray：导入文件里的 episodeList 未必是数组
+      // （脏数据/其它版本导出的对象），直接 new Set(非可迭代值) 会抛 TypeError
+      // 把整个导入中断（这里在 try 之外，抛错不会被下面的 catch 兜住）
+      const uniqueEpisodeList = Array.from(
+        new Set(data.episodeList as number[]),
+      ).sort((a: number, b: number) => a - b);
+      // 解除「该集刚被删除」墓碑：导入会把这些分集重新写回后端，
+      // 若墓碑还在（删除后 30 分钟内导入），ensureDramaEpisode 会拒绝创建 →
+      // 该集同步失败、后端无行、tab 里留一个点了就 404 的空集
+      for (const epNum of uniqueEpisodeList) {
+        try {
+          unmarkEpisodeDeleted(projectId, epNum);
+        } catch (e) {
+          console.warn('[导入] 解除分集删除墓碑失败:', e);
+        }
+      }
+      saveProjectEpisodeInfo(projectId, uniqueEpisodeList, data.currentEpisode ?? currentEpisode, remappedEpisodeIdMap);
     }
 
     // 校验项目上下文：saveToServer 前确认项目未切换
@@ -1766,6 +1826,8 @@ async function applyV2ProjectData(
     const stateSnapshot = {
       ...useWorkflowStore.getState(),
       script: targetScript,
+      // 载荷归属=目标分集（保存路径据此校验）
+      episodeDataOwner: targetEpisodeNum,
     };
     console.log('[导入诊断-D] stateSnapshot', {
       eps: stateSnapshot.episodes?.length,
@@ -1795,7 +1857,7 @@ async function applyV2ProjectData(
     // 校验项目上下文：保存非目标分集前确认项目未切换
     if (!validateProjectContext('saveEpisodeDataToServer-非目标分集')) {
       console.warn('[导入] 项目已切换，跳过保存剩余分集数据');
-      return { failedEpisodes, transferFailed };
+      return { failedEpisodes, transferFailed, clearedVideos: mediaTransfer.clearedVideos ?? 0 };
     }
 
     // 关键修复：保存所有非目标分集的数据到后端
@@ -1820,6 +1882,8 @@ async function applyV2ProjectData(
         ...stateSnapshot,
         currentProjectId: projectId,
         currentEpisodeNumber: epNum,
+        // 载荷归属=本集：保存路径据此校验（导入逐集回写，必须自证归属）
+        episodeDataOwner: epNum,
         currentStep: calibrateCurrentStep(
           epData.currentStep ?? 0,
           epData.episodes ?? [],
@@ -1852,7 +1916,11 @@ async function applyV2ProjectData(
       };
 
       // 临时切换 store 中的分集号，确保 saveEpisodeDataToServer 能找到正确的 episodeId
-      useWorkflowStore.setState({ currentProjectId: projectId, currentEpisodeNumber: epNum });
+      useWorkflowStore.setState({
+        currentProjectId: projectId,
+        currentEpisodeNumber: epNum,
+        episodeDataOwner: epNum,
+      });
       // 防止导入期间订阅者重新武装自动保存（isImporting 守卫之外的双保险）
       cancelDebouncedSave();
 
@@ -1944,12 +2012,15 @@ async function applyV2ProjectData(
     } catch (e) {
       console.warn('[导入] IR 内容导入失败(不影响其余导入):', e);
     }
-    return { failedEpisodes, transferFailed };
+    return { failedEpisodes, transferFailed, clearedVideos: mediaTransfer.clearedVideos ?? 0 };
   } finally {
     // 始终恢复 store 中的分集号到目标分集
     // 导入循环中临时切换了 currentEpisodeNumber，必须恢复，否则切换分集时
     // flushSave() 会把目标分集的数据错误地保存到最后一集（#2集）的后端记录中
-    useWorkflowStore.setState({ currentEpisodeNumber: targetEpisodeNum });
+    useWorkflowStore.setState({
+      currentEpisodeNumber: targetEpisodeNum,
+      episodeDataOwner: targetEpisodeNum,
+    });
     __unsubImport();
   }
 }
@@ -2002,6 +2073,7 @@ function applyLegacyData(
     videoModels: cleanedData.videoModels ?? useWorkflowStore.getState().videoModels,
     voiceModels: cleanedData.voiceModels ?? useWorkflowStore.getState().voiceModels,
     audioAssets: cleanedData.audioAssets ?? [],
+    musicPrompts: cleanedData.musicPrompts ?? { styleAxis: '', items: [] },
   });
 
   // 保存到当前分集

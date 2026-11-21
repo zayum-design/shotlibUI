@@ -8,16 +8,26 @@
  */
 
 import { apiRequest, buildUrl } from './client';
-import type { ApiResponse, Character, Episode, Prop, Scene } from '../contracts/types';
+import type { ApiResponse, Episode } from '../contracts/types';
+import type {
+  EpisodeCharacterPayload,
+  EpisodePropPayload,
+  EpisodeScenePayload,
+} from '../utils/assetPayload';
 
 // ============ 片段分解（§8）============
 
 /** 片段分解请求体（契约 §8） */
 export interface GenerateEpisodesBody {
   script: string; // 必填
-  characters?: Character[];
-  scenes?: Scene[];
-  props?: Prop[];
+  /**
+   * 角色/场景/道具清单 —— 类型即**后端 DTO 口径**（不是 pilot 的完整实体）：
+   * 后端是强类型 DTO + 全局 forbidNonWhitelisted，多传一个字段就整请求 400。
+   * 构造见 `pilot/utils/assetPayload.ts`（复用 creator 唯一事实源）。
+   */
+  characters?: EpisodeCharacterPayload[];
+  scenes?: EpisodeScenePayload[];
+  props?: EpisodePropPayload[];
   model?: string;
   /** 当前分集号 */
   episodeNumber?: number;
@@ -35,6 +45,17 @@ export interface GenerateEpisodesBody {
   /** 项目画幅（9:16 / 16:9 / 1:1 / 21:9）：后端按画幅注入画幅镜头合同。
    *  必须与 StepVideo 提交视频用的 aspectRatio 同源，否则分镜与成片画幅不一致 */
   aspectRatio?: string;
+  /**
+   * 分批生成（2026-11-15）：本批是第几批（0 起）
+   *
+   * ⚠️ **只有流式端点 `generate-stream` 生效**；异步队列路径（`episodes.service.generateEpisode`
+   * 与 `ai-job.processor.handleGenerateEpisode`）目前**不读**这两个字段，
+   * 队列路径仍会无条件注入「上一集结尾状态」⇒ 批次边界画面断裂。
+   * ⇒ 队列路径下调用方需自备承接锚点（见 pilot/utils/episodeBatching 的补偿逻辑）。
+   */
+  batchIndex?: number;
+  /** 上一批最后一个片段的收尾画面（lastFramePrompt）：batchIndex > 0 时注入 */
+  prevBatchEnding?: string;
   projectId?: string;
   async?: boolean;
   preview?: boolean;

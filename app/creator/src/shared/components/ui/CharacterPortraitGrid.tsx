@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Tooltip, Spin, Modal, Input } from 'antd';
 import { RefreshCw, Image as ImageIcon, Plus, Trash2, Check, Pencil } from 'lucide-react';
 import type { Character } from '@/shared/types';
+import { MAX_PORTRAITS_PER_CHARACTER } from '@/shared/types';
 import { useResolvedImageUrls } from '@/modules/create/drama/workflow/hooks/useWorkflowImageResolver';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
@@ -62,12 +63,19 @@ export const CharacterPortraitGrid: React.FC<CharacterPortraitGridProps> = ({
       setEditingNameIndex(null);
       return;
     }
-    // 同一角色下形象照名不得重复（名称会用于分镜提示词的形象照引用匹配）
+    // 同一角色【同一分集】下形象照名不得重复（名称会用于分镜提示词的形象照引用匹配）。
+    // 关键修复（2026-11-19）：fullBodyImages 是跨集共享数组，同名形象照在不同分集
+    // 合法共存（如「苏杰-晚间男装照」第 10~18 集各一条）；旧写法按整条数组查重，
+    // 会把「本集唯一」误判为「全角色重名」而拒绝改名。
     const duplicated = images.some(
-      (img, idx) => idx !== actualIndex && img?.isPortrait !== false && img?.name === newName,
+      (img, idx) =>
+        idx !== actualIndex &&
+        img?.isPortrait !== false &&
+        img?.name === newName &&
+        (img?.episodeNumber === undefined || img?.episodeNumber === currentEpisodeNumber),
     );
     if (duplicated) {
-      message.warning(`已存在同名形象照「${newName}」，请换一个名称`);
+      message.warning(`本集已存在同名形象照「${newName}」，请换一个名称`);
       return;
     }
     images[actualIndex] = { ...images[actualIndex], name: newName };
@@ -86,13 +94,22 @@ export const CharacterPortraitGrid: React.FC<CharacterPortraitGridProps> = ({
   };
 
   // 从项目资产库拖入到「添加」按钮：追加新形象照槽位
+  // 关键修复（2026-11-19）：fullBodyImages 是跨集共享数组，旧写法用整条数组长度
+  // 当上限（images.length >= 9），别的集占满后本集就再也加不了形象照。
+  // 改为按【当前分集】的槽位数判上限，命名也按本集序号。
   const handleDropToAdd = (asset: DraggedProjectAsset) => {
     const images = [...(character.fullBodyImages || [])];
-    if (images.length >= 9) return;
+    const episodeSlotCount = images.filter(
+      (img) => img?.isPortrait !== false && (img?.episodeNumber === undefined || img?.episodeNumber === currentEpisodeNumber),
+    ).length;
+    if (episodeSlotCount >= MAX_PORTRAITS_PER_CHARACTER) {
+      message.warning(`本集形象照已达 ${MAX_PORTRAITS_PER_CHARACTER} 张上限`);
+      return;
+    }
     images.push({
       assetId: asset.assetId,
       imageUrl: asset.url,
-      name: `形象照${images.length + 1}`,
+      name: `形象照 ${episodeSlotCount + 1}`,
       isPortrait: true,
       isGenerating: false,
       episodeNumber: currentEpisodeNumber,

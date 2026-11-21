@@ -350,6 +350,8 @@ export interface ModelInfo {
   type: 'text' | 'image' | 'video' | 'voice';
   description?: string;
   enabled?: boolean;
+  /** 单次请求最小时长预算（后端 model.json 变体级配置）：慢速模型据此放宽请求超时 */
+  requestTimeoutMs?: number;
   /** 视频模型时长配置 */
   duration?: {
     min: number;

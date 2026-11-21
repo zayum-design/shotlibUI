@@ -6,6 +6,7 @@ import type { AssetPromptChanges, AssetPromptChangeItem, EpisodePromptChanges, E
 import { completeCharactersApi } from '../api/scriptApi';
 import { saveWorkflowStateToLocal, generateShotPrompt } from '../utils/workflowUtils';
 import { convertPromptToHtml, injectPortraitMarkers, stripPromptToText } from './workflowStore.episode.utils';
+import { trimPortraitsToEpisodeQuota } from '../utils/portraitSlots';
 import { MAX_PORTRAITS_PER_CHARACTER } from '@/shared/types/index';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { shouldPreview, triggerPreview, persistWorkflowState, saveToServer, notifyScriptGenerated } from './workflowStore';
@@ -528,6 +529,9 @@ ${topic}
           taskEntryId: taskId,
           interval: 2000,
           maxWaitTime: 10 * 60 * 1000,
+          // 模型 ID：慢速模型（本机 oMLX 推理实测整集剧本 28 分钟）按后端声明的
+          // requestTimeoutMs 预算放宽轮询上限，避免前端先放弃误报「任务轮询超时」
+          model: textModel,
           onPoll: (attempt) => {
             incrementPollCount(taskId);
           },
@@ -797,6 +801,8 @@ reviewScript: async (
         taskEntryId: taskId,
         interval: 2000,
         maxWaitTime: 10 * 60 * 1000,
+        // 模型 ID：慢速模型按后端声明的 requestTimeoutMs 预算放宽轮询上限
+        model: textModel,
         onPoll: () => {
           incrementPollCount(taskId);
         },
@@ -1077,6 +1083,8 @@ reviewAssetPrompts: async (mode: 'review' | 'modify', requirement?: string) => {
         taskEntryId: taskId,
         interval: 2000,
         maxWaitTime: 10 * 60 * 1000,
+        // 模型 ID：慢速模型按后端声明的 requestTimeoutMs 预算放宽轮询上限
+        model: textModel,
         onPoll: () => {
           incrementPollCount(taskId);
         },
@@ -1359,6 +1367,8 @@ reviewEpisodePrompts: async (mode: 'review' | 'modify', requirement?: string) =>
         // 20 分钟：单次 LLM 调用可达 5 分钟以上，队列配置 attempts=3 自动重试，
         // 一次失败重试即需 ~10 分钟，10 分钟上限会导致前端先超时、任务后完成（结果丢失）
         maxWaitTime: 20 * 60 * 1000,
+        // 模型 ID：慢速模型按后端声明的 requestTimeoutMs 预算放宽轮询上限
+        model: textModel,
         onPoll: () => {
           incrementPollCount(taskId);
         },
@@ -1788,6 +1798,8 @@ parseScript: async (options?: { replace?: boolean; deepThinking?: boolean }) => 
             interval: 3000,
             // 10 分钟：与后端 parseScript 的 600s 超时匹配（推理模型 maxTokens 36000 生成需 300-500s）
             maxWaitTime: 10 * 60 * 1000,
+            // 模型 ID：慢速模型按后端声明的 requestTimeoutMs 预算放宽轮询上限
+            model: textModel,
             onPoll: (attempt) => {
               incrementPollCount(taskId);
             },
@@ -1991,6 +2003,15 @@ parseScript: async (options?: { replace?: boolean; deepThinking?: boolean }) => 
                   prevImageMap.set(key, newImg);
                 }
               }
+              // 按【分集】封顶，而不是对跨集合并后的整条数组做 slice(-9)：
+              // fullBodyImages 是跨分集共享的一条数组（槽位用 episodeNumber 标记归属），
+              // 9 张上限是**每集**口径；整体截断会把前面几集的形象照挤掉
+              // （2026-11-19 事故：第 1~9 集形象照被逐集挤空，只剩最后 9 集）。
+              const mergedImagesCapped = trimPortraitsToEpisodeQuota(
+                mergedImages,
+                currentEpisodeNumber,
+                MAX_PORTRAITS_PER_CHARACTER,
+              );
               // 角色名称相同：复用上一集已生成的图片资源和 ID，确保跨集 activeCharacterIds 匹配
               // 多视图属于项目级资产，跨集共享，优先保留上一集已生成的多视图
               return {
@@ -1998,11 +2019,15 @@ parseScript: async (options?: { replace?: boolean; deepThinking?: boolean }) => 
                 id: prevChar.id,
                 avatarImages: prevChar.avatarImages,
                 multiViewImages: prevChar.multiViewImages?.length ? prevChar.multiViewImages : newChar.multiViewImages,
-                fullBodyImages: mergedImages.slice(-MAX_PORTRAITS_PER_CHARACTER),
+                fullBodyImages: mergedImagesCapped,
                 currentAvatarIndex: prevChar.currentAvatarIndex,
                 voicePrompt: newChar.voicePrompt || prevChar.voicePrompt || generateVoicePromptFromDescription(newChar),
                 ttsSpeakerId: prevChar.ttsSpeakerId || newChar.ttsSpeakerId,
                 model: prevChar.model || newChar.model,
+                // 分用途图片模型（头像=文生图, 形象照/多视图=图生图编辑）跨集保留
+                avatarModel: prevChar.avatarModel || newChar.avatarModel,
+                portraitModel: prevChar.portraitModel || newChar.portraitModel,
+                viewsModel: prevChar.viewsModel || newChar.viewsModel,
                 isGeneratingAvatar: false,
                 isGeneratingViews: false,
                 isNew: false,

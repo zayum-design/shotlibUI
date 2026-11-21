@@ -187,15 +187,44 @@ export function extractOpenH3Dialogue(
     if (suffix && /(?:画外音|off-screen|voiceover)/i.test(suffix[1])) {
       return { source: 'narration', cue: suffix[0].trim() };
     }
+    // ③ 紧邻台词窗口的可见说话证据优先(2026-11-14 stable 片段3A/片段14 回归):
+    //    分镜之间只有空格、没有句号,下面的 240 字窗口会把**前一句台词的语境**带进
+    //    “当前句”,于是「门外传来…的吼声{…}」(真画外音)会把同一分镜里紧随其后的
+    //    可见角色台词「朝门外喊{…}」也判成 outside_door;「又咽下去，说{别怕，我在。}」
+    //    更会因为前一分镜后景里的「门外走廊」被误判 → 质量门要求 off-screen 固定句式,
+    //    而模型照实写可见台词 → 整片段重试十几次全失败(stable 实测 6 个片段栽在这)。
+    //    规则:台词前 40 字(紧邻窗口)内有说话动词、且窗口内**没有「声源引入式」信号**,
+    //    即判为画面内角色说话 → 不是画外音。
+    //    区分两类信号:
+    //      声源引入式(声音从画外进来):画外音/旁白/传来/传出/挤进来/喊声/电话那头/广播里…
+    //      位置式(只说明门墙在哪):门外/屋外/隔壁/门缝/隔着门/门板后
+    //    「朝门外喊」「对着门喊」含位置词但不含引入词 → 可见角色 ✓
+    const near = intent.slice(Math.max(0, beforeIdx - 40), beforeIdx);
+    // 动词表必须覆盖「叫/唤/报」等口语说法:
+    // 源文「苏杰推门进来,轻手轻脚躺回床上,小声叫了一句{曼曼?}」是可见角色台词,
+    // 动词表漏「叫」⇒ 紧邻规则不触发 ⇒ 又落回 240 字跨分镜逻辑 ⇒ 仍被误判画外音
+    // (stable 2026-11-13 片段分镜3 实测)。
+    const nearHasSpeakVerb =
+      /(?:说|说道|喊|叫|唤|问|答|报|念|嘟囔|嘀咕|低声|轻声|开口|脱口)/.test(near);
+    const nearHasSourceSignal =
+      /(?:画外音|旁白|内心独白|off-screen|voiceover|传来|传出|挤进来|喊声|叫喊|嗓门|电话那头|听筒里|广播里|扩音器|喇叭里|远处|远端|回荡|飘来)/i.test(
+        near,
+      );
+    if (nearHasSpeakVerb && !nearHasSourceSignal) return undefined;
     // 看台词前 240 字内全部子句,但只在“当前说话子句”或“紧邻前一句(反应句)”中找画外音信号,
     // 避免跨句污染(如「门外画外音…。苏杰低声说{…}」不应把苏杰标成画外音)。
     const recent = intent.slice(Math.max(0, beforeIdx - 240), beforeIdx);
-    const sentences = recent.split(/[。！？；\n]/).map((s) => s.trim()).filter(Boolean);
+    // 句界除句号外还要含【分镜N】:分镜之间只有空格,只按句号切会让「当前句」跨分镜,
+    // 把上一分镜的画外音信号带进下一分镜的可见台词。
+    const sentences = recent
+      .split(/[。！？；\n]|【分镜\s*\d+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
     const current = sentences[sentences.length - 1] || '';
     const previous = sentences[sentences.length - 2] || '';
     // 当前句含说话动词(说/道/喊/问/答/念/嘟囔/嘀咕/低声/开口/脱口/回/应)时是可见角色台词,
     // 即使前一句有画外音信号也不继承;仅当前句是反应/动作句(无说话动词)时才允许从前一句继承。
-    const speakVerb = /(?:说|道|喊|问|答|念|嘟囔|嘀咕|低声|开口|脱口|回|应)/;
+    const speakVerb = /(?:说|道|喊|叫|唤|报|问|答|念|嘟囔|嘀咕|低声|开口|脱口|回|应)/;
     const currentHasSignal =
       /(?:画外音|旁白|内心独白|off-screen|voiceover|传来|传出|挤进来|喊声|叫喊|嗓门|电话|广播|扩音|喇叭|门外|屋外|隔壁|门缝|隔着门|门板后)/i.test(current);
     const isVisibleSpeech = speakVerb.test(current) && !currentHasSignal;
@@ -369,6 +398,226 @@ export function extractOpenH3Dialogue(
     dialogue,
     skipped,
   };
+}
+
+/**
+ * 说话动词候选(长词优先)。
+ *
+ * 这里**不再用负向后顾**排词形(回答/小说/味道…):
+ * 负向后顾会把真实口播一起拦掉(「他回答今晚不行」「他答应明天去」被当成非口播 → 误杀),
+ * 而误杀比"多抽一条无害区域"严重得多。
+ * 词形垃圾改由 alt 的长度/收尾规则兜住(见 stripSpokenVerbTail)。
+ */
+const SPOKEN_VERB_ALTERNATION = [
+  '说道', '喊道', '问道', '答道', '嘟囔', '嘀咕', '应声', '开口',
+  '低声说', '低声道', '轻声说', '高声', '耳语', '自语', '嚷', '骂', '叹气', '哼',
+  '念叨', '回应', '开口说',
+  '说', '喊', '叫', '唤', '问', '答', '报', '念',
+].join('|');
+
+/** 说话动词单字(用于 alt 收尾校验:alt 不该以动词残片结尾) */
+const SPOKEN_VERB_CHAR_RE = /[说道喊叫唤问答报念嘟咕嚷骂哼]$/;
+
+/**
+ * 剥掉小句里第一个说话动词及其补语,得到「这句话真正说的内容」。
+ * 例:「说晚上饭局改八点」→「晚上饭局改八点」;「罗大鹏说晚上饭局改八点」→「晚上饭局改八点」。
+ * 懒匹配保证取的是第一个(最靠前的)说话动词。
+ */
+const SPOKEN_VERB_HEAD_RE = new RegExp(
+  `^.*?(?:${SPOKEN_VERB_ALTERNATION})[了过]?(?:一[句番通串声下])?`,
+);
+
+/** 全半角标点归一(与质量门 dialogueKey 同一张表) */
+const GROUNDED_PUNCT_MAP: Record<string, string> = {
+  '！': '!',
+  '？': '?',
+  '，': ',',
+  '。': '.',
+  '：': ':',
+  '；': ';',
+  '（': '(',
+  '）': ')',
+};
+
+/**
+ * 小句分隔符:中英文标点都算;顿号、冒号也算——
+ * 「罗大鹏-正装照:晚上饭局改八点」要能拆成两个小句,才能对上模型只写后半句的情况。
+ * **换行也算**:分镜之间是 \n\n,不合换行会把「分镜末尾的散文台词」与
+ * 「下一分镜的【分镜N | Xs】头」粘成一条 ⇒ alt 被污染 ⇒ 修复失效
+ * (2026-11-14 复核发现:分镜末尾形态的散文台词仍会误杀)。
+ */
+const GROUNDED_CLAUSE_SPLIT_RE = /[，。；！？、：,.;!?\n]+/;
+
+/** 分镜头【分镜N | Xs】:切句前先剥掉,否则它会粘进小句 */
+const SHOT_HEADER_RE = /【分镜\s*\d+[^】]*】/g;
+
+/**
+ * 归一一个小句:去空白、去成对引号、统一全半角标点、去首尾标点。
+ * 导出给质量门共用,保证两边的小句口径完全一致。
+ */
+export function normalizeGroundedClause(text: string): string {
+  let s = (text || '').trim();
+  for (const [left, right] of [['"', '"'], ["'", "'"], ['「', '」'], ['『', '』']]) {
+    if (s.startsWith(left) && s.endsWith(right) && s.length >= 2) {
+      s = s.slice(1, -1);
+    }
+  }
+  s = s.replace(/\s+/g, '');
+  s = s.replace(/[！？，。：；（）]/g, (punctuation) => GROUNDED_PUNCT_MAP[punctuation]);
+  return s.replace(/[.!?:;,)\]}。！？：；，、）】」』”"]+$/, '');
+}
+
+/** 把一段文本切成归一后的小句列表 */
+export function splitGroundedClauses(text: string): string[] {
+  return (text || '')
+    .split(GROUNDED_CLAUSE_SPLIT_RE)
+    .map((s) => normalizeGroundedClause(s))
+    .filter(Boolean);
+}
+
+/** 源文可溯口播索引 */
+export interface GroundedSpeech {
+  /**
+   * 源提示词的小句序列(按出现顺序);alt 是「剥掉说话动词」的变体;
+   * spoken=true 表示该小句带**口播证据**(含说话动词 / 是引号花括号内容)——
+   * 纯叙述、样板句(如「保持面部特征稳定一致」)、全局禁止项不带证据,
+   * 不允许被当成可说话内容放行。
+   */
+  clauses: Array<{ text: string; alt?: string; spoken?: boolean; voiceover?: boolean }>;
+  /** 引号/花括号里的独立口播区域(单独计数,不与源文小句混排) */
+  regions: string[];
+  /** 源提示词原文(用于校验 <d> 内的说话人前缀确实来自源文) */
+  source: string;
+}
+
+/**
+ * 剥掉说话动词后的"真正说的内容"。
+ * 词形垃圾(如「他低声说道」→ alt 剩一个「道」)用长度与收尾规则挡住。
+ */
+function stripSpokenVerbTail(raw: string): string {
+  const head = raw.match(SPOKEN_VERB_HEAD_RE);
+  if (!head) return '';
+  // 再剥一层残留的动词字:「他答应明天去」匹配到的是「答」⇒ 余下「应明天去」⇒ 应剥成「明天去」
+  const alt = normalizeGroundedClause(raw.slice(head[0].length)).replace(
+    /^[了过]?[说道喊叫唤问答报念嘟咕嚷骂哼回应]+/,
+    '',
+  );
+  if (!alt) return '';
+  // 动词残片(「道」「了」这类)不算口播内容
+  if (alt.length < 2) return '';
+  if (SPOKEN_VERB_CHAR_RE.test(alt)) return '';
+  return alt;
+}
+
+/**
+ * 从源提示词抽取「可溯源口播索引」——台词不一定都用 {} 标注,剧本分解偶尔写成散文。
+ *
+ * 背景(2026-11-13 stable 片段13「我不是时候」实测):该片段分镜1 把两句台词写成散文
+ * ——「说晚上饭局改八点」和「「嗯」了一声」,且 shot.dialogue 留空;H3 skill 规范要求
+ * 「所有口播写进 <d>」,模型照做后多出的两条 <d> 被质量门判成「未锁定/续写台词
+ * (禁止新增语音)」→ 整片段 IR 连续重试 3 次全失败。
+ *
+ * 口径(2026-11-14 复核后定稿):
+ * - 源文按标点/换行切小句(先剥掉【分镜N】头,避免跨分镜粘连);
+ * - 带说话动词的小句额外登记「剥掉说话动词」的 alt 变体,并标记 spoken=true;
+ * - 引号/花括号里的内容另立独立区域(「「嗯」」这类嵌在句子中间的口播);
+ * - **只有带口播证据(spoken / 独立区域)的小句才允许被放行**——
+ *   纯叙述、样板句(「保持面部特征稳定一致」)、全局禁止项(「禁止任何字幕」)
+ *   没有口播证据,不能被模型当成台词写进 <d>。
+ *
+ * 用途仅限放宽质量门的「新增语音」判定(源文可溯即放行),不参与「锁定台词必须逐字
+ * 出现」,因此抽取的误报只会让质量门略松,不会制造新的失败。
+ */
+export function extractGroundedSpeech(prompt: string): GroundedSpeech {
+  const text = prompt || '';
+  const clauses: Array<{ text: string; alt?: string; spoken?: boolean; voiceover?: boolean }> = [];
+  const regions: string[] = [];
+  const pushRegion = (raw: string): void => {
+    const v = (raw || '').trim();
+    if (v) regions.push(v);
+  };
+  // ① {} 花括号台词
+  for (const m of text.matchAll(/\{([^{}]{1,200})\}/g)) pushRegion(m[1]);
+  // ② 引号内文本
+  for (const m of text.matchAll(/[「『“"]([^「」『』“”"\n]{1,200})[」』”"]/g)) pushRegion(m[1]);
+  const regionSet = new Set(regions.map((r) => normalizeGroundedClause(r)));
+  // ③ 源文小句(先剥分镜头,避免跨分镜粘连)
+  const stripped = text.replace(SHOT_HEADER_RE, '\n');
+  // 画外音信号词:散文写就的画外音(「画外音从心里浮起来{…}」「门外传来吼声{…}」)
+  // 不在锁定清单里,模型写出的 <d> 会走 grounded 放行 —— 那条路径原本**完全不查画外音结构**,
+  // 等于给"画外音被可见角色代说"开了后门。给每条小句标出 voiceover,放行时据此要求画外音结构。
+  const VOICEOVER_SIGNAL_RE =
+    /(?:画外音|旁白|内心独白|off-screen|voiceover|传来|传出|挤进来|广播|扩音器|喇叭里|电话那头|听筒里)/i;
+  // 固定样板句:每个分镜都出现的画质/一致性指令,不是台词,不许被模型写进 <d>
+  const BOILERPLATE_RE = /^(?:保持面部特征稳定一致|面部特征保持稳定一致|保持人物与场景一致|无字幕|无文字)/;
+
+  // 按分隔符切,保留分隔符信息:
+  //   · 冒号 ⇒ 前一小句可能是说话人(「罗大鹏:台词」形态)
+  //   · 句末标点 ⇒ 话语跨度到句末为止(散文台词可跨逗号延续)
+  // 用带捕获组的分隔正则切,才能知道每个小句后面跟的是「冒号」还是「句末标点」
+  // 成对解析(小句 + 其后的分隔符):两个数组分开 push 会在跳过空片段时错位,
+  // 导致「前一小句是不是名字、前面是不是冒号」判断失准。
+  const parts = stripped.split(/([，。；！？、：,.;!?\n])/);
+  const rawClauses: string[] = [];
+  const seps: string[] = []; // seps[i] = rawClauses[i] 之后的分隔符
+  for (let i = 0; i < parts.length; i += 2) {
+    const raw = parts[i] || '';
+    const sep = parts[i + 1] || '';
+    if (!raw.trim()) continue;
+    rawClauses.push(raw);
+    seps.push(sep);
+  }
+  const sentEnd = (sep: string) => /[。！？；\n]/.test(sep);
+  const isColon = (sep: string) => /[：:]/.test(sep);
+  // 「角色名:台词」形态的说话人:允许「名字」或「名字-形象照」两种形态
+  // (生产提示词里是「罗大鹏-正装照:晚上饭局改八点」)
+  const nameLike = (raw: string) => {
+    const t = normalizeGroundedClause(raw);
+    return (
+      !!t &&
+      t.length <= 16 &&
+      /^[\u4e00-\u9fa5A-Za-z]{1,8}(?:-[\u4e00-\u9fa5A-Za-z]{1,8})?$/.test(t)
+    );
+  };
+
+  const infos = rawClauses.map((raw) => ({
+    raw,
+    text: normalizeGroundedClause(raw),
+    alt: stripSpokenVerbTail(raw),
+  }));
+  // 话语锚点:含说话动词,或「角色名:台词」形态(前一小句是名字 + 冒号)
+  const anchor = new Array<boolean>(infos.length).fill(false);
+  for (let i = 0; i < infos.length; i++) {
+    if (infos[i].alt) {
+      anchor[i] = true;
+      continue;
+    }
+    const prevSep = seps[i - 1] || '';
+    if (i > 0 && isColon(prevSep) && nameLike(rawClauses[i - 1])) anchor[i] = true;
+  }
+  // 话语跨度:从锚点小句起直到句末标点(散文台词常跨逗号延续)
+  const inSpeech = new Array<boolean>(infos.length).fill(false);
+  for (let i = 0; i < infos.length; i++) {
+    if (!anchor[i]) continue;
+    for (let j = i; j < infos.length; j++) {
+      inSpeech[j] = true;
+      if (j > i && sentEnd(seps[j - 1] || '')) break;
+    }
+  }
+  let prevWasVoiceover = false;
+  for (let i = 0; i < infos.length; i++) {
+    const { raw, text, alt } = infos[i];
+    if (!text) continue;
+    const isVoiceover = prevWasVoiceover || VOICEOVER_SIGNAL_RE.test(raw);
+    prevWasVoiceover = VOICEOVER_SIGNAL_RE.test(raw);
+    const spoken = (inSpeech[i] && !BOILERPLATE_RE.test(text)) || regionSet.has(text);
+    clauses.push(
+      alt && alt !== text
+        ? { text, alt, spoken, voiceover: isVoiceover }
+        : { text, spoken, voiceover: isVoiceover },
+    );
+  }
+  return { clauses, regions, source: text };
 }
 
 /** 内部角色 → h3ir role(未知角色回退 subject,h3ir 按 subject 参考推导 ref2va) */

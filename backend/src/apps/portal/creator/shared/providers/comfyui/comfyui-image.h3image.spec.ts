@@ -11,7 +11,7 @@
  * ② 模型文件:必须与服务器实际安装的一致(w4a8 扩散模型 + 复用的
  *    nvfp4_awq 文本编码器 + 图像 VAE),错了 ComfyUI 直接 400 拒绝。
  * ③ 语义键:编辑版靠 'load_image' 键触发参考图上传与注入
- *    (images.image_1),键名错了参考图静默丢失。
+ *    (images.image_0),键名错了参考图静默丢失。
  * ④ 画布面积:模型按 ~4MP 面积调优(低于 4MP 效果差),而图片链路默认画布
  *    只有 ~0.5MP → 必须按画幅等比放大到目标面积,且边长对齐 32。
  */
@@ -20,7 +20,11 @@ import {
   randomSeed,
 } from './comfyui-workflow';
 import { loadWorkflowTemplate, scaleCanvasToMegapixels } from './comfyui-shared';
-import { ComfyUIImageAdapter } from './comfyui-image.adapter';
+import {
+  ComfyUIImageAdapter,
+  rewritePictureAddressing,
+  usesPictureTagAddressing,
+} from './comfyui-image.adapter';
 
 const modelJson = require('./model.json');
 
@@ -93,14 +97,16 @@ describe('MiniMax-H3-Image 工作流模板契约', () => {
     }
   });
 
-  it('编辑版才有参考图(load_image 语义键 + images.image_1 连线)', () => {
+  it('编辑版才有参考图(load_image 语义键 + images.image_0 连线)', () => {
     // 文生图版不带参考图
     expect(t2i['load_image']).toBeUndefined();
-    expect(t2i['conditioning'].inputs['images.image_1']).toBeUndefined();
-    // 编辑版:LoadImage 节点 + 接到条件节点的 images.image_1(autogrow 点分键)
+    expect(t2i['conditioning'].inputs['images.image_0']).toBeUndefined();
+    // 编辑版:LoadImage 节点 + 接到条件节点的 images.image_0(autogrow 点分键,**0 基**)
+    // 0 基是上游槽位名(image_0/image_1…),与视频链路 ref_images.ref_image_0 同口径;
+    // 用 1 基服务端能跑但界面按槽位名渲染会整体错位一格(图片节点看着没连上)。
     expect(edit['load_image'].class_type).toBe('LoadImage');
     expect(edit['load_image'].inputs.image).toBe('__IMAGE_1__');
-    expect(edit['conditioning'].inputs['images.image_1']).toEqual([
+    expect(edit['conditioning'].inputs['images.image_0']).toEqual([
       'load_image',
       0,
     ]);
@@ -154,7 +160,7 @@ describe('MiniMax-H3-Image 模板注入(占位符→实参)', () => {
       images: { IMAGE_1: 'shotlib_ref_1.png' },
     });
     expect(wf['load_image'].inputs.image).toBe('shotlib_ref_1.png');
-    expect(wf['conditioning'].inputs['images.image_1']).toEqual([
+    expect(wf['conditioning'].inputs['images.image_0']).toEqual([
       'load_image',
       0,
     ]);
@@ -199,6 +205,71 @@ describe('MiniMax-H3-Image 变体声明(model.json)', () => {
       if (v.id === T2I_ID || v.id === EDIT_ID) continue;
       expect(v.target_megapixels).toBeUndefined();
     }
+  });
+});
+
+describe('MiniMax-H3-Image 参考图寻址(<Picture N> 标签)', () => {
+  const editTpl = loadWorkflowTemplate('minimax-h3-image-edit');
+  const t2iTpl = loadWorkflowTemplate('minimax-h3-image-t2i');
+
+  /** 业务层(公共层)实际产出的参考图说明:中文序号「图1」 */
+  const BUSINESS_NOTE =
+    '参考图说明：图1为该角色的头像，人物的头部轮廓、脸型、发型与体型比例必须与图1保持一致' +
+    '（用于区分不同角色的头部特征）；但人物面部一律做无脸处理。';
+
+  it('以图编辑工作流按 <Picture N> 寻址(有 images.image_N 槽位)', () => {
+    expect(usesPictureTagAddressing(editTpl)).toBe(true);
+  });
+
+  it('文生图工作流没有参考图槽位 → 不按 <Picture N> 寻址', () => {
+    expect(usesPictureTagAddressing(t2iTpl)).toBe(false);
+  });
+
+  it('业务层中文序号「图1」改写成 <Picture 1>(参考图在提示词里被点名)', () => {
+    const out = rewritePictureAddressing(BUSINESS_NOTE, editTpl);
+    expect(out).toContain('<Picture 1>为该角色的头像');
+    expect(out).toContain('与<Picture 1>保持一致');
+    // 不得残留中文序号(残留 = 模型寻址不到参考图)
+    expect(out).not.toMatch(/图\s*1/);
+  });
+
+  it('提示词完全没提参考图 → 补上游默认编辑指令 Edit <Picture 1>.', () => {
+    const out = rewritePictureAddressing(
+      '正面面部特写，必须纯白背景，大头照风格。',
+      editTpl,
+    );
+    expect(out.startsWith('Edit <Picture 1>. ')).toBe(true);
+    expect(out).toContain('正面面部特写，必须纯白背景，大头照风格。');
+  });
+
+  it('已含 <Picture N> 的提示词不被重复改写(幂等)', () => {
+    const p = '以 <Picture 1> 为参考，人物的头部轮廓必须与参考图保持一致。';
+    expect(rewritePictureAddressing(p, editTpl)).toBe(p);
+  });
+
+  it('方括号写法 [图片1] 也转成 <Picture 1>(与视频链路同口径)', () => {
+    const out = rewritePictureAddressing(
+      '参考 [图片1] 的服装生成三视图。',
+      editTpl,
+    );
+    expect(out).toBe('参考 <Picture 1> 的服装生成三视图。');
+  });
+
+  it('序号超出实际挂载张数 → 不改写(不造悬空的 <Picture N>)', () => {
+    const out = rewritePictureAddressing('参考图说明：图1与图2。', editTpl, 1);
+    expect(out).toContain('<Picture 1>');
+    expect(out).not.toContain('<Picture 2>');
+    expect(out).toContain('图2');
+  });
+
+  it('非目标路径逐字节不变:Qwen-Image-Edit(自然语言「图1」不动)', () => {
+    const p = '参考图说明：图1为该角色的头像。';
+    expect(rewritePictureAddressing(p, loadWorkflowTemplate('qwen-image-edit'))).toBe(p);
+  });
+
+  it('非目标路径逐字节不变:H3 文生图工作流', () => {
+    const p = '参考图说明：图1为该角色的头像。';
+    expect(rewritePictureAddressing(p, t2iTpl)).toBe(p);
   });
 });
 

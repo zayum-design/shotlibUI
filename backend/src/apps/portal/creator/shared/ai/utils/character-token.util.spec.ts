@@ -12,6 +12,7 @@
  */
 import {
   convertCharacterTokens,
+  normalizeSubjectMarkerColons,
   parseCharacterTokenBody,
   protectDialogueSegments,
   restoreDialogueSegments,
@@ -188,4 +189,29 @@ describe('stripMarkersInDialogue（存量脏对白自愈）', () => {
     expect(r.text).toContain('村妇甲');
   });
 
+});
+
+/**
+ * 主体标记冒号归一（2026-11-13）
+ *
+ * LLM 写 `【角色：名】`/`【道具：名】` 时用中文全角冒号，而解析链只认半角
+ * ⇒ 主体收不到、标记渲染不出来（道具主体丢失 + 分镜提示词只显示文字）。
+ */
+describe('normalizeSubjectMarkerColons', () => {
+  it('四种主体标记的全角冒号都归一成半角', () => {
+    const src = '【角色：程晨】走近，【场景：客厅】里，【道具：黄铜怀表】、【形象照：程晨-常规照】。';
+    expect(normalizeSubjectMarkerColons(src)).toBe(
+      '【角色:程晨】走近，【场景:客厅】里，【道具:黄铜怀表】、【形象照:程晨-常规照】。',
+    );
+  });
+
+  it('非主体标记不动（【分镜1 | 9s】/【图片2】）', () => {
+    const src = '【分镜1 | 9s】程晨说【图片2】';
+    expect(normalizeSubjectMarkerColons(src)).toBe(src);
+  });
+
+  it('半角冒号原样返回（幂等）', () => {
+    const src = '【道具:黄铜怀表】';
+    expect(normalizeSubjectMarkerColons(src)).toBe(src);
+  });
 });

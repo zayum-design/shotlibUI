@@ -2,9 +2,16 @@ import { Injectable } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
 import { BaseAdapter } from '@/shared/ai/domain/adapters/base.adapter';
+import {
+  createThinkTagSplitter,
+  UPSTREAM_SSE_IDLE_TIMEOUT_MS,
+} from '@/shared/ai/domain/adapters/base.adapter';
 import { UnifiedModelRequest } from '@/shared/ai/domain/types/unified-request.type';
 import { UnifiedModelResponse } from '@/shared/ai/domain/types/unified-response.type';
-import { AdapterConfig } from '@/shared/ai/domain/types/model-adapter.type';
+import {
+  AdapterConfig,
+  StreamProcessResult,
+} from '@/shared/ai/domain/types/model-adapter.type';
 import {
   HealthStatus,
   ModelCapability,
@@ -112,6 +119,12 @@ export class MiniMaxAdapter extends BaseAdapter {
     const startTime = Date.now();
     const modelId = request.modelId;
 
+    // 超时下限：输出预算已提到 131072（实际请求 max_tokens = 业务值 + 24000 推理缓冲，
+    // 可达 60000），按 MiniMax 约 100+ TPS 的出图速度，最坏生成时长约 10 分钟——
+    // 调用方的默认 10 分钟超时会先于截断触发，把「输出被截断」变成「请求超时」。
+    // 按 moonshot 适配器同类做法（流式下限 40 分钟）在厂商层抬到 20 分钟。
+    const timeout = Math.max(request.options?.timeout || 180000, 1200000);
+
     try {
       const body = this.transformRequest(request);
       const baseUrl =
@@ -120,7 +133,7 @@ export class MiniMaxAdapter extends BaseAdapter {
         'https://api.minimaxi.com/v1';
 
       this.logger.log(
-        `[MiniMaxAdapter] 请求开始 model=${body.model}, max_tokens=${body.max_tokens}, timeout=${request.options?.timeout || 180000}ms`,
+        `[MiniMaxAdapter] 请求开始 model=${body.model}, max_tokens=${body.max_tokens}, timeout=${timeout}ms`,
       );
 
       const fetchStartTime = Date.now();
@@ -133,7 +146,7 @@ export class MiniMaxAdapter extends BaseAdapter {
             Authorization: `Bearer ${this.apiKey}`,
           },
           body: JSON.stringify(body),
-          timeout: request.options?.timeout || 180000,
+          timeout,
         },
       );
       const fetchEndTime = Date.now();
@@ -163,10 +176,7 @@ export class MiniMaxAdapter extends BaseAdapter {
         `[MiniMaxAdapter] 请求失败 model=${modelId}, elapsed=${Date.now() - startTime}ms, error=${sanitizeErrorMessage(err.message)}`,
       );
       if (err.name === 'AbortError') {
-        throw new ModelTimeoutException(
-          modelId,
-          request.options?.timeout || 180000,
-        );
+        throw new ModelTimeoutException(modelId, timeout);
       }
       if (error instanceof ModelException) throw error;
       throw new ModelException(
@@ -175,6 +185,205 @@ export class MiniMaxAdapter extends BaseAdapter {
         500,
         true,
       );
+    }
+  }
+
+  /**
+   * 流式生成（OpenAI 兼容 SSE，MiniMax 协议）
+   *
+   * 覆写基类实现的原因（2026-11-14 稳定版事故）：
+   * 1. **可观测性**：基类 fetchStream 明确不记录流式响应体（api 日志 note:
+   *    "stream request (response body not logged)"）→ 上游中途断流时，
+   *    「断前吐了多少内容 / 最后一个事件是什么 / 距上一事件多久」全部无从查证。
+   *    稳定版连续 3 次在 ~240s 被上游断开，日志里只有一句「未收到流结束标记」。
+   *    本覆写记录流式统计（帧数 / 思考字数 / 正文字数 / 末事件类型与时刻 / 总时长），
+   *    并把诊断信息写进断流错误与每 60s 的进度日志。
+   * 2. **断流语义不变**：仍抛 UPSTREAM_STREAM_CUTOFF（可重试），
+   *    由基类 streamProcessWithResume 带着已产出内容续写——不把半截正文当成功。
+   *
+   * 其它语义与基类保持一致：reasoning_content 与内嵌 <think> 两种思考形态都分流，
+   * 空闲掐流沿用 UPSTREAM_SSE_IDLE_TIMEOUT_MS。
+   */
+  async *streamProcess(
+    request: UnifiedModelRequest,
+  ): AsyncGenerator<
+    { type: 'reasoning' | 'content'; delta: string },
+    StreamProcessResult,
+    undefined
+  > {
+    const body = this.transformRequest({
+      ...request,
+      parameters: { ...request.parameters, stream: true },
+    });
+    const baseUrl =
+      this.variantBaseUrlMap.get(request.modelId) ||
+      this.config.baseUrl ||
+      'https://api.minimaxi.com/v1';
+    const url = `${baseUrl}/chat/completions`;
+    const timeout = request.options?.timeout || 600000;
+
+    this.logger.log(
+      `[MiniMaxAdapter] 流式开始 model=${body.model}, max_tokens=${body.max_tokens}, reasoning_effort=${body.reasoning_effort ?? '未传(上游默认max)'}, timeout=${timeout}ms`,
+    );
+
+    const { response, done } = await this.fetchStream(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${this.getApiKey()}`,
+      },
+      body: JSON.stringify(body),
+      timeout,
+      abortSignal: request.options?.abortSignal,
+    });
+    if (!response.ok) {
+      done();
+      await this.handleHttpError(response);
+    }
+
+    const startedAt = Date.now();
+    let lastLogAt = Date.now();
+    // ===== 流式统计（只记字符数与事件类型，不记录正文内容）=====
+    let frameCount = 0;
+    let reasoningChars = 0;
+    let contentChars = 0;
+    let sawDone = false;
+    let finishReason: string | undefined;
+    let lastEventType = '(无事件)';
+    let lastEventAt = startedAt;
+
+    // 思考内嵌 <think> 的模型（M3 把思考塞在 content 里）→ 复用基类分流器
+    const splitter = createThinkTagSplitter();
+    const emitSplit = function* (
+      events: Array<{ type: 'reasoning' | 'content'; delta: string }>,
+    ): Generator<{ type: 'reasoning' | 'content'; delta: string }> {
+      for (const ev of events) {
+        if (ev.type === 'reasoning') reasoningChars += ev.delta.length;
+        else contentChars += ev.delta.length;
+        yield ev;
+      }
+    };
+
+    // 空闲掐流：单次 read 超过阈值无任何数据 → 判定上游停滞（与基类同阈值）
+    const idleRejectRef: { fn: (() => void) | null } = { fn: null };
+    const idlePromise = new Promise<never>((_, reject) => {
+      idleRejectRef.fn = () =>
+        reject(
+          new ModelException(
+            `上游模型流停滞超过${UPSTREAM_SSE_IDLE_TIMEOUT_MS / 1000}秒（网络中断或服务端挂起），请重试`,
+            'UPSTREAM_STREAM_STALL',
+            504,
+            true,
+          ),
+        );
+    });
+    idlePromise.catch(() => {});
+
+    try {
+      const reader = response.body?.getReader();
+      if (!reader) {
+        throw new ModelException(
+          'MiniMax 未返回可读响应流',
+          'MINIMAX_EMPTY_STREAM',
+          502,
+          true,
+        );
+      }
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      while (true) {
+        const idleTimer = setTimeout(
+          () => idleRejectRef.fn?.(),
+          UPSTREAM_SSE_IDLE_TIMEOUT_MS,
+        );
+        let readResult: ReadableStreamReadResult<Uint8Array>;
+        try {
+          readResult = await Promise.race([reader.read(), idlePromise]);
+        } finally {
+          clearTimeout(idleTimer);
+        }
+        const { done: streamDone, value } = readResult!;
+        if (streamDone) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop() || '';
+
+        for (const frame of frames) {
+          for (const line of frame.split('\n')) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith('data:')) continue;
+            const payload = trimmed.slice(5).trim();
+            if (!payload) continue;
+            if (payload === '[DONE]') {
+              sawDone = true;
+              lastEventType = '[DONE]';
+              lastEventAt = Date.now();
+              return { finishReason };
+            }
+            let chunk: any;
+            try {
+              chunk = JSON.parse(payload);
+            } catch {
+              continue;
+            }
+            frameCount++;
+            const choice = chunk?.choices?.[0];
+            const delta = choice?.delta;
+            const chunkFinish = choice?.finish_reason;
+            if (typeof chunkFinish === 'string' && chunkFinish) {
+              finishReason = chunkFinish;
+              lastEventType = `finish_reason=${chunkFinish}`;
+              lastEventAt = Date.now();
+            }
+            if (delta?.reasoning_content) {
+              lastEventType = 'reasoning_content';
+              lastEventAt = Date.now();
+              const text = String(delta.reasoning_content);
+              reasoningChars += text.length;
+              yield { type: 'reasoning', delta: text };
+            }
+            if (delta?.content) {
+              lastEventType = 'content';
+              lastEventAt = Date.now();
+              yield* emitSplit(splitter.push(String(delta.content)));
+            }
+          }
+        }
+
+        if (Date.now() - lastLogAt >= 60_000) {
+          lastLogAt = Date.now();
+          this.logger.log(
+            `[MiniMaxAdapter] 流式进行中 model=${request.modelId} elapsed=${Math.round((Date.now() - startedAt) / 1000)}s frames=${frameCount} reasoning=${reasoningChars}字符 content=${contentChars}字符 末事件=${lastEventType}`,
+          );
+        }
+      }
+
+      yield* emitSplit(splitter.flush());
+
+      // 上游关闭但未发结束标记：输出被截断（不当作成功）。
+      // 错误信息带完整诊断，便于定位「断在哪、断前吐了多少」。
+      if (!sawDone) {
+        const idleSinceLast = ((Date.now() - lastEventAt) / 1000).toFixed(1);
+        this.logger.error(
+          `[MiniMaxAdapter] 上游断流 model=${request.modelId} elapsed=${Math.round((Date.now() - startedAt) / 1000)}s frames=${frameCount} reasoning=${reasoningChars}字符 content=${contentChars}字符 末事件=${lastEventType}(距今${idleSinceLast}s) finish_reason=${finishReason ?? '无'}`,
+        );
+        throw new ModelException(
+          `上游连接中断（未收到流结束标记，输出已被截断）：已产出 思考${reasoningChars}字/正文${contentChars}字，` +
+            `末事件=${lastEventType}（距今${idleSinceLast}s），共${frameCount}帧，总时长${Math.round((Date.now() - startedAt) / 1000)}s。请重试`,
+          'UPSTREAM_STREAM_CUTOFF',
+          502,
+          true,
+        );
+      }
+
+      this.logger.log(
+        `[MiniMaxAdapter] 流式结束 model=${request.modelId} elapsed=${Math.round((Date.now() - startedAt) / 1000)}s frames=${frameCount} reasoning=${reasoningChars}字符 content=${contentChars}字符 finish_reason=${finishReason ?? '无'}`,
+      );
+      return { finishReason };
+    } finally {
+      done();
     }
   }
 

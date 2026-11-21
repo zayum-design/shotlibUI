@@ -35,6 +35,7 @@ export function buildGenerateAvatarRequestBody(
   episodeNumber?: number,
   referenceAvatarUrl?: string,
   overwriteAssetId?: string,
+  styleHint?: string,
 ): any {
   return {
     avatarPrompt,
@@ -47,6 +48,8 @@ export function buildGenerateAvatarRequestBody(
     referenceAvatarUrl,
     // 重新生成时携带旧资产 ID：新图覆盖写回同一存储地址（不产生新 URL）
     overwriteAssetId,
+    // 画风提示词（纯风格词）：后端拼在模板段之后、角色描述之前
+    styleHint,
   };
 }
 
@@ -63,6 +66,7 @@ export function buildGenerateCharacterViewsRequestBody(
   preview?: boolean,
   async?: boolean,
   episodeNumber?: number,
+  styleHint?: string,
 ): any {
   return {
     model,
@@ -74,6 +78,8 @@ export function buildGenerateCharacterViewsRequestBody(
     async,
     projectId: getProjectId(),
     episodeNumber,
+    // 画风提示词（纯风格词）：后端拼在模板段之后、角色描述之前
+    styleHint,
   };
 }
 
@@ -169,12 +175,13 @@ export async function generateAvatarApi(
   episodeNumber?: number,
   referenceAvatarUrl?: string,
   overwriteAssetId?: string,
+  styleHint?: string,
 ): Promise<ApiResponse<GenerateAvatarResponse>> {
   const url = buildUrl(API_ENDPOINTS.CHARACTER_AVATAR, { id: characterId });
 
   return apiRequest<ApiResponse<GenerateAvatarResponse>>(url, {
     method: 'POST',
-    body: buildGenerateAvatarRequestBody(avatarPrompt, model, globalPrompt, preview, async, episodeNumber, referenceAvatarUrl, overwriteAssetId),
+    body: buildGenerateAvatarRequestBody(avatarPrompt, model, globalPrompt, preview, async, episodeNumber, referenceAvatarUrl, overwriteAssetId, styleHint),
     timeout,
   });
 }
@@ -209,12 +216,13 @@ export async function generateCharacterViewsApi(
   preview?: boolean,
   async?: boolean,
   episodeNumber?: number,
+  styleHint?: string,
 ): Promise<ApiResponse<GenerateCharacterViewsResponse>> {
   const url = buildUrl(API_ENDPOINTS.CHARACTER_VIEWS, { id: characterId });
 
   return apiRequest<ApiResponse<GenerateCharacterViewsResponse>>(url, {
     method: 'POST',
-    body: buildGenerateCharacterViewsRequestBody(model, referenceAvatarUrl, globalPrompt, imagePrompt, aspectRatio, preview, async, episodeNumber),
+    body: buildGenerateCharacterViewsRequestBody(model, referenceAvatarUrl, globalPrompt, imagePrompt, aspectRatio, preview, async, episodeNumber, styleHint),
     timeout,
   });
 }
@@ -298,6 +306,8 @@ export interface GenerateCharacterPortraitRequest {
   model?: string;
   count?: number;
   globalPrompt?: string;
+  /** 画风提示词（纯风格词）：后端拼在模板段之后、角色描述之前 */
+  styleHint?: string;
   aspectRatio?: string;
   preview?: boolean;
   async?: boolean;

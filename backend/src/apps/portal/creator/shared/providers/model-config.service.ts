@@ -32,6 +32,20 @@ export interface VariantConfig {
   concurrent_limit?: number; // 同时运行任务数限制（视频/音乐模型）
   ipm?: number; // 每分钟图片数限制（图片模型）
   record_tokens?: boolean; // 是否记录厂商实际消耗的 tokens
+  /**
+   * 是否参与「主模型失败后的静默兜底」(默认 true)。
+   * false = 该变体不会被 ModelRouter 自动改派(仍可被前端显式选择)。
+   * 典型场景:本地推理模型速度特性与云端差异极大,云端失败后静默改派会让用户
+   * 遭遇「突然变慢/长时间挂起」的无感知降级——由厂商在各自 model.json 声明。
+   */
+  fallback?: boolean;
+  /**
+   * 该变体单次请求的最小时长预算（毫秒），缺省=不设下限。
+   * 用途：慢速模型（如本机 oMLX 推理，约 50 token/s）不被调用方的短超时过早掐断。
+   * 后端适配器按 max(调用方超时, 本值) 取实际超时下限（沿用 moonshot 的 40 分钟下限惯例）；
+   * 前端同步消费同一字段（+余量）作为该模型请求的前端超时上限。
+   */
+  requestTimeoutMs?: number;
   /** ComfyUI 变体专用:工作流模板 key(workflows/<key>.json) */
   workflow?: string;
   /**

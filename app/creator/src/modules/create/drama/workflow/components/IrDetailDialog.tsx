@@ -13,6 +13,7 @@ import { Modal, Input, Button, Spin, Image, message, Alert } from 'antd';
 import { RefreshCw } from 'lucide-react';
 import { fetchEpisodeIrDetailApi, type EpisodeIrDetail } from '@/modules/create/drama/workflow/api/episodeApi';
 import { renderVisualPrompt } from '@/modules/create/drama/workflow/utils/workflowUtils';
+import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import type { Character, Scene } from '@/shared/types/index';
 
@@ -84,6 +85,8 @@ export const IrDetailDialog: React.FC<IrDetailDialogProps> = ({
   const [detailLoadFailed, setDetailLoadFailed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [activeEntryId, setActiveEntryId] = useState<string | null>(null);
+  // 道具清单：渲染原始提示词里的【道具:名】标记用（2026-11-13）
+  const workflowProps = useWorkflowStore((state) => state.props);
   const detailRequestSeq = useRef(0);
   const activeTask = useTaskQueueStore((s) =>
     s.tasks.find((t) => t.id === activeEntryId),
@@ -187,7 +190,7 @@ export const IrDetailDialog: React.FC<IrDetailDialogProps> = ({
   const renderOriginal = (raw: string | null) => {
     if (!raw) return <ReadonlyPromptBlock text="(暂无原始提示词缓存)" />;
     const html = sanitizeHtml(
-      renderVisualPrompt(raw, characters, scenes, currentEpisodeNumber),
+      renderVisualPrompt(raw, characters, scenes, currentEpisodeNumber, workflowProps),
     );
     // 样式与 EpisodeShotListSection 分镜提示词块逐字对齐(仅去掉只读场景不需要的点击态)
     return (

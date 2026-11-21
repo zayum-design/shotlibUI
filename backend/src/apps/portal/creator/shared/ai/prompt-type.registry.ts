@@ -121,6 +121,9 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
   'drama/script-review': {
     description: '剧本校验审阅（含 AI 味检测维度 + 剧作手艺合同同源口径 + 创作模式叠加层）',
     sharedVars: {
+      // 导演核心协议：核查链必须看得到「对白容量口径」——
+      // 否则只能按模式密度判"够不够密"，看不出"写下了却装不进 15 秒片段"（成片念经的根因）。
+      directingCore: 'drama/shared/DIRECTING_CORE',
       scriptCraft: 'drama/shared/SCRIPT_CRAFT',
     },
     requiredVars: ['summary', 'characterList', 'modeGuide'],
@@ -228,6 +231,19 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
   'music/lyrics-generation': {
     description: '音乐歌词生成',
     requiredVars: ['prompt', 'style', 'mood'],
+  },
+  'music/drama-music-prompts': {
+    description:
+      '短剧音乐提示词生成（按配乐类型目录逐类产出 AI 音乐模型可用的提示词）',
+    requiredVars: [
+      'creationMode',
+      'genre',
+      'agentType',
+      'subStyle',
+      'artStyle',
+      'summary',
+      'types',
+    ],
   },
   'video/anti-ai-suffix': {
     description: '视频生成反 AI 味全局后缀',

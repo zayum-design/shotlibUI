@@ -5,7 +5,9 @@ import type { Character, Scene, Episode, Prop } from '@/shared/types/index';
 import { buildUrl, apiRequest, loggedFetch, API_ENDPOINTS } from '@/shared/config/api';
 import type { ApiResponse } from './types';
 import { consumeSseStream } from './scriptApi';
-import { filterCharacterPortraitsByEpisode, getCurrentProjectAspectRatio } from '../utils/workflowUtils';
+import { getCurrentProjectAspectRatio } from '../utils/workflowUtils';
+import { buildEpisodeAssetPayloads } from '../utils/episodeAssets';
+import { buildEpisodeOutlineText } from '../utils/episodeOutline';
 import { useWorkflowStore } from '../stores/workflowStore';
 import { useProjectStore } from '@/shared/stores/projectStore';
 
@@ -32,102 +34,15 @@ export interface GenerateEpisodesResponse {
 
 /**
  * 从 workflowStore 提取当前分集的事件分桶文本（事件密度防火墙）。
- * 无纲要数据时返回 undefined，后端模板条件块自动移除。
+ * 无纲要数据时返回 undefined，后端模板条件块自动移除）。
+ *
+ * ⚠️ 纯逻辑已抽到 `utils/episodeOutline.ts`（creator 与 pilot 共用同一份口径）。
  */
-function buildEpisodeOutlineText(episodeNumber?: number): string | undefined {
-  const outlines = useWorkflowStore.getState().episodeOutlines;
-  if (!Array.isArray(outlines) || outlines.length === 0) return undefined;
-  const outline =
-    outlines.find((o) => o.episodeNumber === episodeNumber) ?? outlines[0];
-  const buckets = outline?.eventBuckets;
-  if (!buckets) return undefined;
-  const lines: string[] = [];
-  const push = (label: string, items?: string[]) => {
-    if (Array.isArray(items) && items.length > 0) {
-      lines.push(`${label}:`);
-      items.forEach((e) => lines.push(`- ${e}`));
-    }
-  };
-  push('thisEpisode（本集可演事件）', buckets.thisEpisode);
-  push('reservedForLater（留待后续集，只可埋伏笔不得揭晓）', buckets.reservedForLater);
-  push('doNotShowYet（连暗示都不允许）', buckets.doNotShowYet);
-  return lines.length > 0 ? lines.join('\n') : undefined;
-}
-
-/**
- * 构建 LLM 资产清单（整集生成与单片段按简介重新生成共用）：
- * 1. 可选 activeIds 过滤（单片段重生成按当前分集 activeCharacterIds/activeSceneIds/activePropIds
- *    收窄清单，避免 LLM 引用其它分集资产；active 为空时回退全量）
- * 2. 按分集过滤形象照，避免引用其他分集的形象照
- * 3. 字段过滤（对齐后端 DTO）+形象照名附加进 description 供 AI 标注
- */
-export function buildEpisodeAssetPayloads(
-  characters: Character[],
-  scenes: Scene[],
-  props: Prop[] | undefined,
-  episodeNumber: number | undefined,
-  activeIds?: { characterIds?: string[]; sceneIds?: string[]; propIds?: string[] },
-) {
-  const characterSource =
-    activeIds?.characterIds?.length
-      ? characters.filter((c) => activeIds.characterIds!.includes(c.id))
-      : characters;
-  const sceneSource =
-    activeIds?.sceneIds?.length
-      ? scenes.filter((s) => activeIds.sceneIds!.includes(s.id))
-      : scenes;
-  const propSource =
-    activeIds?.propIds?.length
-      ? (props || []).filter((p) => activeIds.propIds!.includes(p.id))
-      : (props || []);
-
-  // 按分集过滤形象照，避免片段生成时引用其他分集的形象照
-  const episodeCharacters = episodeNumber !== undefined
-    ? filterCharacterPortraitsByEpisode(characterSource, episodeNumber)
-    : characterSource;
-
-  // 过滤字段，只保留后端 DTO 中定义的属性，避免 400 Bad Request
-  const filteredCharacters = episodeCharacters.map((c) => {
-    // 收集角色的形象照名称，附加到 description 中供 AI 参考；
-    // 无形象照的角色回退「多视图」托底照——凡出镜角色必须有照可标，
-    // LLM 按清单名标注【形象照:多视图】，解析层按名字回退 multiViewImages
-    const portraitNames = (c.fullBodyImages || [])
-      .filter((img: any) => img?.name && img?.imageUrl)
-      .map((img: any) => img.name);
-    const hasPortrait = portraitNames.length > 0;
-    if (!hasPortrait && (c.multiViewImages || []).some((img: any) => img?.imageUrl)) {
-      portraitNames.push('多视图');
-    }
-    const portraitInfo = portraitNames.length > 0
-      ? `\n可用形象照: ${portraitNames.join('、')}${hasPortrait ? '' : '(多视图托底)'}`
-      : '';
-    return {
-      id: c.id,
-      name: c.name,
-      description: (c.description || '') + portraitInfo,
-      // 年龄信息：帮助片段生成区分年龄阶段拆分角色
-      age: c.age != null ? String(c.age) : undefined,
-      avatarUrl: c.avatarImages?.[c.currentAvatarIndex || 0]?.imageUrl,
-      fullBodyUrl: c.multiViewImages?.[0]?.imageUrl,
-    };
-  });
-
-  const filteredScenes = sceneSource.map((s) => ({
-    id: s.id,
-    name: s.name,
-    description: s.description,
-    imageUrl: s.imageUrls?.[0],
-  }));
-
-  // 道具清单：分镜提示词通过【道具:名】标记引用，图片 URL 供参考图关联
-  const filteredProps = propSource.map((p) => ({
-    id: p.id,
-    name: p.name,
-    description: p.description,
-    imageUrl: p.resolvedImageUrls?.[0] || p.imageUrls?.[0],
-  }));
-
-  return { filteredCharacters, filteredScenes, filteredProps };
+function buildCurrentEpisodeOutlineText(episodeNumber?: number): string | undefined {
+  return buildEpisodeOutlineText(
+    useWorkflowStore.getState().episodeOutlines,
+    episodeNumber,
+  );
 }
 
 /**
@@ -149,6 +64,8 @@ export function buildGenerateEpisodesBody(
   maxEpisodeDuration: number | undefined,
   props: Prop[] | undefined,
   creationMode?: string,
+  batchIndex?: number,
+  prevBatchEnding?: string,
 ) {
   const { filteredCharacters, filteredScenes, filteredProps } =
     buildEpisodeAssetPayloads(characters, scenes, props, episodeNumber);
@@ -165,11 +82,14 @@ export function buildGenerateEpisodesBody(
     // 分集号：后端据此注入上集结尾状态（连续性锚点）
     episodeNumber,
     // 事件分桶：事件密度防火墙，防止提前表演未来情节
-    episodeOutline: buildEpisodeOutlineText(episodeNumber),
+    episodeOutline: buildCurrentEpisodeOutlineText(episodeNumber),
     // 片段时长上限(秒):15 或 30,30s 仅长片段模型(如 seedance2.5)支持
     maxEpisodeDuration,
     // 创作模式（项目级，step1 选择）：后端据此注入片段分解的模式叠加层（drama/story/mood）
     creationMode,
+    // 分批生成（2026-11-15）：0 = 本集第一批（后端注入上集结尾状态）；>0 = 注入上一批末片段的收尾画面
+    batchIndex,
+    prevBatchEnding,
     // 剧本类型（项目级，step1 选择）：后端据此注入片段分解的题材指引块
     // （不同题材 → 不同分镜：爽点/必备元素/节奏悬念/禁忌）。与创作模式同源取 store。
     genre: useWorkflowStore.getState().genre || undefined,
@@ -312,6 +232,8 @@ export async function generateEpisodesApi(
   maxEpisodeDuration?: number,
   props?: Prop[],
   creationMode?: string,
+  batchIndex?: number,
+  prevBatchEnding?: string,
 ): Promise<ApiResponse<GenerateEpisodesResponse>> {
   const url = buildUrl(API_ENDPOINTS.EPISODE_GENERATE);
 
@@ -319,7 +241,7 @@ export async function generateEpisodesApi(
     method: 'POST',
     // 整集片段生成耗时常超过默认 180s（不使用深度思考时无 SSE 保活），放宽到 10 分钟
     timeout: 10 * 60 * 1000,
-    body: buildGenerateEpisodesBody(script, characters, scenes, model, preview, async, episodeNumber, maxEpisodeDuration, props, creationMode),
+    body: buildGenerateEpisodesBody(script, characters, scenes, model, preview, async, episodeNumber, maxEpisodeDuration, props, creationMode, batchIndex, prevBatchEnding),
   });
 }
 
@@ -346,9 +268,11 @@ export async function generateEpisodesStreamApi(
   props: Prop[] | undefined,
   handlers: { onEvent: (ev: EpisodeStreamEvent) => void; onDone?: () => void; onError?: (err: Error) => void },
   creationMode?: string,
+  batchIndex?: number,
+  prevBatchEnding?: string,
 ): Promise<void> {
   try {
-    const body = buildGenerateEpisodesBody(script, characters, scenes, model, undefined, undefined, episodeNumber, maxEpisodeDuration, props, creationMode);
+    const body = buildGenerateEpisodesBody(script, characters, scenes, model, undefined, undefined, episodeNumber, maxEpisodeDuration, props, creationMode, batchIndex, prevBatchEnding);
     const res = await loggedFetch('/api/creator/episode/generate-stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -591,13 +515,71 @@ export async function preprocessMinimaxH3IrApi(
     referenceImageUrls?: string[];
     /** 手动重新优化:跳过已有缓存,按当前完整参数强制重跑 */
     reprocess?: boolean;
+    /** 只查缓存不优化:返回 cached/stale/absent(不触发模型调用) */
+    checkOnly?: boolean;
   },
-): Promise<ApiResponse<{ status: 'cached' | 'processing' | 'skipped' }>> {
+): Promise<
+  ApiResponse<{
+    status: 'cached' | 'processing' | 'skipped' | 'stale' | 'absent';
+    reason?: string;
+    diff?: { summary: string; at: number; oldHead: string; newHead: string };
+  }>
+> {
   const url = buildUrl(API_ENDPOINTS.EPISODE_MINIMAXH3_IR_PREPROCESS, { id: episodeId });
 
-  return apiRequest<ApiResponse<{ status: 'cached' | 'processing' | 'skipped' }>>(url, {
+  return apiRequest<
+    ApiResponse<{
+      status: 'cached' | 'processing' | 'skipped' | 'stale' | 'absent';
+      reason?: string;
+      diff?: { summary: string; at: number; oldHead: string; newHead: string };
+    }>
+  >(url, {
     method: 'POST',
     body: { ...body, projectId: getProjectId() },
+  });
+}
+
+/**
+ * POST /api/creator/episode/minimaxh3-ir/check-cache
+ * 批量查询片段的 IR 缓存是否仍有效(只读,不触发优化)
+ *
+ * 走批量而不是逐片段单查:全局限流 100 次/分钟,17 段批量逐个查会连同
+ * 预热/提交/轮询一起撞限(429 → 前端静默降级回旧口径 → 老问题复发)。
+ */
+export async function checkMinimaxH3IrCacheBatchApi(
+  items: Array<{
+    episodeId: string;
+    videoPrompt: string;
+    model?: string;
+    duration?: number;
+    ratio?: string;
+    firstFrameUrl?: string;
+    lastFrameUrl?: string;
+    referenceImageUrls?: string[];
+  }>,
+): Promise<
+  ApiResponse<{
+    results: Array<{
+      episodeId: string;
+      status: 'cached' | 'stale' | 'absent';
+      reason?: string;
+      diff?: { summary: string; at: number; oldHead: string; newHead: string };
+    }>;
+  }>
+> {
+  const url = buildUrl(API_ENDPOINTS.EPISODE_MINIMAXH3_IR_CHECK_CACHE, {});
+  return apiRequest<
+    ApiResponse<{
+      results: Array<{
+        episodeId: string;
+        status: 'cached' | 'stale' | 'absent';
+        reason?: string;
+        diff?: { summary: string; at: number; oldHead: string; newHead: string };
+      }>;
+    }>
+  >(url, {
+    method: 'POST',
+    body: { items, projectId: getProjectId() },
   });
 }
 

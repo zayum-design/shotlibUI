@@ -11,6 +11,7 @@
 | `aliyun` | 阿里云 | 图片/视频生成模型（万相、千问、Z-Image、HappyHorse） |
 | `suno` | Suno AI | 音乐生成模型 |
 | `nano-banana` | Nano Banana | 图片生成模型 |
+| `omlx` | oMLX 本地推理 | 本机 oMLX 推理服务（Anthropic Messages 兼容协议），文本模型 |
 
 ## model.json 结构
 
@@ -58,7 +59,11 @@
 | `rpm` | 变体 | 该模型每分钟最大请求数 |
 | `async` | 变体 | 是否异步任务（需轮询结果） |
 | `supports` | 变体 | 能力标记，如是否支持图生图、文生视频等 |
+| `fallback` | 变体 | 是否参与「主模型失败后的静默兜底」（默认 `true`）。`false` = 不会被 ModelRouter 自动改派，仍可被前端显式选择。典型场景：本地推理模型速度特性与云端差异极大，静默改派会让用户遭遇无感知的长时间挂起 |
+| `requestTimeoutMs` | 变体 | 该变体单次请求的**最小时长预算**（毫秒），缺省=不设下限。后端适配器按 `max(调用方超时, 本值)` 取实际超时下限；前端同步消费同一字段（+5 分钟余量）放大该模型的请求超时。典型场景：本机 oMLX 推理约 50 token/s，生成整集剧本需十分钟级，沿用 10/40 分钟默认超时会提前掐断 |
 | `duration` | 变体 | 视频/音乐时长范围 `{ min, max, default }` |
+| `maxOutputTokens` | 变体 | **自设**的单次输出上限（毫秒/token），非厂商限制。口径=**思考+正文合计**（推理模型的 reasoning_content 计入该预算）。⚠️ 若它小于 `业务 maxTokens + config.reasoningTokenBuffer`，附加的推理预算会被静默吃掉（思考吃满预算→正文 0 字，2026-11-14 稳定版事故：minimaxi 32768 封顶使 24000 推理缓冲从未生效，厂商实测上限为 524288）|
+| `reasoningEffort` | 变体 | 推理模型的思考深度档位（MiniMax：low/medium/high/xhigh/max）。⚠️ **省略=上游默认 max**（minimaxi 的 `supports.effort_default` 即 max）→ 未约束的推理链会耗尽输出预算导致正文为空/JSON 截断。凡是 reasoning 变体都应显式配置 |
 | `config.apiKeyEnv` | 厂商 | API Key 对应的环境变量名 |
 
 ## 适配器初始化规范

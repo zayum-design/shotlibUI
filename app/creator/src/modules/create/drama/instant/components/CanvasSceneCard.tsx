@@ -36,6 +36,7 @@ import { removeRefTagByUrl } from '@/modules/create/generate/refTagUtils';
 import { uploadFile } from '@/shared/utils/upload';
 import type { ShotReferenceAsset } from '@/shared/types/index';
 import type { UserMaterialItem } from '@/shared/api/userMaterialApi';
+import { supportsFirstLastFrameVideo } from '@/shared/utils/videoModelCapability';
 
 interface CanvasSceneCardProps {
   item: CanvasItem;
@@ -338,7 +339,7 @@ export const CanvasSceneCard: React.FC<CanvasSceneCardProps> = ({
       if (currentMode === 'reference_image') {
         return m.supports?.reference_image === true;
       }
-      return m.supports?.first_frame === true && m.supports?.last_frame === true;
+      return supportsFirstLastFrameVideo(m.supports);
     });
   }, [videoModels, currentMode, maxShotDuration]);
 

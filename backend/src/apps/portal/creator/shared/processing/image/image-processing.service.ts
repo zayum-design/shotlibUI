@@ -43,9 +43,15 @@ export class ImageProcessingService {
       operation: this.mapOperation(type),
       input: {
         text: data.prompt,
+        // 参考图收集：**空数组不算「有参考图」**（[] 是 truthy，
+        // 会把单张 referenceImage 顶掉 ⇒ 参考图根本没进模型请求）。
+        // 口径：多张列表非空用多张，否则回退单张。
         imageUrls:
-          data.referenceImages ||
-          (data.referenceImage ? [data.referenceImage] : undefined),
+          data.referenceImages && data.referenceImages.length > 0
+            ? data.referenceImages
+            : data.referenceImage
+              ? [data.referenceImage]
+              : undefined,
       },
       parameters: {
         ...parameters,

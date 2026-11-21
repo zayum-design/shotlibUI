@@ -1181,6 +1181,11 @@ export class ScriptsController {
           summary: body.summary,
           requirement: body.requirement,
           audiences: body.audiences,
+          // 创作模式（2026-11-16 补齐）：审阅/修改链按本模式口径判，
+          // 此前异步路径没带 ⇒ 模式叠加层回落 drama ⇒ story/mood 项目被套付费短剧标准
+          creationMode: body.creationMode,
+          // 角色清单：第 15 项「角色清单覆盖检测」的输入（此前异步路径没带 ⇒ 检测整体失效）
+          characters: body.characters,
         },
         { jobId: randomUUID() },
       );

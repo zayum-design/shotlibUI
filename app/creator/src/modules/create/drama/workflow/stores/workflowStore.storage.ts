@@ -24,7 +24,7 @@ import type { WorkflowState } from './workflowStore';
  */
 export const PROJECT_DATA_FIELDS = [
   'agentType', 'artStyle', 'artStylePromptHint', 'subStyle', 'subStyleHint', 'skills', 'genre', 'creationMode',
-  'textModel', 'imageModel', 'videoModel', 'episodeMaxDuration', 'audioAssets',
+  'textModel', 'imageModel', 'videoModel', 'episodeMaxDuration', 'audioAssets', 'musicPrompts',
   'sceneModel', 'eraModel', 'voiceModel',
   'era', 'relationshipNetwork',
 ] as const;
@@ -64,6 +64,17 @@ export function extractEpisodeData(state: WorkflowState, episodeNumberOverride?:
       continue;
     }
     data[key] = (state as any)[key];
+  }
+  // 片段写入意图（2026-11-15）：
+  // 后端把「episodes 为空数组」解释为**物理删除该集全部片段**，而前端在
+  // 「加载未完成 / 载荷写错分集行」等异常态下也会短暂持有空数组——一次这样的
+  // 保存即可让整集片段永久消失（生产事故：第1集 12 个片段被删）。
+  // 只有「用户明确重新生成/重置」置起的 episodesClearRequest 才允许清空服务端片段；
+  // 其余空数组一律不带意图 → 后端按 keep 处理（保留既有片段）。
+  // 附注：episodes 非空时永远不带 clear（避免「带着新片段却被判为清空」）。
+  const episodesLen = Array.isArray(data.episodes) ? data.episodes.length : 0;
+  if (episodesLen === 0 && (state as any).episodesClearRequest === true) {
+    data.episodesIntent = 'clear';
   }
   // 清理 episodes 中的 loading 状态
   if (data.episodes && Array.isArray(data.episodes)) {
@@ -196,6 +207,104 @@ export async function saveScriptToStorage(projectId: string, episodeNumber: numb
 // ========== 缓存读取 ==========
 
 /**
+ * 「刚被删除的分集」墓碑表
+ *
+ * 存在 localStorage（跨标签页共享），记录 `{ [分集号]: 删除时刻 }`。
+ *
+ * 两个用途：
+ * 1. beforeunload 回写跳过：删除流程有几百毫秒异步窗口（后端删除 → 清缓存 →
+ *    重新加载上一集），期间 store 的 currentEpisodeNumber 仍指向被删分集，
+ *    此时关页/刷新会把旧数据写回缓存（删了又活）。
+ * 2. 阻止「删除后复活」：分集删除后它的 episodeId 会从分集清单里移除，
+ *    于是任何一次针对该分集的保存都会走 ensureDramaEpisode 兜底路径 ——
+ *    而那个接口会在后端**把刚删掉的分集重新建出来**（其它标签页若仍停在
+ *    被删分集上，它的自动保存就会触发）。墓碑让兜底路径识别出「这是被删的分集」，
+ *    拒绝重建。
+ *
+ * 两处用途的有效期不同：回写跳过只需覆盖删除窗口（秒级），
+ * 阻止复活要覆盖「用户可能还停在那个分集上」的时长（分钟级）。
+ */
+const DELETED_MARK_TTL_MS = 60_000;
+/** 阻止复活的墓碑有效期（30 分钟） */
+export const DELETED_TOMBSTONE_TTL_MS = 30 * 60 * 1000;
+
+const tombstoneKey = (projectId: string): string =>
+  `shotlib_deleted_episodes_${projectId}`;
+
+/** 读取墓碑表 */
+function readTombstones(projectId: string): Record<string, number> {
+  try {
+    const raw = userStorage.getItem(tombstoneKey(projectId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/** 登记「该分集刚被删除」（跨标签页共享） */
+export function markEpisodeDeleted(projectId: string, episodeNumber: number): void {
+  try {
+    const marks = readTombstones(projectId);
+    marks[String(episodeNumber)] = Date.now();
+    userStorage.setItem(tombstoneKey(projectId), JSON.stringify(marks));
+  } catch (e) {
+    console.warn('[markEpisodeDeleted] 写入删除墓碑失败:', e);
+  }
+}
+
+/**
+ * 解除「该分集刚被删除」标记
+ *
+ * 必须在新建同号分集后调用：新建的同号分集不是「已删除」，
+ * 否则 beforeunload 会跳过它的缓存回写（刷新后新分集数据丢失）。
+ */
+export function unmarkEpisodeDeleted(projectId: string, episodeNumber: number): void {
+  try {
+    const marks = readTombstones(projectId);
+    delete marks[String(episodeNumber)];
+    userStorage.setItem(tombstoneKey(projectId), JSON.stringify(marks));
+  } catch (e) {
+    console.warn('[unmarkEpisodeDeleted] 清除删除墓碑失败:', e);
+  }
+}
+
+/** 该分集是否在墓碑期（beforeunload 回写据此跳过） */
+export function isEpisodeRecentlyDeleted(
+  projectId: string,
+  episodeNumber: number,
+): boolean {
+  const at = readTombstones(projectId)[String(episodeNumber)];
+  if (typeof at !== 'number') return false;
+  return Date.now() - at < DELETED_MARK_TTL_MS;
+}
+
+/**
+ * 该分集是否被删除过且仍在墓碑期（ensureDramaEpisode 据此拒绝重建）
+ *
+ * 用更长的有效期（30 分钟）：其它标签页可能在被删分集上停留/自动保存一段时间，
+ * 这段时间内任何一次保存都不能把该分集在后端重建出来。
+ */
+export function isEpisodeTombstoned(
+  projectId: string,
+  episodeNumber: number,
+): boolean {
+  const at = readTombstones(projectId)[String(episodeNumber)];
+  if (typeof at !== 'number') return false;
+  return Date.now() - at < DELETED_TOMBSTONE_TTL_MS;
+}
+
+/**
+ * 本标签页标识（跨标签页广播用）
+ *
+ * 派发「分集已删除」广播时带上它，接收端据此跳过自己派发的事件——
+ * 否则删除方会处理自己的广播，与删除流程并发地重写分集清单
+ * （把 currentEpisode 写回被删的分集号）。
+ */
+export const WORKFLOW_TAB_ID = `tab_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
+/**
  * 清除某分集的全部本地缓存（IndexedDB + localStorage 双写存储）。
  * 删除分集、或分集号被复用（删除后新建同号分集）前必须调用——
  * 否则旧分集的缓存（片段/活跃ID/剧本/梗概）会借「缓存先加载、后端缺失键不覆盖」的机制复活。
@@ -208,7 +317,9 @@ export async function clearEpisodeStorage(projectId: string, episodeNumber: numb
   ];
   for (const key of keys) {
     try {
-      await idbStorage.removeItem(key);
+      // removeItemAll：连同 guest 前缀副本一起删（getItem 有 guest 回退，
+      // 只删当前用户前缀会让登出态写入的旧分集数据在登录后复活）
+      await idbStorage.removeItemAll(key);
     } catch (e) {
       console.warn(`[clearEpisodeStorage] IndexedDB 清除失败 ${key}:`, e);
     }
@@ -217,6 +328,25 @@ export async function clearEpisodeStorage(projectId: string, episodeNumber: numb
     } catch (e) {
       console.warn(`[clearEpisodeStorage] localStorage 清除失败 ${key}:`, e);
     }
+  }
+  // 清除分集列表里的 id 映射：残留的 episodeIdMap[本集号] 会让
+  // loadWorkflowFromServer 直接拿旧 episodeId 去请求（已删除→404→整集数据空），
+  // 也让 saveEpisodeData 把新分集的数据写进已删除的分集。
+  // 只删 id 映射、不动 episodes 列表（列表=分集 tab，由删除/新建流程自行维护）。
+  try {
+    const listKey = `shotlib_episode_list_${projectId}`;
+    const raw = userStorage.getItem(listKey);
+    if (raw) {
+      const info = JSON.parse(raw);
+      if (info?.episodeIdMap && info.episodeIdMap[episodeNumber] !== undefined) {
+        const nextIdMap = { ...info.episodeIdMap };
+        delete nextIdMap[episodeNumber];
+        userStorage.setItem(listKey, JSON.stringify({ ...info, episodeIdMap: nextIdMap }));
+        console.log(`[clearEpisodeStorage] 已清除分集列表中的 episodeIdMap[${episodeNumber}]`);
+      }
+    }
+  } catch (e) {
+    console.warn('[clearEpisodeStorage] 清除分集列表 id 映射失败:', e);
   }
 }
 
@@ -299,8 +429,35 @@ export async function loadWorkflowFromCache(
 
   // 分集级字段
   if (episode) {
-    for (const key of EPISODE_DATA_FIELDS) {
-      if (episode[key] !== undefined) result[key] = episode[key];
+    // 缓存归属校验（2026-11-15）：缓存里记录了「这份数据属于第几集」。
+    // 归属与请求的分集号不符 → 缓存已被串集污染（历史 bug：切集窗口期把 A 集
+    // 载荷写进 B 集的缓存键），必须整段丢弃，否则会把别的集的载荷当成
+    // 本集数据载入 store（再经自动保存写回服务端行）。
+    const cachedOwner = (episode as any).episodeDataOwner;
+    if (typeof cachedOwner === 'number' && cachedOwner !== episodeNumber) {
+      console.error(
+        `[loadWorkflowFromCache] 第${episodeNumber}集的缓存归属为第${cachedOwner}集（串集污染），已丢弃该缓存`,
+      );
+      // 丢弃后必须把分集级字段显式置空：否则调用方 setState 时这些键不在载荷里，
+      // store 会**保留上一集的残留**（topic/summary/活跃ID/片段），
+      // 形成「指针是本集、数据是别集」的错配态 → 随后的自动保存会写错行。
+      result.currentStep = 0;
+      result.topic = '';
+      result.summary = '';
+      result.previousEpisodeScript = '';
+      result.previousEpisodeSummary = '';
+      result.previousEpisodeFragments = [];
+      result.episodes = [];
+      result.isEnding = false;
+      result.isSimplifiedMode = episodeNumber !== 1;
+      result.activeCharacterIds = [];
+      result.activeSceneIds = [];
+      result.activePropIds = [];
+      result.composedVideoUrl = '';
+    } else {
+      for (const key of EPISODE_DATA_FIELDS) {
+        if (episode[key] !== undefined) result[key] = episode[key];
+      }
     }
   }
 

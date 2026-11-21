@@ -14,6 +14,8 @@ export interface GenerateAvatarBody {
   avatarPrompt: string;
   model?: string;
   globalPrompt?: string;
+  /** 画风提示词（纯风格词）：后端拼在模板段之后、角色描述之前 */
+  styleHint?: string;
   /** 参考头像 URL（年龄阶段拆分角色跨阶段参考用） */
   referenceAvatarUrl?: string;
   /** 角色头像属于项目级资产（episode_number=0），跨集统一 */
@@ -50,6 +52,8 @@ export interface GenerateCharacterViewsBody {
   referenceAvatarUrl?: string;
   model?: string;
   globalPrompt?: string;
+  /** 画风提示词（纯风格词）：后端拼在模板段之后、角色描述之前 */
+  styleHint?: string;
   imagePrompt?: string;
   /** 尺寸业务语义直传（厂商层解析 size），如 '16:9' */
   aspectRatio?: string;
@@ -88,6 +92,8 @@ export interface GenerateCharacterPortraitBody {
   model?: string;
   count?: number;
   globalPrompt?: string;
+  /** 画风提示词（纯风格词）：后端拼在模板段之后、角色描述之前 */
+  styleHint?: string;
   aspectRatio?: string;
   episodeNumber?: number;
   projectId?: string;

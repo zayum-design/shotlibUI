@@ -11,6 +11,7 @@ import {
   MOOD_TYPES,
 } from '@/shared/types/index';
 import { buildUrl } from '@/shared/config/api';
+import { checkShotDialogueTiming, formatDialogueTimingWarning } from '@/modules/create/drama/workflow/utils/dialogueTiming';
 
 // ============================================================
 // 供应商格式化器注册（扩展时在此追加，不硬编码 if/else）
@@ -345,6 +346,15 @@ export function buildUniversalReferenceRequest(params: {
   }
 
   const totalDuration = shots.reduce((sum, s) => sum + s.duration, 0);
+  // 对白时长体检(2026-11-15)：即时短剧同样有对白，台词装不进分镜时长 ⇒ 成片念经。
+  // 只告警不改时长（口径与 creator 的 drama 链同源，见 utils/dialogueTiming.ts）。
+  const timingWarning = formatDialogueTimingWarning(
+    checkShotDialogueTiming(shots, (characters || []).map((c: any) => c?.name).filter(Boolean)),
+    '本片段',
+  );
+  if (timingWarning) {
+    console.warn(`[instant] ${timingWarning}`);
+  }
   const curCfg = videoModels.find((m) => m.id === model);
   let refModel = model || videoModels.find((m) => m.type === 'video')?.id || '';
   if (!curCfg?.supports?.reference_image) {

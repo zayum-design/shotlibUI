@@ -192,19 +192,30 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
           });
           if (episodeRes.success && episodeRes.data?.id) {
             console.log(`[projectStore] 自动创建第1集成功: ${episodeRes.data.id}`);
-            // 保存 episodeId 到 localStorage，供 WorkflowPage 使用
+            // 保存 episodeId 到缓存，供 WorkflowPage 使用。
+            // ★ 必须用 userStorage（带用户前缀 sl_u{uid}_）：所有读取方
+            //   （useEpisodeManager.getProjectEpisodeInfo / sync.load / sync.save）
+            //   都用 userStorage 读同一个键名，此前这里写的是裸 localStorage
+            //   → 写进了另一把钥匙，谁也读不到（死代码）。
             const key = `shotlib_episode_list_${id}`;
             const existing = (() => {
               try {
-                const raw = localStorage.getItem(key);
+                const raw = userStorage.getItem(key);
                 return raw ? JSON.parse(raw) : null;
               } catch { return null; }
             })();
-            localStorage.setItem(key, JSON.stringify({
-              episodes: [1],
-              currentEpisode: 1,
-              episodeIdMap: { 1: episodeRes.data.id },
+            // 合并顺序：新建的 idMap 在前、既有映射在后（既有映射优先），
+            // 避免 `...existing` 把刚建的第 1 集 id 用旧值覆盖掉
+            userStorage.setItem(key, JSON.stringify({
               ...existing,
+              episodes: Array.from(
+                new Set<number>([1, ...((existing?.episodes as number[]) || [])]),
+              ).sort((a, b) => a - b),
+              currentEpisode: existing?.currentEpisode ?? 1,
+              episodeIdMap: {
+                1: episodeRes.data.id,
+                ...((existing?.episodeIdMap as Record<string, string>) || {}),
+              },
             }));
           }
         } catch (epErr) {

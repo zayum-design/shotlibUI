@@ -386,6 +386,19 @@ export class CloudStorageService {
       webp: 'image/webp',
       json: 'application/json',
       txt: 'text/plain',
+      // 音频:缺了会落 application/octet-stream → 浏览器不当音频解码
+      //（表现为「播放 1 秒杂音 / 时长读不出来 / 直接下载）
+      mp3: 'audio/mpeg',
+      flac: 'audio/flac',
+      wav: 'audio/wav',
+      ogg: 'audio/ogg',
+      opus: 'audio/opus',
+      m4a: 'audio/mp4',
+      aac: 'audio/aac',
+      // 视频
+      mp4: 'video/mp4',
+      webm: 'video/webm',
+      mov: 'video/quicktime',
     };
     return map[ext || ''] || 'application/octet-stream';
   }

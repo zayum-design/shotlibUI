@@ -6,6 +6,7 @@ import ModelSelect from './ModelSelect'
 import { parseScriptApi } from '@/modules/create/drama/pilot/api/scriptApi'
 import type { ParseScriptData } from '@/modules/create/drama/pilot/api/scriptApi'
 import type { Character, Prop, Scene } from '@/modules/create/drama/pilot/contracts/types'
+import type { EpisodeOutline } from '@/modules/create/drama/workflow/utils/episodeOutline'
 
 /**
  * 步骤5：剧本分解（确认门 = 结果确认后才落库）
@@ -24,9 +25,38 @@ export default function StepParse() {
   const [saving, setSaving] = useState(false)
   const hasResult = characters.length > 0
 
-  /** 缺 id 的实体补 UUID（后端旧模板可能不带 id） */
-  function ensureId<T extends { id?: string }>(list: T[] | undefined): (T & { id: string })[] {
-    return (list ?? []).map((item) => ({ ...item, id: item.id || crypto.randomUUID() }))
+  /**
+   * 解析产出的实体 id **统一替换为 UUID**（与 creator 同口径）。
+   *
+   * 为什么必须替换而不是「缺了才补」：
+   * ① 后端 `creator_drama_project_assets.id` 是 `@IsUUID()` ⇒ LLM 返回的
+   *    `char-xxx` / `scene-xxx` 会让步骤 5-8 的落库**直接 400**；
+   * ② 替换后必须同步改写关系网里的角色 id 引用，否则关系网指向已失效的 id ⇒ 关系网空。
+   *
+   * @param charIdMap 老 id → 新 UUID 的映射（关系网改写要用，与本函数产出严格同源）
+   */
+  function ensureId<T extends { id?: string }>(
+    list: T[] | undefined,
+    charIdMap?: Map<string, string>,
+  ): (T & { id: string })[] {
+    return (list ?? []).map((item) => {
+      const newId = crypto.randomUUID()
+      if (charIdMap && item?.id) charIdMap.set(item.id, newId)
+      return { ...item, id: newId }
+    })
+  }
+
+  /** 关系网角色 id 引用改写：老 id（char-xxx）→ 新 UUID（映射表必须与 ensureId 同源） */
+  function remapRelationshipNetwork(network: any, charIdMap: Map<string, string>) {
+    if (!network?.relationships) return network ?? null
+    return {
+      ...network,
+      relationships: network.relationships.map((rel: any) => ({
+        ...rel,
+        fromCharacterId: charIdMap.get(rel.fromCharacterId) || rel.fromCharacterId,
+        toCharacterId: charIdMap.get(rel.toCharacterId) || rel.toCharacterId,
+      })),
+    }
   }
 
   const handleParse = async () => {
@@ -62,12 +92,18 @@ export default function StepParse() {
           async: true,
         }),
       })
+      // 角色 id 映射表（老 id → 新 UUID）：角色与关系网必须用同一份，否则关系网引用失效
+      const charIdMap = new Map<string, string>()
       const parsed = {
-        characters: ensureId(data?.characters) as Character[],
+        characters: ensureId(data?.characters, charIdMap) as Character[],
         scenes: ensureId(data?.scenes) as Scene[],
         props: ensureId(data?.props) as Prop[],
         era: data?.era ?? null,
-        relationshipNetwork: data?.relationshipNetwork ?? null,
+        // 关系网里的角色 id 引用同步改写（老 id → 新 UUID），否则关系网指向已失效 id
+        relationshipNetwork: remapRelationshipNetwork(data?.relationshipNetwork, charIdMap),
+        // 分集纲要（事件分桶）：注入片段分解提示词 = 事件密度防火墙
+        // （本集可演事件 / 留待后续集 / 连暗示都不允许）——此前 pilot 直接丢弃 ⇒ 防火墙失效
+        episodeOutlines: (Array.isArray(data?.episodeOutlines) ? data!.episodeOutlines : []) as EpisodeOutline[],
       }
       console.log('[pilot-step-5] 分解完成:', {
         characters: parsed.characters.length,
@@ -75,6 +111,7 @@ export default function StepParse() {
         props: parsed.props.length,
         hasEra: !!parsed.era,
         hasNetwork: !!parsed.relationshipNetwork,
+        outlines: parsed.episodeOutlines.length,
       })
       setParseResult(parsed)
       message.success('剧本分解完成')

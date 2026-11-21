@@ -50,6 +50,8 @@ interface ShotEditModalProps {
   setShotReferenceAssets: (assets: ShotReferenceAsset[]) => void;
 
   characters: Character[];
+  /** 当前分集号：同名形象照跨集共存时按「名字 + 分集」定位（透传给提示词编辑器） */
+  currentEpisodeNumber?: number;
   scenes: Scene[];
   /** 道具伪资产（仅用于 ! 下拉引用，不出现在参考附件缩略图与上传管理中） */
   propAssets?: ShotReferenceAsset[];
@@ -85,6 +87,7 @@ export const ShotEditModal: React.FC<ShotEditModalProps> = ({
   shotReferenceAssets,
   setShotReferenceAssets,
   characters,
+  currentEpisodeNumber,
   scenes,
   propAssets = [],
   onSave,
@@ -339,6 +342,7 @@ export const ShotEditModal: React.FC<ShotEditModalProps> = ({
                 value={shotPrompt}
                 onChange={setShotPrompt}
                 characters={characters}
+              currentEpisodeNumber={currentEpisodeNumber}
                 scenes={scenes}
                 referenceAssets={editorReferenceAssets}
                 placeholder="描述此分镜的具体内容、动作、表情等，输入 @ 插入角色，输入 # 插入场景..."
@@ -357,6 +361,7 @@ export const ShotEditModal: React.FC<ShotEditModalProps> = ({
                 value={shotReferencePrompt}
                 onChange={setShotReferencePrompt}
                 characters={characters}
+              currentEpisodeNumber={currentEpisodeNumber}
                 scenes={scenes}
                 referenceAssets={editorReferenceAssets}
                 placeholder="描述分镜的静态定格画面（无运镜）。留空则使用分镜提示词..."

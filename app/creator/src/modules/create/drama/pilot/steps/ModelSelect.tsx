@@ -1,6 +1,7 @@
 import { Select, Space, Tag } from 'antd'
 import { usePilotStore } from '@/modules/create/drama/pilot/persistence/projectStore'
 import type { ModelInfo } from '@/modules/create/drama/pilot/contracts/types'
+import { supportsFirstFrameVideo } from '@/shared/utils/videoModelCapability';
 
 /**
  * 步骤级模型选择器：每一步可选对应类型（文本/图片/视频）的生成模型。
@@ -22,7 +23,7 @@ export default function ModelSelect(props: {
       {m.reasoning && <Tag color="geekblue">深度思考</Tag>}
       {props.kind === 'video' && m.supports?.reference_image && <Tag color="blue">参考图</Tag>}
       {props.kind === 'video' && m.supports?.context_ir && <Tag color="purple">IR</Tag>}
-      {props.kind === 'video' && m.supports?.first_frame && <Tag>首帧</Tag>}
+      {props.kind === 'video' && supportsFirstFrameVideo(m.supports) && <Tag>首帧</Tag>}
     </>
   )
 

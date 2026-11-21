@@ -7,7 +7,9 @@ import {
   buildGenerateCharacterPortraitRequestBody,
 } from '../api/characterApi';
 import { saveWorkflowStateToLocal, syncEpisodePromptImages, withStyleGlobalPrompt } from '../utils/workflowUtils';
+import { resolvePurposeImageModel } from '../utils/imageModelSelection';
 import { MAX_PORTRAITS_PER_CHARACTER } from '@/shared/types/index';
+import { isPortraitOfEpisode } from '../utils/portraitSlots';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
@@ -77,6 +79,15 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
         }
       }
 
+      // 头像 = 文生图口径：解析出实际生效的模型（显式传入 → avatarModel → 通用 model → 首个可用文生图模型）
+      const effectiveModel = resolvePurposeImageModel(
+        get().imageModels,
+        'avatar',
+        model,
+        character.avatarModel,
+        character.model,
+      );
+
       const doGenerate = async () => {
         set((state) => ({
           characters: state.characters.map((c) =>
@@ -84,13 +95,13 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           ),
         }));
         const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
-        const taskId = addTask({ type: 'character-avatar', name: `生成角色头像: ${character.name}`, status: 'running', prompt: avatarPromptWithStyle, modelVariant: model || character.model, metadata: { kind: 'character-avatar', characterId } });
+        const taskId = addTask({ type: 'character-avatar', name: `生成角色头像: ${character.name}`, status: 'running', prompt: avatarPromptWithStyle, modelVariant: effectiveModel, metadata: { kind: 'character-avatar', characterId } });
 
         try {
           const response = await workflowApi.generateAvatarApi(
             characterId,
             avatarPromptWithStyle,
-            model || character.model,
+            effectiveModel,
             filteredGlobalPrompt,
             undefined,
             undefined,
@@ -99,6 +110,8 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
 				0,
             referenceAvatarUrl,
             character.avatarImages?.[character.currentAvatarIndex || 0]?.assetId,
+            // 画风提示词（纯风格词）：后端拼进头像提示词，此前随 globalPrompt 被丢弃 → 出图与画风无关
+            get().artStylePromptHint || undefined,
           );
 
           if (!response.success) {
@@ -239,7 +252,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           {
             endpoint: `/api/creator/character/${characterId}/avatar`,
             // 预览 body 复用 build（与 generateAvatarApi 真实提交一致，仅 preview=true）
-            body: buildGenerateAvatarRequestBody(avatarPromptWithStyle, model || character.model, filteredGlobalPrompt, true, true, 0, referenceAvatarUrl, character.avatarImages?.[character.currentAvatarIndex || 0]?.assetId),
+            body: buildGenerateAvatarRequestBody(avatarPromptWithStyle, effectiveModel, filteredGlobalPrompt, true, true, 0, referenceAvatarUrl, character.avatarImages?.[character.currentAvatarIndex || 0]?.assetId, get().artStylePromptHint || undefined),
           },
           doGenerate
         );
@@ -283,14 +296,24 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
       // 参考图 + 文字双重约束保证"变老但还是同一个人"
       const variantPrompt = `${targetAge}岁${genderWord}，${ageDiffHint}，五官轮廓与参考图保持一致，${character.avatarPrompt}`;
 
+      // 年龄变体头像 = 图生图编辑口径：以主头像为参考图保证五官一致，
+      // 必须选能消费参考图的模型（纯文生图模型会静默丢弃参考图 → 与主头像不像同一个人）
+      const effectiveModel = resolvePurposeImageModel(
+        get().imageModels,
+        'portrait',
+        model,
+        character.portraitModel,
+        character.model,
+      );
+
       const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
-      const taskId = addTask({ type: 'character-avatar', name: `生成${targetAge}岁头像: ${character.name}`, status: 'running', prompt: variantPrompt, modelVariant: model || character.model, metadata: { kind: 'character-avatar-variant', characterId } });
+      const taskId = addTask({ type: 'character-avatar', name: `生成${targetAge}岁头像: ${character.name}`, status: 'running', prompt: variantPrompt, modelVariant: effectiveModel, metadata: { kind: 'character-avatar-variant', characterId } });
 
       try {
         const response = await workflowApi.generateAvatarApi(
           characterId,
           variantPrompt,
-          model || character.model,
+          effectiveModel,
           // 年龄变体头像同样并入风格 hint（原实现连 era globalPrompt 都未传，此处补齐全片基调）
           withStyleGlobalPrompt(undefined, [get().subStyleHint, get().artStylePromptHint]),
           undefined,
@@ -298,6 +321,9 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           true,
           0,
           baseAvatarUrl,
+          undefined,
+          // 画风提示词（纯风格词）：年龄变体头像同样需要，否则与主头像画风不一致
+          get().artStylePromptHint || undefined,
         );
 
         if (!response.success) {
@@ -381,6 +407,16 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
       // globalPrompt 单点：doGenerate 与 triggerPreview 共用（含风格 hint 并入）
       const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
 
+      // 全身照/多视图 = 图生图编辑口径：以头像为参考图保证人物一致性
+      const effectiveModel = resolvePurposeImageModel(
+        get().imageModels,
+        'views',
+        model,
+        character.viewsModel,
+        character.model,
+        imageModel,
+      );
+
       const doGenerate = async () => {
         set((state) => ({
           characters: state.characters.map((c) =>
@@ -388,14 +424,14 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           ),
         }));
         const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
-        const taskId = addTask({ type: 'character-views', name: `生成角色全身照: ${character.name}`, status: 'running', prompt: imagePrompt, modelVariant: model || imageModel, metadata: { kind: 'character-views', characterId } });
+        const taskId = addTask({ type: 'character-views', name: `生成角色全身照: ${character.name}`, status: 'running', prompt: imagePrompt, modelVariant: effectiveModel, metadata: { kind: 'character-views', characterId } });
 
         try {
           console.log(`[generateCharacterViews] 使用参考头像: ${referenceAvatarUrl}`);
 
           const response = await workflowApi.generateCharacterViewsApi(
             characterId,
-            model || imageModel,
+            effectiveModel,
             referenceAvatarUrl,
             filteredGlobalPrompt,
             imagePrompt,
@@ -404,7 +440,9 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             undefined,
             true,
 				// 角色三视图属于项目级资产（episode_number=0），跨集统一
-				0
+				0,
+            // 画风提示词（纯风格词）：后端拼进三视图提示词，此前随 globalPrompt 被丢弃
+            get().artStylePromptHint || undefined,
           );
 
           console.log(`[generateCharacterViews] API响应:`, response);
@@ -506,7 +544,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           {
             endpoint: `/api/creator/character/${characterId}/views`,
             // 预览 body 复用 build（与 generateCharacterViewsApi 真实提交一致，仅 preview=true）
-            body: buildGenerateCharacterViewsRequestBody(model || imageModel, referenceAvatarUrl, filteredGlobalPrompt, imagePrompt, '16:9', true, true, 0),
+            body: buildGenerateCharacterViewsRequestBody(model || imageModel, referenceAvatarUrl, filteredGlobalPrompt, imagePrompt, '16:9', true, true, 0, get().artStylePromptHint || undefined),
           },
           doGenerate
         );
@@ -521,15 +559,20 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
       const character = get().characters.find((c) => c.id === characterId);
       if (!character) return;
 
-      // 形象照/全身照必须带头像参考生成:全局默认图片模型是文生图(image_to_image!==true)时
-      // 会被适配器静默丢弃参考图,这里自动切到模型列表首个参考图(图生图)模型
+      // 形象照/全身照必须带头像参考生成:所选模型若不支持参考图(image_to_image!==true)
+      // 会被适配器静默丢弃参考图 → 人物与头像对不上,这里自动切到模型列表首个
+      // 支持参考图(图生图编辑)的模型
       const models = get().imageModels;
-      const effectiveImageModel =
-        models.find((m) => m.id === imageModel)?.supports?.image_to_image === true
-          ? imageModel
-          : models.find((m) => m.supports?.image_to_image === true)?.id || imageModel;
-      if (effectiveImageModel !== imageModel) {
-        console.log(`[regenerateFullBody] 默认图片模型 ${imageModel} 不支持参考图,自动切换到 ${effectiveImageModel}`);
+      const preferredModel = isMultiView
+        ? (character.viewsModel || character.model || imageModel)
+        : (character.portraitModel || character.model || imageModel);
+      const effectiveImageModel = resolvePurposeImageModel(
+        models,
+        isMultiView ? 'views' : 'portrait',
+        preferredModel,
+      );
+      if (effectiveImageModel !== preferredModel) {
+        console.log(`[regenerateFullBody] 模型 ${preferredModel} 不支持参考图,自动切换到 ${effectiveImageModel}`);
       }
 
       const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
@@ -717,17 +760,28 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
       // 形象照按当前分集隔离：doGenerate 与 triggerPreview 共用
       const currentEpisodeNumber = get().currentEpisodeNumber ?? 1;
 
+      // 形象照 = 图生图编辑口径：以头像为参考图保证人物一致性
+      const effectiveModel = resolvePurposeImageModel(
+        get().imageModels,
+        'portrait',
+        model,
+        character.portraitModel,
+        character.model,
+      );
+
       const doGenerate = async (): Promise<{ imageUrl: string; assetId?: string } | null> => {
         const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
-        const taskId = addTask({ type: 'character-portrait', name: `生成角色形象照: ${character.name}`, status: 'running', prompt: portraitPrompt, modelVariant: model || character.model, metadata: { kind: 'character-portrait', characterId } });
+        const taskId = addTask({ type: 'character-portrait', name: `生成角色形象照: ${character.name}`, status: 'running', prompt: portraitPrompt, modelVariant: effectiveModel, metadata: { kind: 'character-portrait', characterId } });
 
         try {
           const response = await workflowApi.generateCharacterPortraitApi(characterId, {
             avatarUrl: referenceAvatarUrl,
             portraitPrompt,
-            model: model || character.model,
+            model: effectiveModel,
             count: 1,
             globalPrompt: filteredGlobalPrompt,
+            // 画风提示词（纯风格词）：后端拼进形象照提示词，此前随 globalPrompt 被丢弃
+            styleHint: get().artStylePromptHint || undefined,
             aspectRatio: '16:9',
             async: true,
             // 形象照按当前分集隔离
@@ -791,9 +845,10 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             body: buildGenerateCharacterPortraitRequestBody({
               avatarUrl: referenceAvatarUrl,
               portraitPrompt,
-              model: model || character.model,
+              model: effectiveModel,
               count: 1,
               globalPrompt: filteredGlobalPrompt,
+              styleHint: get().artStylePromptHint || undefined,
               aspectRatio: '16:9',
               preview: true,
               async: true,
@@ -834,18 +889,22 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           // ② 旧全量 slice(0,9) 把跨分集累计满 9 后追加的新图直接裁掉,
           //    caller 仍提示"已添加"——表现为"确认添加成功但列表无新增"
           const isCurrentEpisodePortrait = (img: { isPortrait?: boolean; episodeNumber?: number }) =>
-            img.isPortrait !== false &&
-            (img.episodeNumber === undefined || img.episodeNumber === currentEpisodeNumber);
+            isPortraitOfEpisode(img, currentEpisodeNumber);
           const currentEpisodeCount = existingImages.filter(isCurrentEpisodePortrait).length;
 
           // 本集可填充空槽:无图且属于本集(或未标记分集的旧数据占位);
           // 他集的无图占位(他集"未生成"槽)不可侵占,防止覆盖他集槽位元数据
+          // 关键修复(2026-11-19):fullBodyImages 是**跨集共享数组**,旧写法只扫前 9 个下标,
+          // 本集槽位排在数组后面时扫不到 ⇒ 新增的形象照被追加到末尾而不是填进本集空槽,
+          // 界面上表现为「上传了但本集还是空的」。改为遍历全表 + 按分集过滤。
           const emptySlots: number[] = [];
-          for (let idx = 0; idx < MAX_PORTRAITS_PER_CHARACTER; idx++) {
+          for (let idx = 0; idx < existingImages.length; idx++) {
             const slot = existingImages[idx];
+            // 槽位可能是稀疏数组的空位(undefined) ⇒ 必须用可选链,否则 slot.episodeNumber 抛 TypeError
             if (
               !slot?.imageUrl &&
-              (!slot || slot.episodeNumber === undefined || slot.episodeNumber === currentEpisodeNumber)
+              slot?.isPortrait !== false &&
+              (slot?.episodeNumber === undefined || slot?.episodeNumber === currentEpisodeNumber)
             ) {
               emptySlots.push(idx);
             }
@@ -873,16 +932,35 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           const adopted = validIncoming.slice(0, quota);
 
           // 关键修复(保留):先按空槽填充顺序确定每个新图的实际索引,
-          // 用 actualIndex 自动生成"形象照 1/2/3..."的兜底名,
+          // 用序号自动生成"形象照 1/2/3..."的兜底名,
           // 避免多张同名(如全部为"形象照")无法区分;已有 name 优先保留 caller 传入的
+          // 关键修复(2026-11-19):兜底名按**本集**序号生成,不用原始数组下标 ——
+          // fullBodyImages 是跨集共享数组,原始下标会算出"形象照 25"这种跨集跳号的怪名字。
+          // 序号取该图**在本集槽位序列中的位次**(填进已有空槽时=该空槽的位次),
+          // 不是"本集已有数+1"(那会把已占的空槽也算进去 ⇒ 填第 2 格却叫"形象照 4")。
+          const episodeOrdinalOf = (targetIdx: number | undefined, n: number): number => {
+            if (targetIdx === undefined) {
+              // 无空槽可填 ⇒ 追加到本集末尾：
+              // 已填满的空槽不改变本集槽位数，故只减去「已消耗的空槽数」
+              return currentEpisodeCount + (n - emptySlots.length) + 1;
+            }
+            // 该下标在本集槽位序列中的位次(1-based)
+            let rank = 0;
+            for (let i = 0; i <= targetIdx; i++) {
+              const s = existingImages[i];
+              if (!s || s.isPortrait === false) continue;
+              if (s.episodeNumber === undefined || s.episodeNumber === currentEpisodeNumber) rank++;
+            }
+            return rank;
+          };
           const newImages: CharacterImage[] = adopted.map((img, n) => {
-            const actualIndex = emptySlots[n] ?? existingImages.length + n;
+            const episodeOrdinal = episodeOrdinalOf(emptySlots[n], n);
             return {
               assetId: img.assetId || '',
               imageUrl: img.imageUrl,
               isGenerating: false,
               prompt: img.prompt,
-              name: img.name && img.name.trim() ? img.name : `形象照 ${actualIndex + 1}`,
+              name: img.name && img.name.trim() ? img.name : `形象照 ${episodeOrdinal}`,
               isPortrait: true, // 标记为形象照
               // 形象照标记所属分集；若 caller 已指定则优先使用
               episodeNumber: img.episodeNumber ?? currentEpisodeNumber,

@@ -6,6 +6,7 @@ import {
   getCurrentProjectAspectRatio,
   getEpisodeVideoUrl,
 } from '@/modules/create/drama/workflow/utils/workflowUtils';
+import { formatDuration, probeVideoDuration } from '@/modules/create/drama/workflow/utils/videoDurationUtils';
 
 const aspectClass = (r: string) =>
   r === '9:16' ? 'aspect-[9/16]' : r === '1:1' ? 'aspect-square' : 'aspect-video';
@@ -19,60 +20,45 @@ const seqModalWidth = (r: string) => (r === '9:16' ? 480 : r === '1:1' ? 768 : 1
 
 /**
  * 逐个加载视频元数据，累计所有片段时长（秒）。
- * 返回 null 表示仍在计算；全部加载完成（或全部失败）后返回累计秒数。
- * 串行加载避免同时拉取大量视频头；失败片段按 0 计入，不阻塞整体统计。
+ * total 为 null 表示仍在计算；全部加载完成（或全部失败）后返回累计秒数。
+ * failed 为未能读到时长的视频数（地址失效/格式不支持/探测超时）——按 0 计入合计，
+ * 但必须显式标出，否则「合计时长偏小」会被当成算错。
+ * 串行加载避免同时拉取大量视频头；探测走共享实现（videoDurationUtils.probeVideoDuration）：
+ * 带超时、按 URL 缓存，与「生成统计」弹窗同一套口径与同一份缓存。
  */
-const useTotalDurationSeconds = (urls: string[]): number | null => {
-  const [total, setTotal] = useState<number | null>(null);
+const useTotalDurationSeconds = (urls: string[]): { total: number | null; failed: number } => {
+  const [stat, setStat] = useState<{ total: number | null; failed: number }>({
+    total: null,
+    failed: 0,
+  });
   useEffect(() => {
     if (urls.length === 0) {
-      setTotal(null);
+      setStat({ total: null, failed: 0 });
       return;
     }
     let cancelled = false;
     let sum = 0;
-    setTotal(null);
-    const load = (i: number) => {
-      if (cancelled) return;
-      if (i >= urls.length) {
-        setTotal(sum);
-        return;
+    let failed = 0;
+    setStat({ total: null, failed: 0 });
+    const load = async (i: number) => {
+      let idx = i;
+      while (!cancelled && idx < urls.length) {
+        const seconds = await probeVideoDuration(urls[idx]);
+        if (cancelled) return;
+        if (seconds !== null) sum += seconds;
+        else failed++;
+        idx++;
       }
-      const v = document.createElement('video');
-      v.preload = 'metadata';
-      v.muted = true;
-      v.src = urls[i];
-      const next = () => {
-        v.removeAttribute('src');
-        v.load();
-        load(i + 1);
-      };
-      v.onloadedmetadata = () => {
-        if (!cancelled && Number.isFinite(v.duration)) sum += v.duration;
-        next();
-      };
-      v.onerror = next;
+      if (!cancelled) setStat({ total: sum, failed });
     };
-    load(0);
+    void load(0);
     return () => {
       cancelled = true;
     };
     // urls 由 readySegments 派生，以拼接串作为依赖避免数组引用抖动触发重算
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [urls.join('\n')]);
-  return total;
-};
-
-/** 秒数格式化为「1小时20分钟15秒 / 40分钟6秒 / 6秒」 */
-const formatDuration = (totalSeconds: number): string => {
-  let s = Math.round(totalSeconds);
-  const h = Math.floor(s / 3600);
-  s %= 3600;
-  const m = Math.floor(s / 60);
-  const sec = s % 60;
-  if (h > 0) return `${h}小时${m}分钟${sec}秒`;
-  if (m > 0) return `${m}分钟${sec}秒`;
-  return `${sec}秒`;
+  return stat;
 };
 
 /**
@@ -119,7 +105,7 @@ export const VideoCompose: React.FC = () => {
 
   // 已就绪片段时长合计（逐个加载元数据求和，null = 计算中）
   const readyUrls = useMemo(() => readySegments.map((s) => s.url as string), [readySegments]);
-  const totalDuration = useTotalDurationSeconds(readyUrls);
+  const durationStat = useTotalDurationSeconds(readyUrls);
 
   // 成片结果弹窗：合并成功后自动弹出，也可点击「查看成片」再次打开
   const [resultOpen, setResultOpen] = useState(false);
@@ -144,8 +130,10 @@ export const VideoCompose: React.FC = () => {
               <Film size={18} className="text-accent-primary" />
               <span className="text-sm font-medium">
                 片段时间线（共 {episodes.length} 个片段，已就绪 {readyIndexes.length} 个
-                {totalDuration != null && readyIndexes.length > 0
-                  ? `，合计时长 ${formatDuration(totalDuration)}`
+                {durationStat.total != null && readyIndexes.length > 0
+                  ? `，合计时长 ${formatDuration(durationStat.total)}${
+                      durationStat.failed > 0 ? `（${durationStat.failed} 个未计入）` : ''
+                    }`
                   : ''}
                 ）
               </span>

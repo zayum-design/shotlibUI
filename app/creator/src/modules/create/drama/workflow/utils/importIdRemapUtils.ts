@@ -5,6 +5,7 @@
  * 为 characters、scenes、shots 生成新 UUID，替换所有 prompt 中的标签引用，
  * 清空 episodeIdMap（后端 episode 需重新创建）。
  */
+import type { PortraitOverrideSpec } from '@/shared/types/index';
 
 function generateId(): string {
   return crypto.randomUUID();
@@ -184,6 +185,21 @@ export function remapEpisodeIds(
           sceneIdMap,
           propIdMap,
         );
+      }
+
+      // 形象照覆盖表（characterId → {name, episodeNumber}）的 key 也是角色 id，
+      // 导入后必须跟着重映射，否则覆盖指向旧项目的角色 → 新项目里查不到 →
+      // 用户的「改用这张形象照」静默失效
+      if (newEpisode.portraitOverrides && typeof newEpisode.portraitOverrides === 'object') {
+        const remapped: Record<string, PortraitOverrideSpec> = {};
+        for (const [oldCharId, spec] of Object.entries(
+          newEpisode.portraitOverrides as Record<string, PortraitOverrideSpec>,
+        )) {
+          const newCharId = charIdMap.get(oldCharId);
+          // 角色 id 映射不上的（旧数据/临时角色）→ 丢弃该覆盖，回落到系统自动选择
+          if (newCharId) remapped[newCharId] = spec;
+        }
+        newEpisode.portraitOverrides = remapped;
       }
 
       return newEpisode;

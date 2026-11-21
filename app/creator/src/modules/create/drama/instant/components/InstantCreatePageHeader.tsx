@@ -16,6 +16,7 @@ import { HoverImagePreview, type HoverPreviewState } from '@/shared/components/u
 import type { CanvasItem } from '@/shared/types/project';
 import type { UseInstantCreatePageReturn } from '../hooks/UseInstantCreatePageReturn';
 import { ProjectAssetDrawer } from './ProjectAssetDrawer';
+import { UserMenu } from '@/shared/components/ui/UserMenu';
 import { message } from '../../../../../shared/utils/message';
 
 interface InstantCreatePageHeaderProps {
@@ -332,6 +333,9 @@ export const InstantCreatePageHeader: React.FC<InstantCreatePageHeaderProps> = (
                 scenes={page.scenes}
                 segments={page.segments}
               />
+
+              {/* 右上角「我的」/「添加会员」（紧凑模式，页头控件密集只留图标） */}
+              <UserMenu compact />
 
               {/* 关闭项目（返回短剧项目列表） */}
               <button

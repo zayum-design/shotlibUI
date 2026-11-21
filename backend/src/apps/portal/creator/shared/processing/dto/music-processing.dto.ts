@@ -216,6 +216,21 @@ export class MusicGenerationRequest {
   @IsOptional()
   @IsString()
   projectId?: string;
+
+  @ApiPropertyOptional({ description: '速度 BPM（与提示词的调性建议配套）', example: 72 })
+  @IsOptional()
+  @IsNumber()
+  bpm?: number;
+
+  @ApiPropertyOptional({ description: '调性（如 C minor）', example: 'C minor' })
+  @IsOptional()
+  @IsString()
+  keyscale?: string;
+
+  @ApiPropertyOptional({ description: '歌词语言（en / zh）', example: 'en' })
+  @IsOptional()
+  @IsString()
+  language?: string;
 }
 
 // 生成的音乐
@@ -230,6 +245,8 @@ export interface GeneratedMusic {
   duration: number;
   createdAt: string;
   lyrics?: string;
+  /** 质量提示（如"疑似单一乐器/长延音贯穿"，供前端提示用户调整提示词或重试） */
+  warning?: string;
 }
 
 // 音乐生成状态
@@ -257,3 +274,162 @@ export interface SunoCreditsResponse {
   credits_left: number;
   total_credits: number;
 }
+
+/**
+ * 音乐提示词生成请求
+ *
+ * 全部字段都是「展示名」而非 id：前端在弹窗里已经把 id 解析成名称，
+ * 后端只负责据此写提示词，不再回查预设（省一次请求，也避免预设变更导致口径漂移）。
+ */
+export class MusicPromptGenerateRequest {
+  @ApiPropertyOptional({
+    description: '文本模型 ID（缺省用默认文本模型；不可用时自动回退）',
+    example: 'deepseek-chat',
+  })
+  @IsOptional()
+  @IsString()
+  model?: string;
+
+  @ApiPropertyOptional({ description: '创作模式名称', example: '付费短剧' })
+  @IsOptional()
+  @IsString()
+  creationMode?: string;
+
+  @ApiPropertyOptional({ description: '剧本类型名称', example: '都市甜宠' })
+  @IsOptional()
+  @IsString()
+  genre?: string;
+
+  @ApiPropertyOptional({ description: '电影风格名称', example: '写实主义' })
+  @IsOptional()
+  @IsString()
+  agentType?: string;
+
+  @ApiPropertyOptional({ description: '子风格名称', example: '都市写实' })
+  @IsOptional()
+  @IsString()
+  subStyle?: string;
+
+  @ApiPropertyOptional({ description: '画风名称', example: '电影质感' })
+  @IsOptional()
+  @IsString()
+  artStyle?: string;
+
+  @ApiPropertyOptional({ description: '故事梗概' })
+  @IsOptional()
+  @IsString()
+  summary?: string;
+
+  @ApiPropertyOptional({
+    description: '历史时代名称（决定配乐器与调式，如「民国上海」）',
+    example: '民国上海',
+  })
+  @IsOptional()
+  @IsString()
+  eraName?: string;
+
+  @ApiPropertyOptional({ description: '年代范围', example: '1937-1945' })
+  @IsOptional()
+  @IsString()
+  eraYear?: string;
+
+  @ApiPropertyOptional({
+    description: '国别与地域（地理背景，决定音乐地域色彩）',
+    example: '中国·上海租界',
+  })
+  @IsOptional()
+  @IsString()
+  eraLocation?: string;
+
+  @ApiPropertyOptional({ description: '文化特征（国别/地域文化）' })
+  @IsOptional()
+  @IsString()
+  eraCulture?: string;
+
+  @ApiPropertyOptional({ description: '社会背景' })
+  @IsOptional()
+  @IsString()
+  eraSocial?: string;
+
+  @ApiPropertyOptional({
+    description: '已确认的音乐基调（用户编辑过；传入则模型必须严格遵循）',
+    example: '中式民国悬疑：二胡与京胡点缀，爵士钢琴铺底，低音提琴与大提琴承担节奏',
+  })
+  @IsOptional()
+  @IsString()
+  styleAxis?: string;
+
+  @ApiPropertyOptional({
+    description:
+      '本集剧情节拍清单（片段标题 + 简介逐行拼接）——配乐必须贴这些具体戏写，不能套通用桥段',
+    example: '- 片段1：雪夜不速客：深夜破屋，斗篷人影立于门槛',
+  })
+  @IsOptional()
+  @IsString()
+  plotBeats?: string;
+
+  @ApiPropertyOptional({
+    description: '本集剧本正文摘录（截断）——供模型读具体对白/动作写贴片配乐',
+  })
+  @IsOptional()
+  @IsString()
+  scriptExcerpt?: string;
+}
+
+/** 音乐生成提交请求（前台调用；内部走队列） */
+export class MusicSubmitRequest {
+  @ApiProperty({ description: '音乐提示词', example: 'dark ambient drone...' })
+  @IsString()
+  prompt: string;
+
+  @ApiPropertyOptional({
+    description: '音乐模型变体 ID（如 V6）；缺省用后端默认',
+    example: 'V6',
+  })
+  @IsOptional()
+  @IsString()
+  model?: string;
+
+  @ApiPropertyOptional({ description: '歌曲标题（仅日志/兜底命名用）' })
+  @IsOptional()
+  @IsString()
+  title?: string;
+
+  @ApiPropertyOptional({ description: '配乐类型 id（仅日志用）', example: 'suspense' })
+  @IsOptional()
+  @IsString()
+  typeId?: string;
+
+  @ApiPropertyOptional({ description: '关联项目 ID（用于音乐资产归档）' })
+  @IsOptional()
+  @IsString()
+  projectId?: string;
+
+  @ApiPropertyOptional({
+    description: '速度 BPM（与提示词生成的调性建议配套，避免调性/速度打架）',
+    example: 72,
+  })
+  @IsOptional()
+  @IsNumber()
+  bpm?: number;
+
+  @ApiPropertyOptional({ description: '调性（如 C minor）', example: 'C minor' })
+  @IsOptional()
+  @IsString()
+  keyscale?: string;
+
+  @ApiPropertyOptional({ description: '歌词语言（en / zh）', example: 'en' })
+  @IsOptional()
+  @IsString()
+  language?: string;
+
+  @ApiPropertyOptional({
+    description:
+      '音乐时长（秒）。ACE-Step 的 LLM 音频码规划长度有限，时长越长尾部越容易退化成噪声，建议 30',
+    example: 30,
+  })
+  @IsOptional()
+  @IsNumber()
+  duration?: number;
+}
+

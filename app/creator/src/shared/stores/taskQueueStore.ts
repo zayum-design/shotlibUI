@@ -235,6 +235,7 @@ export type TaskType =
   | 'shot-reference'
   | 'shot-generation'
   | 'music-generate'
+  | 'music-prompt-generate'
   | 'lyrics-generate'
   | 'mv2-script'
   | 'mv2-asset-prompts'
@@ -624,14 +625,40 @@ export const useTaskQueueStore = create<TaskQueueState>((set, get) => ({
     }
   },
 
+  /**
+   * 清除全部历史任务（2026-11-18 扩为「清空缓存中的所有任务」）：
+   * ① 内存任务列表（subscribe 自动写回 localStorage → 本地缓存清空）
+   * ② 批量队列的持久化缓存（shotlib:batch-video-queue:*）——不清的话刷新后
+   *    批量队列复活、任务条目重新出现，用户会认为「清除全部没生效」
+   * ③ 通知业务层停掉正在跑的批量队列（内存态）——否则下一拍 persist 又把缓存写回来
+   * ④ 后端历史行软删除（**无条件调用**：本地列表为空不代表后端没有行，
+   *    例如换设备/清过 localStorage 后后端仍有历史）
+   */
   clearAll: () => {
-    const hasBackendTasks = get().tasks.some((t) => t.metadata?.backendId);
+    // ① 清空内存列表
     set({ tasks: [] });
 
-    // 调用后端批量软删除
-    if (hasBackendTasks) {
-      clearAllLlmTasks().catch(() => {});
-    }
+    // ③ 先通知业务层停止批量队列（它会 persist('stopped')，所以必须早于 ② 清缓存）
+    try {
+      window.dispatchEvent(new CustomEvent('shotlib:clear-all-task-history'));
+    } catch { /* 非浏览器环境忽略 */ }
+
+    // ② 清掉批量队列的持久化缓存
+    try {
+      const stale: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!key || !key.startsWith('shotlib:batch-video-queue:')) continue;
+        stale.push(key);
+      }
+      for (const key of stale) localStorage.removeItem(key);
+      console.log(`[clearAll] 已清除批量队列持久化缓存 ${stale.length} 项`);
+    } catch { /* 缓存清理失败不影响主流程 */ }
+
+    // ④ 后端历史行软删除
+    clearAllLlmTasks().catch((e) => {
+      console.warn(`[clearAll] 后端历史清除失败（本地已清空）: ${e?.message}`);
+    });
   },
 
   incrementPollCount: (id) => {
@@ -1158,6 +1185,28 @@ export function getRunningCountByVariant(variantId: string): number {
   return useTaskQueueStore.getState().tasks.filter(
     (t) => t.modelVariant === variantId && (t.status === 'running' || t.status === 'polling'),
   ).length;
+}
+
+/**
+ * 查找某片段当前**在途**的视频任务（pending/running/polling）。
+ *
+ * 「重新生成」前置自检（2026-11-18）：片段已有在途任务时再次提交会被后端防重
+ * 拦截（429，该片段已有视频生成任务在运行），前端随后只能把在途旧任务接管回
+ * 本次条目——用户观感是「重新生成直接生成成功」（用的其实是上一轮的视频），
+ * 且同片段多出一条重复条目。故手动点「重新生成」前先用它自检。
+ *
+ * 注意：批量生成队列会**提前**为片段建 pending 条目再调用 generateEpisodeVideo，
+ * 因此该自检只能放在**用户手动点击**的入口（PC/手机端卡片），不能放进
+ * generateEpisodeVideo 内部（会把批量队列自己拦死）。
+ */
+export function findActiveVideoTask(episodeId: string): TaskEntry | undefined {
+  if (!episodeId) return undefined;
+  return useTaskQueueStore.getState().tasks.find(
+    (t) =>
+      t.type === 'episode-video' &&
+      (t.metadata?.episodeId === episodeId || t.metadata?.subId === episodeId) &&
+      (t.status === 'pending' || t.status === 'running' || t.status === 'polling'),
+  );
 }
 
 /** 检查 variant 是否还能提交新任务 */

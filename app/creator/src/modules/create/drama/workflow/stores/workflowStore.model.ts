@@ -6,6 +6,7 @@
 import type { ModelConfig } from '@/shared/types/index';
 import { TEXT_MODELS, IMAGE_MODELS, VIDEO_MODELS } from '@/shared/types/index';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
+import { registerModelTimeouts } from '@/shared/utils/modelTimeout';
 import * as workflowApi from '../api/workflowApi';
 import type { WorkflowState } from './workflowStore';
 
@@ -27,6 +28,14 @@ export function createModelSlice(set: SetFn, get: GetFn): ModelSliceActions {
         if (response.success) {
           const models = response.data.models;
           console.log('[loadModels] 后端返回模型总数:', models.length, '模型列表:', models.map((m: workflowApi.ModelInfo) => `${m.id}(${m.name}, type=${m.type}, enabled=${m.enabled})`).join(', '));
+
+          // 登记模型级请求超时预算（慢速模型如本机 oMLX 推理不会被前端默认超时掐断）
+          registerModelTimeouts(
+            models.map((m: workflowApi.ModelInfo) => ({
+              id: m.id,
+              requestTimeoutMs: m.requestTimeoutMs,
+            })),
+          );
           // 过滤启用的模型（enabled !== false）
           const enabledModels = models.filter((m: workflowApi.ModelInfo) => m.enabled !== false);
           const textModels = enabledModels.filter((m: workflowApi.ModelInfo) => m.type === 'text');
@@ -56,6 +65,7 @@ export function createModelSlice(set: SetFn, get: GetFn): ModelSliceActions {
               ipm: m.ipm,
               recommended: m.recommended,
               reasoning: m.reasoning,
+              requestTimeoutMs: m.requestTimeoutMs,
             }));
 
           // 如果某个类型没有启用的模型，使用占位符模型

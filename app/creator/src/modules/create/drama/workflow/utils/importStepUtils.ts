@@ -188,6 +188,28 @@ export function detectCompletedStepCount(data: any): number {
  * - maxStep = 4：保留剧本+分解+片段（分镜/提示词），清除已生成的视频
  * - maxStep >= 5：不裁剪（全量）
  */
+/**
+ * 清空单个片段的视频产物（视频地址 + 资产 id + 任务号/状态 + 生成中标记）
+ *
+ * ★ 任务号必须一起清（2026-11-15）：
+ *   只删视频地址会留下「有 videoTaskId、无 generatedVideoUrl」的片段，
+ *   加载时会被判定为「待恢复的生成任务」→ 恢复机制在本机找不到该任务
+ *   → 把片段标记为失败并弹「部分片段的视频任务无法在本机恢复」。
+ *   该任务号属于旧项目/旧机器，本就永远恢复不了，正确口径是
+ *   「视频没带过来，这个片段需重新生成」。
+ */
+function stripEpisodeVideoArtifacts(epItem: any): void {
+  if (!epItem || typeof epItem !== 'object') return;
+  delete epItem.generatedVideoUrl;
+  delete epItem.generatedVideos;
+  delete epItem.generatedVideoAssetId;
+  delete epItem.videoTaskId;
+  delete epItem.videoTaskStatus;
+  delete epItem.videoTaskError;
+  epItem.isGenerating = false;
+  epItem.videoGenerationProgress = 0;
+}
+
 function stripEpisodeDataBySteps(ep: any, maxStep: number): void {
   if (!ep || typeof ep !== 'object' || maxStep >= 5) return;
   if (maxStep <= 2) {
@@ -205,11 +227,10 @@ function stripEpisodeDataBySteps(ep: any, maxStep: number): void {
     ep.currentStep = 2; // 停在「剧本分解」步骤
   } else if (maxStep === 4) {
     // 片段数据保留，清除已生成视频（视频属于第 5 步产物）
+    // 注意：必须连任务号一起清（见 stripEpisodeVideoArtifacts 注释），
+    // 否则残留的 videoTaskId 会让片段被误判为「待恢复任务」并标记失败
     for (const epItem of ep.episodes || []) {
-      if (epItem && typeof epItem === 'object') {
-        delete epItem.generatedVideoUrl;
-        delete epItem.generatedVideos;
-      }
+      stripEpisodeVideoArtifacts(epItem);
     }
     ep.currentStep = 3; // 停在「片段生成」步骤
   }
@@ -254,15 +275,7 @@ export function filterImportDataBySteps(data: any, maxStep: number): any {
 function stripGeneratedVideos(epData: any): void {
   if (!epData || typeof epData !== 'object') return;
   for (const item of epData.episodes || []) {
-    if (!item || typeof item !== 'object') continue;
-    delete item.generatedVideoUrl;
-    delete item.generatedVideos;
-    delete item.generatedVideoAssetId;
-    delete item.videoTaskId;
-    delete item.videoTaskStatus;
-    delete item.videoTaskError;
-    item.isGenerating = false;
-    item.videoGenerationProgress = 0;
+    stripEpisodeVideoArtifacts(item);
   }
   // 视频被清除后该集最多停在「片段生成」步骤（与 stripEpisodeDataBySteps 的语义一致）
   if (typeof epData.currentStep === 'number' && epData.currentStep >= 4) {

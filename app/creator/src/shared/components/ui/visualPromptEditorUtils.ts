@@ -33,6 +33,11 @@ export const getPortraitImage = (portrait: any): string => {
 // - workflow Character：形象照存 fullBodyImages（isPortrait=true），多视图存 multiViewImages
 // - instant InstantCharacter：形象照存 portraitImages，fullBodyImages 存全身照/多视图（isPortrait=false）
 // 之前优先读 fullBodyImages，导致 instant 角色一旦有多视图，形象照列表就全部错显示为多视图
+//
+// ⚠️ 本函数返回的是**过滤后**的列表，下标与「原始数组」下标不是同一套口径
+//   （过滤会跳过无图槽位与多视图槽位）。落库提示词里的 `portrait-index` 用的是
+//   **原始数组下标**（creator 侧按 fullBodyImages 下标解析），所以编辑器里凡是
+//   「按下标取图 / 由名字反推下标」的地方都必须走 `getPortraitEntries`（带原始下标）。
 export const getPortraits = (char: any): Array<{ imageUrl: string; name: string }> => {
   if (Array.isArray(char?.portraitImages) && char.portraitImages.length > 0) {
     return char.portraitImages.filter((img: any) => img?.imageUrl);
@@ -40,6 +45,49 @@ export const getPortraits = (char: any): Array<{ imageUrl: string; name: string 
   if (Array.isArray(char?.fullBodyImages) && char.fullBodyImages.length > 0) {
     // 排除多视图/全身照（isPortrait === false），只保留形象照
     return char.fullBodyImages.filter((img: any) => img?.name && img?.imageUrl && img?.isPortrait !== false);
+  }
+  return [];
+};
+
+/** 形象照条目（含**原始数组下标**与所属分集） */
+export interface PortraitEntry {
+  imageUrl: string;
+  name: string;
+  /** 在原始数组（fullBodyImages / portraitImages）里的下标 */
+  index: number;
+  /** 所属分集（仅 workflow 有；instant 无分集概念） */
+  episodeNumber?: number;
+}
+
+/**
+ * 取角色的形象照条目列表（带原始下标 + 所属分集）。
+ *
+ * 为什么需要它：`portrait-index` 在落库提示词里指的是**原始数组下标**
+ *   （creator：fullBodyImages；instant：portraitImages），而 `getPortraits()`
+ *   返回过滤后的列表 —— 两个下标空间不一致，直接拿过滤后下标去查原始数组
+ *   会取到**别的槽位**（跨集串图）。
+ */
+export const getPortraitEntries = (char: any): PortraitEntry[] => {
+  if (Array.isArray(char?.portraitImages) && char.portraitImages.length > 0) {
+    return char.portraitImages
+      .map((img: any, index: number) => ({
+        imageUrl: img?.imageUrl || '',
+        name: img?.name || '',
+        index,
+        episodeNumber: img?.episodeNumber,
+      }))
+      .filter((e: PortraitEntry) => !!e.imageUrl);
+  }
+  if (Array.isArray(char?.fullBodyImages) && char.fullBodyImages.length > 0) {
+    return char.fullBodyImages
+      .map((img: any, index: number) => ({
+        imageUrl: img?.imageUrl || '',
+        name: img?.name || '',
+        index,
+        episodeNumber: img?.episodeNumber,
+      }))
+      // 排除多视图/全身照（isPortrait === false）与无图槽位
+      .filter((e: PortraitEntry) => !!e.name && !!e.imageUrl);
   }
   return [];
 };

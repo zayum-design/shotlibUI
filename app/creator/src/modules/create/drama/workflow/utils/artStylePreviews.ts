@@ -18,6 +18,7 @@ import anime3dcg from '@/assets/art-styles/anime_3dcg.png';
 import animeBones from '@/assets/art-styles/anime_bones.png';
 import animeCel90s from '@/assets/art-styles/anime_cel_90s.png';
 import animeChibi from '@/assets/art-styles/anime_chibi.png';
+import animeChineseSchoolCel from '@/assets/art-styles/anime_chinese_school_cel.png';
 import animeComicPop from '@/assets/art-styles/anime_comic_pop.png';
 import animeEva from '@/assets/art-styles/anime_eva.png';
 import animeGhibli from '@/assets/art-styles/anime_ghibli.png';
@@ -170,6 +171,7 @@ export const ART_STYLE_PREVIEWS: Record<string, string> = {
   anime_bones: animeBones,
   anime_cel_90s: animeCel90s,
   anime_chibi: animeChibi,
+  anime_chinese_school_cel: animeChineseSchoolCel,
   anime_comic_pop: animeComicPop,
   anime_eva: animeEva,
   anime_ghibli: animeGhibli,

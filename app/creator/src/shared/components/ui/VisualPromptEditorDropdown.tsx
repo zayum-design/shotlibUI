@@ -1,6 +1,6 @@
 import React, { useMemo } from 'react';
 import { User, Image as ImageIcon, ChevronDown, ChevronRight, Film, Music } from 'lucide-react';
-import { getCharImage, getSceneImage, getPortraits, refAssetDisplayName } from './visualPromptEditorUtils';
+import { getCharImage, getSceneImage, getPortraits, getPortraitEntries, refAssetDisplayName } from './visualPromptEditorUtils';
 import { useResolvedImageUrls } from '@/modules/create/drama/workflow/hooks/useWorkflowImageResolver';
 import type { ShotReferenceAsset } from '../../types';
 
@@ -130,7 +130,9 @@ export const VisualPromptEditorDropdown: React.FC<VisualPromptEditorDropdownProp
         {filteredChars.length > 0 ? (
           filteredChars.map((char) => {
             const isExpanded = expandedCharId === char.id;
-            const portraits = getPortraits(char);
+            // 用带**原始数组下标**的条目（portrait-index 落库用的是原始下标，
+            // getPortraits() 的过滤后下标与之不是同一套口径）
+            const portraits = getPortraitEntries(char);
             return (
               <div key={char.id}>
                 <div
@@ -174,17 +176,17 @@ export const VisualPromptEditorDropdown: React.FC<VisualPromptEditorDropdownProp
                     </button>
                   )}
                 </div>
-                {isExpanded && portraits.map((portrait: any, idx: number) => (
+                {isExpanded && portraits.map((portrait: any) => (
                   <div
-                    key={`${char.id}-portrait-${idx}`}
+                    key={`${char.id}-portrait-${portrait.index}`}
                     onMouseDown={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
-                      insertTag('portrait', portrait.name, resolvePortraitImage(portrait), char.id, idx);
+                      insertTag('portrait', portrait.name, resolvePortraitImage(portrait), char.id, portrait.index);
                     }}
                     onClick={(e) => {
                       e.stopPropagation();
-                      insertTag('portrait', portrait.name, resolvePortraitImage(portrait), char.id, idx);
+                      insertTag('portrait', portrait.name, resolvePortraitImage(portrait), char.id, portrait.index);
                     }}
                     className="flex items-center gap-3 px-3 py-1.5 pl-10 hover:bg-bg-tertiary cursor-pointer"
                   >

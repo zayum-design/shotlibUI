@@ -5,6 +5,7 @@ import {
   createDramaEpisodeApi,
   saveProjectDataApi,
   bulkSaveProjectAssetsApi,
+  saveProjectAssetApi,
   saveDramaEpisodeDataApi,
   resolveImageAssetsApi,
   getProjectDataApi,
@@ -13,7 +14,63 @@ import {
   getDramaEpisodeDataApi,
 } from '@/modules/create/drama/pilot/api/projectApi'
 import { getModelsApi } from '@/modules/create/drama/pilot/api/modelApi'
+import { getAgentTypesApi } from '@/modules/create/drama/pilot/api/scriptApi'
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore'
+import { registerModelTimeouts } from '@/shared/utils/modelTimeout'
+import type { EpisodeOutline } from '@/modules/create/drama/workflow/utils/episodeOutline'
+
+/** 画风预设（agent-types.json）模块级缓存：预设在会话内不变，避免每次载项目重复拉取 */
+let agentTypesCache: Promise<any[]> | null = null
+
+function fetchAgentTypesCached(): Promise<any[]> {
+  if (!agentTypesCache) {
+    agentTypesCache = getAgentTypesApi()
+      .then((res) => ((res?.data?.items ?? []) as any[]))
+      .catch((e) => {
+        agentTypesCache = null
+        console.warn('[pilot] 画风预设拉取失败，跳过提示词自愈:', e)
+        return [] as any[]
+      })
+  }
+  return agentTypesCache
+}
+
+/**
+ * 画风/子风格提示词漂移自愈（2026-11-14，与 creator workflowStore.sync.load 同逻辑）。
+ *
+ * 画风 hint 的唯一真源是后端预设（agent-types.json），项目里存的是历史副本。
+ * 预设升级后（如条漫韩漫 2D→三渲二 3D），旧副本仍会被追加到提示词末尾——
+ * 尾部权重最高，会与新画风契约正面打架，出片仍是旧画风。
+ * 按 id 用最新预设覆盖内存副本（只改内存，下次落库自然带上新值）。
+ */
+async function refreshStyleHintsFromPreset(pdata: Record<string, any>): Promise<void> {
+  try {
+    const agentType = pdata?.agentType
+    const artStyle = pdata?.artStyle
+    const subStyle = pdata?.subStyle
+    if (!agentType || (!artStyle && !subStyle)) return
+    const items = await fetchAgentTypesCached()
+    if (!items.length) return
+    const current = items.find((t: any) => t.id === agentType)
+    if (!current) return
+    if (artStyle) {
+      const art = (current.artStyles ?? []).find((a: any) => a.id === artStyle)
+      if (art?.promptHint && art.promptHint !== pdata.artStylePromptHint) {
+        console.log(`[pilot] 画风提示词自愈: ${artStyle} 按最新预设刷新`)
+        pdata.artStylePromptHint = art.promptHint
+      }
+    }
+    if (subStyle) {
+      const sub = (current.subStyles ?? []).find((s: any) => s.id === subStyle)
+      if (sub?.promptHint && sub.promptHint !== pdata.subStyleHint) {
+        console.log(`[pilot] 子风格提示词自愈: ${subStyle} 按最新预设刷新`)
+        pdata.subStyleHint = sub.promptHint
+      }
+    }
+  } catch (e) {
+    console.warn('[pilot] 画风提示词自愈失败（保留项目内原值）:', e)
+  }
+}
 
 /** 本地持久化 key（按项目隔离，pilot 自管理，与 creator 的 localStorage 无耦合） */
 const LS_PROJECT = 'pilot_current_project'
@@ -54,6 +111,16 @@ interface PilotState {
   videoModel: string
   episodeMaxDuration: number
   aspectRatio: string
+  /**
+   * 场景/时代/音色图片模型（项目级，creator 侧选定）。
+   * pilot 不生成这些图，但**必须原样保存**——项目数据是整列全量替换，
+   * 漏写会被清空 ⇒ PC 侧选好的模型退回默认 ⇒ 出片画风/音色漂移。
+   */
+  sceneModel: string
+  eraModel: string
+  voiceModel: string
+  /** 音频资产（项目级）：同上，只透传不管理 */
+  audioAssets: any[]
   /** 模型注册表（GET /models 缓存；能力门控唯一事实源） */
   models: { text: ModelInfo[]; image: ModelInfo[]; video: ModelInfo[]; voice: ModelInfo[] }
   setModels: (models: PilotState['models']) => void
@@ -72,6 +139,22 @@ interface PilotState {
   assetPool: { characters: Character[]; scenes: Scene[]; props: Prop[] }
   era: Era | null
   relationshipNetwork: unknown
+  /**
+   * 分集叙事纲要（剧本分解产出的事件分桶）。
+   * 注入片段分解提示词 = 事件密度防火墙（防提前表演未来情节）——
+   * pilot 此前直接丢弃 ⇒ 防火墙在 pilot 端完全失效。
+   */
+  episodeOutlines: EpisodeOutline[]
+
+  /**
+   * 上一集衔接上下文（分集级，creator 侧写入、pilot 只透传）。
+   * 续集生成靠它承接（人物年龄桶 / 伏笔），漏写会被清空 ⇒ 跨集衔接断链。
+   */
+  previousEpisodeScript: string
+  previousEpisodeSummary: string
+  previousEpisodeFragments: Array<{ title: string; description: string }>
+  /** 简化模式（第 2 集起 creator 置 true）：只透传不管理 */
+  isSimplifiedMode: boolean
 
   // ===== 片段（步骤11-12） =====
   episodes: Episode[]
@@ -98,7 +181,7 @@ interface PilotState {
   createProject: (name: string) => Promise<void>
   setOption: <K extends keyof PilotState>(key: K, value: PilotState[K]) => void
   setScriptResult: (script: string, summary: string) => void
-  setParseResult: (r: { characters: Character[]; scenes: Scene[]; props: Prop[]; era: Era | null; relationshipNetwork: unknown }) => void
+  setParseResult: (r: { characters: Character[]; scenes: Scene[]; props: Prop[]; era: Era | null; relationshipNetwork: unknown; episodeOutlines?: EpisodeOutline[] }) => void
   setEpisodes: (episodes: Episode[]) => void
   gotoStep: (step: number) => void
   markStepDone: (step: number) => void
@@ -110,8 +193,10 @@ interface PilotState {
   saveProjectData: () => Promise<void>
   /** 权威保存角色/场景/道具（assets/bulk 完整列表 + idRemap 回写） */
   saveAssets: () => Promise<void>
-  /** 保存分集数据（episodes 片段数组等，乐观锁重试） */
-  saveEpisodeData: () => Promise<void>
+  /** 保存分集数据（episodes 片段数组等，乐观锁重试）
+   *  @param opts.clearEpisodes 显式清空该集片段（后端语义：episodes 空数组=保留，
+   *         必须带 data.episodesIntent='clear' 才会真删，见 updates/2026-11-15-第1集片段被空数组保存物理删除-根治.md） */
+  saveEpisodeData: (opts?: { clearEpisodes?: boolean }) => Promise<void>
   /** 保存剧本资产行（category='script', episode_number=当前集） */
   saveScriptAsset: () => Promise<void>
   /** 还原图片 URL（assetId → 可访问 URL），写回各实体 */
@@ -142,15 +227,25 @@ function stripCharacterForSave(c: Character): Character {
   return { ...c, avatarImages: strip(c.avatarImages), multiViewImages: strip(c.multiViewImages), fullBodyImages: strip(c.fullBodyImages) }
 }
 
-/** 只留最新一张：历史累积的角色图片（creator 多次生成）在 pilot 一律裁掉，保留每类最后一张 */
+/**
+ * 角色图片入库前处理（2026-11-16 改口径：保留全部候选）。
+ *
+ * 旧口径是「每类只留最后一张 + currentAvatarIndex=0」——那会把**头像投票候选清空**：
+ * 步骤 6 生成多张候选后，用户在 pilot 页面点选某一张（currentAvatarIndex），
+ * 但下次载入项目时只剩最后一张 ⇒ 用户选中的头像与投票状态一起消失，
+ * 「生成候选 → 用户确认采用」这条链路直接断掉。
+ *
+ * 现在与 creator 对齐（`workflowStore.storage.ts` 同款）：**候选全留**，
+ * 只把 currentAvatarIndex 夹到合法范围（指向越界时归 0）。
+ */
 function trimCharacterImages(c: Character): Character {
-  const last1 = (imgs?: CharacterImage[]) => (imgs?.length ? [imgs[imgs.length - 1]] : imgs)
+  const avatarCount = c.avatarImages?.length ?? 0
+  const currentAvatarIndex = avatarCount > 0 && (c.currentAvatarIndex ?? 0) < avatarCount
+    ? (c.currentAvatarIndex ?? 0)
+    : 0
   return {
     ...c,
-    avatarImages: last1(c.avatarImages),
-    multiViewImages: last1(c.multiViewImages),
-    fullBodyImages: last1(c.fullBodyImages),
-    currentAvatarIndex: 0,
+    currentAvatarIndex,
   }
 }
 
@@ -199,6 +294,10 @@ export const usePilotStore = create<PilotState>((set, get) => ({
   videoModel: '',
   episodeMaxDuration: 15,
   aspectRatio: '9:16',
+  sceneModel: '',
+  eraModel: '',
+  voiceModel: '',
+  audioAssets: [],
   models: { text: [], image: [], video: [], voice: [] },
   setModels: (models) => set({ models }),
 
@@ -209,6 +308,8 @@ export const usePilotStore = create<PilotState>((set, get) => ({
     console.log('[pilot] 拉取模型注册表')
     const res = await getModelsApi()
     const all = res.data?.models ?? []
+    // 登记模型级请求超时预算（慢速模型如本机 oMLX 推理不会被默认超时掐断）
+    registerModelTimeouts(all.map((m) => ({ id: m.id, requestTimeoutMs: m.requestTimeoutMs })))
     const models = {
       text: all.filter((m) => m.type === 'text' && m.enabled !== false),
       image: all.filter((m) => m.type === 'image' && m.enabled !== false),
@@ -243,6 +344,11 @@ export const usePilotStore = create<PilotState>((set, get) => ({
   assetPool: { characters: [], scenes: [], props: [] },
   era: null,
   relationshipNetwork: null,
+  episodeOutlines: [],
+  previousEpisodeScript: '',
+  previousEpisodeSummary: '',
+  previousEpisodeFragments: [],
+  isSimplifiedMode: false,
 
   episodes: [],
   composedVideoUrl: '',
@@ -258,7 +364,10 @@ export const usePilotStore = create<PilotState>((set, get) => ({
       projectId: null, projectName: '', episodeIdMap: {}, currentEpisodeNumber: 1, episodeDataVersion: null,
       topic: '', script: '', summary: '', characters: [], scenes: [], props: [],
       assetPool: { characters: [], scenes: [], props: [] },
-      era: null, relationshipNetwork: null, episodes: [], composedVideoUrl: '',
+      era: null, relationshipNetwork: null, episodeOutlines: [],
+      previousEpisodeScript: '', previousEpisodeSummary: '', previousEpisodeFragments: [],
+      isSimplifiedMode: false,
+      episodes: [], composedVideoUrl: '',
       currentStep: 0, maxReachedStep: 0,
     })
     console.log('[pilot] 新增项目：进入向导步骤0')
@@ -271,6 +380,8 @@ export const usePilotStore = create<PilotState>((set, get) => ({
     // 真正的字段集合在 projectData.data 里，直接取 dataRes.data 会得到 undefined 全部回默认
     const dataRes = await getProjectDataApi(projectId, 'drama')
     const pdata = (dataRes.data?.projectData?.data ?? dataRes.data ?? {}) as Record<string, any>
+    // 画风/子风格 hint 以预设为唯一真源自愈（预设升级后项目里的旧副本会与新契约打架）
+    await refreshStyleHintsFromPreset(pdata)
     // 2) 角色/场景/道具资产行（项目级共享，episode_number=0；a.data 即实体 JSON）
     const assetsRes = await listProjectAssetsApi(projectId, 'character,scene,prop')
     const rows = (assetsRes.data ?? []) as any[]
@@ -295,6 +406,10 @@ export const usePilotStore = create<PilotState>((set, get) => ({
       skills: pdata.skills ?? ['character', 'scene', 'dialogue', 'plot'],
       textModel: pdata.textModel ?? '', imageModel: pdata.imageModel ?? '', videoModel: pdata.videoModel ?? '',
       episodeMaxDuration: pdata.episodeMaxDuration ?? 15,
+      // 场景/时代/音色模型与音频资产：pilot 不生成，但项目数据是整列全量替换，
+      // 漏载=保存时清空 PC 侧已选好的模型 ⇒ 出片画风/音色漂移（2026-11-15 补齐）
+      sceneModel: pdata.sceneModel ?? '', eraModel: pdata.eraModel ?? '', voiceModel: pdata.voiceModel ?? '',
+      audioAssets: Array.isArray(pdata.audioAssets) ? pdata.audioAssets : [],
       era: pdata.era ?? null, relationshipNetwork: pdata.relationshipNetwork ?? null,
       topic: '', script: '', summary: '', episodes: [], composedVideoUrl: '',
       characters: [], scenes: [], props: [],
@@ -343,6 +458,11 @@ export const usePilotStore = create<PilotState>((set, get) => ({
       episodes: (edata.episodes ?? []) as Episode[],
       composedVideoUrl: edata.composedVideoUrl ?? '', script,
       characters, scenes, props,
+      // 跨集衔接上下文：pilot 只透传（PC 侧写入时 pilot 必须原样带回，否则被整列替换清空 ⇒ 续集衔接断链）
+      previousEpisodeScript: edata.previousEpisodeScript ?? '',
+      previousEpisodeSummary: edata.previousEpisodeSummary ?? '',
+      previousEpisodeFragments: Array.isArray(edata.previousEpisodeFragments) ? edata.previousEpisodeFragments : [],
+      isSimplifiedMode: edata.isSimplifiedMode === true,
     })
     // 3) 图片 URL 还原（片段首尾帧等集级资产）
     await get().hydrateImageUrls()
@@ -361,14 +481,46 @@ export const usePilotStore = create<PilotState>((set, get) => ({
   createEpisode: async () => {
     const s = get()
     if (!s.projectId) throw new Error('未创建项目')
-    const nextNumber = Math.max(0, ...Object.keys(s.episodeIdMap).map(Number)) + 1
-    console.log('[pilot] 新增分集:', nextNumber)
+    // 关键：新分集号必须以后端分集清单为准，不能用本地 episodeIdMap 的最大号。
+    // 本地清单可能陈旧（别处新建过分集没同步过来），算出的号会撞上后端已存在的
+    // 分集——后端创建接口同号幂等返回旧行，于是「新建」变成打开旧分集、旧数据整份复活。
+    let serverIdMap: Record<number, string> = {}
+    let serverRows: any[] = []
+    try {
+      const listRes = await listDramaEpisodesApi(s.projectId)
+      serverRows = (listRes.data ?? []) as any[]
+      for (const r of serverRows) {
+        if (r?.episode_number != null && r?.id) serverIdMap[r.episode_number] = r.id
+      }
+    } catch (e) {
+      console.warn('[pilot] 拉取服务端分集清单失败，回退本地清单:', e)
+    }
+    const knownNumbers = Object.keys({ ...s.episodeIdMap, ...serverIdMap }).map(Number)
+    const nextNumber = Math.max(0, ...knownNumbers) + 1
+    console.log('[pilot] 新增分集:', nextNumber, '(本地已知集号:', knownNumbers.join(',') || '无', ')')
     const epRes = await createDramaEpisodeApi({ project_id: s.projectId, episode_number: nextNumber, title: `第${nextNumber}集` })
     const episodeId = (epRes.data as { id: string })?.id
     if (!episodeId) throw new Error('分集创建未返回 episodeId')
-    const episodeIdMap = { ...s.episodeIdMap, [nextNumber]: episodeId }
-    const episodeRows = [...s.episodeRows, epRes.data]
-    set({ episodeIdMap, episodeRows })
+    // 清单以服务端为准合并（本地可能有服务端没有的集，保留不丢）
+    const episodeIdMap = { ...s.episodeIdMap, ...serverIdMap, [nextNumber]: episodeId }
+    const mergedRows = [...s.episodeRows]
+    for (const r of serverRows) {
+      if (!mergedRows.some((x: any) => x?.id === r?.id)) mergedRows.push(r)
+    }
+    if (!mergedRows.some((x: any) => x?.id === epRes.data?.id)) mergedRows.push(epRes.data)
+    // 去重兜底：后端创建接口同号幂等（极端并发下可能返回已存在的行），
+    // 同一 id 出现两次会让分集选择页渲染出重复条目
+    const dedupedRows = mergedRows.filter(
+      (r, i, arr) => arr.findIndex((x: any) => x?.id === r?.id) === i,
+    )
+    set({ episodeIdMap, episodeRows: dedupedRows })
+    // 广播「新建分集」：同项目在 workflow 页签打开时，其分集 tab 要立刻出现新集
+    // （否则该页签仍用旧清单，切集保存时会把新集从缓存抹掉）
+    try {
+      const ch = new BroadcastChannel(`shotlib-wf-tab-${s.projectId}`)
+      ch.postMessage({ type: 'episode-created', id: `pilot-${Date.now()}`, episodeNumber: nextNumber })
+      setTimeout(() => { try { ch.close() } catch { /* ignore */ } }, 0)
+    } catch { /* BroadcastChannel 不可用时静默降级 */ }
     await get().selectEpisode(nextNumber)
   },
 
@@ -400,7 +552,10 @@ export const usePilotStore = create<PilotState>((set, get) => ({
       projectId: null, projectName: '', episodeIdMap: {}, currentEpisodeNumber: 1, episodeDataVersion: null,
       topic: '', script: '', summary: '', characters: [], scenes: [], props: [],
       assetPool: { characters: [], scenes: [], props: [] },
-      era: null, relationshipNetwork: null, episodes: [], composedVideoUrl: '',
+      era: null, relationshipNetwork: null, episodeOutlines: [],
+      previousEpisodeScript: '', previousEpisodeSummary: '', previousEpisodeFragments: [],
+      isSimplifiedMode: false,
+      episodes: [], composedVideoUrl: '',
       currentStep: 0, maxReachedStep: 0,
     })
     console.log('[pilot] 返回项目列表')
@@ -434,6 +589,8 @@ export const usePilotStore = create<PilotState>((set, get) => ({
       },
       characters: r.characters, scenes: r.scenes, props: r.props,
       era: r.era, relationshipNetwork: r.relationshipNetwork,
+      // 分集纲要（事件分桶）→ 片段分解的「事件密度防火墙」（防提前表演未来情节）
+      episodeOutlines: Array.isArray(r.episodeOutlines) ? r.episodeOutlines : [],
     })),
 
   setEpisodes: (episodes) => set({ episodes }),
@@ -524,7 +681,12 @@ export const usePilotStore = create<PilotState>((set, get) => ({
       imageModel: s.imageModel,
       videoModel: s.videoModel,
       episodeMaxDuration: s.episodeMaxDuration,
-      audioAssets: [],
+      // 音频资产：原样回写（pilot 不管理音频，但整列替换会清空 PC 侧已上传的音频）
+      audioAssets: s.audioAssets,
+      // 场景/时代/音色图片模型：原样回写（同上，漏写=清空 ⇒ 画风/音色退回默认）
+      sceneModel: s.sceneModel,
+      eraModel: s.eraModel,
+      voiceModel: s.voiceModel,
       era: s.era,
       relationshipNetwork: s.relationshipNetwork,
     }
@@ -561,10 +723,23 @@ export const usePilotStore = create<PilotState>((set, get) => ({
     if (keys.length > 0) {
       console.log('[pilot] idRemap 回写（视图+池）:', idRemap)
       const remap = <T extends { id: string }>(list: T[]) => list.map((x) => (idRemap[x.id] ? { ...x, id: idRemap[x.id] } : x))
+      // 关系网里的角色 id 引用也要跟着改写，否则指向已失效的 id ⇒ 关系网空
+      const remapNetwork = (network: any) => {
+        if (!network?.relationships) return network
+        return {
+          ...network,
+          relationships: network.relationships.map((rel: any) => ({
+            ...rel,
+            fromCharacterId: idRemap[rel.fromCharacterId] || rel.fromCharacterId,
+            toCharacterId: idRemap[rel.toCharacterId] || rel.toCharacterId,
+          })),
+        }
+      }
       set((st) => ({
         characters: remap(st.characters),
         scenes: remap(st.scenes),
         props: remap(st.props),
+        relationshipNetwork: remapNetwork(st.relationshipNetwork),
         assetPool: {
           characters: remap(st.assetPool.characters),
           scenes: remap(st.assetPool.scenes),
@@ -577,7 +752,7 @@ export const usePilotStore = create<PilotState>((set, get) => ({
     }
   },
 
-  saveEpisodeData: async () => {
+  saveEpisodeData: async (opts) => {
     const s = get()
     const episodeId = s.episodeIdMap[s.currentEpisodeNumber]
     if (!episodeId) throw new Error('分集行不存在')
@@ -588,41 +763,81 @@ export const usePilotStore = create<PilotState>((set, get) => ({
       summary: s.summary,
       isEnding: false,
       episodes: s.episodes,
-      isSimplifiedMode: false,
+      // 跨集衔接上下文：原样回写（整列替换 ⇒ 漏写=物理删除，续集衔接断链）
+      previousEpisodeScript: s.previousEpisodeScript,
+      previousEpisodeSummary: s.previousEpisodeSummary,
+      previousEpisodeFragments: s.previousEpisodeFragments,
+      isSimplifiedMode: s.isSimplifiedMode,
       activeCharacterIds: s.characters.map((c) => c.id),
       activeSceneIds: s.scenes.map((sc) => sc.id),
       activePropIds: s.props.map((p) => p.id),
       composedVideoUrl: s.composedVideoUrl,
     }
     for (const f of EPISODE_DATA_FIELDS) if (f in source) data[f] = source[f as keyof typeof source]
-    // 乐观锁重试：409 时重读版本号再写（参照 creator saveWithRetry）
+    // 显式清空片段（2026-11-15 后端新语义）：空数组 = 保留，必须带 episodesIntent:'clear' 才真删
+    if (opts?.clearEpisodes) {
+      data.episodes = []
+      data.episodesIntent = 'clear'
+    }
+    // 乐观锁重试（2026-11-15 修正）：
+    // 旧实现用闭包里的旧 version 连试 3 次 ⇒ 版本基准从不刷新 ⇒ 并发后必然 409×3 抛错。
+    // 现在每次重试前重新 GET 读回版本；非 409 错误（如 400）不再盲目重试。
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        console.log('[pilot] 保存分集数据, version:', s.episodeDataVersion)
-        const res = await saveDramaEpisodeDataApi(episodeId, { data, expectedVersion: s.episodeDataVersion ?? undefined })
+        console.log('[pilot] 保存分集数据, episode:', s.currentEpisodeNumber, 'version:', get().episodeDataVersion)
+        const res = await saveDramaEpisodeDataApi(episodeId, {
+          data,
+          expectedVersion: get().episodeDataVersion ?? undefined,
+        })
         const version = (res.data as { version?: number })?.version
         if (typeof version === 'number') set({ episodeDataVersion: version })
         return
       } catch (e) {
-        if (attempt === 2) throw e
-        console.warn('[pilot] 分集数据保存冲突，重试', e)
+        const status = (e as any)?.status ?? (e as any)?.response?.status
+        if (status !== 409) {
+          // 非版本冲突（400 参数错 / 500 等）：重试没有意义，直接抛
+          console.error('[pilot] 分集数据保存失败（非 409，不重试）:', e)
+          throw e
+        }
+        if (attempt === 2) {
+          console.error('[pilot] 分集数据保存冲突，重试 3 次仍失败:', e)
+          throw e
+        }
+        // 刷新版本基准后再试（不刷新就是拿旧版本硬撞，必然再 409）
+        try {
+          const fresh = await getDramaEpisodeDataApi(episodeId)
+          const freshVersion = (fresh.data as any)?.episodeData?.version
+          if (typeof freshVersion === 'number') {
+            console.warn('[pilot] 分集数据 409，刷新版本基准后重试:', freshVersion)
+            set({ episodeDataVersion: freshVersion })
+          } else {
+            console.warn('[pilot] 分集数据 409，但读回不到版本号，放弃重试（避免盲写覆盖）')
+            throw e
+          }
+        } catch (refreshErr) {
+          console.error('[pilot] 刷新版本基准失败，放弃重试:', refreshErr)
+          throw refreshErr
+        }
       }
     }
   },
 
-  /** 保存剧本资产行（category='script'，creator 从资产表读剧本） */
+  /**
+   * 保存剧本资产行（category='script'，creator 从资产表读剧本）
+   *
+   * ⚠️ 改用单行 upsert（PUT /projects/:id/assets），不再用 assets/bulk 追加行：
+   * script 不在同名合并类里，bulk 每次保存都新增一行 ⇒ 同一集多行剧本，
+   * PC 端读剧本（findOne 无排序）可能取到**旧剧本**。
+   */
   saveScriptAsset: async () => {
     const s = get()
     if (!s.projectId) throw new Error('未创建项目')
-    const row = {
-      id: crypto.randomUUID(),
+    console.log('[pilot] 保存剧本资产行（upsert）, episode:', s.currentEpisodeNumber)
+    await saveProjectAssetApi(s.projectId, {
       category: 'script',
-      asset_key: `script-ep${s.currentEpisodeNumber}`,
       episode_number: s.currentEpisodeNumber,
       data: { script: s.script, summary: s.summary },
-    }
-    console.log('[pilot] 保存剧本资产行, episode:', s.currentEpisodeNumber)
-    await bulkSaveProjectAssetsApi(s.projectId, { assets: [row] })
+    })
   },
 
   /** assetId → URL 还原（creator 打开兼容同一契约；图片实体已 strip 后持久化） */

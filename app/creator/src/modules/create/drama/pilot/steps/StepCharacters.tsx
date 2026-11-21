@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Alert, Button, Card, Image, Input, Space, Tag, Typography, message, theme as antdTheme } from 'antd'
 import { usePilotStore } from '@/modules/create/drama/pilot/persistence/projectStore'
 import { runTask } from '@/modules/create/drama/pilot/tasks/taskStore'
@@ -17,6 +17,10 @@ import type {
   GenerateCharacterPortraitData,
 } from '@/modules/create/drama/pilot/api/characterApi'
 import { buildGlobalPrompt } from '@/modules/create/drama/pilot/contracts/prompts'
+import {
+  buildAvatarIndexMap,
+  resolveAvatarRealIndex,
+} from '@/modules/create/drama/pilot/utils/avatarCandidates'
 import type { Character, CharacterImage } from '@/modules/create/drama/pilot/contracts/types'
 import ModelSelect from './ModelSelect'
 
@@ -127,6 +131,7 @@ export default function StepCharacters() {
               avatarPrompt,
               model: imageModel,
               globalPrompt,
+              styleHint: artStylePromptHint || undefined,
               episodeNumber: 0,
               projectId: projectId ?? undefined,
               async: true,
@@ -151,6 +156,7 @@ export default function StepCharacters() {
               model: imageModel,
               referenceAvatarUrl: selectedAvatarUrl,
               globalPrompt,
+              styleHint: artStylePromptHint || undefined,
               imagePrompt: ch.imagePrompt,
               aspectRatio: '16:9',
               episodeNumber: 0,
@@ -182,6 +188,7 @@ export default function StepCharacters() {
               portraitPrompt: slotPrompt,
               model: imageModel,
               globalPrompt,
+              styleHint: artStylePromptHint || undefined,
               episodeNumber: 0,
               projectId: projectId ?? undefined,
               async: true,
@@ -206,10 +213,44 @@ export default function StepCharacters() {
     }
   }
 
-  /** 头像投票：点选候选设为当前头像（多视图/形象照以当前头像为参考图） */
-  const voteAvatar = (i: number) => {
-    patchCharacter({ currentAvatarIndex: i })
-    console.log('[pilot-step-6] 头像投票:', c?.name, '选中候选 #', i + 1)
+  /**
+   * 头像候选「渲染下标 → 原数组下标」的映射。
+   *
+   * ⚠️ 渲染时只显示**有 imageUrl 的**候选（avatarList 是过滤后的），
+   *   而 `currentAvatarIndex` 的语义是**原数组 avatarImages 的下标**
+   *   （多视图/形象照取 `avatarImages[currentAvatarIndex].imageUrl`，
+   *    agent 读回时也是按原数组下标取）。
+   *   `avatarImages` 里可能混有**解析不出 URL 的条目**
+   *   （assetId 缺失 / image_asset 行被回收 / 生成中占位）⇒ 过滤后下标与原下标**错位**，
+   *   直接把渲染下标写进 currentAvatarIndex 会**选错图** ⇒ 投票时必须做下标映射。
+   */
+  const avatarIndexMap = useMemo(
+    () => buildAvatarIndexMap(c?.avatarImages),
+    [c?.avatarImages],
+  )
+
+  /**
+   * 头像投票：点选候选设为当前头像（多视图/形象照以当前头像为参考图）。
+   *
+   * ⚠️ **点选后立即落库**（2026-11-16）：此前只改内存，要等用户点「下一步」才 saveAssets；
+   *   于是「用户投票选头像」这个决定在页面上看得见、库里读不到 ⇒
+   *   页面外的 agent（pilot-auto-run skill）无法得知用户选了哪张 ⇒
+   *   「生成候选 → 用户确认采用 → 继续生成多视图/形象照」这条链路断在这里。
+   *   现在投票即刻写库（currentAvatarIndex + 候选数组），agent 可直接读回。
+   */
+  const voteAvatar = (renderIndex: number) => {
+    // 渲染下标 → 原数组下标（错位会导致选错图）
+    const realIndex = resolveAvatarRealIndex(avatarIndexMap, renderIndex)
+    if (realIndex === undefined) {
+      console.warn('[pilot-step-6] 头像投票下标映射失败，忽略:', renderIndex)
+      return
+    }
+    patchCharacter({ currentAvatarIndex: realIndex })
+    console.log('[pilot-step-6] 头像投票:', c?.name, '选中候选 #', renderIndex + 1, '(原数组下标', realIndex, ')')
+    // 落库失败不阻断投票（用户仍能继续操作），但要留日志
+    void saveAssets().catch((e) => {
+      console.warn('[pilot-step-6] 头像投票落库失败（选中状态仅在内存）:', e)
+    })
   }
 
   /** 下一步：中间角色先落库再切换；最后一个角色保存并进入场景生成（步骤7） */

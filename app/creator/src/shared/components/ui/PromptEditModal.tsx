@@ -11,6 +11,8 @@ interface PromptEditModalProps {
   onOk: () => void;
   onCancel: () => void;
   characters: Character[];
+  /** 当前分集号：同名形象照跨集共存时按「名字 + 分集」定位（透传给提示词编辑器） */
+  currentEpisodeNumber?: number;
   scenes: Scene[];
   /** 可引用的参考资产（输入 ! 触发，含道具伪资产等） */
   referenceAssets?: ShotReferenceAsset[];
@@ -31,6 +33,7 @@ export const PromptEditModal: React.FC<PromptEditModalProps> = ({
   onOk,
   onCancel,
   characters,
+  currentEpisodeNumber,
   scenes,
   referenceAssets,
   placeholder,
@@ -65,6 +68,7 @@ export const PromptEditModal: React.FC<PromptEditModalProps> = ({
               value={value}
               onChange={onChange}
               characters={characters}
+              currentEpisodeNumber={currentEpisodeNumber}
               scenes={scenes}
               referenceAssets={referenceAssets}
               placeholder={placeholder}

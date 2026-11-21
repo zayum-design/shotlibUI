@@ -25,11 +25,13 @@ import {
   injectWorkflow,
   randomSeed,
   WorkflowInjectParams,
+  ComfyWorkflowTemplate,
 } from './comfyui-workflow';
 import {
   collectOutputUrls,
   Fetcher,
   getPromptHistory,
+  hasClassNode,
   isPromptInQueue,
   joinComfyUrl,
   submitPrompt,
@@ -70,6 +72,331 @@ const IMAGE_MAX_SIDE = 1344;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+/**
+ * MiniMax-H3-Image 的参考图寻址约定:提示词里必须用 `<Picture N>` 点名参考图。
+ *
+ * 官方规则(docs.comfy.org/tutorials/image/minimax/minimax-h3-image):
+ *   「The image editing template sends the source image to the model as <Picture 1>.
+ *     Additional images are labelled in order, <Picture 2>, <Picture 3> ... and
+ *     **the prompt addresses each one by its label**.」
+ * 官方 API 模板(workflow_templates/templates/api_minimax_h3_image_image_edit.json)
+ *   的提示词原文就是「Replace the vintage yellow taxi in <Picture 1> with ...」。
+ *
+ * 为什么节点接上了参考图还是等于没接上:
+ *   - 节点连线(images.image_0 ← LoadImage)只保证「参考图进了条件节点」;
+ *   - 但上游 comfy_extras/nodes_minimax_h3.py::MiniMaxH3ImageConditioning 把提示词
+ *     **原样**编码(不像 p-h3-image 那样自动补 "Edit <Picture 1>. " 前缀),
+ *     提示词里没有 `<Picture N>` → 模型寻址不到这张图,参考图不生效。
+ *   - 本项目又不接官方提示词扩写器(见 updates/2026-11-11-…-MiniMax-H3-Image…md §3.1),
+ *     扩写器原本负责把提示词改写成「点名 <Picture N> 的参考感知描述」→ 这一步没人做,
+ *     标签必须由厂商层自己补上。
+ *
+ * 业务层(公共层)给的是中文序号「图1」(referenceNoteStyle=indexed,ComfyUI 厂商级声明),
+ * 公共层不能知道 `<Picture N>` 这种厂商约定 → 在厂商层按工作流自识别改写,
+ * 公共层(controller/dto/service/前端 API 层)零改动。
+ */
+const PICTURE_TAG_RE = /<Picture \d+>/;
+
+/** 中文序号 → `<Picture N>`:「图1」「图片2」「图 3」「[图片1]」(与视频链路 [图片N] 同口径) */
+const CHINESE_REFERENCE_INDEX_RE =
+  /\[图片?(\d+)\]|图片\s*(\d+)|图\s*(\d+)/g;
+
+/**
+ * 该工作流是否按 `<Picture N>` 寻址参考图。
+ *
+ * 判据(厂商层自识别,不依赖业务层):
+ *   条件节点是 MiniMaxH3ImageConditioning(ComfyUI 厂商内的模型级差异收敛在本目录)
+ *   且该节点上挂了 `images.image_N` 槽位(有槽位 = 该工作流真的收参考图;
+ *   H3 文生图工作流用的是同一个条件节点但没有 images.* 槽位 → 不改写)。
+ */
+export function usesPictureTagAddressing(
+  template: ComfyWorkflowTemplate,
+): boolean {
+  return Object.values(template).some(
+    (node) =>
+      node?.class_type === 'MiniMaxH3ImageConditioning' &&
+      Object.keys(node.inputs || {}).some((k) => /^images\.image_\d+$/.test(k)),
+  );
+}
+
+/**
+ * 把提示词里的中文序号改写成模型认识的 `<Picture N>` 标签。
+ *
+ * pictureCount:本次实际挂载到工作流的参考图数量(图片链路只上传 1 张 → 槽位 images.image_0)。
+ * 序号超出该数量的(如「图2」而只挂了 1 张)保持原文不动——改写成 `<Picture 2>` 会造出
+ * 模型根本找不到的悬空标签,比留中文序号更糟。
+ */
+export function rewriteChineseReferenceTags(
+  prompt: string,
+  pictureCount = 1,
+): string {
+  return prompt.replace(
+    CHINESE_REFERENCE_INDEX_RE,
+    (match: string, bracket?: string, picture?: string, plain?: string) => {
+      const n = Number(bracket ?? picture ?? plain);
+      if (!Number.isFinite(n) || n < 1 || n > pictureCount) return match;
+      return `<Picture ${n}>`;
+    },
+  );
+}
+
+/**
+ * 参考图寻址改写(只对按 `<Picture N>` 寻址的工作流生效)。
+ *
+ * - 提示词里的中文序号「图1」→ `<Picture 1>`:让模型把参考图和提示词里的指代对上;
+ * - 提示词完全没提参考图(头像/年龄变体头像链路)→ 补上游默认编辑指令
+ *   「Edit <Picture 1>. 」(上游 comfy_extras/nodes_minimax_h3.py 的 PH3_IMAGE_EDIT 同款写法),
+ *   否则参考图连被提及都没有,更谈不上生效。
+ *
+ * 非目标路径(Qwen-Image-Edit 等用自然语言「图1」的工作流)逐字节不变。
+ */
+export function rewritePictureAddressing(
+  prompt: string,
+  template: ComfyWorkflowTemplate,
+  pictureCount = 1,
+): string {
+  if (!usesPictureTagAddressing(template)) return prompt;
+  const rewritten = rewriteChineseReferenceTags(prompt, pictureCount);
+  if (PICTURE_TAG_RE.test(rewritten)) return rewritten;
+  return `Edit <Picture 1>. ${rewritten}`;
+}
+
+/** 参考图挂载槽位上限（H3 视频链路实测 9 槽，图片链路同族保守取 9） */
+export const MAX_IMAGE_REF_SLOTS = 9;
+
+/** Qwen-Image-Edit 多图节点（Plus）可接的参考图张数（image1/image2/image3） */
+export const QWEN_PLUS_MAX_SLOTS = 3;
+
+/**
+ * 图片工作流的「参考图挂载计划」
+ *
+ * 参考图挂哪张节点、哪个输入键，取决于工作流里承接参考图的节点类型：
+ *   ① MiniMaxH3ImageConditioning（COMFY_AUTOGROW_V3）→ 点分键 `images.image_0..N-1`（0 基）
+ *   ② TextEncodeQwenImageEditPlus                      → `image1..image3`
+ *   ③ TextEncodeQwenImageEdit（单图节点）              → `image`
+ */
+export interface ImageRefSlotPlan {
+  /** 承接参考图的目标节点 id */
+  nodeId: string;
+  /** 可挂载张数上限 */
+  max: number;
+  /** 第 i 张（0-based）挂到目标节点的哪个输入键 */
+  slotKey: (index: number) => string;
+}
+
+/**
+ * 解析图片工作流的参考图挂载计划（厂商层自识别，不依赖业务层）
+ *
+ * 修复前只挂载第 1 张（`images.image_0`）——首帧/尾帧一次带多张参考图
+ * （场景图 + 每个角色的形象照/多视图）时，第 2 张起**全部被丢弃**，
+ * 提示词里的「[图片2]」「[图片3]」序号指向不存在的图 ⇒
+ * 画面里只有场景参考、没有角色参考（用户实测：首帧只参考了场景，其他角色全丢）。
+ */
+export function resolveImageRefSlotPlan(
+  template: ComfyWorkflowTemplate,
+): ImageRefSlotPlan | null {
+  // ① MiniMax-H3-Image：images.image_N（autogrow 点分键）
+  //    必须**模板里真的有 images.image_N 槽位**才算可挂参考图——
+  //    H3 文生图工作流用的是同一个条件节点但没有 images.* 槽位（判据同 usesPictureTagAddressing）。
+  const h3 = Object.entries(template).find(
+    ([, node]) =>
+      node?.class_type === 'MiniMaxH3ImageConditioning' &&
+      Object.keys(node.inputs || {}).some((k) => /^images\.image_\d+$/.test(k)),
+  );
+  if (h3) {
+    const [nodeId] = h3;
+    return {
+      nodeId,
+      max: MAX_IMAGE_REF_SLOTS,
+      // autogrow 槽位是 **0 基**（`images.image_0` 起）——与视频链路
+      // `ref_images.ref_image_0` 同一口径（上游节点的槽位名就是 image_0/image_1…）。
+      // 用 1 基（image_1 起）服务端能跑（按顺序收集），但 ComfyUI 界面按**槽位名**渲染：
+      // image_0 槽空着、后面的图整体错位一格 ⇒ 界面里「图片节点没连上」。
+      // 提示词侧仍是 1 基（<Picture 1> = 第 1 张图），与视频链路一致。
+      slotKey: (i) => `images.image_${i}`,
+    };
+  }
+  // ② Qwen-Image-Edit 多图节点：image1..image3
+  const plus = Object.entries(template).find(
+    ([, node]) => node?.class_type === 'TextEncodeQwenImageEditPlus',
+  );
+  if (plus) {
+    const [nodeId] = plus;
+    return {
+      nodeId,
+      max: QWEN_PLUS_MAX_SLOTS,
+      slotKey: (i) => `image${i + 1}`,
+    };
+  }
+  // ③ Qwen-Image-Edit 单图节点：image（服务器无多图节点时的兜底）
+  const single = Object.entries(template).find(
+    ([, node]) =>
+      node?.class_type === 'TextEncodeQwenImageEdit' &&
+      node?.inputs?.image !== undefined,
+  );
+  if (single) {
+    const [nodeId] = single;
+    return { nodeId, max: 1, slotKey: () => 'image' };
+  }
+  return null;
+}
+
+/** 参考图序号标记（`[图片N]` / `[图N]` / `<Picture N>`） */
+const REF_MARKER_RE = /<Picture (\d+)>|\[图片?(\d+)\]/g;
+
+/** 取一段文本里出现的参考图序号 */
+function referenceMarkerNumbers(text: string): number[] {
+  const nums: number[] = [];
+  REF_MARKER_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = REF_MARKER_RE.exec(text)) !== null) {
+    nums.push(Number(m[1] ?? m[2]));
+  }
+  return nums;
+}
+
+/** 重编号一段文本里的标记；缺图的标记删除（悬空引用比没有更糟） */
+function renumberMarkersInText(
+  text: string,
+  okMap: Map<number, number>,
+): string {
+  REF_MARKER_RE.lastIndex = 0;
+  return text.replace(
+    REF_MARKER_RE,
+    (full: string, picNum?: string, imgNum?: string) => {
+      const n = Number(picNum ?? imgNum);
+      const hit = okMap.get(n);
+      if (hit === undefined) return '';
+      if (picNum !== undefined) return `<Picture ${hit}>`;
+      return full.startsWith('[图片') ? `[图片${hit}]` : `[图${hit}]`;
+    },
+  );
+}
+
+/**
+ * 参考图序号重编号（取料失败 / 槽位上限导致部分图没挂上时用）
+ *
+ * 业务层提示词里的参考图序号是「参考图数组位置」（`[图片N]` / `[图N]` / `<Picture N>`）。
+ * 某张没挂上时该序号不再对应任何图 ⇒ 标记必须删除（悬空引用比没有更糟），
+ * 其后的序号整体前移，保持「序号 ↔ 实际挂载顺序」一一对应。
+ *
+ * 前置提示词（主体锁定行）额外处理：形如
+ *   `- 林薇（女）：28岁；专属面部五官长相全程锁定完美复刻 [图2]，绝对不能改动；穿衣穿搭造型严格遵守 [图1]。`
+ * 的行按「分句」处理 —— 引用缺图的**分句整句删掉**（否则会留下
+ * 「严格遵守 ，绝对不能改动」这种半截约束，比没有约束更糟）；删完只剩标题则整行丢弃。
+ *
+ * @param okMap 原始序号(1-based) → 新序号(1-based)；不在表里的序号视为没挂上
+ */
+export function renumberReferenceMarkers(
+  prompt: string,
+  okMap: Map<number, number>,
+): string {
+  const lines = prompt.split('\n');
+  const out: string[] = [];
+  for (const line of lines) {
+    // 前置提示词主体锁定行：`- 名字：分句；分句；…`
+    const isSubjectLine = /^\s*[-•]\s*[^：:]*[：:]/.test(line);
+    if (!isSubjectLine) {
+      out.push(renumberMarkersInText(line, okMap));
+      continue;
+    }
+    // 前置提示词主体锁定行：`- 名字（性别）：年龄；分句；分句…`
+    //   抬头（名字/年龄）恒保留；引用缺图的**分句整句删掉**（否则会留下
+    //   「严格遵守 ，绝对不能改动」这种半截约束，比没有约束更糟）；
+    //   分句全被删光则整行丢弃（只剩抬头没有约束语义）。
+    const titleMatch = line.match(/^(\s*[-•]\s*[^：:]*[：:])([\s\S]*)$/);
+    if (!titleMatch) {
+      out.push(renumberMarkersInText(line, okMap));
+      continue;
+    }
+    const [, title, restText] = titleMatch;
+    const segments = line.split('；');
+    const clauses = [restText.split('；')[0], ...segments.slice(1)];
+    const keptClauses = clauses.filter((seg) =>
+      referenceMarkerNumbers(seg).every((n) => okMap.has(n)),
+    );
+    if (keptClauses.length === clauses.length) {
+      out.push(renumberMarkersInText(line, okMap));
+      continue;
+    }
+    if (keptClauses.length === 0) continue;
+    out.push(
+      renumberMarkersInText(title + keptClauses.join('；'), okMap),
+    );
+  }
+  return out.join('\n');
+}
+
+  /**
+ * 单图节点 → 多图节点(Plus)升级（仅在服务器具备该节点时）
+ *
+ * TextEncodeQwenImageEdit 只接一张图（`image`）；TextEncodeQwenImageEditPlus 接三张
+ * （`image1`/`image2`/`image3`），输出同为 CONDITIONING ⇒ 可原地替换。
+ * 多图节点随 ComfyUI 的 Qwen-Image-Edit 一同发布（comfy_extras/nodes_qwen_image.py），
+ * 老服务器没有 → 探测后回退单图节点（行为与升级前一致，不会因缺节点提交失败）。
+ *
+ * 只升级**承接参考图**的那个节点（inputs 里有 image），负向条件节点不动。
+ *
+ * @returns 是否升级成功
+ */
+export async function upgradeSingleRefTemplate(
+  template: ComfyWorkflowTemplate,
+  fetcher: Fetcher,
+  baseUrl: string,
+  log: (msg: string) => void = () => {},
+): Promise<boolean> {
+  const single = Object.entries(template).find(
+    ([, node]) =>
+      node?.class_type === 'TextEncodeQwenImageEdit' &&
+      node?.inputs?.image !== undefined,
+  );
+  if (!single) return false;
+  if (!(await hasClassNode(fetcher, baseUrl, 'TextEncodeQwenImageEditPlus'))) {
+    log(
+      '[图片参考图] 服务器无 TextEncodeQwenImageEditPlus 节点，回退单图参考（仅第 1 张进工作流）',
+    );
+    return false;
+  }
+  const [nodeId, node] = single;
+  node.class_type = 'TextEncodeQwenImageEditPlus';
+  node.inputs.image1 = node.inputs.image;
+  delete node.inputs.image;
+  log(
+    `[图片参考图] 节点 ${nodeId} 升级为 TextEncodeQwenImageEditPlus（最多 ${QWEN_PLUS_MAX_SLOTS} 张参考图）`,
+  );
+  return true;
+}
+
+/**
+ * 把已上传的参考图挂进工作流
+ *
+ * 第 1 张走模板自带的 LoadImage 节点（占位符 __IMAGE_1__ 已在 injectWorkflow 时替换），
+ * 第 2 张起新建 LoadImage 节点挂到目标节点的对应槽位：
+ *   H3   → conditioning.inputs['images.image_N'] = [load_ref_N, 0]（autogrow 点分键）
+ *   Qwen → encode.inputs['imageN']              = [load_ref_N, 0]
+ */
+export function mountReferenceImages(
+  workflow: ComfyWorkflowTemplate,
+  slotPlan: ImageRefSlotPlan,
+  fetchedRefs: { name: string }[],
+): void {
+  if (fetchedRefs.length <= 1) return;
+  // 槽位上限自保护：单图节点（老服务器无 Plus）只有 1 个槽位，
+  // 越界挂载会把模板自带的 image 连线覆盖掉（第一张图被顶掉）。
+  const limit = Math.min(fetchedRefs.length, slotPlan.max);
+  if (limit <= 1) return;
+  const target = workflow[slotPlan.nodeId];
+  if (!target) return;
+  for (let i = 1; i < limit; i++) {
+    const nodeId = `load_ref_${i + 1}`;
+    workflow[nodeId] = {
+      class_type: 'LoadImage',
+      inputs: { image: fetchedRefs[i].name },
+    };
+    target.inputs[slotPlan.slotKey(i)] = [nodeId, 0];
+  }
 }
 
 @Injectable()
@@ -119,20 +446,28 @@ export class ComfyUIImageAdapter extends BaseAdapter {
 
   /** 请求转换(仅供日志/调试;实际调用走 process()) */
   transformRequest(request: UnifiedModelRequest): unknown {
-    const { variant } = resolveVariantWorkflow(
+    const { variant, template } = resolveVariantWorkflow(
       this.config.variants,
       request.modelId,
     );
     const { width, height } = this.resolveCanvas(variant, request);
+    const text = (request.input.text || '').trim();
+    const refCount = (request.input.imageUrls || []).filter(Boolean).length;
     return {
       workflow: variant.workflow,
-      prompt: request.input.text,
+      // 与 process() 同一口径:参考图寻址改写后的提示词才是真正提交的内容
+      // (pictureCount = 实际挂载张数,与 process() 的槽位上限一致)
+      prompt:
+        refCount > 0
+          ? rewritePictureAddressing(text, template, refCount)
+          : text,
       width,
       height,
     };
   }
 
-  /**
+
+/**
    * 变体画布解析(单一事实源)
    *
    * transformRequest() 与 process() 共用:预览/调试看到的尺寸必须与真正提交的
@@ -182,9 +517,103 @@ export class ComfyUIImageAdapter extends BaseAdapter {
       this.config.variants,
       request.modelId,
     );
-    const prompt = (request.input.text || '').trim();
-    if (!prompt) {
+    const promptRaw = (request.input.text || '').trim();
+    if (!promptRaw) {
       throw new ModelException('缺少提示词', 'NO_PROMPT', 400, false);
+    }
+    // 参考图清单(业务层给的是「参考图数组」,顺序与提示词里的 [图片N] 序号一一对应)
+    const refUrls: string[] = [];
+    for (const u of request.input.imageUrls || []) {
+      if (u && !refUrls.includes(u)) refUrls.push(u);
+    }
+    if (
+      request.input.imageUrl &&
+      !refUrls.includes(request.input.imageUrl)
+    ) {
+      refUrls.push(request.input.imageUrl);
+    }
+
+    // 工作流模板副本：可能就地升级为「多参考图节点」。
+    // 模板来自 loadWorkflowTemplate 的**缓存** ⇒ 直接改会污染后续请求,必须先克隆。
+    const effectiveTemplate: ComfyWorkflowTemplate = structuredClone(template);
+    if (refUrls.length > 1) {
+      await upgradeSingleRefTemplate(
+        effectiveTemplate,
+        fetcher,
+        baseUrl,
+        (msg) => this.logger.log(msg),
+      );
+    }
+    const slotPlan = resolveImageRefSlotPlan(effectiveTemplate);
+    if (!slotPlan) {
+      // 纯文生图工作流（无参考图输入节点）：参考图不会进工作流，模型按文生图出图。
+      // 明确告警——避免「以为传了参考图、实际没传」的误判。
+      if (refUrls.length > 0) {
+        this.logger.warn(
+          `[图片提交诊断] variant=${request.modelId} 收到 ${refUrls.length} 张参考图但该工作流无参考图输入节点` +
+            '（纯文生图工作流），参考图不会被模型使用',
+        );
+      }
+    } else if (refUrls.length === 0) {
+      throw new ModelException(
+        '图生图模式需要提供参考图(referenceImage)',
+        'NO_REFERENCE_IMAGE',
+        400,
+        false,
+      );
+    }
+
+    // 取料 + 上传参考图（逐张；单张失败不拖垮整单，失败的跳过并同步处理提示词里的序号）
+    const fetchedRefs: { name: string; origIdx: number }[] = [];
+    const stamp = Date.now();
+    for (let i = 0; i < refUrls.length; i++) {
+      if (slotPlan && fetchedRefs.length >= slotPlan.max) {
+        this.logger.warn(
+          `[图片参考图] variant=${request.modelId} 参考图 ${refUrls.length} 张超槽位上限 ${slotPlan.max}，` +
+            `第 ${i + 1} 张起不再挂载（提示词里对应的序号会被移除）`,
+        );
+        break;
+      }
+      try {
+        const blob = await fetchImageBlob(refUrls[i]);
+        const name = await uploadImage(
+          fetcher,
+          baseUrl,
+          blob,
+          `shotlib_ref_${stamp}_${i}.png`,
+        );
+        fetchedRefs.push({ name, origIdx: i });
+      } catch (e) {
+        this.logger.warn(
+          `[图片参考图] variant=${request.modelId} 第 ${i + 1}/${refUrls.length} 张取料失败，跳过本张: ${(e as Error).message}`,
+        );
+      }
+    }
+
+    // 提示词寻址（顺序要紧）：
+    // ① 有图没挂上（取料失败 / 超槽位）→ 先按实际挂载清单重编号（删除悬空序号）
+    // ② MiniMax-H3-Image 按 <Picture N> 寻址 → 中文序号「图1」改写成标签。
+    //    pictureCount 必须是**实际挂载张数**：传 1 时 [图片2]/[图片3] 不会被改写
+    //    ⇒ 模型寻址不到那些参考图（这正是「只有第一张参考图生效」的另一半原因）。
+    let prompt = promptRaw;
+    if (fetchedRefs.length < refUrls.length) {
+      const okMap = new Map<number, number>();
+      fetchedRefs.forEach((f, newIdx) => okMap.set(f.origIdx + 1, newIdx + 1));
+      prompt = renumberReferenceMarkers(prompt, okMap);
+    }
+    if (fetchedRefs.length > 0) {
+      prompt = rewritePictureAddressing(
+        prompt,
+        effectiveTemplate,
+        fetchedRefs.length,
+      );
+    }
+    if (prompt !== promptRaw) {
+      this.logger.log(
+        `[图片参考寻址] variant=${request.modelId} 提示词已改写 ` +
+          `原长=${promptRaw.length} 新长=${prompt.length} ` +
+          `含标签=${PICTURE_TAG_RE.test(prompt)} 参考图=${fetchedRefs.length}/${refUrls.length}`,
+      );
     }
     // 画布解析(与 transformRequest 同一事实源,见 resolveCanvas 注释)
     const { width, height } = this.resolveCanvas(variant, request);
@@ -197,7 +626,7 @@ export class ComfyUIImageAdapter extends BaseAdapter {
       `[图片提交诊断] variant=${request.modelId} operation=${request.operation} ` +
         `尺寸=${width}x${height} 面积=${((width * height) / 1024 / 1024).toFixed(2)}MP ` +
         `目标MP=${Number.isFinite(targetMegapixels) && targetMegapixels > 0 ? targetMegapixels : '(未声明)'} ` +
-        `参考图=${(request.input.imageUrls || []).length} promptLen=${prompt.length}`,
+        `参考图=${fetchedRefs.length}/${refUrls.length} 槽位=${slotPlan ? slotPlan.max : '(无)'} promptLen=${prompt.length}`,
     );
 
     // 采样步数:变体显式声明优先(与视频 adapter 同模式:M4Max 优化版声明 20 步
@@ -229,28 +658,24 @@ export class ComfyUIImageAdapter extends BaseAdapter {
       ),
     };
 
-    // 图生图:上传参考图并替换 LoadImage 占位符
-    const refImage = request.input.imageUrls?.[0] || request.input.imageUrl;
-    if (template['load_image']) {
-      if (!refImage) {
-        throw new ModelException(
-          '图生图模式需要提供参考图(referenceImage)',
-          'NO_REFERENCE_IMAGE',
-          400,
-          false,
-        );
-      }
-      const blob = await fetchImageBlob(refImage);
-      const name = await uploadImage(
-        fetcher,
-        baseUrl,
-        blob,
-        `shotlib_ref_${Date.now()}.png`,
-      );
-      params.images = { IMAGE_1: name };
+    // 图生图:第 1 张参考图走模板自带的 LoadImage 节点(占位符 __IMAGE_1__)
+    if (fetchedRefs.length > 0) {
+      params.images = { IMAGE_1: fetchedRefs[0].name };
     }
 
-    const workflow = injectWorkflow(template, params);
+    const workflow = injectWorkflow(effectiveTemplate, params);
+
+    // 第 2 张起的参考图:新建 LoadImage 节点,挂到目标节点的对应槽位。
+    //   H3   → conditioning.inputs['images.image_N'] = [load_ref_N, 0](autogrow 点分键)
+    //   Qwen → encode.inputs['imageN']             = [load_ref_N, 0]
+    // 修复前只挂第 1 张 ⇒ 首帧/尾帧的角色参考图(第 2、3 张…)全部丢失。
+    if (slotPlan && fetchedRefs.length > 1) {
+      mountReferenceImages(workflow, slotPlan, fetchedRefs);
+      this.logger.log(
+        `[图片参考图] variant=${request.modelId} 已挂载 ${fetchedRefs.length} 张参考图` +
+          `（节点 ${slotPlan.nodeId}，槽位 ${slotPlan.slotKey(0)}..${slotPlan.slotKey(fetchedRefs.length - 1)}）`,
+      );
+    }
 
     // 参考图生图(denoise>=1.0):latent 尺寸必须按目标画幅走 EmptyLatentImage——
     // 否则 latent 来自 VAEEncode(参考图),输出尺寸恒等于参考图尺寸(头像 1:1),

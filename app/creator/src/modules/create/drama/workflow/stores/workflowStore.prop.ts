@@ -8,6 +8,7 @@ import type { StoreApi } from 'zustand';
 import * as workflowApi from '../api/workflowApi';
 import { buildGeneratePropImageRequestBody, generatePropImageApi, buildPropFullPrompt, PROP_NUM_IMAGES } from '../api/propApi';
 import { getCurrentProjectAspectRatio, saveWorkflowStateToLocal } from '../utils/workflowUtils';
+import { resolvePurposeImageModel } from '../utils/imageModelSelection';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { useAuthStore } from '@/shared/stores/authStore';
@@ -88,10 +89,19 @@ export function createPropSlice(set: SetFn, get: GetFn) {
       // 比例：env 下发（sceneImageAspectRatio）优先，回退项目比例
       const aspectRatio = get().sceneImageAspectRatio || getCurrentProjectAspectRatio();
 
+      // 道具 = 文生图口径：解析出实际生效的模型（显式传入 → prop.model → 首个可用文生图模型）
+      const effectiveModel = resolvePurposeImageModel(
+        imageModels,
+        'prop',
+        model,
+        prop.model,
+        get().imageModel,
+      );
+
       const doGenerate = async () => {
         // 检查积分余额（按生成数量计费）
         const { member } = useAuthStore.getState();
-        const modelConfig = imageModels.find((m) => m.id === (model || prop.model));
+        const modelConfig = imageModels.find((m) => m.id === effectiveModel);
         const creditPrice = modelConfig?.creditPrice || 0;
         const totalPrice = creditPrice * numImages;
         if (totalPrice > 0 && (member?.score ?? 0) < totalPrice) {
@@ -106,14 +116,14 @@ export function createPropSlice(set: SetFn, get: GetFn) {
           ),
         }));
         const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
-        const taskId = addTask({ type: 'prop-image', name: `生成道具图片: ${prop.name}`, status: 'running', prompt: fullPrompt, modelVariant: model || prop.model, metadata: { kind: 'prop-image', propId, index: undefined } });
+        const taskId = addTask({ type: 'prop-image', name: `生成道具图片: ${prop.name}`, status: 'running', prompt: fullPrompt, modelVariant: effectiveModel, metadata: { kind: 'prop-image', propId, index: undefined } });
 
         try {
           console.log(`[generatePropImages] 开始生成道具图片，道具: ${prop.name}，共${numImages}张`);
 
           const response = await generatePropImageApi(
             fullPrompt,
-            model || prop.model || get().imageModel,
+            effectiveModel,
             numImages,
             propGlobalPrompt,
             aspectRatio,
@@ -225,7 +235,7 @@ export function createPropSlice(set: SetFn, get: GetFn) {
             endpoint: '/api/creator/image-processing/generate',
             body: buildGeneratePropImageRequestBody(
               fullPrompt,
-              model || prop.model || get().imageModel,
+              effectiveModel,
               numImages,
               propGlobalPrompt,
               aspectRatio,
@@ -253,11 +263,18 @@ export function createPropSlice(set: SetFn, get: GetFn) {
       // 与 generatePropImages 同源：globalPrompt 用 sceneStylePrompt（无人物风格，对齐场景图）
       const propGlobalPrompt = era?.sceneStylePrompt || undefined;
       const aspectRatio = get().sceneImageAspectRatio || getCurrentProjectAspectRatio();
+      // 道具 = 文生图口径
+      const regenerateModel = resolvePurposeImageModel(
+        imageModels,
+        'prop',
+        prop.model,
+        get().imageModel,
+      );
 
       const doGenerate = async () => {
         // 检查积分余额（重新生成1张图片）
         const { member } = useAuthStore.getState();
-        const modelConfig = imageModels.find((m) => m.id === prop.model);
+        const modelConfig = imageModels.find((m) => m.id === regenerateModel);
         const creditPrice = modelConfig?.creditPrice || 0;
         if (creditPrice > 0 && (member?.score ?? 0) < creditPrice) {
           message.warning(`积分不足，当前积分: ${member?.score ?? 0}，需要扣除: ${creditPrice}`);
@@ -274,12 +291,12 @@ export function createPropSlice(set: SetFn, get: GetFn) {
           }),
         }));
         const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
-        const taskId = addTask({ type: 'prop-image', name: `重新生成道具图片: ${prop.name}`, status: 'running', prompt: fullPrompt, modelVariant: prop.model, metadata: { kind: 'prop-image', propId, index } });
+        const taskId = addTask({ type: 'prop-image', name: `重新生成道具图片: ${prop.name}`, status: 'running', prompt: fullPrompt, modelVariant: regenerateModel, metadata: { kind: 'prop-image', propId, index } });
 
         try {
           const response = await generatePropImageApi(
             fullPrompt,
-            prop.model || get().imageModel,
+            regenerateModel,
             1,
             propGlobalPrompt,
             aspectRatio,
@@ -372,7 +389,7 @@ export function createPropSlice(set: SetFn, get: GetFn) {
             endpoint: '/api/creator/image-processing/generate',
             body: buildGeneratePropImageRequestBody(
               fullPrompt,
-              prop.model || get().imageModel,
+              regenerateModel,
               1,
               propGlobalPrompt,
               aspectRatio,

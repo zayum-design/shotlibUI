@@ -69,6 +69,19 @@ interface ReviewScriptJobData {
   requirement?: string;
   /** mode=audience-review 时的目标受众群体（构建观众 agent 的画像依据） */
   audiences?: string[];
+  /**
+   * 创作模式（项目级）：审阅/修改链按本模式口径判（密度红线、节奏标准）。
+   * 队列链路必须透传：丢字段 ⇒ 模式叠加层回落 drama ⇒ story/mood 项目被套付费短剧标准。
+   * 2026-11-16 补齐（此前 controller 入队与 processor 都没带，是真实缺陷）。
+   */
+  creationMode?: string;
+  /** 角色清单（剧本审阅第 15 项「角色清单覆盖检测」的输入）；队列链路必须透传 */
+  characters?: Array<{
+    name: string;
+    age?: string | number;
+    gender?: string;
+    description?: string;
+  }>;
 }
 
 interface ReviewAssetsJobData {
@@ -97,6 +110,8 @@ interface GenerateAvatarJobData {
   referenceAvatarUrl?: string;
   model?: string;
   globalPrompt?: string;
+  /** 画风提示词（纯风格词）：异步队列载荷必须显式透传，否则出队重建 body 时丢失 */
+  styleHint?: string;
   width?: number;
   height?: number;
   memberId?: number;
@@ -109,6 +124,8 @@ interface GenerateViewsJobData {
   model?: string;
   referenceAvatarUrl?: string;
   globalPrompt?: string;
+  /** 画风提示词（纯风格词）：异步队列载荷必须显式透传，否则出队重建 body 时丢失 */
+  styleHint?: string;
   imagePrompt?: string;
   aspectRatio?: string;
   memberId?: number;
@@ -124,6 +141,8 @@ interface GeneratePortraitJobData {
   count?: number;
   aspectRatio?: string;
   globalPrompt?: string;
+  /** 画风提示词（纯风格词）：异步队列载荷必须显式透传，否则出队重建 body 时丢失 */
+  styleHint?: string;
   memberId?: number;
   projectType?: string;
   projectId?: string;
@@ -218,6 +237,11 @@ interface GenerateEpisodeJobData {
    *  丢字段会导致异步生成拿不到画幅规则（2026-11-06 实测：请求带了 21:9，
    *  异步链路丢失 → 提示词里没有画幅合同 → 分镜全是近景+固定镜头） */
   aspectRatio?: string;
+  /** 分批生成（2026-11-15）：本批是第几批（0 起）。
+   *  队列链路必须透传：丢字段 ⇒ 异步分批每批都去接「上集结尾」⇒ 批次边界画面断裂 */
+  batchIndex?: number;
+  /** 上一批最后一个片段的收尾画面（lastFramePrompt）：batchIndex > 0 时注入 */
+  prevBatchEnding?: string;
 }
 
 interface GenerateVideoJobData {
@@ -335,6 +359,10 @@ interface GenerateMusicJobData {
   audioWeight?: number;
   personaId?: string;
   personaModel?: string;
+  /// 音乐参数（调性/速度/语言）：来自提示词生成阶段的建议值，与 tags 同源
+  bpm?: number;
+  keyscale?: string;
+  language?: string;
   /// Suno 真实任务 ID（submit 后由 processor 写入，供前端轮询进度时使用）
   sunoTaskId?: string;
 }
@@ -523,7 +551,8 @@ export class AiJobProcessor {
 
   @Process('review-script')
   async handleReviewScript(job: Job<ReviewScriptJobData>) {
-    const { modelId, mode, script, summary, requirement, audiences } = job.data;
+    const { modelId, mode, script, summary, requirement, audiences, creationMode, characters } =
+      job.data;
     this.logger.log(`[Job ${job.id}] Starting review-script, mode: ${mode}`);
     const startTime = Date.now();
     try {
@@ -532,6 +561,8 @@ export class AiJobProcessor {
           script,
           summary,
           requirement: requirement || '',
+          // 修改链按本模式口径改：漏传 ⇒ story/mood 剧本被套付费短剧规则改写
+          creationMode,
         });
         const duration = Date.now() - startTime;
         this.logger.log(
@@ -552,6 +583,9 @@ export class AiJobProcessor {
           script,
           summary,
           audiences,
+          // 模式叠加层 + 角色清单（第 15 项覆盖检测）：漏传 ⇒ 审阅标准回落 drama / 覆盖检测失效
+          creationMode,
+          characters: isAudienceReview ? undefined : characters,
         });
       const duration = Date.now() - startTime;
       this.logger.log(
@@ -665,6 +699,7 @@ export class AiJobProcessor {
       referenceAvatarUrl,
       model,
       globalPrompt,
+      styleHint,
       width,
       height,
       memberId,
@@ -682,6 +717,7 @@ export class AiJobProcessor {
           referenceAvatarUrl,
           model,
           globalPrompt,
+          styleHint,
           width,
           height,
         },
@@ -708,6 +744,7 @@ export class AiJobProcessor {
       model,
       referenceAvatarUrl,
       globalPrompt,
+      styleHint,
       imagePrompt,
       aspectRatio,
       memberId,
@@ -724,6 +761,7 @@ export class AiJobProcessor {
           model,
           referenceAvatarUrl,
           globalPrompt,
+          styleHint,
           imagePrompt,
           aspectRatio,
         },
@@ -753,6 +791,7 @@ export class AiJobProcessor {
       count,
       aspectRatio,
       globalPrompt,
+      styleHint,
       memberId,
       projectId,
     } = job.data;
@@ -770,6 +809,7 @@ export class AiJobProcessor {
           count,
           aspectRatio,
           globalPrompt,
+          styleHint,
         },
         memberId,
         projectId,
@@ -989,6 +1029,8 @@ export class AiJobProcessor {
       subStyle,
       artStyle,
       aspectRatio,
+      batchIndex,
+      prevBatchEnding,
     } = job.data;
     this.logger.log(`[Job ${job.id}] Starting generate-episode`);
     const startTime = Date.now();
@@ -1013,6 +1055,9 @@ export class AiJobProcessor {
           artStyle,
           // 画幅透传（画幅镜头合同），漏传=异步生成丢失画幅规则
           aspectRatio,
+          // 分批锚点透传，漏传=异步分批每批都接「上集结尾」⇒ 批次边界画面断裂
+          batchIndex,
+          prevBatchEnding,
         },
         memberId,
       );
@@ -1898,6 +1943,11 @@ export class AiJobProcessor {
       audioWeight,
       personaId,
       personaModel,
+      // 音乐参数（调性/速度/语言）：来自提示词生成阶段的建议值，
+      // 与 tags 同源 → 避免模型同时收到两套调性/速度（刺耳的来源）
+      bpm,
+      keyscale,
+      language,
     } = job.data;
     const release = await this.concurrencyGuard.acquire(
       model || 'V4_5',
@@ -1933,6 +1983,9 @@ export class AiJobProcessor {
         audioWeight,
         personaId,
         personaModel: personaModel as any,
+        bpm: bpm as any,
+        keyscale: keyscale as any,
+        language: language as any,
       });
 
       // Suno 采用 CLIENT_SIDE 轮询模式：submit 只返回 taskId，需要轮询等待实际完成
@@ -2010,11 +2063,16 @@ export class AiJobProcessor {
   ): Promise<MusicGenerationTask> {
     const maxAttempts = 200; // 最多轮询 200 次（10 分钟，每 3 秒一次）
     const interval = 3000;
+    // 查询用**同一个音乐模型变体**(Suno / ComfyUI 等厂商的查询协议不同,由变体路由)
+    const queryModelId = job.data.model || 'suno';
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       let task: MusicGenerationTask | null;
       try {
-        task = await this.musicProcessingService.getTaskStatus(taskId);
+        task = await this.musicProcessingService.getTaskStatus(
+          taskId,
+          queryModelId,
+        );
       } catch (error: any) {
         this.logger.warn(
           `[Job ${jobId}] pollMusicTask attempt ${attempt} query error: ${error.message}`,

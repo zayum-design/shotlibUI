@@ -483,7 +483,27 @@ export class VolcEngineVideoAdapter extends BaseAdapter {
       content,
     };
 
-    if (params.ratio) body.ratio = params.ratio;
+    // 画面比例：**首尾帧模式(frames_to_video)不下发 ratio**。
+    //
+    // 火山引擎在「首帧 / 首尾帧」模式下**输出比例跟随首帧图**（平台原话：
+    //   "For first-frame or first-last-frame generation,
+    //    the output ratio follows the first-frame image."），
+    // 此时再传 ratio 会被判非法（实测 400：
+    //   "the parameter ratio specified in the request is not valid"
+    //  → 中文提示「当前模型不支持该画面比例，请切换其他比例后重试」），
+    // 而报错文案又让用户去「切换比例」——首帧图本来就是按项目比例生成的，
+    // 切比例解决不了（正确解法是不传 ratio，让平台跟首帧图）。
+    //
+    // 全能参考(references_to_video)/文生视频(text_to_video)没有首帧图，
+    // 比例必须显式下发 ⇒ 保持原样。
+    const isFramesToVideo = request.operation === 'frames_to_video';
+    if (params.ratio && !isFramesToVideo) {
+      body.ratio = params.ratio;
+    } else if (isFramesToVideo && params.ratio) {
+      this.logger.log(
+        `[VolcEngineVideoAdapter] 首尾帧模式不传 ratio(输出比例跟随首帧图): model=${actualModel} 传入ratio=${params.ratio}`,
+      );
+    }
     if (params.duration) body.duration = params.duration;
     if (params.generateAudio !== undefined)
       body.generate_audio = params.generateAudio;

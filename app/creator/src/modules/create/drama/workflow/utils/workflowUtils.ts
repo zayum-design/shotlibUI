@@ -1,9 +1,12 @@
 import type { Scene, Character, Shot } from '@/shared/types/index';
+import { resolvePortraitOverride, type PortraitOverrides } from './portraitOverride';
 import { CAMERA_MOVEMENTS, SHOT_TYPES, CAMERA_ANGLES, LIGHTING_TYPES, MOOD_TYPES } from '@/shared/types/index';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import { idbStorage } from '@/shared/utils/indexedDbStorage';
 import { useProjectStore } from '@/shared/stores/projectStore';
 import { parseVisualPromptToText } from '@/shared/components/ui/visualPromptEditorUtils';
+import { normalizeSubjectMarkerColons } from '@/shared/utils/characterTokenUtils';
+import { resolvePortraitIndexByName } from './portraitSlots';
 import { stripVideoPromptSuffix, normalizePortraitLookupName } from '../stores/workflowStore.episode.utils';
 
 // 统一获取角色头像（兼容 Character 和 InstantCharacter）
@@ -44,9 +47,15 @@ const findSceneByIdOrName = (scenes: any[], entityId: string, name: string): any
  * 将包含 @<role> 和 #<scene> 标签的提示词渲染为带图片的可视化 HTML
  * 用于只读场景（如 EpisodeCard 中的分镜列表显示）
  * @param episodeNumber 当前分集号，传入时只使用当前分集的形象照
+ * @param props 道具清单：**渲染 `【道具:名】` 标记用**（拿道具图做缩略图）。
+ *   不传时道具标记降级为纯文本（老口径）。
  */
-export const renderVisualPrompt = function renderVisualPromptImpl(prompt: string, characters: any[], scenes: any[], episodeNumber?: number): string {
+export const renderVisualPrompt = function renderVisualPromptImpl(prompt: string, characters: any[], scenes: any[], episodeNumber?: number, props?: { id: string; name: string; imageUrls?: string[]; resolvedImageUrls?: string[] }[]): string {
   if (!prompt) return '';
+
+  // 主体标记冒号归一（2026-11-13）：LLM 常写全角「：」（【形象照：xxx】/【角色：xxx】/【场景：xxx】），
+  // 而下面的正则只认半角 ⇒ 标记匹配不上，**分镜提示词里只显示文字**（没有缩略图/没有 hover 预览）。
+  const promptNormalized = normalizeSubjectMarkerColons(prompt);
 
   // 按分集过滤形象照，避免跨集显示
   const filteredCharacters = episodeNumber !== undefined
@@ -64,13 +73,13 @@ export const renderVisualPrompt = function renderVisualPromptImpl(prompt: string
   // 关键修复：兼容后端 prompt 模板中的中文方括号标记 【形象照:xxx】、
   // 【角色:xxx】、【场景:xxx】，否则这些标记会作为纯文本原样显示，无法 hover 预览。
   // !<ref> 为参考附件标签（分镜编辑弹窗上传的图片/视频/音频附件）
-  const regex = /(@<role(?:\s+[^>]*)?>[\s\S]*?<\/role>|[@#]<scene(?:\s+[^>]*)?>[\s\S]*?<\/scene>|@<portrait(?:\s+[^>]*)?>[\s\S]*?<\/portrait>|!<ref(?:\s+[^>]*)?>[\s\S]*?<\/ref>|【形象照:[^】]+】|【角色:[^】]+】|【场景:[^】]+】)/g;
+  const regex = /(@<role(?:\s+[^>]*)?>[\s\S]*?<\/role>|[@#]<scene(?:\s+[^>]*)?>[\s\S]*?<\/scene>|@<portrait(?:\s+[^>]*)?>[\s\S]*?<\/portrait>|!<ref(?:\s+[^>]*)?>[\s\S]*?<\/ref>|【形象照:[^】]+】|【角色:[^】]+】|【场景:[^】]+】|【道具:[^】]+】)/g;
   let match;
 
-  while ((match = regex.exec(prompt)) !== null) {
+  while ((match = regex.exec(promptNormalized)) !== null) {
     // 匹配前的文本
     if (match.index > lastIndex) {
-      const text = prompt
+      const text = promptNormalized
         .substring(lastIndex, match.index)
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
@@ -82,7 +91,7 @@ export const renderVisualPrompt = function renderVisualPromptImpl(prompt: string
     const tagContent = match[1];
 
     // 解析标签类型和内容
-    let tagType: 'role' | 'scene' | 'portrait' | 'asset' | null = null;
+    let tagType: 'role' | 'scene' | 'portrait' | 'asset' | 'prop' | null = null;
     let name = '';
     let entityId = '';
     let imageUrl = '';
@@ -189,10 +198,12 @@ export const renderVisualPrompt = function renderVisualPromptImpl(prompt: string
       if (!isValidName(name)) name = '';
 
       // 若 ID 缺失但名字有效，尝试按名字回查形象照所属角色
+      // 关键修复（2026-11-19）：同名形象照跨集共存时，按名字 findIndex 会命中数组里
+      // 位置最靠后的那条（可能是别的分集的槽位）⇒ 预览串集。改为按 (名字 + 分集) 定位。
       if (name && !entityId) {
         for (const c of filteredCharacters) {
           const portraits = c.fullBodyImages || [];
-          const idx = portraits.findIndex((p: any) => p?.name === name);
+          const idx = resolvePortraitIndexByName(portraits, name, episodeNumber);
           if (idx >= 0) {
             entityId = c.id;
             portraitIndex = String(idx);
@@ -207,7 +218,12 @@ export const renderVisualPrompt = function renderVisualPromptImpl(prompt: string
       if (name && entityId) {
         const char = findCharByIdOrName(filteredCharacters, entityId, name);
         const portraits = char?.fullBodyImages || [];
-        const portrait = portraits[parseInt(portraitIndex, 10)];
+        // 关键修复（2026-11-19）：portrait-index 是**数组下标**，形象照槽位增删后会漂移
+        // （实测历史数据 34% 的已存提示词已指向错位槽位）。名字才是稳定身份 ⇒
+        // 优先按 (名字 + 分集) 定位，定位不到才回退到标签里的下标。
+        const nameIdx = resolvePortraitIndexByName(portraits, name, episodeNumber);
+        const resolvedIdx = nameIdx >= 0 ? nameIdx : parseInt(portraitIndex, 10);
+        const portrait = portraits[resolvedIdx];
         imageUrl = imgSrc || getPortraitImage(portrait);
         // 多视图托底标签（multi-view="1" 或名字含「多视图」）：portraitIndex 指向 multiViewImages
         if (!imageUrl && (/multi-view="1"/.test(tagContent) || name.includes('多视图'))) {
@@ -257,7 +273,7 @@ export const renderVisualPrompt = function renderVisualPromptImpl(prompt: string
 
       // 如果内部是混合/嵌套标签（非简单的 @<portrait>），递归渲染内部
       if (inner.includes('<') && !inner.startsWith('@<portrait')) {
-        html += renderVisualPromptImpl(inner, characters, scenes, episodeNumber);
+        html += renderVisualPromptImpl(inner, characters, scenes, episodeNumber, props);
         lastIndex = match.index + match[0].length;
         continue;
       }
@@ -279,12 +295,14 @@ export const renderVisualPrompt = function renderVisualPromptImpl(prompt: string
       // 命中后展示规范名，见 normalizePortraitLookupName）
       for (const c of filteredCharacters) {
         const portraits = c.fullBodyImages || [];
-        let idx = portraits.findIndex((p: any) => p?.name === name);
+        // 关键修复（2026-11-19）：同名形象照跨集共存时，按名字 findIndex 会命中数组里
+        // 位置最靠后的那条（可能是别的分集的槽位）⇒ 预览串集。改为按 (名字 + 分集) 定位。
+        let idx = resolvePortraitIndexByName(portraits, name, episodeNumber);
         let matchedName = name;
         if (idx < 0) {
           const normalized = normalizePortraitLookupName(name);
           if (normalized && normalized !== name) {
-            const nIdx = portraits.findIndex((p: any) => p?.name === normalized);
+            const nIdx = resolvePortraitIndexByName(portraits, normalized, episodeNumber);
             if (nIdx >= 0) {
               idx = nIdx;
               matchedName = normalized;
@@ -321,7 +339,7 @@ export const renderVisualPrompt = function renderVisualPromptImpl(prompt: string
 
       // 如果内部是混合/嵌套标签（非简单的 @<role>），递归渲染内部
       if (inner.includes('<') && !inner.startsWith('@<role')) {
-        html += renderVisualPromptImpl(inner, characters, scenes, episodeNumber);
+        html += renderVisualPromptImpl(inner, characters, scenes, episodeNumber, props);
         lastIndex = match.index + match[0].length;
         continue;
       }
@@ -357,7 +375,7 @@ export const renderVisualPrompt = function renderVisualPromptImpl(prompt: string
 
       // 如果内部是混合/嵌套标签（非简单的 #<scene>/@<scene>），递归渲染内部
       if (inner.includes('<') && !inner.startsWith('#<scene') && !inner.startsWith('@<scene')) {
-        html += renderVisualPromptImpl(inner, characters, scenes, episodeNumber);
+        html += renderVisualPromptImpl(inner, characters, scenes, episodeNumber, props);
         lastIndex = match.index + match[0].length;
         continue;
       }
@@ -376,6 +394,25 @@ export const renderVisualPrompt = function renderVisualPromptImpl(prompt: string
       if (scene) {
         entityId = scene.id;
         imageUrl = getSceneImage(scene);
+      }
+    } else if (tagContent.startsWith('【道具:')) {
+      /**
+       * 道具标记 `【道具:名】`（2026-11-13）。
+       *
+       * 之前**没有**渲染分支 ⇒ 道具在分镜提示词里只显示文字（连标记壳都是原文）。
+       * 绝大多数分镜的道具已被装配层转成 `!<ref>`（附件 pill，带图），
+       * 但**全角冒号**的老数据/新生成数据仍是 `【道具：名】` 原样 ⇒ 这里补齐：
+       * 按道具名找当前道具图，渲染成琥珀色 pill（与附件 pill 同色系）。
+       */
+      tagType = 'prop';
+      name = tagContent.replace(/^【道具:/, '').replace(/】$/, '').trim();
+      const prop = (props || []).find(
+        (p) => p && p.name && (p.name === name || p.name.trim() === name),
+      );
+      if (prop) {
+        entityId = prop.id;
+        imageUrl = prop.resolvedImageUrls?.[0] || prop.imageUrls?.[0] || '';
+        name = prop.name;
       }
     }
 
@@ -423,6 +460,12 @@ export const renderVisualPrompt = function renderVisualPromptImpl(prompt: string
         ? `<img src="${entityId}" class="w-5 h-5 rounded object-cover border border-amber-500/50 cursor-pointer" data-hover-image="${entityId}" data-hover-type="scene" data-hover-name="${safeName}" onerror="this.style.display='none'">`
         : `<div class="w-5 h-5 rounded bg-amber-500/30 flex items-center justify-center">${assetIconSvg}</div>`;
       html += `<span contenteditable="false" data-asset-tag="true" data-url="${entityId}" data-asset-type="${assetType}" data-name="${safeName}" data-image="${imageUrl}" class="inline-flex items-center gap-1 px-2 py-0.5 mx-0.5 bg-amber-500/15 border border-amber-500/50 rounded-full text-amber-600 text-sm select-none cursor-default">${imgHtml} <span class="font-medium">${name}</span></span><span>​</span>`;
+    } else if (tagType === 'prop' && name) {
+      // 道具 pill(琥珀色,与附件 pill 同色系):有道具图就显示缩略图,没有就只显示名称
+      const propImgHtml = imageUrl
+        ? `<img src="${imageUrl}" class="w-5 h-5 rounded object-cover border border-amber-500/50" data-hover-image="${imageUrl}" data-hover-type="scene" data-hover-name="${safeName}" onerror="this.style.display='none'">`
+        : `<div class="w-5 h-5 rounded bg-amber-500/30 flex items-center justify-center"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></div>`;
+      html += `<span contenteditable="false" data-prop-tag="true" data-prop-id="${entityId}" data-name="${safeName}" data-image="${imageUrl}" class="inline-flex items-center gap-1 px-2 py-0.5 mx-0.5 bg-amber-500/15 border border-amber-500/50 rounded-full text-amber-600 text-sm select-none cursor-default">${propImgHtml} <span class="font-medium">${name}</span></span><span>​</span>`;
     } else {
       // 如果无法解析标签，直接显示原始文本
       html += `<span>${tagContent.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</span>`;
@@ -431,8 +474,8 @@ export const renderVisualPrompt = function renderVisualPromptImpl(prompt: string
     lastIndex = match.index + match[0].length;
   }
 
-  if (lastIndex < prompt.length) {
-    const text = prompt
+  if (lastIndex < promptNormalized.length) {
+    const text = promptNormalized
       .substring(lastIndex)
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
@@ -543,6 +586,40 @@ export const getEpisodeVideoUrl = (ep: {
   if (ep.generatedVideoUrl) return ep.generatedVideoUrl;
   const history = ep.generatedVideos;
   return history && history.length > 0 ? history[history.length - 1].url : '';
+};
+
+/**
+ * 取片段当前可用视频 URL（**回退口径比 getEpisodeVideoUrl 更准**）
+ *
+ * getEpisodeVideoUrl 回退历史时取 `generatedVideos[length-1]`，而历史数组是
+ * **新→旧**排列（提交新一版时把旧版前插归档）→ 那个下标拿到的是**最旧**的一版。
+ * 片段重出期间（generatedVideoUrl 被清空）或重出失败后（不会被还原），
+ * 用它会拿到最旧的一版 → 统计与合并内容都会失真。
+ *
+ * 这里回退时按时间戳取**最新**的一版。
+ * 注意：**不改动 getEpisodeVideoUrl 本身** —— Step5 合并预览、EpisodeGenerate
+ * 的「已生成 N 个」等既有调用方沿用其现状，改动属于另一条链路的口径变更。
+ */
+export const resolveSegmentVideoUrl = (ep: {
+  generatedVideoUrl?: string;
+  generatedVideos?: { url: string; timestamp?: number; createdAt?: string }[];
+}): string => {
+  if (ep.generatedVideoUrl) return ep.generatedVideoUrl;
+  const history = ep.generatedVideos;
+  if (!history || history.length === 0) return '';
+  const pickTs = (v: { timestamp?: number; createdAt?: string }): number => {
+    if (typeof v?.timestamp === 'number' && Number.isFinite(v.timestamp)) return v.timestamp;
+    if (v?.createdAt) {
+      const parsed = Date.parse(v.createdAt);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return 0;
+  };
+  let best = history[0];
+  for (const v of history) {
+    if (pickTs(v) > pickTs(best)) best = v;
+  }
+  return best?.url || '';
 };
 
 
@@ -736,7 +813,26 @@ export function saveWorkflowStateToLocal(projectId: string, episodeNumber: numbe
 export function parseFramePrompt(
   htmlPrompt: string,
   scenes: Scene[],
-  characters: Character[]
+  characters: Character[],
+  /**
+   * 角色形象照覆盖（2026-11-13）：用户在「主体清单 → 角色 → 形象照 → 修改」里
+   * 为本片段手动指定的形象照（见 Episode.portraitOverrides）。
+   *
+   * 首尾帧生成与视频提交是两条通道，但引用的是同一张形象照 ——
+   * 覆盖只在视频侧生效会让首帧还是旧装束（fl2v 模式下首帧就是视频第 0 帧）→ 画面自相矛盾。
+   * 故这里也认覆盖：命中的形象照优先于提示词里的 @<portrait portrait-index>。
+   *
+   * `characters` 要传**未过滤的原始角色**：分集过滤会清空其它分集的形象照 URL，
+   * 而用户是 deliberate 选的（与「显式 @<portrait> 引用可跨集」同款语义）。
+   */
+  portraitOverride?: {
+    /** 角色 id → 覆盖项 */
+    overrides?: PortraitOverrides;
+    /** 未过滤的原始角色列表（缺省用 characters） */
+    characters?: Character[];
+    /** 当前分集号（用于剔除未来分集的形象照） */
+    currentEpisodeNumber?: number;
+  },
 ): { prompt: string; referenceImageUrls: string[] } {
   const referenceImageUrls: string[] = [];
   let prompt = htmlPrompt;
@@ -781,6 +877,14 @@ export function parseFramePrompt(
   // 处理 portrait 标签（@ 前缀），按 portrait-index 提取单张形象照
   // 记录哪些角色已有形象照引用，后续 role 标签处理时跳过对应的全身照
   const portraitCharIds = new Set<string>();
+  /** 取某角色的形象照覆盖（视频与帧两条通道共用同一份口径） */
+  const overrideOf = (charId: string) =>
+    resolvePortraitOverride(
+      charId,
+      portraitOverride?.overrides,
+      portraitOverride?.characters || characters,
+      portraitOverride?.currentEpisodeNumber,
+    );
   prompt = prompt.replace(
     /@<portrait(?:\s+[^>]*)?>([^<]*)(?:<img[^>]*src="([^"]*)"[^>]*>)?<\/portrait>/g,
     (_match, portraitName, imgSrc) => {
@@ -789,16 +893,34 @@ export function parseFramePrompt(
       const charId = attrsMatch ? attrsMatch[1] : '';
       const portraitIdx = idxMatch ? parseInt(idxMatch[1], 10) : 0;
       let portraitUrl = imgSrc || '';
-      if (!portraitUrl && charId) {
+      let effectiveName = portraitName;
+      // 用户手动指定的形象照覆盖**优先于**提示词里的 portrait-index 与内联 <img>
+      // （见函数签名注释）—— 覆盖是用户明确挑的，连内联图一起盖掉。
+      const override = charId ? overrideOf(charId) : null;
+      if (override) {
+        portraitUrl = override.imageUrl;
+        // 覆盖换图后,提示词里残留的**旧照名**会与新图矛盾
+        //（仓库自己的规矩:照名留在正文会被模型当成画面元素）→ 一并换成覆盖的那张
+        effectiveName = override.name;
+      } else if (!portraitUrl && charId) {
         const char = characters.find((c) => c.id === charId);
-        portraitUrl = char?.fullBodyImages?.[portraitIdx]?.imageUrl || '';
+        // 关键修复（2026-11-19）：portrait-index 是**数组下标**，形象照槽位增删后会漂移
+        // （实测历史数据 34% 的已存提示词已指向错位槽位 ⇒ 串装束）。
+        // 名字才是稳定身份 ⇒ 优先按 (名字 + 分集) 定位，定位不到才回退到标签里的下标。
+        const nameIdx = resolvePortraitIndexByName(
+          char?.fullBodyImages,
+          effectiveName,
+          portraitOverride?.currentEpisodeNumber,
+        );
+        const resolvedIdx = nameIdx >= 0 ? nameIdx : portraitIdx;
+        portraitUrl = char?.fullBodyImages?.[resolvedIdx]?.imageUrl || '';
       }
       if (charId) portraitCharIds.add(charId);
       if (portraitUrl && !referenceImageUrls.includes(portraitUrl)) {
         referenceImageUrls.push(portraitUrl);
       }
       const placeholder = portraitUrl ? `[图片${referenceImageUrls.indexOf(portraitUrl) + 1}]` : '';
-      return `${portraitName.trim()}${placeholder}`;
+      return `${String(effectiveName || '').trim()}${placeholder}`;
     }
   );
 
@@ -812,10 +934,18 @@ export function parseFramePrompt(
       const hasPortrait = charId ? portraitCharIds.has(charId) : false;
       let charImageUrl = '';
       if (!hasPortrait) {
-        charImageUrl = imgSrc || '';
-        if (!charImageUrl && charId) {
-          const char = characters.find((c) => c.id === charId);
-          charImageUrl = char?.multiViewImages?.[0]?.imageUrl || '';
+        // 角色**没有** @<portrait> 标记时这里会回退多视图 ——
+        // 但用户可能给该角色手动指定了形象照（覆盖）⇒ 覆盖优先，
+        // 否则帧侧用多视图、视频侧用覆盖的那张 ⇒ 两条通道图不一致。
+        const override = charId ? overrideOf(charId) : null;
+        if (override) {
+          charImageUrl = override.imageUrl;
+        } else {
+          charImageUrl = imgSrc || '';
+          if (!charImageUrl && charId) {
+            const char = characters.find((c) => c.id === charId);
+            charImageUrl = char?.multiViewImages?.[0]?.imageUrl || '';
+          }
         }
       }
       if (charImageUrl && !referenceImageUrls.includes(charImageUrl)) {

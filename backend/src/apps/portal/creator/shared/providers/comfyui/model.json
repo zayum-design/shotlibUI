@@ -522,6 +522,42 @@
    },
    "priceType": "free",
    "concurrent_limit": 1
+  },
+  {
+   "id": "ace-step-1.5-xl-sft",
+   "name": "[ShotLib] ACE-Step 1.5 XL-SFT 音乐生成",
+   "type": "music",
+   "baseUrl": "",
+   "workflow": "ace-step-1.5-xl-sft",
+   "description": "自建 ComfyUI 本地音乐模型(ACE-Step 1.5 XL-SFT,4B DiT):纯器乐影视配乐,约 60~120 秒/首。服务器需部署 diffusion_models/acestep_v1.5_xl_sft_bf16.safetensors 与 ace_1.5_vae.safetensors",
+   "enabled": true,
+   "async": true,
+   "duration": {
+    "min": 10,
+    "max": 240,
+    "default": 30,
+    "allowAuto": false
+   },
+   "supports": {
+    "instrumental": true,
+    "lyrics": true,
+    "seed": true,
+    "duration": true,
+    "bpm": true
+   },
+   "priceType": "free",
+   "concurrent_limit": 1,
+   "recommended": true,
+   "audio_format": "mp3",
+   "audio_quality": "320k",
+   "sampler_cfg": 3.5,
+   "cfg_scale": 2.0,
+   "temperature": 0.65,
+   "min_p": 0.08,
+   "steps": 50,
+   "bpm": 90,
+   "keyscale": "C minor",
+   "language": "en"
   }
  ]
 }

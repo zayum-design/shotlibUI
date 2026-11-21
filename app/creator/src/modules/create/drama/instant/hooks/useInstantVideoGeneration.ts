@@ -8,6 +8,7 @@ import { persistInstantData } from '@/modules/create/drama/instant/utils/instant
 import { useInstantVideoRequestBuilder } from './useInstantVideoRequestBuilder';
 import { useInstantVideoCompliance } from './useInstantVideoCompliance';
 import { message } from '../../../../../shared/utils/message';
+import { supportsFirstLastFrameVideo } from '@/shared/utils/videoModelCapability';
 
 interface UseInstantVideoGenerationOptions {
   activeSegment: InstantSegment | undefined;
@@ -643,7 +644,7 @@ export function useInstantVideoGeneration({
         if (mode === 'reference_image') {
           return m.supports?.reference_image === true;
         }
-        return m.supports?.first_frame === true && m.supports?.last_frame === true;
+        return supportsFirstLastFrameVideo(m.supports);
       });
 
       const currentModelId = item.videoModel || defaultVideoModel;

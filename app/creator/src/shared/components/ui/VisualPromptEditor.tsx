@@ -2,7 +2,9 @@ import React, { useRef, useEffect, useState, useCallback } from 'react';
 import { User, Image as ImageIcon } from 'lucide-react';
 import { buildUrl, getMemberTokenFromCookie } from '@/shared/config/api';
 import { HoverImagePreview, type HoverPreviewState } from './HoverImagePreview';
-import { getCharImage, getSceneImage, getPortraitImage, getPortraits, refAssetDisplayName } from './visualPromptEditorUtils';
+import { getCharImage, getSceneImage, getPortraitImage, getPortraits, getPortraitEntries, refAssetDisplayName } from './visualPromptEditorUtils';
+import { resolvePortraitIndexByName } from '@/modules/create/drama/workflow/utils/portraitSlots';
+import { normalizeSubjectMarkerColons } from '@/shared/utils/characterTokenUtils';
 import { VisualPromptEditorDropdown } from './VisualPromptEditorDropdown';
 import type { ShotReferenceAsset } from '../../types';
 
@@ -40,6 +42,9 @@ interface VisualPromptEditorProps {
   hintText?: string;
   sceneImageWidth?: number; // 场景 pill 图片宽度（px）
   readOnly?: boolean;       // 只读模式（用于纯展示，禁用编辑和交互）
+  /** 当前分集号：同名形象照跨集共存时，按「名字 + 分集」定位本集的那一条
+   *  （缺省 undefined = 不做分集区分，兼容 instant 的无分集模型） */
+  currentEpisodeNumber?: number;
 }
 
 // 工具函数已抽取到 ./visualPromptEditorUtils
@@ -48,6 +53,7 @@ export const VisualPromptEditor: React.FC<VisualPromptEditorProps> = ({
   value,
   onChange,
   characters,
+  currentEpisodeNumber,
   scenes = [],
   referenceAssets,
   assetTriggerKey = '!',
@@ -171,6 +177,10 @@ export const VisualPromptEditor: React.FC<VisualPromptEditorProps> = ({
   const buildDisplayHtml = useCallback(function buildDisplayHtmlImpl(val: string): string {
     if (!val) return '';
 
+    // 主体标记冒号归一（2026-11-13）：LLM 常写全角「：」（【形象照：xxx】/【角色：xxx】），
+    // 而下面的正则只认半角 ⇒ 编辑器里这些标记只显示文字（无缩略图、无 hover 预览）。
+    const valNormalized = normalizeSubjectMarkerColons(val);
+
     // 纯文本片段转义：先清理残留的孤立 HTML 标签，再转义
     const escapeText = (text: string): string =>
       text
@@ -191,10 +201,10 @@ export const VisualPromptEditor: React.FC<VisualPromptEditorProps> = ({
     const regex = /(@<role(?:\s+[^>]*)?>[\s\S]*?<\/role>|[@#]<scene(?:\s+[^>]*)?>[\s\S]*?<\/scene>|@<portrait(?:\s+[^>]*)?>[\s\S]*?<\/portrait>|!<ref(?:\s+[^>]*)?>[\s\S]*?<\/ref>|【形象照:[^】]+】|【角色:[^】]+】|【场景:[^】]+】)/g;
     let match;
 
-    while ((match = regex.exec(val)) !== null) {
+    while ((match = regex.exec(valNormalized)) !== null) {
       // 匹配前的文本
       if (match.index > lastIndex) {
-        html += `<span>${escapeText(val.substring(lastIndex, match.index))}</span>`;
+        html += `<span>${escapeText(valNormalized.substring(lastIndex, match.index))}</span>`;
       }
 
       const tagContent = match[1];
@@ -307,11 +317,17 @@ export const VisualPromptEditor: React.FC<VisualPromptEditorProps> = ({
         // 若 ID 缺失但名字有效，尝试按名字回查形象照所属角色
         if (name && !entityId) {
           for (const c of characters) {
-            const portraits = getPortraits(c);
-            const idx = portraits.findIndex((p: any) => p?.name === name);
-            if (idx >= 0) {
+            const entries = getPortraitEntries(c);
+            // 同名跨集共存时优先取本集的槽位（resolvePortraitIndexByName 的优先级口径）
+            const idx = resolvePortraitIndexByName(
+              entries.map((e) => ({ name: e.name, episodeNumber: e.episodeNumber })),
+              name,
+              currentEpisodeNumber,
+            );
+            const hit = entries.find((e) => e.index === idx);
+            if (hit) {
               entityId = c.id;
-              portraitIndex = String(idx);
+              portraitIndex = String(hit.index);
               break;
             }
           }
@@ -322,8 +338,10 @@ export const VisualPromptEditor: React.FC<VisualPromptEditorProps> = ({
 
         if (name && entityId) {
           const char = characters.find((c) => c.id === entityId);
-          const portraits = getPortraits(char);
-          const portrait = portraits[parseInt(portraitIndex, 10)];
+          // 按**原始数组下标**取（portrait-index 落库用的就是原始下标）；
+          // getPortraits() 是过滤后列表，下标空间不同，不能直接用。
+          const rawPortraits = (char?.fullBodyImages?.length ? char.fullBodyImages : char?.portraitImages) || [];
+          const portrait = rawPortraits[parseInt(portraitIndex, 10)];
           imageUrl = imgSrc || getPortraitImage(portrait);
         }
         // 关键修复：形象照精确定位无图时（独立形象照 character 图在 avatar、或 assetId 未解析），
@@ -369,12 +387,17 @@ export const VisualPromptEditor: React.FC<VisualPromptEditorProps> = ({
 
         if (!isValidName(name)) name = '';
         for (const c of characters) {
-          const portraits = getPortraits(c);
-          const idx = portraits.findIndex((p: any) => p?.name === name);
-          if (idx >= 0) {
+          const entries = getPortraitEntries(c);
+          const idx = resolvePortraitIndexByName(
+            entries.map((e) => ({ name: e.name, episodeNumber: e.episodeNumber })),
+            name,
+            currentEpisodeNumber,
+          );
+          const hit = entries.find((e) => e.index === idx);
+          if (hit) {
             entityId = c.id;
-            portraitIndex = String(idx);
-            imageUrl = getPortraitImage(portraits[idx]);
+            portraitIndex = String(hit.index);
+            imageUrl = hit.imageUrl;
             break;
           }
         }

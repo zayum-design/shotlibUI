@@ -12,6 +12,7 @@ import { useProjectStore } from '@/shared/stores/projectStore';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
 import type { Project } from '@/shared/types/project';
 import { DramaProjectList } from '@/modules/create/drama/components/DramaProjectList';
+import { UserMenu } from '@/shared/components/ui/UserMenu';
 import {
   CreateProjectModal,
   EditProjectModal,
@@ -203,6 +204,8 @@ export function CreativeEntryPage() {
               >
                 {view === 'trashed' ? '返回项目列表' : '回收站'}
               </Button>
+              {/* 右上角：添加会员（仅超管）+ 我的（用户名 / 修改密码 / 注销登录） */}
+              <UserMenu />
             </div>
           </div>
 

@@ -37,6 +37,33 @@ export interface WorkflowInjectParams {
    * { IMAGE_1: 'xxx.png' } 替换 __IMAGE_1__
    */
   images?: Record<string, string>;
+  /** 音乐工作流:风格/乐器/情绪描述(ACE-Step 的 tags) */
+  tags?: string;
+  /** 音乐工作流:歌词(纯器乐留空) */
+  lyrics?: string;
+  /** 音乐工作流:时长(秒)——同时驱动 latent seconds 与编码器 duration,必须一致 */
+  duration?: number;
+  /** 音乐工作流:速度 BPM */
+  bpm?: number;
+  /** 音乐工作流:输出文件名前缀 */
+  filenamePrefix?: string;
+  /** 音乐工作流:输出音频格式(dynamic combo 主值用普通字符串,如 'flac' / 'mp3') */
+  format?: string;
+  /** 音乐工作流:dynamic combo 子参数(如 mp3 的 'format.quality' = '320k') */
+  formatQuality?: string;
+  /** 音乐工作流:调性(如 'C minor');不传则用模板默认 */
+  keyscale?: string;
+  /** 音乐工作流:歌词语言(如 'zh' / 'en');不传则用模板默认 */
+  language?: string;
+  /** 音乐工作流:采样温度(音频码生成阶段) */
+  temperature?: number;
+  /** 音乐工作流:最小概率截断(>0 可抑制尖锐的毛刺采样) */
+  minP?: number;
+  /** 音乐工作流:音频码生成阶段 CFG */
+  cfgScale?: number;
+  /** 音乐工作流:主采样 CFG */
+  samplerCfg?: number;
+  /** 音乐工作流:主采样步数(复用通用 steps) */
 }
 
 /** 占位符 token → 注入值 */
@@ -87,7 +114,11 @@ export function injectWorkflow(
   params: WorkflowInjectParams,
 ): ComfyWorkflowTemplate {
   // 数值类 token 做字符串→数字转换;提示词/图片名保持字符串
-  const numericTokens = new Set(['WIDTH', 'HEIGHT', 'SEED', 'STEPS', 'LENGTH', 'DENOISE']);
+  const numericTokens = new Set([
+    'WIDTH', 'HEIGHT', 'SEED', 'STEPS', 'LENGTH', 'DENOISE',
+    // 音乐工作流:时长/BPM/采样参数是数值(字符串塞进 FLOAT/INT 会让 ComfyUI 校验失败)
+    'DURATION', 'BPM', 'TEMPERATURE', 'MIN_P', 'CFG_SCALE', 'SAMPLER_CFG',
+  ]);
   const tokenValues: Record<string, TokenValue> = {};
 
   if (params.prompt !== undefined) tokenValues.PROMPT = params.prompt;
@@ -100,8 +131,29 @@ export function injectWorkflow(
   for (const [key, filename] of Object.entries(params.images || {})) {
     tokenValues[key] = filename;
   }
+  if (params.tags !== undefined) tokenValues.TAGS = params.tags;
+  if (params.lyrics !== undefined) tokenValues.LYRICS = params.lyrics;
+  if (params.duration !== undefined) tokenValues.DURATION = params.duration;
+  if (params.bpm !== undefined) tokenValues.BPM = params.bpm;
+  if (params.filenamePrefix !== undefined) tokenValues.PREFIX = params.filenamePrefix;
+  if (params.format !== undefined) tokenValues.FORMAT = params.format;
+  if (params.formatQuality !== undefined) tokenValues.FORMAT_QUALITY = params.formatQuality;
+  if (params.keyscale !== undefined) tokenValues.KEYSCALE = params.keyscale;
+  if (params.language !== undefined) tokenValues.LANGUAGE = params.language;
+  if (params.temperature !== undefined) tokenValues.TEMPERATURE = params.temperature;
+  if (params.minP !== undefined) tokenValues.MIN_P = params.minP;
+  if (params.cfgScale !== undefined) tokenValues.CFG_SCALE = params.cfgScale;
+  if (params.samplerCfg !== undefined) tokenValues.SAMPLER_CFG = params.samplerCfg;
+  if (params.steps !== undefined) tokenValues.STEPS = params.steps;
 
   const workflow = structuredClone(template);
+
+  /**
+   * 可选占位符:`__OPT_XXX__`。
+   * 与普通占位符不同——未提供参数时**删除该 input 键**而不是报缺失。
+   * 用于 dynamic combo 的子参数(如 mp3 才需要 `format.quality`,flac 不需要)。
+   */
+  const OPTIONAL_TOKEN_PATTERN = /^__OPT_([A-Z0-9_]+)__$/;
 
   const replaceIn = (value: unknown): unknown => {
     if (typeof value !== 'string') return value;
@@ -118,6 +170,19 @@ export function injectWorkflow(
 
   for (const node of Object.values(workflow)) {
     for (const [key, value] of Object.entries(node.inputs)) {
+      // 可选占位符:未提供 → 删除该输入键
+      if (typeof value === 'string') {
+        const opt = value.match(OPTIONAL_TOKEN_PATTERN);
+        if (opt) {
+          const optKey = opt[1];
+          if (tokenValues[optKey] === undefined) {
+            delete node.inputs[key];
+            continue;
+          }
+          node.inputs[key] = tokenValues[optKey];
+          continue;
+        }
+      }
       node.inputs[key] = replaceIn(value);
     }
   }
@@ -130,6 +195,8 @@ export function injectWorkflow(
       RESIDUAL_PATTERN.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = RESIDUAL_PATTERN.exec(value)) !== null) {
+        // 可选占位符未提供已被删除,这里只报真正缺失的必填占位符
+        if (m[1].startsWith('OPT_')) continue;
         missing.add(`${m[1]}(节点 ${nodeId}.${key})`);
       }
     }

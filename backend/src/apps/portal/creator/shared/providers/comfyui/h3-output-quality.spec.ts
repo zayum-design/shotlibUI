@@ -1,5 +1,5 @@
 import { inspectH3OutputQuality } from './h3-output-quality';
-import type { OpenH3DialogueLine } from './openh3/openh3-client';
+import { extractGroundedSpeech, extractOpenH3Dialogue, type OpenH3DialogueLine } from './openh3/openh3-client';
 
 const CASINO_SOURCE = [
   '- 荷一官（男）：声线。',
@@ -136,6 +136,44 @@ describe('h3-output-quality 音频协议', () => {
     ).toContain('锁定台词未逐字');
   });
 
+  it('锁定台词末尾标点有无等价(模型补句号不算逐字不符),但改词仍拒绝', () => {
+    // stable 2026-11-15 实测:源文锁定「录音我放你门口了。明天,你自己听」(无句末句号),
+    // 模型写 <d>录音我放你门口了。明天,你自己听。</d>(补了句号)→ 被判逐字缺失 → 整片段重试全失败。
+    const dialogue: OpenH3DialogueLine[] = [
+      { text: '录音我放你门口了。明天，你自己听', language: 'Chinese' },
+    ];
+    const withPeriod = makeText({
+      detailed: '[Shot 1] <Subject 1> says <d>[Chinese] 录音我放你门口了。明天，你自己听。</d>',
+    });
+    const ok = inspectH3OutputQuality({ mode: 'REF2V', text: withPeriod, dialogue, pictureCount: 1 });
+    expect(ok.invalid).toBeNull();
+    expect(ok.metrics.missingCount).toBe(0);
+
+    // 内部标点与文字仍必须逐字
+    const changed = makeText({
+      detailed: '[Shot 1] <Subject 1> says <d>[Chinese] 录音我放你门口了。今天，你自己听。</d>',
+    });
+    expect(
+      inspectH3OutputQuality({ mode: 'REF2V', text: changed, dialogue, pictureCount: 1 }).invalid,
+    ).toContain('锁定台词未逐字');
+  });
+
+  it('画外音的 soundscape 路由接受 off-screen 直白写法(模型常这么写)', () => {
+    const dialogue: OpenH3DialogueLine[] = [
+      { text: '先瞒住，别让他丢脸', language: 'Chinese', voiceover: { source: 'narration', cue: '画外音' } },
+    ];
+    const text = makeText({
+      detailed:
+        '[Shot 1] A distant off-screen female voice (S4) says in an off-screen voiceover from far away: ' +
+        '<d>[Chinese] 先瞒住，别让他丢脸</d> ' +
+        "No visible character's lips move; every on-screen character keeps their lips completely closed.",
+      soundscape:
+        'Warm indoor room tone. In the second half, a distant breathy off-screen murmur drifts faintly through the room.',
+    });
+    const result = inspectH3OutputQuality({ mode: 'REF2V', text, dialogue, pictureCount: 1 });
+    expect(result.invalid).toBeNull();
+  });
+
   it('裸语言标签与残缺 <d> 都拒绝', () => {
     const bare = makeText({ detailed: '[Shot 1] He says [Chinese] 你好。' });
     expect(inspectH3OutputQuality({ mode: 'REF2V', text: bare, dialogue: [], pictureCount: 1 }).invalid).toContain('裸语言标签');
@@ -154,8 +192,19 @@ describe('h3-output-quality 音频协议', () => {
     expect(ok.metrics.voiceoverCount).toBe(1);
     expect(ok.metrics.voiceoverInvalidCount).toBe(0);
 
-    const noOffscreen = valid.replace('says in an off-screen voiceover', 'says');
+    // 画外音声源标记缺失要拒收:官方句式「in an off-screen voiceover」与等价的
+    // 「an unseen … voice (S2) shouts from outside the door」二者取一即可
+    // (2026-11-14 stable 片段14:模型在同一段里写过 3 种等价句式,旧门只认其中一种,
+    //  把完全正确的稿子连续拒收十几次)。两者都去掉才是真缺标记。
+    const noOffscreen = valid.replace(
+      'An unseen muffled male voice (S2) says in an off-screen voiceover',
+      'A muffled male voice',
+    );
     expect(inspectH3OutputQuality({ mode: 'REF2V', text: noOffscreen, dialogue, pictureCount: 2 }).invalid).toContain('off-screen');
+
+    // 只去掉官方句式、保留 unseen 声源 → 语义等价,应通过
+    const unseenOnly = valid.replace(' says in an off-screen voiceover', ' says');
+    expect(inspectH3OutputQuality({ mode: 'REF2V', text: unseenOnly, dialogue, pictureCount: 2 }).invalid).toBeNull();
 
     const onePersonQuiet = valid.replace(
       "No visible character's lips move; every on-screen character keeps their lips completely closed.",
@@ -169,8 +218,33 @@ describe('h3-output-quality 音频协议', () => {
     );
     expect(inspectH3OutputQuality({ mode: 'REF2V', text: noSoundscape, dialogue, pictureCount: 2 }).invalid).toContain('overall_soundscape');
 
-    const wrongId = valid.replace('(S2)', '(S1)');
-    expect(inspectH3OutputQuality({ mode: 'REF2V', text: wrongId, dialogue, pictureCount: 2 }).invalid).toContain('最大编号');
+    // 真代说:画外音的 (Sx) 与**可见说话者**用了同一个编号 → 必须拒收
+    // (旧判据是 H3 的编号约定「Sx 必须大于最大 Subject 编号」,那是约定不是语义:
+    //  模型常让只闻其声的画外音角色沿用自己的 Subject 编号,或顺次编号到 (S3),
+    //  按约定判会把完全正确的稿子连续拒收 —— stable 线上 165 次)
+    const collidedDialogue: OpenH3DialogueLine[] = [
+      { text: '我在楼下。', language: 'Chinese' },
+      ...dialogue,
+    ];
+    const collided = makeText({
+      detailed:
+        '[Shot 1] <Subject 1> (S1) says <d>[Chinese] 我在楼下。</d>. ' +
+        // 画外音也用 (S1) ⇒ 与可见说话者撞号 ⇒ 真代说
+        validVoiceShot(dialogue[0].text).replace('(S2)', '(S1)'),
+      soundscape: 'The muffled male voice continues from outside the door over quiet room tone.',
+    });
+    expect(
+      inspectH3OutputQuality({
+        mode: 'REF2V',
+        text: collided,
+        dialogue: collidedDialogue,
+        pictureCount: 2,
+      }).invalid,
+    ).toContain('与可见说话者的声源编号冲突');
+
+    // 画外音用自己的高位编号(不与可见说话者冲突)→ 应通过
+    const ownId = valid.replace('(S2)', '(S7)');
+    expect(inspectH3OutputQuality({ mode: 'REF2V', text: ownId, dialogue, pictureCount: 2 }).invalid).toBeNull();
   });
 
   it('同文案可见台词与画外音逐条消费,不混淆通道', () => {
@@ -238,10 +312,11 @@ describe('h3-output-quality direct 语义质量门(赌场真实坏稿回放)', (
     expect(result.metrics.semanticInvalidCount).toBeGreaterThanOrEqual(2);
   });
 
-  it('独立画外音必须满足 S5 防代说结构', () => {
+  it('画外音与可见说话者共用同一 (Sx) 时必须拒收(真代说)', () => {
+    // (S1) 是 <Subject 2> 的可见发声编号;画外音若也用 (S1) ⇒ 画面里会张错嘴
     const bad = VALID_CASINO_DETAILED.replace(
       "An unseen dealer voice (S5) announces in an off-screen voiceover",
-      "An unseen dealer voice (S4) announces in an off-screen voiceover",
+      "An unseen dealer voice (S1) announces in an off-screen voiceover",
     );
     const result = inspectH3OutputQuality({
       mode: 'REF2V',
@@ -595,3 +670,365 @@ describe('h3-output-quality 宽口径别名报数(2026-11-04,只报数不拒收)
   });
 });
 
+
+/**
+ * 源文可溯口播回归(2026-11-13 stable 片段13「我不是时候」)
+ *
+ * 现场:片段13 的剧本分解把分镜1 的两句台词写成散文(「说晚上饭局改八点」+
+ * 「「嗯」了一声」)且 shot.dialogue 留空,只有分镜2/3 用了 {} 花括号。
+ * H3 skill 规范要求「所有口播写进 <d>」,模型照做后输出 5 条 <d>,
+ * 而锁定清单只有 3 条 → 质量门判「输出含未锁定/续写台词 <d>(禁止新增语音)」,
+ * 连续重试 3 次全失败(11:19 ~ 11:32)。
+ *
+ * 本组用例回放该次真实模型输出:开启源文可溯后必须放行,真幻觉仍必须拒收。
+ */
+describe('h3-output-quality 源文可溯口播(2026-11-13 片段13 回放)', () => {
+  /** 送进 skill 的原始提示词节选(分镜1 台词写成散文,分镜2/3 用花括号) */
+  const SOURCE = [
+    '- 李莉莉（女）：22岁；面部五官全程锁定 <Picture 4>，穿衣造型严格遵守 <Picture 1>。',
+    '- 吴曼妮（女）：38岁；面部五官全程锁定 <Picture 5>，穿衣造型严格遵守 <Picture 2>。',
+    '- 罗大鹏（男）：40岁；面部五官全程锁定 <Picture 6>，穿衣造型严格遵守 <Picture 3>。',
+    '- 场景：参考 <Picture 7>（罗大鹏家客厅）。',
+    '【分镜1 | 4s】中景，固定运镜，罗大鹏-正装照接过来笑了笑，说晚上饭局改八点，' +
+      '吴曼妮-诱惑秘书装照「嗯」了一声，侧头看见李莉莉-出行便装照，点头算是招呼，保持面部特征稳定一致',
+    '【分镜2 | 6s】中近景，语气客气地吴曼妮说{李小姐来了，那我先走了。}（音量适中，语调公事公办），' +
+      '声音淡淡{我来的不是时候。}（尾音压得低），保持面部特征稳定一致',
+    '【分镜3 | 5s】中近景，只低声罗大鹏说{莉莉，东西先放门口吧。}（音量平），保持面部特征稳定一致',
+  ].join('\n');
+
+  /** 真实模型输出(2026-11-13 11:22:53 deepseek-v4-pro)的 detailed_description 段 */
+  const MODEL_DETAILED = [
+    '[Shot 1] <Subject 3>, Luo Dapeng, the 40-year-old man whose facial features are locked to <Picture 6>,',
+    'accepts the tea, smiles, and says <d>[Chinese] 晚上饭局改八点。</d>',
+    '<Subject 2>, Wu Manni, whose facial features are locked to <Picture 5>, responds with a brief tone: <d>[Chinese] 嗯。</d>',
+    'She then turns her head and sees <Subject 1>, Li Lili, whose facial features are locked to <Picture 4>.',
+    '[Shot 2] <Subject 2>, Wu Manni, looks at <Subject 1> and says <d>[Chinese] 李小姐来了，那我先走了。</d>',
+    '<Subject 1>, Li Lili, now speaks <d>[Chinese] 我来的不是时候。</d>',
+    '[Shot 3] <Subject 3>, Luo Dapeng, does not look at <Subject 1> and says <d>[Chinese] 莉莉，东西先放门口吧。</d>',
+  ].join(' ');
+
+  const DIALOGUE: OpenH3DialogueLine[] = [
+    { text: '李小姐来了，那我先走了。', language: 'Chinese' },
+    { text: '我来的不是时候。', language: 'Chinese' },
+    { text: '莉莉，东西先放门口吧。', language: 'Chinese' },
+  ];
+
+  const build = (detailed: string) =>
+    [
+      'subject_definitions:',
+      '<Subject 1> is Li Lili, whose facial features are locked to <Picture 4>.',
+      '<Subject 2> is Wu Manni, whose facial features are locked to <Picture 5>.',
+      '<Subject 3> is Luo Dapeng, whose facial features are locked to <Picture 6>.',
+      'summary:',
+      '[reference generation] A scene in Luo Dapeng living room.',
+      'retention_analysis:',
+      '<Subject 1>: fully_preserved. <Subject 2>: fully_preserved. <Subject 3>: fully_preserved.',
+      'detailed_description:',
+      detailed,
+      'overall_soundscape:',
+      'Room tone with the clink of a teacup.',
+      'non_diegetic_music:',
+      'N/A',
+    ].join('\n');
+
+  it('旧口径(不传 groundedSpeech)复现现场失败:3 句锁定 + 2 条散文台词被判新增语音', () => {
+    const result = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: build(MODEL_DETAILED),
+      dialogue: DIALOGUE,
+      pictureCount: 7,
+    });
+    expect(result.invalid).toContain('未锁定/续写台词');
+    expect(result.metrics).toMatchObject({
+      lockedCount: 3,
+      verbatimCount: 3,
+      missingCount: 0,
+      duplicateCount: 0,
+      unlockedCount: 2,
+    });
+  });
+
+  it('开启源文可溯:散文写就的两条台词放行,整稿通过', () => {
+    const result = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: build(MODEL_DETAILED),
+      dialogue: DIALOGUE,
+      pictureCount: 7,
+      groundedSpeech: extractGroundedSpeech(SOURCE),
+    });
+    expect(result.invalid).toBeNull();
+    expect(result.metrics).toMatchObject({
+      lockedCount: 3,
+      verbatimCount: 3,
+      missingCount: 0,
+      duplicateCount: 0,
+      unlockedCount: 0,
+      groundedCount: 2,
+    });
+  });
+
+  it('真幻觉(源文没有的台词)即便开启源文可溯仍必须拒收', () => {
+    const hallucinated = MODEL_DETAILED.replace(
+      '</d>',
+      '</d><d>[Chinese] 你们先坐，我马上回来。</d>',
+    );
+    const result = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: build(hallucinated),
+      dialogue: DIALOGUE,
+      pictureCount: 7,
+      groundedSpeech: extractGroundedSpeech(SOURCE),
+    });
+    expect(result.invalid).toContain('未锁定/续写台词');
+    expect(result.metrics.unlockedCount).toBe(1);
+    expect(result.metrics.groundedCount).toBe(2);
+  });
+
+  it('说话人前缀必须来自源文:源文没有的前缀不能借剥前缀夹带内容', () => {
+    const injected = MODEL_DETAILED.replace(
+      '<d>[Chinese] 晚上饭局改八点。</d>',
+      '<d>[Chinese] 我爱你：晚上饭局改八点。</d>',
+    );
+    const result = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: build(injected),
+      dialogue: DIALOGUE,
+      pictureCount: 7,
+      groundedSpeech: extractGroundedSpeech(SOURCE),
+    });
+    expect(result.invalid).toContain('未锁定/续写台词');
+    expect(result.metrics.groundedCount).toBe(1); // 只有「嗯」那条可溯源
+  });
+
+  it('说话人前缀来自源文时按剥前缀后的文本比对(模型把说话人写进 <d> 内的兼容形态)', () => {
+    const withSpeaker = MODEL_DETAILED.replace(
+      '<d>[Chinese] 晚上饭局改八点。</d>',
+      '<d>[Chinese] 罗大鹏：晚上饭局改八点。</d>',
+    );
+    const result = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: build(withSpeaker),
+      dialogue: DIALOGUE,
+      pictureCount: 7,
+      groundedSpeech: extractGroundedSpeech(SOURCE),
+    });
+    expect(result.invalid).toBeNull();
+    expect(result.metrics.groundedCount).toBe(2);
+  });
+
+  it('锁定台词被改词仍必须拒收(源文可溯不放宽逐字校验)', () => {
+    const changed = MODEL_DETAILED.replace('我来的不是时候。', '我不是来得时候。');
+    const result = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: build(changed),
+      dialogue: DIALOGUE,
+      pictureCount: 7,
+      groundedSpeech: extractGroundedSpeech(SOURCE),
+    });
+    expect(result.invalid).toContain('锁定台词未逐字');
+  });
+});
+
+/**
+ * 源文可溯口播的形态覆盖(2026-11-13 独立复核后补齐)
+ *
+ * 复核发现初版只覆盖「单小句 + 带说话动词」一种形态,以下三种仍会被误杀:
+ * ① 散文台词内部带标点(「说A，B」)—— 区域被标点截断;
+ * ② 「角色名:台词」写法(剧本标准写法)—— 三类抽取都覆盖不到;
+ * ③ 同一条口播被模型写两遍 —— 初版走 grounded 分支后没有任何重复检测。
+ */
+describe('h3-output-quality 源文可溯口播的形态覆盖(2026-11-13 复核补齐)', () => {
+  const build = (detailed: string) =>
+    [
+      'subject_definitions:',
+      '<Subject 1> is Luo Dapeng.',
+      'summary:',
+      '[reference generation] A scene.',
+      'retention_analysis:',
+      '<Subject 1>: fully_preserved.',
+      'detailed_description:',
+      detailed,
+      'overall_soundscape:',
+      'Room tone.',
+      'non_diegetic_music:',
+      'N/A',
+    ].join('\n');
+
+  const gate = (source: string, detailed: string) =>
+    inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: build(detailed),
+      dialogue: [],
+      pictureCount: 3,
+      groundedSpeech: extractGroundedSpeech(source),
+    });
+
+  it('散文台词内部带逗号:整句一条 <d> 必须放行', () => {
+    const source =
+      '【分镜1 | 5s】中景，罗大鹏-正装照接过来笑了笑，说晚上饭局改八点，李总在那头等你，保持面部特征稳定一致';
+    const res = gate(source, '[Shot 1] <Subject 1> says <d>[Chinese] 晚上饭局改八点，李总在那头等你。</d>');
+    expect(res.invalid).toBeNull();
+    expect(res.metrics.groundedCount).toBe(1);
+  });
+
+  it('散文台词内部带逗号:模型拆成两条 <d> 也必须放行', () => {
+    const source =
+      '【分镜1 | 5s】中景，罗大鹏-正装照接过来笑了笑，说晚上饭局改八点，李总在那头等你，保持面部特征稳定一致';
+    const res = gate(
+      source,
+      '[Shot 1] <Subject 1> says <d>[Chinese] 晚上饭局改八点</d><d>[Chinese] 李总在那头等你。</d>',
+    );
+    expect(res.invalid).toBeNull();
+    expect(res.metrics.groundedCount).toBe(2);
+  });
+
+  it('「角色名:台词」写法必须放行', () => {
+    const source = '【分镜1 | 5s】中景，罗大鹏-正装照：晚上饭局改八点，保持面部特征稳定一致';
+    const res = gate(source, '[Shot 1] <Subject 1> says <d>[Chinese] 晚上饭局改八点。</d>');
+    expect(res.invalid).toBeNull();
+    expect(res.metrics.groundedCount).toBe(1);
+  });
+
+  it('同一条可溯源口播被写两遍必须拒收(重复检测不能因 grounded 分支而失效)', () => {
+    const source = '【分镜1 | 5s】中景，吴曼妮-诱惑秘书装照「嗯」了一声';
+    const res = gate(
+      source,
+      '[Shot 1] <Subject 1> says <d>[Chinese] 嗯。</d><d>[Chinese] 嗯。</d>',
+    );
+    expect(res.invalid).toContain('未锁定/续写台词');
+    expect(res.metrics.groundedCount).toBe(1);
+  });
+
+  it('碎片(「晚上」)不能冒充整句口播放行', () => {
+    const source = '【分镜1 | 5s】中景，罗大鹏说晚上饭局改八点，保持面部特征稳定一致';
+    const res = gate(source, '[Shot 1] <Subject 1> says <d>[Chinese] 晚上</d>');
+    expect(res.invalid).toContain('未锁定/续写台词');
+  });
+});
+
+/**
+ * 画外音误杀回归(2026-11-14 stable 片段3A / 片段14)
+ *
+ * 现场:片段3A 的「别怕,我在。」(可见角色李艾艾对担架上的妹妹说)与片段14 的
+ * 「张叔,茜茜的事我们早说清楚了」(可见角色朝门外喊)都被画外音检测误判成 outside_door,
+ * 质量门据此要求「in an off-screen voiceover」固定句式 + 全员闭嘴声明 + 声源路由,
+ * 而模型照实写可见角色台词 → 整片段连续重试十几次全失败(stable 当天 6 个片段栽在这)。
+ *
+ * 两条根因:
+ * ① 检测器:分镜之间只有空格没有句号,240 字窗口把**前一句台词的语境**带进当前句,
+ *    前一分镜的「门外传来…」信号污染了当前可见台词的判定;
+ * ② 质量门:只认一个固定英文短语与固定 (Sx) 编号规则,模型写的等价写法全被判缺项。
+ */
+describe('h3-output-quality 画外音误杀回归(2026-11-14 stable)', () => {
+  const makeVoiceText = (detailed: string, soundscape = 'Room tone.') =>
+    [
+      'subject_definitions:',
+      '<Subject 1> is Li Aiai, the young pregnant woman.',
+      'summary:',
+      '[reference generation] A scene at a doorway.',
+      'retention_analysis:',
+      '<Subject 1>: fully_preserved.',
+      'detailed_description:',
+      detailed,
+      'overall_soundscape:',
+      soundscape,
+      'non_diegetic_music:',
+      'N/A',
+    ].join('\n');
+
+  it('可见角色台词紧跟前一分镜的「门外传来」时,不得误判为画外音', () => {
+    // 源文:分镜之间只有空格(无句号),前一分镜后景里的「门外走廊」+ 上一句的「声音哽咽」
+    // 正好落在检测器的 240 字窗口内 —— 旧口径会把可见台词判成 outside_door
+    const src =
+      '【分镜2 | 5s】中近景，固定运镜，李莉莉回头找李艾艾，一串眼泪掉下来，' +
+      '她看着姐姐，嘴唇颤抖着李莉莉说{姐……我真没想杀人……}（声音哽咽，断断续续），' +
+      '手铐在她手腕上轻轻晃动，后景：门外走廊的警灯红光与担架轮廓，保持面部特征稳定一致 ' +
+      '【分镜3 | 6s】近景，推近运镜，李艾艾被护士扶着躺上担架，她偏过头看向李莉莉，' +
+      '眉心从紧锁慢慢松开，嘴角极轻地向上弯了一下，又咽下去，说{别怕，我在。}（声音很轻，但稳住了尾音），' +
+      '她的眼睛始终锁在李莉莉脸上，保持面部特征稳定一致';
+    const out = extractOpenH3Dialogue(src);
+    expect(out.dialogue).toHaveLength(2);
+    expect(out.dialogue.every((d) => !d.voiceover)).toBe(true);
+  });
+
+  it('可见角色「朝门外喊」不得被前一句的「门外传来」污染成画外音', () => {
+    const src =
+      '【分镜2 | 8s】中近景，固定运镜，门外传来张爱国的吼声{李艾艾！开门！再不开我卸了你这扇门！}' +
+      '（声音大而凶，整扇门都在跟着震），李艾艾站起来，腿有点软，扶住沙发背，嘴唇发白，' +
+      '朝门外喊{张叔，茜茜的事我们早说清楚了，您别这样上门闹。}（声音发颤却努力抬高）';
+    const out = extractOpenH3Dialogue(src);
+    expect(out.dialogue).toHaveLength(2);
+    // 第 1 句是真画外音(门外传来),第 2 句是可见角色 → 只有第 1 句带 voiceover
+    expect(out.dialogue[0].voiceover?.source).toBe('outside_door');
+    expect(out.dialogue[1].voiceover).toBeUndefined();
+  });
+
+  it('上一分镜的画外音不得污染下一分镜「小声叫了一句」的可见台词', () => {
+    // 源文:分镜2 是内心画外音,分镜3 是苏杰进屋小声叫「曼曼?」(可见角色)
+    // 动词表漏「叫」+ 句界不含【分镜N】⇒ 旧口径把可见台词判成画外音 → 门要求 off-screen 格式
+    const src =
+      '【分镜2 | 5s】中近景，推运镜，冯曼曼眼睫半垂，画外音从冯曼曼心里浮起来' +
+      '{她的声音，会从这条语音里爬出来。}（声音低而缓），门外苏杰的脚步声近了，保持面部特征稳定一致 ' +
+      '【分镜3 | 5s】近景，固定运镜，苏杰推门进来，轻手轻脚躺回床上，小声叫了一句{曼曼？}' +
+      '（声音很轻，几乎只有气音），冯曼曼没应，眼睛睁着，保持面部特征稳定一致';
+    const out = extractOpenH3Dialogue(src);
+    expect(out.dialogue).toHaveLength(2);
+    // 第 1 句是画外音(源文明写「画外音从心里浮起来」),第 2 句是可见角色 → 只有第 1 句带 voiceover
+    expect(out.dialogue[0].voiceover?.source).toBe('narration');
+    expect(out.dialogue[1].voiceover).toBeUndefined();
+  });
+
+  it('全员闭嘴声明写成「No other visible character\'s lips move」也算合规(语义判据)', () => {
+    const dialogue: OpenH3DialogueLine[] = [
+      { text: '他们走了。', language: 'Chinese', voiceover: { source: 'narration', cue: '画外音' } },
+    ];
+    const text = makeVoiceText(
+      '[Shot 1] An unseen voice (S3) says in an off-screen voiceover: <d>[Chinese] 他们走了。</d> ' +
+        "No other visible character's lips move; the voice is heard only inside the room.",
+      'A low murmur of a non-diegetic inner voice inside the room.',
+    );
+    const result = inspectH3OutputQuality({ mode: 'REF2V', text, dialogue, pictureCount: 2 });
+    expect(result.invalid).toBeNull();
+  });
+
+  it('模型用等价句式(an unseen … voice shouts from outside the door)时通过', () => {
+    const dialogue: OpenH3DialogueLine[] = [
+      { text: '李艾艾！开门！', language: 'Chinese', voiceover: { source: 'outside_door', cue: '门外传来' } },
+    ];
+    const text = makeVoiceText(
+      '[Shot 1] From outside the door, an unseen deep, rasping male voice (S4) with loud volume ' +
+        'shouts from outside the door through the hallway, making the whole door shake: ' +
+        '<d>[Chinese] 李艾艾！开门！</d> ' +
+        "No visible character's lips move; every on-screen character keeps their lips completely closed. " +
+        'The voice seems to come from outside the door through the seam and hallway.',
+      "张爱国's furious male roar booms from outside the front door while the room stays hushed.",
+    );
+    const result = inspectH3OutputQuality({ mode: 'REF2V', text, dialogue, pictureCount: 2 });
+    expect(result.invalid).toBeNull();
+    expect(result.metrics.voiceoverInvalidCount).toBe(0);
+  });
+
+  it('画外音角色自带 Subject(只闻其声)时可沿用其 Subject 编号', () => {
+    const dialogue: OpenH3DialogueLine[] = [
+      { text: '李艾艾！开门！', language: 'Chinese', voiceover: { source: 'outside_door', cue: '门外传来' } },
+    ];
+    const text = [
+      'subject_definitions:',
+      '<Subject 1> is Li Aiai, the visible young woman.',
+      '<Subject 3> is 张爱国, the man who remains outside the front door and is heard only as an off-screen voice.',
+      'summary:',
+      '[reference generation] A scene at a doorway.',
+      'retention_analysis:',
+      '<Subject 1>: fully_preserved.',
+      'detailed_description:',
+      '[Shot 1] An unseen male voice (S3) shouts from outside the door: <d>[Chinese] 李艾艾！开门！</d> ' +
+        "No visible character's lips move; every on-screen character keeps their lips completely closed.",
+      'overall_soundscape:',
+      "张爱国's furious male roar booms from outside the front door.",
+      'non_diegetic_music:',
+      'N/A',
+    ].join('\n');
+    const result = inspectH3OutputQuality({ mode: 'REF2V', text, dialogue, pictureCount: 2 });
+    expect(result.invalid).toBeNull();
+  });
+});

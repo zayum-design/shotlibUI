@@ -9,6 +9,8 @@ import {
 import {
   extractOpenH3CharacterPictureRoles,
   normalizeOpenH3DialogueLanguage,
+  splitGroundedClauses,
+  type GroundedSpeech,
   type OpenH3DialogueLine,
   type OpenH3VoiceSource,
 } from './openh3/openh3-client';
@@ -20,6 +22,8 @@ export interface OpenH3DirectDialogueMetrics {
   duplicateCount: number;
   markerLeakCount: number;
   unlockedCount: number;
+  /** 锁定清单之外、但能溯源到源提示词口播的 <d> 数(放行,仅报数) */
+  groundedCount: number;
   malformedDialogueTagCount: number;
   bareLanguageTagCount: number;
   voiceoverCount: number;
@@ -55,6 +59,11 @@ export interface H3OutputQualityOptions {
   pictureCount: number;
   /** direct 传入原始提示词以启用源语义校验;skill/旧调用缺省时行为不变 */
   sourcePrompt?: string;
+  /**
+   * 源文可溯口播索引(见 extractGroundedSpeech):锁定清单之外的 <d> 若能溯源到源提示词,
+   * 视为剧本分解以散文写就的台词,不算「新增语音」。缺省=不启用,行为与旧调用一致。
+   */
+  groundedSpeech?: GroundedSpeech;
 }
 
 interface MatchedDialogue {
@@ -76,8 +85,22 @@ const DIALOGUE_PUNCTUATION_MAP: Record<string, string> = {
 };
 const normalizeDialoguePunctuation = (text: string): string =>
   text.replace(/[！？，。：；（）]/g, (punctuation) => DIALOGUE_PUNCTUATION_MAP[punctuation]);
+/**
+ * 锁定台词的匹配键。
+ *
+ * 归一两级:
+ * ① 全半角标点等价(！↔! 等);
+ * ② **末尾标点有无等价** —— 模型写 `<d>录音我放你门口了。明天,你自己听。</d>`
+ *    而源文锁定台词是「录音我放你门口了。明天,你自己听」(无句末句号)时,
+ *    末尾句号差异被当成"逐字不符"→ 整片段重试全失败
+ *    (stable 2026-11-15 实测:同一句台词因模型补了个句号被判逐字缺失)。
+ *    台词**内容**仍逐字比较 —— 改词仍会被拒。
+ */
 const dialogueKey = (language: string, text: string): string =>
-  JSON.stringify([language, normalizeDialoguePunctuation(text)]);
+  JSON.stringify([
+    language,
+    normalizeDialoguePunctuation(text).replace(/[.!?:;,]+$/, ''),
+  ]);
 
 /** 仅去掉成对装饰引号;原文带引号时由调用方优先按 raw 匹配 */
 function stripPairedDialogueQuotes(raw: string): string {
@@ -88,6 +111,138 @@ function stripPairedDialogueQuotes(raw: string): string {
     }
   }
   return text;
+}
+
+/**
+ * 「源文可溯」判定:模型多写的 <d> 必须能在源提示词里找到对应的小句序列。
+ *
+ * 口径(2026-11-13 复核后定稿):
+ * - <d> 文本按标点切成小句,小句序列必须是源文小句序列的**连续片段**;
+ * - 每个源文小句位置只认领一次 —— 同一句被模型写两遍算重复,不再放行;
+ * - 引号/花括号里的独立区域(「「嗯」」这类嵌在句子中间的口播)单独计数;
+ * - 「XX:」说话人前缀允许剥掉再比对,但前缀必须确实来自源文,否则是模型注入的内容。
+ */
+interface GroundedMatchState {
+  /** 已认领的源文小句下标 */
+  usedClauses: Set<number>;
+  /** 已认领的独立区域下标 */
+  usedRegions: Set<number>;
+}
+
+/** 拆出「罗大鹏：」这类说话人前缀(模型偶尔把说话人写进 <d> 内);无前缀返回 null */
+const splitGroundedSpeakerPrefix = (text: string): { prefix: string; rest: string } | null => {
+  const m = text.match(/^([^:：\n]{1,12})[：:]\s*([\s\S]+)$/);
+  if (!m) return null;
+  return { prefix: m[1].trim(), rest: m[2] };
+};
+
+/**
+ * 判断一条锁定清单之外的 <d> 是否「源文可溯」,命中即认领对应的源文位置。
+ *
+ * 判定:<d> 文本切成的小句序列,必须是源文小句序列(或某个独立区域的小句序列)的连续片段。
+ * 逐小句比较,任一小句对不上即失败 —— 「晚上」这种碎片无法冒充「晚上饭局改八点」。
+ */
+/** grounded 命中信息 */
+interface GroundedMatch {
+  /** 命中的源文小句下标(区域命中为 -1) */
+  clauseIndex: number;
+  /** 命中的独立区域下标(小句命中为 -1) */
+  regionIndex: number;
+  /** 命中的源文小句是否处于画外音语境 */
+  voiceover: boolean;
+}
+
+function matchGroundedSpeech(
+  tagText: string,
+  grounded: GroundedSpeech | undefined,
+  state: GroundedMatchState,
+): GroundedMatch | null {
+  if (!grounded) return null;
+  const candidates = [tagText];
+  // 说话人前缀:模型偶尔把「罗大鹏:」写进 <d> 内(H3 规范要求说话人 ID 在 <d> 外),
+  // 这种形态剥掉前缀后再比对;前缀必须确实来自源文、且至少 2 字,
+  // 否则视为模型注入内容(单字前缀如「晚:」会在源文里到处出现,不能作为可信依据)。
+  const split = splitGroundedSpeakerPrefix(tagText);
+  if (
+    split &&
+    split.prefix.length >= 2 &&
+    grounded.source &&
+    grounded.source.includes(split.prefix)
+  ) {
+    candidates.push(split.rest);
+  }
+  for (const candidate of candidates) {
+    const tagClauses = splitGroundedClauses(candidate);
+    if (!tagClauses.length) continue;
+    // ① 独立区域(引号/花括号):整条区域只认领一次
+    for (let i = 0; i < grounded.regions.length; i++) {
+      if (state.usedRegions.has(i)) continue;
+      const regionClauses = splitGroundedClauses(grounded.regions[i]);
+      if (regionClauses.length !== tagClauses.length) continue;
+      if (!regionClauses.every((c, k) => c === tagClauses[k])) continue;
+      state.usedRegions.add(i);
+      return { clauseIndex: -1, regionIndex: i, voiceover: false };
+    }
+    // ② 源文小句的连续片段:逐位置认领,同一位置不重复使用。
+    //    **首小句必须带口播证据**(含说话动词 / 来自引号花括号):
+    //    否则纯叙述、样板句(「保持面部特征稳定一致」)、全局禁止项(「禁止任何字幕」)
+    //    都能被模型当成台词写进 <d> 放行 —— 「禁止新增语音」这道闸门会被削弱成
+    //    「模型可以说源提示词里出现过的任何字」(2026-11-14 复核发现)。
+    for (let i = 0; i + tagClauses.length <= grounded.clauses.length; i++) {
+      let ok = true;
+      for (let k = 0; k < tagClauses.length; k++) {
+        const pos = i + k;
+        if (state.usedClauses.has(pos)) { ok = false; break; }
+        const c = grounded.clauses[pos];
+        if (c.text !== tagClauses[k] && c.alt !== tagClauses[k]) { ok = false; break; }
+      }
+      if (!ok) continue;
+      if (!grounded.clauses[i].spoken) continue;
+      for (let k = 0; k < tagClauses.length; k++) state.usedClauses.add(i + k);
+      return {
+        clauseIndex: i,
+        regionIndex: -1,
+        voiceover: !!grounded.clauses[i].voiceover,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * 认领「锁定台词」对应的源文独立区域:
+ * 锁定台词本身来自源文的花括号,若不认领,同一条源文台词可以被 locked 命中一次、
+ * 再被 grounded 放行一次 ⇒ 同一句在片里被念两遍而门不报重复。
+ */
+function consumeGroundedRegion(
+  state: GroundedMatchState,
+  grounded: GroundedSpeech | undefined,
+  tagText: string,
+): void {
+  if (!grounded) return;
+  const tagClauses = splitGroundedClauses(tagText);
+  if (!tagClauses.length) return;
+  for (let i = 0; i < grounded.regions.length; i++) {
+    if (state.usedRegions.has(i)) continue;
+    const regionClauses = splitGroundedClauses(grounded.regions[i]);
+    if (regionClauses.length !== tagClauses.length) continue;
+    if (!regionClauses.every((c, k) => c === tagClauses[k])) continue;
+    state.usedRegions.add(i);
+    return;
+  }
+}
+
+/**
+ * 模型输出的 <d> 之前是否带了画外音声源标记
+ * (grounded 放行路径专用:源文把这段标成画外音时,模型必须按画外音写,
+ *  否则可见角色会替画外音开口 → 口型代说)。
+ */
+function hasOffscreenMarkerBefore(text: string, tagStart: number): boolean {
+  const before = text.slice(Math.max(0, tagStart - 240), tagStart);
+  return (
+    /in an off-screen voice(?:over)?/i.test(before) ||
+    /\b(?:unseen|off-screen|offscreen|unshown)\b[\s\S]{0,60}?\b(?:voice|announcer|speaker|narrator)\b/i.test(before)
+  );
 }
 
 function section(text: string, name: string, nextName?: string): string {
@@ -104,13 +259,20 @@ function section(text: string, name: string, nextName?: string): string {
 function sourcePattern(source: OpenH3VoiceSource): RegExp {
   switch (source) {
     case 'outside_door':
+      // 原样保留:前缀全部可选 ⇒ 裸 "door" 也命中("the front door" 里的 door 段也能命中)。
+      // 收紧过(要求方位词)反而误杀一条正确稿子 —— 已用新旧逐条对比(279 条真实响应)验证。
       return /(?:out|beyond|on) the other side of|(?:from |through )?(?:outside |beyond )?(?:the )?(?:closed |locked )?door|doorway|threshold/i;
     case 'phone':
       return /phone|receiver|handset|earpiece/i;
     case 'loudspeaker':
       return /loudspeaker|amplified|speaker system|broadcast|PA system|\bPA\b|intercom/i;
     case 'narration':
-      return /non-diegetic|narration|narrator|inner (?:voice|monologue|thought)|internal monologue|voice.?over/i;
+      // 除学术写法外,也接受「off-screen」这类直白表述:
+      // 模型常写「a distant breathy off-screen murmur drifts faintly through the room」,
+      // 语义与源文「画外音从很远的地方飘来」完全对应,
+      // 只认 narration/narrator/non-diegetic 会把正确稿子连续拒收
+      // (stable 2026-11-15 实测)。
+      return /non-diegetic|narration|narrator|inner (?:voice|monologue|thought)|internal monologue|voice.?over|off-screen|offscreen/i;
     default:
       return /voice|sound/i;
   }
@@ -127,30 +289,123 @@ function validateVoiceoverMatch(
   const shotEnd = text.indexOf('[Shot ', match.end);
   const shot = text.slice(shotStart, shotEnd >= 0 ? shotEnd : text.length);
   const before = text.slice(shotStart, match.start);
-  const offscreen = before.match(/\b(?:says|announces|intones|declares)\b[^.]{0,180}\bin an off-screen voiceover\b/i);
-  if (!offscreen) issues.push('缺少 says/announces in an off-screen voiceover 固定句式');
-
-  const maxSubject = Math.max(
-    0,
-    ...[...text.matchAll(/<Subject\s+(\d+)>/g)].map((m) => Number(m[1])),
+  // 权威标记是「in an off-screen voiceover」这个短语本身(官方 H3 指南的固定句式),
+  // 说话动词允许任意变体(shouts/yells/calls/speaks…):
+  // 护栏写的是「says … 等动词变体」,但门此前只认 says/announces/intones/declares 四个,
+  // 模型写 shouts/yells 就被判「缺固定句式」→ 整片段重试十几次全失败
+  // (stable 2026-11-14 片段14 实测:模型输出完全正确,却被门连续拒收)。
+  // 画外音的声源标记:官方固定句式「in an off-screen voiceover」**或**等价的
+  // 「an unseen … voice (Sx) shouts from outside the door」写法。
+  // 官方句式只是建议写法,模型常写 unseen/off-screen 声源(语义完全正确);
+  // 真正保证"画外音不与可见角色口型同步"的是紧随其后的**全员闭嘴声明**(另有校验),
+  // 不该因为少一个固定英文短语就把整份稿子连续拒收
+  // (stable 2026-11-14 片段14:同一段文本模型写了 3 种等价句式,3 次尝试全被拒)。
+  // 锚点必须用**关键词位置**而不是 match.index:
+  // 前缀 [^.]{0,200} 是贪婪的,match.index 会落在整句开头(常为 0),
+  // 于是「锚点句自己是否挂了 <Subject N>」完全不被检查 —— 防代说检查静默失效
+  // (2026-11-14 复核发现:可见角色被挂在画外音台词上仍被放行)。
+  // 正则改用有界 [\s\S] 窗口(允许跨句),避免 "Mr."/"S1." 之类缩写切断窗口。
+  // 用 d 标志拿**组内位置**:前缀是惰性的,match.index 恒为 0(整段都成了前缀),
+  // 关键词的真实位置只有 match.indices[1][0] 才是准的。
+  const offscreen = before.match(/[\s\S]{0,240}?\b(in an off-screen voice(?:over)?)\b/id);
+  // unseen/off-screen 必须**修饰声源名词**(voice/announcer/speaker/narrator),
+  // 否则「a shape, unseen but heavy, shifts near the door; the wind voice…」会被误认
+  const unseenVoice = before.match(
+    /[\s\S]{0,240}?\b(unseen|off-screen|offscreen|unshown)\b[\s\S]{0,60}?\b(?:voice|announcer|speaker|narrator)\b/id,
   );
-  const ids = [...before.matchAll(/\(S(\d+)\)/g)];
-  const voiceId = ids.length ? Number(ids[ids.length - 1][1]) : 0;
-  if (!voiceId) issues.push('画外音缺少独立 (Sx)');
-  else if (voiceId <= maxSubject) issues.push(`画外音 (S${voiceId}) 未大于可见 Subject 最大编号 ${maxSubject}`);
+  const voiceAnchor = offscreen || unseenVoice;
+  // 关键词在 before 内的位置(用于取「锚点所在小句」与挑紧邻的 (Sx))
+  const anchorKeywordAt = voiceAnchor?.indices?.[1]?.[0] ?? -1;
+  if (!voiceAnchor) {
+    issues.push('缺少画外音声源标记(in an off-screen voiceover 或 unseen … voice)');
+  }
 
-  const speakerClause = before.slice(Math.max(0, before.length - 240));
-  if (/<Subject\s+\d+>/i.test(speakerClause) && offscreen) {
-    const beforeOffscreen = speakerClause.slice(0, Math.max(0, speakerClause.length - offscreen[0].length));
-    if (/<Subject\s+\d+>/i.test(beforeOffscreen)) {
+  // voiceId 取**紧邻声源锚点**的那个 (Sx),不是窗口内最后一个:
+  // 锚点后面可能还有可见角色说话("[Shot 1] An unseen voice (S7) … <Subject 1> (S1) …: <d>")
+  // ⇒ 取最后一个会拿到可见角色的 (S1) ⇒ 误判「占用可见角色编号」而拒掉正确稿子。
+  const ids = [...before.matchAll(/\(S(\d+)\)/g)];
+  let voiceId = 0;
+  if (ids.length) {
+    const anchorAt = anchorKeywordAt >= 0 ? anchorKeywordAt : before.length;
+    let best = ids[0];
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (const cand of ids) {
+      const at = cand.index!;
+      const dist = anchorAt >= at ? anchorAt - at : at - anchorAt;
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = cand;
+      }
+    }
+    // 只接受锚点前后 120 字内的编号
+    voiceId = bestDist <= 120 ? Number(best[1]) : 0;
+  }
+  if (!voiceId) {
+    issues.push('画外音缺少独立 (Sx)');
+  } else {
+    // 判据:画外音的 (Sx) 不得与**本镜头内可见说话者**的声源编号冲突(这才是真代说)。
+    //
+    // 旧判据是 H3 指南的编号**约定**(「Sx 必须大于最大 Subject 编号」),不是语义要求:
+    //   模型常让只闻其声的画外音角色沿用自己的 Subject 编号
+    //   (片段14:<Subject 3> 门外男声用 (S3)),也会顺次编号到 (S3) 而输出里恰好有 <Subject 3>;
+    //   按约定判会把完全正确的稿子连续拒收(stable 线上 165 次,2026-11-14)。
+    // 防口型代说由另外四条守住:独立 (Sx) / 声源标记 / 全员闭嘴声明 / 不绑定可见 <Subject N>。
+    // 可见说话者的声源编号:每个 (Sx) 绑定到它**前面最近的 <Subject N>**
+    // (用 "<Subject N> … (Sx)" 宽松匹配会跨说话人误绑:
+    //  「<Subject 1>, Li Aiai, sits on the sofa. <Subject 2> (S3) …」会把 (S3) 算到 Subject 1 头上)
+    const visibleSpeakerIds = new Set<number>();
+    for (const m of text.matchAll(/\(S(\d+)\)/g)) {
+      // 只在**同一句**内回看:跨句/跨 section 回看会把
+      // subject_definitions 里的「<Subject 1> is the visible person.」
+      // 绑到镜头里的画外音 (S2) 上(实测误判)。
+      const before = text.slice(Math.max(0, m.index! - 160), m.index!);
+      const sentStart = Math.max(
+        before.lastIndexOf('.'),
+        before.lastIndexOf('!'),
+        before.lastIndexOf('?'),
+        before.lastIndexOf('\n'),
+      );
+      const clause = before.slice(sentStart + 1);
+      if (/<Subject\s+\d+>/i.test(clause)) visibleSpeakerIds.add(Number(m[1]));
+    }
+    if (visibleSpeakerIds.has(voiceId)) {
+      issues.push(`画外音 (S${voiceId}) 与可见说话者的声源编号冲突`);
+    }
+  }
+
+  // 说话子句 = 画外音短语**所在的小句**(取其前最近的句末标点之后的文本),
+  // 不能用固定 240 字窗口:窗口里往往还含镜头标题的「<Subject 2> Li Aiai.」,
+  // 会把「an unseen voice (S6) shouts … in an off-screen voiceover」误判成
+  // 「画外音绑定了可见 Subject」(stable 2026-11-14 片段14 实测)。
+  if (voiceAnchor && anchorKeywordAt >= 0) {
+    // 锚点所在小句 = 关键词之前、切到最近句末标点之后的文本
+    const clauseHead = before.slice(0, anchorKeywordAt);
+    const sentStart = Math.max(
+      clauseHead.lastIndexOf('.'),
+      clauseHead.lastIndexOf('!'),
+      clauseHead.lastIndexOf('?'),
+      clauseHead.lastIndexOf('\n'),
+    );
+    const speakerClause = clauseHead.slice(sentStart + 1);
+    // 画外音的发声子句**不能挂可见 Subject**(否则画面里那个角色会被当成发声人)
+    if (/<Subject\s+\d+>/i.test(speakerClause)) {
       issues.push('画外音说话子句绑定了可见 <Subject N>');
     }
   }
 
   const afterWindow = text.slice(match.end).trimStart().slice(0, 300);
+  // 全员闭嘴声明(语义判据,不是字面):
+  //   · 覆盖面:「所有/任何可见角色」——允许中间夹修饰词
+  //     (实测模型写 "No other visible character's lips move",夹了 "other" 就不被认);
+  //   · 闭唇:「嘴唇不动/保持闭合」——closed/still 之外也接受 lips move / lips parted
+  //     (模型常写 "no visible character's lips move" 而不用 closed)。
   const hasAllVisible =
-    /all (?:visible|on-screen) characters|every (?:visible|on-screen) character|no visible character/i.test(afterWindow);
-  const hasClosedLips = /closed|still/i.test(afterWindow) && /lips/i.test(afterWindow);
+    /(?:all|every|no|none of the|any)\b[^.;]{0,24}?(?:visible|on-screen|on camera)\b[^.;]{0,24}?\b(?:character|people|person|face)/i.test(
+      afterWindow,
+    );
+  const hasClosedLips =
+    /(?:lips?|mouth)\b[^.;]{0,30}?\b(?:move|closed|still|parted|unmoving|moves)/i.test(afterWindow) ||
+    /(?:closed|still)\b[^.;]{0,30}?\b(?:lips?|mouth)\b/i.test(afterWindow);
   if (!(hasAllVisible && hasClosedLips)) {
     issues.push('</d> 后紧邻文本缺少全员闭嘴声明');
   }
@@ -158,7 +413,16 @@ function validateVoiceoverMatch(
   const sourceRe = sourcePattern(voiceover.source);
   if (!sourceRe.test(shot)) issues.push(`当前 Shot 缺少实际声源(${voiceover.source})`);
   const soundscape = section(text, 'overall_soundscape', 'non_diegetic_music');
-  if (!sourceRe.test(soundscape) || !/voice|speech|narration|announcer|caller/i.test(soundscape)) {
+  // 人声词表要覆盖 roar/shout/yell/cry/scream 等同义写法:
+  // 模型写「张爱国's furious male roar booms from outside the front door」也是完整的人声+声源路由,
+  // 只认 voice/speech/narration/announcer/caller 会把正确稿子连续拒收
+  // (stable 2026-11-14 片段14 实测:因缺单词 "voice" 被判「缺少对应人声与声源路由」)。
+  // 词边界必须有:否则 cry 会匹配 crystal(chandelier)、把"根本没有��声"的稿子放行
+  const hasVocalSource =
+    /\b(?:voice|voices|voiceover|voiceovers|voice-over|voice-overs|speech|narration|narrator|announcer|caller|calls|roar|roars|shout|shouts|yell|yells|cry|cries|scream|screams|bark|barks|whisper|whispers|moan|moans|growl|growls|sing|sings|bellow|bellows|murmur|murmurs|hiss|hisses|respond|responds|address|addresses)\b/i.test(
+      soundscape,
+    );
+  if (!sourceRe.test(soundscape) || !hasVocalSource) {
     issues.push('overall_soundscape 缺少对应人声与声源路由');
   }
   return issues;
@@ -718,6 +982,9 @@ export function inspectH3OutputQuality(
   const matched: MatchedDialogue[] = [];
   let duplicateCount = 0;
   let unlockedCount = 0;
+  let groundedCount = 0;
+  const groundedSpeech = opts.groundedSpeech;
+  const groundedState: GroundedMatchState = { usedClauses: new Set(), usedRegions: new Set() };
   const outputTagRe = /<d>\s*\[([^\]]+)\]\s*([\s\S]*?)<\/d>/g;
   for (const match of text.matchAll(outputTagRe)) {
     const language = normalizeOpenH3DialogueLanguage(match[1]);
@@ -725,9 +992,41 @@ export function inspectH3OutputQuality(
     const rawText = (match[2] || '').trim();
     const rawKey = dialogueKey(language, rawText);
     const unquotedKey = dialogueKey(language, stripPairedDialogueQuotes(rawText));
-    const key = required.has(rawKey) ? rawKey : unquotedKey;
-    const queue = required.get(key);
+    let key = required.has(rawKey) ? rawKey : unquotedKey;
+    let queue = required.get(key);
     if (!queue) {
+      // 说话人前缀兼容:模型偶尔把「罗大鹏:」写进 <d> 内(H3 规范要求说话人 ID 在 <d> 外),
+      // 同一形态在 grounded 路径已兼容,这里补上 locked 路径,否则同一句台词会因为
+      // 「带前缀 / 不带前缀」两种写法得到相反结论(2026-11-14 复核发现)。
+      const split = splitGroundedSpeakerPrefix(rawText);
+      if (
+        split &&
+        split.prefix.length >= 2 &&
+        groundedSpeech?.source &&
+        groundedSpeech.source.includes(split.prefix)
+      ) {
+        const strippedKey = dialogueKey(language, split.rest);
+        const strippedQueue = required.get(strippedKey);
+        if (strippedQueue) {
+          key = strippedKey;
+          queue = strippedQueue;
+        }
+      }
+    }
+    if (!queue) {
+      // 锁定清单之外的 <d>:能溯源到源提示词口播(剧本分解把台词写成散文等)的放行,
+      // 溯不到源的仍是模型自造语音,必须拒收(见 matchGroundedSpeech)
+      const groundedMatch = matchGroundedSpeech(rawText, groundedSpeech, groundedState);
+      if (groundedMatch) {
+        // 源文把这段标成画外音时,模型必须按画外音写:
+        // 否则可见角色替画外音开口 → 口型代说(grounded 路径原本完全不查这一条)。
+        if (groundedMatch.voiceover && !hasOffscreenMarkerBefore(text, match.index!)) {
+          unlockedCount++;
+          continue;
+        }
+        groundedCount++;
+        continue;
+      }
       unlockedCount++;
       continue;
     }
@@ -737,6 +1036,9 @@ export function inspectH3OutputQuality(
       duplicateCount++;
       continue;
     }
+    // 锁定台词也认领源文区域:否则同一条源文台词能先被 locked 命中、
+    // 再被 grounded 放行一次 ⇒ 同一句在片里念两遍而门不报重复
+    consumeGroundedRegion(groundedState, groundedSpeech, rawText);
     matched.push({ input, start: match.index!, end: match.index! + match[0].length });
   }
 
@@ -765,6 +1067,7 @@ export function inspectH3OutputQuality(
     duplicateCount,
     markerLeakCount: [...text.matchAll(/\[DIALOGUE-(?:\d+|N)\]/g)].length,
     unlockedCount,
+    groundedCount,
     malformedDialogueTagCount,
     bareLanguageTagCount,
     voiceoverCount,

@@ -14,9 +14,12 @@ import { Button, message, Select, Radio } from 'antd';
 import { Play, Loader2, AlertCircle, Ban } from 'lucide-react';
 import type { Episode } from '@/shared/types/index';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
+import { findActiveVideoTask } from '@/shared/stores/taskQueueStore';
+import { isEpisodeVideoChainActive } from '@/modules/create/drama/workflow/stores/workflowStore.episode.video';
 import { checkEpisodeVideoCompliance } from '@/modules/create/drama/workflow/utils/videoComplianceCheck';
 import { getVideoResolutionOptions } from '@/shared/utils/videoResolution';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
+import { supportsFirstLastFrameVideo } from '@/shared/utils/videoModelCapability';
 
 interface MobileEpisodeCardProps {
   episode: Episode;
@@ -70,7 +73,7 @@ export const MobileEpisodeCard: React.FC<MobileEpisodeCardProps> = ({ episode, e
         if (currentGenerationMode === 'reference_image') {
           return m.supports?.reference_image === true;
         }
-        return m.supports?.first_frame === true && m.supports?.last_frame === true;
+        return supportsFirstLastFrameVideo(m.supports);
       }),
     [videoModels, episodeMaxDuration, currentGenerationMode],
   );
@@ -133,6 +136,15 @@ export const MobileEpisodeCard: React.FC<MobileEpisodeCardProps> = ({ episode, e
   const handleGenerate = async () => {
     if (!canGenerate) {
       if (blockReason) message.info(blockReason);
+      return;
+    }
+    // 重复「重新生成」自检（2026-11-18，与 PC EpisodeCard 同口径）：
+    // 该片段已有在途任务时再次提交会被后端防重 429 拦截，前端只能把在途旧任务
+    // 接管成本次条目 → 界面显示「直接生成成功」（用的其实是上一轮的视频）。
+    const activeVideoTask = findActiveVideoTask(episode.id);
+    if (activeVideoTask && isEpisodeVideoChainActive(episode.id)) {
+      const state = activeVideoTask.status === 'pending' ? '已排队，等待生成' : '已有生成任务在进行中';
+      message.warning(`「${episode.title || '该片段'}」${state}，请等待完成后再重新生成`);
       return;
     }
     try {

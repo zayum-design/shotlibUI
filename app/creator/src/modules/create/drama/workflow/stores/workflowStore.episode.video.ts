@@ -6,9 +6,11 @@
 import { Modal } from 'antd';
 import type { StoreApi } from 'zustand';
 import * as workflowApi from '../api/workflowApi';
+import { checkMinimaxH3IrCacheBatchApi } from '../api/episodeApi';
 import { getCurrentProjectAspectRatio, saveWorkflowStateToLocal, filterCharacterPortraitsByEpisode } from '../utils/workflowUtils';
 import { buildUrl } from '@/shared/config/api';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
+import { supportsFirstFrameVideo, supportsLastFrameVideo } from '@/shared/utils/videoModelCapability';
 import { updateLlmTask } from '@/shared/api/taskHistoryApi';
 import { useLoadingStore } from '@/shared/stores/useLoadingStore';
 import { shouldPreview, triggerPreview, useWorkflowStore } from './workflowStore';
@@ -16,6 +18,7 @@ import type { WorkflowState } from './workflowStore';
 import { message } from '../../../../../shared/utils/message';
 import { workerSleep } from '../../../../../shared/utils/workerTimer';
 import { buildActingPrefix, buildUniversalReferenceRequest, convertPromptToHtml, withVideoPromptSuffix, withVisualStyleSuffix, withDerivativeGuidance } from './workflowStore.episode.utils';
+import { checkEpisodeDialogueCapacity, checkShotDialogueTiming, formatDialogueTimingWarning, formatEpisodeCapacityWarning, getEpisodeDialogueMaxChars } from '../utils/dialogueTiming';
 import { saveToServer } from './workflowStore.sync';
 import { getVideoPromptFormatter } from '../providers/video-prompt-factory';
 import { getComplianceHelpers, readAnyCompliance } from '../providers/compliance-factory';
@@ -208,6 +211,28 @@ const isEpisodeOwnedByRunningQueue = (episodeId: string): boolean => {
 };
 
 /**
+ * 从任务条目 result 里取视频产物地址（产物找回用）。
+ *
+ * 口径覆盖三种来源：
+ * ① 前端结算写入的 `{ videoUrl }`；
+ * ② Bull 完成直出的 `{ videoUrl, taskId }`；
+ * ③ 后端历史水合的 `{ ...response_data, _resourceUrls }`（_resourceUrls 里混有图片，
+ *    只认视频扩展名）。
+ */
+const extractTaskVideoUrl = (result: unknown): string | undefined => {
+  if (!result || typeof result !== 'object') return undefined;
+  const r = result as Record<string, unknown>;
+  if (typeof r.videoUrl === 'string' && r.videoUrl) return r.videoUrl;
+  const urls = r.videoUrls;
+  if (Array.isArray(urls) && typeof urls[0] === 'string' && urls[0]) return urls[0];
+  const res = r._resourceUrls;
+  if (Array.isArray(res) && typeof res[0] === 'string' && res[0] && /\.(mp4|mov|webm|avi|m4v)$/i.test(res[0])) {
+    return res[0];
+  }
+  return undefined;
+};
+
+/**
  * 轮询链已终止且该片段再无其它链在跑时，把片段复位为终态（失败）。
  *
  * 背景（2026-11-07 实测「批量生成视频只生成一个就停住」）：
@@ -361,6 +386,8 @@ export interface VideoSubmitDeps {
   styleHints: Array<string | undefined>;
   /** 项目片段时长上限（15/30 秒）——视频时长口径统一为「分镜时长之和」后按它夹一次 */
   episodeMaxDuration?: number;
+  /** 创作模式（项目级）：决定 episode 级对白容量上限（付费短剧 60 / 故事短片 50） */
+  creationMode?: string;
 }
 
 /**
@@ -477,6 +504,8 @@ export function prepareVideoSubmitDeps(
     assetIdMap,
     styleHints: getVisualStyleHints(get),
     episodeMaxDuration: get().episodeMaxDuration || 15,
+    // 创作模式：episode 级对白容量上限按模式取（付费短剧 60 / 故事短片 50）
+    creationMode: get().creationMode,
   };
 }
 
@@ -527,45 +556,92 @@ export function prewarmH3IrItems(
   const prewarmStartedAt = Date.now();
   // 统计:签名一致被跳过的片段数(不建条目/不重复计费)——避免日志里"预热 N 个"与实际发起数不符
   let skippedSame = 0;
-  void Promise.allSettled(
-    h3PrewarmItems.map(async (it) => {
-      const deps = prepareVideoSubmitDeps(get, it.episodeId);
-      if (!deps) {
-        console.warn(`[episode.video] ${tag}预热跳过 ${it.episodeId}: deps 构造失败(不占预热登记位)`);
-        return;
-      }
-      let plan: EpisodeVideoSubmitPlan;
-      try {
-        plan = buildEpisodeVideoSubmitRequest(deps, it.episodeId);
-      } catch (buildErr: any) {
-        // 参考装配校验拦截(如角色数据未加载):不打断整批,跳过该片段并留强日志
-        console.warn(`[episode.video] ${tag}预热跳过 ${it.title}: 装配校验拦截 ${buildErr?.message || buildErr}`);
-        return;
-      }
-      // 防御:空提示词不预热(后端会 400);NaN/Infinity 时长省略(后端按默认处理)
-      if (!plan.prewarm.videoPrompt?.trim()) {
-        console.warn(`[episode.video] ${tag}预热跳过 ${it.title}: 提示词为空`);
-        return;
-      }
-      const rawDur = Number(plan.prewarm.duration);
-      const body = {
+  // ── 阶段一:构造每个片段的预热入参(纯本地,不发请求) ──
+  const plans: Array<{ it: { episodeId: string; title: string }; body: any }> = [];
+  for (const it of h3PrewarmItems) {
+    const deps = prepareVideoSubmitDeps(get, it.episodeId);
+    if (!deps) {
+      console.warn(`[episode.video] ${tag}预热跳过 ${it.episodeId}: deps 构造失败(不占预热登记位)`);
+      continue;
+    }
+    let plan: EpisodeVideoSubmitPlan;
+    try {
+      plan = buildEpisodeVideoSubmitRequest(deps, it.episodeId);
+    } catch (buildErr: any) {
+      // 参考装配校验拦截(如角色数据未加载):不打断整批,跳过该片段并留强日志
+      console.warn(`[episode.video] ${tag}预热跳过 ${it.title}: 装配校验拦截 ${buildErr?.message || buildErr}`);
+      continue;
+    }
+    // 防御:空提示词不预热(后端会 400);NaN/Infinity 时长省略(后端按默认处理)
+    if (!plan.prewarm.videoPrompt?.trim()) {
+      console.warn(`[episode.video] ${tag}预热跳过 ${it.title}: 提示词为空`);
+      continue;
+    }
+    const rawDur = Number(plan.prewarm.duration);
+    plans.push({
+      it,
+      body: {
         ...plan.prewarm,
         duration: Number.isFinite(rawDur) && rawDur > 0 ? rawDur : undefined,
-      };
+      },
+    });
+  }
+  if (plans.length === 0) return;
+
+  // ── 阶段二 + 三:批量判定后逐个决定是否预热(整体放进 async IIFE,保持函数签名同步) ──
+  void (async () => {
+  // ── 阶段二:一次性问后端「哪些片段的 IR 缓存还有效」(批量,1 次请求) ──
+  //   逐片段单查会撞全局 100 次/分钟限流(17 段批量 = 17 次额外请求,
+  //   连同预热/提交/轮询极易超限 → 429 → 前端静默降级回旧口径 → 老问题复发)。
+  const cacheStatusById = new Map<string, 'cached' | 'stale' | 'absent'>();
+  try {
+    const check = await checkMinimaxH3IrCacheBatchApi(
+      plans.map((p) => ({ episodeId: p.it.episodeId, ...p.body })),
+    );
+    for (const r of check?.data?.results || []) {
+      cacheStatusById.set(r.episodeId, r.status);
+      if (r.status === 'stale' || r.status === 'absent') {
+        const plan = plans.find((p) => p.it.episodeId === r.episodeId);
+        console.log(
+          `[episode.video] ${tag}预热 ${plan?.it.title || r.episodeId}: 后端权威判定 IR 需重做` +
+            `(status=${r.status}${r.reason ? `,原因=${r.reason}` : ''}` +
+            `${r.diff ? `,差异=${r.diff.summary}` : ''})`,
+        );
+      }
+    }
+  } catch (e) {
+    // 判定接口失败不阻断预热:保守处理(预热幂等,后端命中缓存零成本)
+    const errMsg = e instanceof Error ? e.message : String(e);
+    console.warn(`[episode.video] ${tag}预热: IR 批量缓存判定失败,按需重做处理(${errMsg})`);
+  }
+
+  await Promise.allSettled(
+    plans.map(async ({ it, body }) => {
       // IR 输入族(2026-11-07):模型维度按族判(同族变体 r2v/r2v-accel/… IR 输入相同,不该重跑);
       // 族未知(模型不在列表)→ 空串 → 签名退回按精确 model id 比较(保守)
       const irClass = irModelClassOf(body.model, get().videoModels);
-      // ★ 签名比对(2026-11-06):本会话已用同一份入参跑过 IR(手动「重新 IR 优化」也会登记)
-      //   → 跳过本次预热:不建面板条目、不重复调用 MiniMax。
-      //   - state='done'  : 后端缓存 ir_processed=true 且签名一致 → 复用零成本
-      //   - state='submitted': IR 仍在途 → 后端 resolveForSubmit 进程内单飞共享同一 Promise,不重复计费
-      //   - state='failed' : 上轮失败 → 不跳过,允许重新发起
-      //   签名不同(跨族换模型/改提示词/改时长画幅/换参考图)→ 必须重跑(后端缓存签名同样失配)
+      // ★ 权威判定(2026-11-14 根治):「是否要重做 IR」只有后端一个权威。
+      //   此前前端用本地签名(前端提示词+时长画幅+参考图 URL)判定「本会话已跑过」就跳过预热,
+      //   而后端缓存键比较的是**组装后**的提示词快照(前端提示词 + 后端反AI后缀 + 标签转换)。
+      //   两端口径不一致时:前端以为跑过而跳过并行预热 → 后端判快照失效 →
+      //   IR 退化成**视频提交内串行同步执行**(每段阻塞 2~3 分钟,17 段≈40 分钟)。
+      //   build 环境 2026-11-14 实测:前端重建把主体清单从简版升级成完整版(含 <Picture N> 绑定),
+      //   全量快照失效,而前端本地签名没变 → 批量生成视频逐段重做 IR。
+      //   现在改为:先问后端「缓存还有效吗」(checkOnly,纯本地计算不调模型),
+      //   后端说 cached 才跳过;stale/absent 一律预热(并行)。
       const sig = irPrewarmSignature(body, irClass);
       const rec = irPrewarmRegistry.get(it.episodeId);
-      if (rec && rec.sig === sig && rec.state !== 'failed') {
+      const cacheStatus: 'cached' | 'stale' | 'absent' | 'unknown' =
+        cacheStatusById.get(it.episodeId) || 'unknown';
+      if (cacheStatus === 'cached') {
         skippedSame += 1;
-        console.log(`[episode.video] ${tag}预热跳过 ${it.title}: 本会话已用相同入参跑过 IR(签名一致,state=${rec.state},零重复计费)`);
+        console.log(`[episode.video] ${tag}预热跳过 ${it.title}: 后端权威判定缓存仍有效(零重复计费)`);
+        return;
+      }
+      if (rec && rec.sig === sig && rec.state !== 'failed' && cacheStatus === 'unknown') {
+        // 后端判定不可用时的兜底:沿用本地签名(旧行为,宁可多跑一次也不漏跑)
+        skippedSame += 1;
+        console.log(`[episode.video] ${tag}预热跳过 ${it.title}: 本会话已用相同入参跑过 IR(签名一致,state=${rec.state},后端判定不可用,零重复计费)`);
         return;
       }
       if (rec) {
@@ -586,6 +662,9 @@ export function prewarmH3IrItems(
     const failed = results.filter((r) => r.status === 'rejected').length;
     console.log(`[episode.video] ${tag}预热请求全部受理完成 用时=${Date.now() - prewarmStartedAt}ms 候选=${h3PrewarmItems.length} 签名一致跳过=${skippedSame} 实际发起=${h3PrewarmItems.length - skippedSame} 失败=${failed}(提交即失败的条目已标失败可点重试;视频轮到该片段时 adapter 仍会兜底 IR)`);
   });
+  // 闭合上面的 async IIFE（重构时漏写，导致后面所有代码被解析进 IIFE 内部）
+  // — 缺这一行时 TS/esbuild 报「Expected `,` or `)` but found `function`」
+  })();
 }
 
 /**
@@ -643,10 +722,14 @@ export function buildEpisodeVideoSubmitRequest(
     const videoPrompt = withVisualStyleSuffix(withVideoPromptSuffix(`${actingPrefix}\n\n${rawPrompt}`), styleHints);
     const selectedModel = videoModels.find((m: any) => m.id === episode.model);
     const supports = selectedModel?.supports || {};
-    const hasFirstFrame = !!supports.first_frame;
-    const hasLastFrame = !!supports.last_frame;
+    // 首帧/尾帧能力：**两套能力位口径都认**（单标志 first_last_frame / 双标志 first_frame+last_frame）
+    // —— ComfyUI 系（H3 首尾帧 / Pika H3 Flex 首尾帧）只声明单标志，
+    //    只认双标志时 hasFirstFrame=false ⇒ frameSupportedModel 落到 fallbackModel
+    //    ⇒ **选了 Pika/H3 首尾帧却把任务发给了火山的 Seedance**（用户实测）。
+    const hasFirstFrame = supportsFirstFrameVideo(supports);
+    const hasLastFrame = supportsLastFrameVideo(supports);
     const hasGenerateAudio = !!supports.generate_audio;
-    const fallbackModel = videoModels.find((m: any) => m.supports?.first_frame);
+    const fallbackModel = videoModels.find((m: any) => supportsFirstFrameVideo(m.supports));
     const frameSupportedModel = hasFirstFrame && selectedModel ? selectedModel.id : fallbackModel?.id || '';
     // ── 片段视频时长口径(2026-11-12 统一)───────────────────────────────
     // **= 本片段所有分镜的 duration 之和**(再按模型可用的时长范围夹一次)。
@@ -665,11 +748,41 @@ export function buildEpisodeVideoSubmitRequest(
     const frameModelDurationCfg = videoModels.find((m: any) => m.id === frameSupportedModel)?.duration;
     const modelMaxDuration = Number(frameModelDurationCfg?.max) || 15;
     const modelMinDuration = Number(frameModelDurationCfg?.min) || 1;
+    // ── 对白时长体检(2026-11-15)──────────────────────────────────────────
+    // 分镜 duration 是 LLM 给的，可能装不下台词（实测：104 字塞进 8 秒 = 13 字/秒
+    // = 成片念经）。这里按《导演核心协议》「对白容量口径」(5 字/秒 + 1 秒)逐镜复算并告警。
+    //
+    // ⚠️ **只体检，不改时长**（2026-11-15 深度核查结论）：
+    //   分镜提示词里内嵌了单镜秒数（【分镜N | Xs】），真正约束台词时长的是**提示词里的
+    //   单镜秒数**，不是请求里的总时长 ⇒ 把总时长顶大治不了念经（模型仍按单镜秒数念），
+    //   反而会让「提示词 / 请求时长 / 面板显示 / 积分预估 / DB 记录」五处口径分叉。
+    //   ⇒ 这里只把问题说清楚（哪一镜、多少字、需要几秒），修法交给人。
+    const timingChecks = checkShotDialogueTiming(
+      episode.shots || [],
+      (characters || []).map((c: any) => c?.name).filter(Boolean),
+    );
     const videoDuration = Math.min(
       Math.max(shotDurationSum || Number(episode.videoDuration) || 5, modelMinDuration),
       modelMaxDuration,
       episodeMaxDuration,
     );
+    const timingWarning = formatDialogueTimingWarning(timingChecks, '本片段');
+    if (timingWarning) {
+      console.warn(`[buildEpisodeVideoSubmitRequest] ${timingWarning}`);
+    }
+    // 片段级：整个片段的对白装不装得进一个 15 秒片段（超了 ⇒ 这一拍需要拆成几个片段）
+    // 阈值按创作模式取（付费短剧 60 / 故事短片 50），与后端提示词同源
+    const capacityWarning = formatEpisodeCapacityWarning(
+      checkEpisodeDialogueCapacity(
+        episode.shots || [],
+        (characters || []).map((c: any) => c?.name).filter(Boolean),
+        getEpisodeDialogueMaxChars(deps.creationMode),
+      ),
+      '本片段',
+    );
+    if (capacityWarning) {
+      console.warn(`[buildEpisodeVideoSubmitRequest] ${capacityWarning}`);
+    }
     if (shotDurationSum > modelMaxDuration) {
       console.warn(
         `[buildEpisodeVideoSubmitRequest] 分镜时长之和 ${shotDurationSum}s 超过模型上限 ${modelMaxDuration}s(${frameSupportedModel})，已按上限截断：尾部镜头可能被裁掉`,
@@ -983,6 +1096,18 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
    * 轮询完成时只结算自己的 entryId，残留/重复/刷新恢复的条目无人认领，
    * 之后不再有任何事件触达它们（订阅只监听状态变化，卡死的条目状态不变）。
    * 每 20s 扫一遍：片段已有视频→条目补完成；片段已失败/取消且不在生成→条目同步终态。
+   *
+   * ★ 产物归属校验（2026-11-18，关键修复）：
+   * 「片段上有视频」**不等于**「这个视频是本条目产出的」。跨标签页场景下，
+   * 另一个标签页的**陈旧快照**会把服务端分集数据覆盖回旧值（旧视频 URL + 旧
+   * videoTaskId），本页随后整集重载 → 片段的旧视频/旧 taskId 复活 →
+   * 本函数用**旧视频**把在途条目结算成「已完成」→ 用户观感：
+   * 「点重新生成 → 另一个片段直接生成成功，前一个片段的任务也直接结束了」
+   * （2026-11-18 build 环境实测：20:19:55/20:20:00 连续点两个片段重新生成，
+   *  20:20:17 两条在途任务被同一次扫描用旧视频结算为「已完成」）。
+   * 因此：**只有「条目 metadata.videoTaskId === 片段 videoTaskId」才允许结算**；
+   * 缺失/不一致一律跳过并记日志——宁可条目多挂一会儿，也不能假成功
+   * （假成功会让真实产物被「过期写回守卫」丢弃，白花一次生成的钱）。
    */
   const reconcileVideoTaskEntries = () => {
     try {
@@ -997,8 +1122,26 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         const ep = eps.find((e) => e.id === epId);
         if (!ep) continue;
         if (ep.generatedVideoUrl) {
+          const entryTaskId = t.metadata?.videoTaskId as string | undefined;
+          const epTaskId = ep.videoTaskId as string | undefined;
+          // 「片段有视频 + 仍停在生成中」= 这个视频是**旧产物**（完成写回会把
+          // videoTaskStatus 清成 undefined）→ 不是本条目的产物 → 不结算。
+          if (ep.videoTaskStatus === 'processing') {
+            console.log(
+              `[reconcileVideoTaskEntries] 跳过补完成: ${t.name}（片段有视频但仍处于生成中=旧产物，非本条目产物）`,
+            );
+            continue;
+          }
+          if (!entryTaskId || !epTaskId || entryTaskId !== epTaskId) {
+            console.log(
+              `[reconcileVideoTaskEntries] 跳过补完成: ${t.name}（片段上的视频不属本条目：` +
+                `条目videoTaskId=${entryTaskId || '无'} 片段videoTaskId=${epTaskId || '无'}` +
+                `${entryTaskId && epTaskId ? '（不一致=旧数据/他人产物）' : '（缺失=无法证明归属）'}，等待真实轮询写回）`,
+            );
+            continue;
+          }
           tq.completeTask(t.id, { videoUrl: ep.generatedVideoUrl });
-          console.log(`[reconcileVideoTaskEntries] 条目补完成: ${t.name}（片段已有视频，条目卡在 ${t.status}）`);
+          console.log(`[reconcileVideoTaskEntries] 条目补完成: ${t.name}（片段已有视频且归属一致，条目卡在 ${t.status}）`);
         } else if (!ep.isGenerating && ep.videoTaskError) {
           if (ep.videoTaskError === '已手动取消') {
             tq.updateTask(t.id, { status: 'cancelled', error: '已手动取消' });
@@ -1015,6 +1158,80 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
   // 首次 5s 后运行（等数据水合完成），之后每 20s 一次
   setTimeout(reconcileVideoTaskEntries, 5000);
   setInterval(reconcileVideoTaskEntries, 20000);
+
+  /**
+   * 产物找回（2026-11-18）：把「已生成成功但没写回片段」的产物补回片段。
+   *
+   * 背景：写回守卫原本按片段的**运行期字段**（isGenerating）判「过期」，而该字段
+   * 服务端不持久化 → 生成期间一次整集重载/跨标签页刷新就让它失真 → 真实产物被
+   * 当"过期"丢弃：ComfyUI 已生成成功、任务历史显示成功，片段却仍是旧视频
+   * （2026-11-18 实测：第9集片段82/83 连续丢两条已付费产物）。
+   * 守卫已修（改用「本链条目是否在途」为权威），但**已经丢掉的产物**要补回来：
+   * 本函数用**任务条目自己的产物**（条目 result 里的 videoUrl）回填。
+   *
+   * 触发条件（须同时满足）：
+   *   ① 片段没有当前视频（generatedVideoUrl 为空）；
+   *   ② 片段仍停在「生成中」（videoTaskStatus==='processing'）——用户主动删视频时
+   *      片段不是这个态 → 不会被误复活；
+   *   ③ 该片段**没有在途任务**（无 pending/running/polling 的 episode-video 条目）
+   *      ——还在生成就等真实写回，不用旧产物顶替；
+   *   ④ 该片段存在**已完成**的 episode-video 条目，其 result 带 videoUrl；
+   *   ⑤ 该片段不属于运行中的批量队列（批量队列「已有视频即算成功」的语义会被
+   *      顶替出来的旧视频误触发，导致该片段被跳过不生成）。
+   */
+  const recoverLostVideoProducts = () => {
+    try {
+      const tq = useTaskQueueStore.getState();
+      const eps = get().episodes;
+      if (!eps?.length || !tq.tasks.length) return;
+      for (const ep of eps) {
+        if (ep.generatedVideoUrl) continue;
+        if (ep.videoTaskStatus !== 'processing') continue;
+        const epId = ep.id;
+        const hasActiveTask = tq.tasks.some(
+          (t) =>
+            t.type === 'episode-video' &&
+            (t.metadata?.episodeId === epId || t.metadata?.subId === epId) &&
+            (t.status === 'pending' || t.status === 'running' || t.status === 'polling'),
+        );
+        if (hasActiveTask) continue; // ③ 还在生成 → 等真实写回
+        if (isEpisodeOwnedByRunningQueue(epId)) continue; // ⑤ 批量队列自有片段
+        const done = tq.tasks
+          .filter(
+            (t) =>
+              t.type === 'episode-video' &&
+              (t.metadata?.episodeId === epId || t.metadata?.subId === epId) &&
+              t.status === 'completed',
+          )
+          .map((t) => ({ t, url: extractTaskVideoUrl(t.result), at: t.updatedAt || t.createdAt }))
+          .filter((x) => !!x.url)
+          .sort((a, b) => b.at - a.at)[0];
+        if (!done?.url) continue;
+        const url = done.url;
+        set((state) => ({
+          episodes: state.episodes.map((e) =>
+            e.id === epId
+              ? {
+                  ...e,
+                  generatedVideoUrl: url,
+                  isGenerating: false,
+                  videoGenerationProgress: 100,
+                  videoTaskStatus: undefined,
+                  videoTaskError: undefined,
+                }
+              : e,
+          ),
+        }));
+        console.log(
+          `[recoverLostVideoProducts] 找回丢失产物 episode=${epId} title=${ep.title} url=${url}（来源任务条目：${done.t.name}）`,
+        );
+      }
+    } catch {
+      // 找回失败不阻断主流程
+    }
+  };
+  setTimeout(recoverLostVideoProducts, 8000);
+  setInterval(recoverLostVideoProducts, 20000);
 
   return {
     /** 取消片段的视频生成（二次确认后调用）：未提交移出批量队列，已提交停止轮询并清除任务状态 */
@@ -1155,10 +1372,11 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         const videoPrompt = withVisualStyleSuffix(withVideoPromptSuffix(rawPrompt), getVisualStyleHints(get));
         const selectedModel = videoModels.find((m) => m.id === episode.model);
         const supports = selectedModel?.supports || {};
-        const hasFirstFrame = !!supports.first_frame;
-        const hasLastFrame = !!supports.last_frame;
+        // 首帧/尾帧能力：两套口径都认（见 buildEpisodeVideoSubmitRequest 同处注释）
+        const hasFirstFrame = supportsFirstFrameVideo(supports);
+        const hasLastFrame = supportsLastFrameVideo(supports);
         const hasGenerateAudio = !!supports.generate_audio;
-        const fallbackModel = videoModels.find((m) => m.supports?.first_frame);
+        const fallbackModel = videoModels.find((m) => supportsFirstFrameVideo(m.supports));
         const frameSupportedModel = hasFirstFrame && selectedModel ? selectedModel.id : fallbackModel?.id || '';
         const videoDuration = episode.videoDuration || 5;
         const canUseLastFrame = episode.lastFrameImageUrl && hasLastFrame;
@@ -1531,6 +1749,12 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
           // 不熔断、条目显示「生成中」,产物照常回流(build 版排障 2026-10-20:
           // 此前表现为「失败/轮询0次」,用户感知为任务错乱+反复 429)
           if (error?.status === 429 || errMsg.includes('已有视频生成任务在运行')) {
+            // 429 = 后端防重：该片段**已有在途任务**，本次提交并未真正落到后端。
+            // ★ 2026-11-18 修正：旧实现在这里把在途旧 job **静默接管成本次「重新生成」**
+            //   的任务——旧任务一完成，界面就显示「生成成功」（用的其实是上一轮的视频），
+            //   同片段还会多出一条重复条目（用户观感：重新生成直接生成成功）。
+            // 新口径：接管仍然必要（刷新后恢复等场景，后端已花钱的产物要有人收），
+            //   但必须①明确告知用户「本次未发起新生成」、②条目标记来源，不得冒充新生成。
             try {
               const token = document.cookie.match(/(?:^| )member_token=([^;]+)/)?.[1];
               const resp = await fetch(
@@ -1557,7 +1781,13 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
                   useTaskQueueStore.getState().updateTask(taskId, {
                     status: 'polling',
                     error: undefined,
-                    metadata: { ...useTaskQueueStore.getState().tasks.find((t) => t.id === taskId)?.metadata, videoJobId: String(foundJobId) },
+                    metadata: {
+                      ...useTaskQueueStore.getState().tasks.find((t) => t.id === taskId)?.metadata,
+                      videoJobId: String(foundJobId),
+                      // 来源标记：本次提交被 429 拒绝，条目代表的是「接回的既有任务」
+                      // （抽屉据此展示「接回既有任务」，不再冒充本次「重新生成」）
+                      adoptedExistingTask: true,
+                    },
                   });
                   // 接管的是**别人遗留的在途 job**，本次提交并没有真正落到后端 ——
                   // 必须把 jobId 落进后端 llm_tasks.request_data，否则刷新/换设备后
@@ -1570,6 +1800,9 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
                     ),
                   }));
                   get().resumeBullVideoPolling(taskId, String(foundJobId), episodeId);
+                  message.warning(
+                    `「${episode.title || '该片段'}」已有生成任务在运行，本次未发起新生成，已接回既有任务进度（如需重新生成请先取消该任务）`,
+                  );
                   return;
                 }
                 // 反查到的是**已失败**的历史 job → 没有任何可收集的产物，也不该接管。
@@ -1768,10 +2001,23 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
 
           if (response.success && response.data.videoUrl && isCompleted) {
             const currentEpisode = get().episodes.find((e) => e.id === episodeId);
+            // ★ 产物归属的**权威判据**（2026-11-18 修复"产物已生成但片段没更新"）：
+            // 片段的 isGenerating / videoTaskId 是**运行期字段**——服务端不持久化
+            // isGenerating（extractEpisodeData 归一为 false，除非有 pending videoTaskId），
+            // 因此生成期间任何一次整集重载/跨标签页刷新都会让它们失真。
+            // 旧实现用这两个字段判「过期」→ 失真时把**真实产物直接丢弃**：
+            // ComfyUI 已生成成功、任务历史显示成功，但片段仍是旧视频（2026-11-18 实测：
+            // 第9集片段82/83 连续丢两条已付费产物）。
+            // 现在以**本链任务条目的存活**为权威：条目仍在途（polling）→ 本次结果就是
+            // 该片段当前唯一在途生成的产物 → 必须写回。
+            const entryAlive = !!(
+              taskQueueTaskId &&
+              useTaskQueueStore.getState().tasks.find((t) => t.id === taskQueueTaskId)?.status === 'polling'
+            );
             // 占位错串排查:写回前打印 片段↔任务↔新旧URL 三元组——
             // 若 newUrl 不属于本片段的任务产物,可据此判定错串发生在轮询写回环节
             console.log(
-              `[pollVideoTaskStatus] 完成写回 episode=${episodeId} taskId=${taskId} title=${currentEpisode?.title} oldUrl=${currentEpisode?.generatedVideoUrl || '(空)'} newUrl=${response.data.videoUrl}`,
+              `[pollVideoTaskStatus] 完成写回 episode=${episodeId} taskId=${taskId} title=${currentEpisode?.title} oldUrl=${currentEpisode?.generatedVideoUrl || '(空)'} newUrl=${response.data.videoUrl} entryAlive=${entryAlive}`,
             );
             // 幂等保护:同一任务因前端查询超时等原因被多次写回时,后到的相同 URL 不得
             // 再归档进历史——否则占位会出现 2 个相同视频(衍生片段占位双视频根因之一)
@@ -1786,7 +2032,9 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             // 过期轮询保护：片段已被更新的任务接管（重新生成/重复提交产生了新 taskId）时，
             // 本次晚到的完成结果不得覆盖新任务的状态——否则「最新生成的视频被压进历史、
             // 占位显示旧视频」
-            if (currentEpisode?.videoTaskId && currentEpisode.videoTaskId !== taskId) {
+            // ★ 例外：条目仍在途（entryAlive）时，片段上的 taskId 只是重载后的陈旧值，
+            //   不是「被新任务接管」——此时不得丢弃（否则真实产物丢失）。
+            if (currentEpisode?.videoTaskId && currentEpisode.videoTaskId !== taskId && !entryAlive) {
               console.warn(`[pollVideoTaskStatus] 过期轮询结果丢弃: episode=${episodeId} 当前 taskId=${currentEpisode.videoTaskId} 与完成轮询 taskId=${taskId} 不一致`);
               if (taskQueueTaskId) {
                 try { useTaskQueueStore.getState().removeTask(taskQueueTaskId); } catch {}
@@ -1799,7 +2047,8 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
             // 旧标签页残留的轮询从 ComfyUI history 拿到该任务的历史完成态，
             // 会把旧视频写进同 id 的刚导入片段（实测：导入后片段2「莫名其妙」出现视频，
             // 服务端保存的数据无视频，唯一写入者即这条残留轮询）
-            if (currentEpisode && !currentEpisode.isGenerating && !currentEpisode.videoTaskId) {
+            // ★ 例外同上：条目仍在途 → 是本次生成的产物，必须写回。
+            if (currentEpisode && !currentEpisode.isGenerating && !currentEpisode.videoTaskId && !entryAlive) {
               console.warn(`[pollVideoTaskStatus] 过期完成结果丢弃: episode=${episodeId} 已不在生成状态 taskId=${taskId}`);
               if (taskQueueTaskId) {
                 try { useTaskQueueStore.getState().removeTask(taskQueueTaskId); } catch {}
@@ -2633,8 +2882,15 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
           const result = jobData?.result?.data;
           // 过期任务守卫：片段已不在生成状态（手动取消/导入重置/已被接管）时，
           // Bull 完成结果不再写回片段状态（同类根因：残留轮询把旧视频写进刚导入的同 id 片段）
+          // ★ 2026-11-18 修正：isGenerating 是**运行期字段**（服务端不持久化），
+          //   生成期间一次整集重载/跨标签页刷新就会让它变 false → 旧实现把**真实产物**
+          //   当"过期"丢弃（ComfyUI 已生成、任务历史成功，片段视频却没更新——第9集
+          //   片段82/83 连续丢两条已付费产物）。以**本链条目是否仍在途**为权威判据：
+          //   条目还在（polling）→ 这是该片段当前唯一在途的生成 → 产物必须收下。
           const completedEp = get().episodes.find((e) => e.id === episodeId);
-          if (!completedEp?.isGenerating) {
+          const entryAlive =
+            useTaskQueueStore.getState().tasks.find((t) => t.id === taskQueueTaskId)?.status === 'polling';
+          if (!completedEp?.isGenerating && !entryAlive) {
             console.warn(`[resumeBullVideoPolling] 过期任务结果丢弃: episode=${episodeId} 已不在生成状态 jobId=${jobId}`);
             useTaskQueueStore.getState().completeTask(taskQueueTaskId, result);
             endChain();

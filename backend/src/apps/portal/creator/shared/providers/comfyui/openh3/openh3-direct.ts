@@ -23,6 +23,7 @@ import {
 } from '../h3-skill/prompt-builder';
 import {
   extractOpenH3CharacterPictureRoles,
+  type GroundedSpeech,
   type OpenH3DialogueLine,
 } from './openh3-client';
 
@@ -173,8 +174,16 @@ export function inspectOpenH3DirectOutput(
   dialogue: OpenH3DialogueLine[],
   pictureCount: number,
   sourcePrompt?: string,
+  groundedSpeech?: GroundedSpeech,
 ): OpenH3DirectInspection {
-  return inspectH3OutputQuality({ mode, text, dialogue, pictureCount, sourcePrompt });
+  return inspectH3OutputQuality({
+    mode,
+    text,
+    dialogue,
+    pictureCount,
+    sourcePrompt,
+    groundedSpeech,
+  });
 }
 
 /** 保持原调用接口;需要指标时改用 inspectOpenH3DirectOutput */
@@ -186,6 +195,18 @@ export function validateOpenH3DirectOutput(
   sourcePrompt?: string,
 ): string | null {
   return inspectOpenH3DirectOutput(mode, text, dialogue, pictureCount, sourcePrompt).invalid;
+}
+
+/**
+ * 上游是否「以 4xx 拒绝了请求」(载荷/参数类问题)
+ *
+ * sidecar 把 vLLM 的状态码统一包成 502,原始状态码只留在 message 里
+ * (`vLLM HTTP 400: {...}`),因此这里按 sidecar 的固定报文格式精确匹配 4xx:
+ * 只有这种情况才值得换一种载荷形态重试(例如服务器端 vLLM 不接受 data URL)。
+ * 网络异常(无响应)与 5xx(服务端故障)都不匹配——换载荷重试没有意义。
+ */
+export function isOpenH3UpstreamPayloadRejected(message: string): boolean {
+  return /vLLM HTTP 4\d\d/.test(message || '');
 }
 
 /** 提交 direct 写作(POST {base}/v1/ir-write;sidecar 薄代理转发 vLLM,超时给足 10 分钟) */

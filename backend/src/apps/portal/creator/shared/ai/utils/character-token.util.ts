@@ -100,6 +100,31 @@ export function lookupCharacterId(
   return undefined;
 }
 
+/**
+ * 主体标记里的**全角冒号 → 半角冒号**归一（2026-11-13）。
+ *
+ * ## 为什么
+ * 主体标记有四种：`【角色:名】` / `【场景:名】` / `【道具:名】` / `【形象照:名】`。
+ * 提示词模板写的是半角冒号，但 **LLM 经常写成全角「：」**（中文标点习惯）。
+ * 而解析链（collectEpisodeSubjects / replaceCharacterAndSceneMarkers）历史上只认半角
+ * ⇒ 全角标记全部匹配不上：
+ * - 【道具：请柬】收不进主体清单 ⇒ 道具主体从「主体清单」里消失、道具图不提交；
+ * - 【角色：xxx】/【场景：xxx】拿不到 character-id / scene-id ⇒ 前端渲染不出标签。
+ *
+ * 线上验收项目实测（2026-11-13）：`【道具：` 全角 2 处 / 半角 0 处 —— 道具全丢。
+ *
+ * ## 做法
+ * 解析链**统一按半角**处理：所有入口先跑一遍本函数归一，下游解析器只认一种形态。
+ *
+ * 与前端同名实现（app/creator/src/shared/utils/characterTokenUtils.ts）保持同一语义，
+ * 改一处必须同步另一处。
+ */
+export function normalizeSubjectMarkerColons(text: string): string {
+  if (!text) return text;
+  // 只动主体标记的冒号；`【分镜1 | 9s】` 之类不动
+  return text.replace(/【(角色|场景|道具|形象照)：/g, '【$1:');
+}
+
 const CHARACTER_TOKEN_RE = /@角色[:：]([^@]{1,200}?)@/g;
 
 /** 未闭合的令牌（LLM 漏写收尾 @）：@角色:xxx —— 降级处理时用 */

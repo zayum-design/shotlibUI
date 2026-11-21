@@ -20,8 +20,10 @@
  * 纯函数、无副作用(仅 console 日志),可单测。
  */
 import type { Character, Scene, Episode, Prop } from '@/modules/create/drama/pilot/contracts/types';
+import { checkShotDialogueTiming, formatDialogueTimingWarning, checkEpisodeDialogueCapacity, formatEpisodeCapacityWarning, getEpisodeDialogueMaxChars } from '@/modules/create/drama/workflow/utils/dialogueTiming';
 import {
   convertCharacterTokens,
+  normalizeSubjectMarkerColons,
   protectDialogueSegments,
   restoreDialogueSegments,
   stripMarkersInDialogue,
@@ -61,6 +63,11 @@ export interface UniversalReferenceParams {
   aspectRatio?: string;
   /** 可选:厂商视频提示词 formatter(仅 volcengine 在 creator 注册;pilot 默认不注入) */
   getFormatter?: (provider: string) => VideoPromptFormatter | undefined;
+  /**
+   * 创作模式(项目级):决定 episode 级对白容量上限(付费短剧 60 / 故事短片 50)。
+   * 缺省按基座默认(60)判定。
+   */
+  creationMode?: string;
   /**
    * 静默模式(2026-11-06):抑制本函数的诊断日志。
    * UI 侧「参考图数量预览」会复用本函数取真实装配结果(避免复刻计数逻辑漂移),
@@ -169,6 +176,10 @@ export function withVideoPromptSuffix(prompt: string): string {
 
 // ========== 画风信号词与锚定句(与后端 detectRenderKind 同源) ==========
 // 来源:workflowStore.episode.utils.ts:81-150
+const ANIME_3D_CEL_STYLE_SIGNALS = [
+  '三渲二', 'cel-shading', 'cel-shaded', 'Cel-Shading', 'cel shading', 'Cel Shading',
+];
+
 const ANIME_3D_STYLE_SIGNALS = [
   '3d动漫', '3D动漫', '3d动画', '3D动画', '3d动', '3D动',
   '皮克斯', 'pixar', 'Pixar', '梦工厂', 'dreamworks', 'Dreamworks', 'DreamWorks',
@@ -201,6 +212,11 @@ const ANIME_VIDEO_ANCHOR =
 const ANIME_3D_VIDEO_ANCHOR =
   '画面为3D渲染动画电影质感，三维角色造型圆润饱满，卡通渲染材质细腻，人物与场景严格保持参考图的3D动漫画风，非真人实拍，非写实仿真人';
 
+// 三渲二锚定句(2026-11-14):通用 3D 句锚「3D渲染动画电影质感」(皮克斯级全 3D CG),
+// 会把块面明暗的三渲二稀释成全 3D;本句锚「3D模型基底 + 块面明暗 + 干净轮廓线」。
+const ANIME_3D_CEL_VIDEO_ANCHOR =
+  '画面为3D卡通渲染（三渲二）质感，3D模型基底加块面明暗，干净轮廓线，柔和体积阴影，人物与场景严格保持参考图的3D动漫画风，非真人实拍，非写实仿真人，非2D平面插画';
+
 const PAINTING_VIDEO_ANCHOR =
   '画面为手绘绘画艺术质感，保留笔触与颜料肌理的手绘质感，人物与场景严格保持参考图的绘画画风，非真人实拍，非照片写实质感';
 
@@ -222,13 +238,15 @@ export function withVisualStyleSuffix(
   const missing = parts.filter((p) => !prompt.includes(p));
   if (missing.length === 0) return prompt;
   const joined = missing.join('，');
-  const anchor = ANIME_3D_STYLE_SIGNALS.some((s) => joined.includes(s))
-    ? ANIME_3D_VIDEO_ANCHOR
-    : ANIME_STYLE_SIGNALS.some((s) => joined.includes(s))
-      ? ANIME_VIDEO_ANCHOR
-      : PAINTING_STYLE_SIGNALS.some((s) => joined.includes(s))
-        ? PAINTING_VIDEO_ANCHOR
-        : '';
+  const anchor = ANIME_3D_CEL_STYLE_SIGNALS.some((s) => joined.includes(s))
+    ? ANIME_3D_CEL_VIDEO_ANCHOR
+    : ANIME_3D_STYLE_SIGNALS.some((s) => joined.includes(s))
+      ? ANIME_3D_VIDEO_ANCHOR
+      : ANIME_STYLE_SIGNALS.some((s) => joined.includes(s))
+        ? ANIME_VIDEO_ANCHOR
+        : PAINTING_STYLE_SIGNALS.some((s) => joined.includes(s))
+          ? PAINTING_VIDEO_ANCHOR
+          : '';
   const styleText =
     anchor && !prompt.includes(anchor)
       ? `${joined}，${anchor}`
@@ -528,12 +546,17 @@ export function convertPromptToHtml(
 ): string {
   if (!prompt) return prompt;
 
+  // ⓪ 主体标记冒号归一(2026-11-13):LLM 常把【道具:】【角色:】【形象照:】写成全角「：」,
+  //    而第 4 步 replaceExplicitTags 只认半角 ⇒ 全角标记转不成标签:
+  //    【道具:请柬】不转 !<ref> ⇒ 道具图不提交、道具主体从主体清单消失。
+  const promptNormalized = normalizeSubjectMarkerColons(prompt);
+
   // 0. 对白区域处理(自愈 + 保护)——必须最先:
   //    0.1 自愈:把 {…} 里已被注入的标签剥回纯文本(存量脏数据)
   //    0.2 保护:{…} 整段占位,后续替换链一律不进入
   //    ——后端已 protect 过一次,但前端是最后一公里,必须再 protect 一次,
   //      否则后端的保护会被本函数第 6 步(裸角色名替换)抵消。
-  const dialogueHealed = stripMarkersInDialogue(prompt);
+  const dialogueHealed = stripMarkersInDialogue(promptNormalized);
   const { text: dialogueProtected, segments: dialogueSegments } =
     protectDialogueSegments(dialogueHealed);
 
@@ -742,6 +765,7 @@ export function buildUniversalReference(
     derivativePrevVideoUrl,
     styleHints,
     getFormatter,
+    creationMode,
   } = params;
   const maxTotalDuration = params.maxTotalDuration ?? 15;
   // 静默模式(UI 预览复用本函数时):抑制诊断日志,提交路径行为不变
@@ -1188,6 +1212,28 @@ export function buildUniversalReference(
   const actingPrefix = buildActingPrefix(characters, episode);
 
   const totalDuration = Math.min(shots.reduce((sum, s) => sum + s.duration, 0), maxTotalDuration);
+  // 对白时长体检(2026-11-15)：pilot 与 creator 同源，分镜 duration 也是 LLM 给的，
+  // 可能装不下台词 ⇒ 成片念经。只告警不改时长（分镜提示词内嵌单镜秒数，顶总时长治不了）。
+  const timingWarning = formatDialogueTimingWarning(
+    checkShotDialogueTiming(shots, (characters || []).map((c: any) => c?.name).filter(Boolean)),
+    '本片段',
+  );
+  if (timingWarning) {
+    console.warn(`[pilot][buildUniversalReference] ${timingWarning}`);
+  }
+  // 片段级体检(2026-11-15 补齐):整个片段的对白装不装得进一个 15 秒片段。
+  // 超上限 ⇒ 这一拍应该被拆成几个 episode;pilot 此前只有逐镜体检,看不出「整拍过载」。
+  const capacityWarning = formatEpisodeCapacityWarning(
+    checkEpisodeDialogueCapacity(
+      shots,
+      (characters || []).map((c: any) => c?.name).filter(Boolean),
+      getEpisodeDialogueMaxChars(creationMode),
+    ),
+    '本片段',
+  );
+  if (capacityWarning) {
+    console.warn(`[pilot][buildUniversalReference] ${capacityWarning}`);
+  }
   let referenceModel = episode.model || models.find((m) => m.type === 'video')?.id || '';
   if (!supportsReferenceImage) { const fallbackR2v = models.find((m) => m.supports?.reference_image); referenceModel = fallbackR2v?.id || referenceModel; }
   const effectiveModel = referenceModel || episode.model || '';

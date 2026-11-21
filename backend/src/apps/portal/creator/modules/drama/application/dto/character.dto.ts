@@ -47,6 +47,19 @@ export class GenerateAvatarRequest {
   globalPrompt?: string;
 
   @ApiProperty({
+    example: '三渲二卡通渲染（cel-shading），MAPPA风格，块面明暗，干净轮廓线',
+    description:
+      '画风提示词（step1 所选画风的 promptHint，纯风格词，不含场景/装束）。' +
+      '与 globalPrompt 分开传：globalPrompt 含时代/场景/氛围词，拼进纯白背景角色图会污染画面；' +
+      '但画风 hint 正是角色图缺失的风格锚——此前它随 globalPrompt 一起被丢弃，' +
+      '导致头像/全身照/形象照只拿到通用模板段，出图与所选画风无关',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  styleHint?: string;
+
+  @ApiProperty({
     example: '年轻女性，长发，穿着白色连衣裙，站在花园里',
     description: '全身照生成提示词',
     required: false,
@@ -200,6 +213,19 @@ export class GenerateViewsRequest {
   @IsString()
   @IsOptional()
   globalPrompt?: string;
+
+  @ApiProperty({
+    example: '三渲二卡通渲染（cel-shading），MAPPA风格，块面明暗，干净轮廓线',
+    description:
+      '画风提示词（step1 所选画风的 promptHint，纯风格词，不含场景/装束）。' +
+      '与 globalPrompt 分开传：globalPrompt 含时代/场景/氛围词，拼进纯白背景角色图会污染画面；' +
+      '但画风 hint 正是角色图缺失的风格锚——此前它随 globalPrompt 一起被丢弃，' +
+      '导致头像/全身照/形象照只拿到通用模板段，出图与所选画风无关',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  styleHint?: string;
 
   @ApiProperty({
     example: '年轻女性，长发，穿着白色连衣裙，站在花园里',
@@ -566,6 +592,19 @@ export class GenerateCharacterPortraitRequest {
   @IsString()
   @IsOptional()
   globalPrompt?: string;
+
+  @ApiProperty({
+    example: '三渲二卡通渲染（cel-shading），MAPPA风格，块面明暗，干净轮廓线',
+    description:
+      '画风提示词（step1 所选画风的 promptHint，纯风格词，不含场景/装束）。' +
+      '与 globalPrompt 分开传：globalPrompt 含时代/场景/氛围词，拼进纯白背景角色图会污染画面；' +
+      '但画风 hint 正是角色图缺失的风格锚——此前它随 globalPrompt 一起被丢弃，' +
+      '导致头像/全身照/形象照只拿到通用模板段，出图与所选画风无关',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  styleHint?: string;
 
   @ApiProperty({ example: '3:4', description: '画面比例', required: false })
   @IsString()

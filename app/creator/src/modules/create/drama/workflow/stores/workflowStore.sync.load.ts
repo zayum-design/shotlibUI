@@ -6,7 +6,81 @@
  */
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { userStorage } from '@/shared/utils/userScopedStorage';
-import { PROJECT_DATA_FIELDS, EPISODE_DATA_FIELDS } from './workflowStore.storage';
+import { PROJECT_DATA_FIELDS, EPISODE_DATA_FIELDS, isEpisodeTombstoned } from './workflowStore.storage';
+
+/**
+ * 画风预设（agent-types.json）模块级缓存。
+ * 预设在一次会话内不变，缓存 promise 避免每次载入项目都重复拉取（与 step1
+ * ScriptInput 的 useAgentTypes 共用同一份数据源）。
+ */
+let agentTypesCache: Promise<any[]> | null = null;
+
+function fetchAgentTypesCached(): Promise<any[]> {
+  if (!agentTypesCache) {
+    // 动态引入：scriptApi 依赖 workflowStore，静态引入会形成循环依赖
+    agentTypesCache = import('../api/scriptApi')
+      .then(({ getAgentTypesApi }) => getAgentTypesApi())
+      .then((res) => (res?.success && res.data ? (res.data.items || []) as any[] : []))
+      .catch((e) => {
+        // 失败不缓存（下次重试），且不阻断载入
+        agentTypesCache = null;
+        console.warn('[loadWorkflowFromServer] 画风预设拉取失败，跳过提示词自愈:', e);
+        return [] as any[];
+      });
+  }
+  return agentTypesCache;
+}
+
+/**
+ * 画风/子风格提示词漂移自愈（2026-11-14）。
+ *
+ * 画风 hint 的唯一真源是后端预设（agent-types.json），项目里存的是历史副本。
+ * 预设升级后（如条漫韩漫 2D→三渲二 3D），旧副本仍会被追加到提示词末尾——
+ * 而尾部权重最高，会与新画风契约正面打架，出片仍是旧画风；且剧本生成后
+ * step1 画风按钮被锁定（isLocked=!!script），用户无法重新选择来刷新。
+ * 这里按 id 用最新预设覆盖项目里的 hint（只改内存副本，下次保存自然落库）。
+ *
+ * 只覆盖「按 id 能唯一匹配到预设」的项：匹配不到（预设删除/改名）时保留旧值，
+ * 避免把项目里的画风提示词清空导致风格丢失。
+ */
+async function refreshStyleHintsFromPreset(
+  projectData: Record<string, any>,
+): Promise<void> {
+  try {
+    const agentType = projectData?.agentType;
+    const artStyle = projectData?.artStyle;
+    const subStyle = projectData?.subStyle;
+    if (!agentType || (!artStyle && !subStyle)) return;
+
+    const items = await fetchAgentTypesCached();
+    if (!items.length) return;
+    const current = items.find((t: any) => t.id === agentType);
+    if (!current) return;
+
+    if (artStyle) {
+      const art = (current.artStyles || []).find((a: any) => a.id === artStyle);
+      if (art?.promptHint && art.promptHint !== projectData.artStylePromptHint) {
+        console.log(
+          `[loadWorkflowFromServer] 画风提示词自愈: ${artStyle} 按最新预设刷新 ` +
+            `(${(projectData.artStylePromptHint || '').length}字 → ${art.promptHint.length}字)`,
+        );
+        projectData.artStylePromptHint = art.promptHint;
+      }
+    }
+    if (subStyle) {
+      const sub = (current.subStyles || []).find((s: any) => s.id === subStyle);
+      if (sub?.promptHint && sub.promptHint !== projectData.subStyleHint) {
+        console.log(
+          `[loadWorkflowFromServer] 子风格提示词自愈: ${subStyle} 按最新预设刷新 ` +
+            `(${(projectData.subStyleHint || '').length}字 → ${sub.promptHint.length}字)`,
+        );
+        projectData.subStyleHint = sub.promptHint;
+      }
+    }
+  } catch (e) {
+    console.warn('[loadWorkflowFromServer] 画风提示词自愈失败（保留项目内原值）:', e);
+  }
+}
 
 /** 加载结果：结构化的项目/分集数据 */
 export interface WorkflowLoadResult {
@@ -338,11 +412,42 @@ export async function loadWorkflowFromServer(
           if (foundEp?.id) {
             episodeId = foundEp.id;
             for (const ep of dramaEpisodes) {
-              episodeIdMap[ep.episode_number] = ep.id;
+              // 后端 id 权威（与 useEpisodeManager 的对账口径保持一致）：
+              // 本地 id 可能是「删除后重建」前的旧 id，用它请求会 404（整集空白），
+              // 保存也会写错行。导入场景同样安全——导入会硬删旧分集行并重建，
+              // 本地 idMap 在导入时被清空，不存在与后端同号冲突的旧 id。
+              if (ep?.id) {
+                episodeIdMap[ep.episode_number] = ep.id;
+              }
             }
             // 更新 localStorage 缓存
+            // 去重：后端若存在同号多行（历史脏数据），分集号清单必须去重，
+            // 否则写回缓存后分集 tab 会渲染出两个「第N集」，且每次刷新都重复
+            const serverNumbers = dramaEpisodes
+              .map((ep: any) => ep?.episode_number)
+              .filter((n: unknown): n is number => typeof n === 'number');
+            // 与本地已有清单取并集：这里只负责补 id 映射，清单本身由
+            // useEpisodeManager 的对账入口统一维护。此处若只用后端清单覆盖，
+            // 会把「本地有、后端还没有」的分集（导入场景：清单先落本地，
+            // 后端随后才补建）从缓存里抹掉 → 分集 tab 里整集消失。
+            const localRaw = userStorage.getItem(`shotlib_episode_list_${projectId}`);
+            let localNumbers: number[] = [];
+            if (localRaw) {
+              try {
+                const parsed = JSON.parse(localRaw);
+                if (Array.isArray(parsed?.episodes)) {
+                  localNumbers = parsed.episodes.filter((n: unknown): n is number => typeof n === 'number');
+                }
+              } catch { /* ignore */ }
+            }
+            const uniqueNumbers = Array.from(
+              new Set([...serverNumbers, ...localNumbers]),
+            )
+              // 墓碑过滤：刚被删除的分集（墓碑期内）不得因并集而复活
+              .filter((n: number) => !isEpisodeTombstoned(projectId, n))
+              .sort((a, b) => a - b);
             userStorage.setItem(`shotlib_episode_list_${projectId}`, JSON.stringify({
-              episodes: dramaEpisodes.map((ep: any) => ep.episode_number),
+              episodes: uniqueNumbers,
               currentEpisode: episodeNumber,
               episodeIdMap,
             }));
@@ -434,6 +539,9 @@ export async function loadWorkflowFromServer(
     }
 
     console.log(`[loadWorkflowFromServer] 加载完成: chars=${characters.length}, scenes=${scenes.length}, projectKeys=${Object.keys(projectData).join(',')}, episodeKeys=${Object.keys(episodeData).join(',')}, scriptLen=${script.length}`);
+
+    // 画风/子风格 hint 以预设为唯一真源自愈（预设升级后项目里的旧副本会与新契约打架）
+    await refreshStyleHintsFromPreset(projectData);
 
     return {
       projectData,

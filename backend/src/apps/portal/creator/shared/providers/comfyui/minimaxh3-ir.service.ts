@@ -12,6 +12,7 @@ import { inspectH3OutputQuality } from './h3-output-quality';
 import {
   buildH3SkillSystemPrompt,
   validateH3SkillOutput,
+  VOICE_TIMBRE_OVERLAY_FILE,
   H3SkillMode,
 } from './h3-skill/prompt-builder';
 import {
@@ -20,6 +21,7 @@ import {
   postOpenH3Brief,
   extractOpenH3IrText,
   extractOpenH3Dialogue,
+  extractGroundedSpeech,
   extractOpenH3AssetNotes,
   extractOpenH3BriefMeta,
   extractOpenH3ShotCount,
@@ -37,7 +39,14 @@ import {
   toOpenAIMessages,
   inspectOpenH3DirectOutput,
   postOpenH3DirectWrite,
+  isOpenH3UpstreamPayloadRejected,
 } from './openh3/openh3-direct';
+import {
+  fetchAndInlineOpenH3Images,
+  probeOpenH3Images,
+  estimateOpenH3RequestBudget,
+  type OpenH3InlineImagePayload,
+} from './openh3/openh3-image-inline';
 
 /**
  * MiniMax H3 Context-IR 提示词优化(后端本地化处理,厂商隔离)
@@ -91,6 +100,17 @@ import {
 
 /** direct 输出校验错误:仅用于厂商层错误传播与日志,公共层只读 details.unrecoverable */
 const OPENH3_DIRECT_OUTPUT_VALIDATION_FAILED = 'OPENH3_DIRECT_OUTPUT_VALIDATION_FAILED';
+/**
+ * 参考图不可达(2026-11-20):平台侧下载参考图失败(托管 ComfyUI 实例被回收 → URL 死链)。
+ * 与 OPENH3_DIRECT_OUTPUT_VALIDATION_FAILED 同款传播口径:厂商层错误码只在厂商层识别,
+ * 公共层只读 details.unrecoverable。
+ */
+const OPENH3_REFERENCE_IMAGE_UNAVAILABLE = 'OPENH3_REFERENCE_IMAGE_UNAVAILABLE';
+/**
+ * 上下文预算超限(2026-11-20):提示词文本 + 参考图视觉 token 合计超过 vLLM 上下文上限。
+ * 重试必然同样失败(上游 400 decoder prompt longer than max_model_len),必须提前失败。
+ */
+const OPENH3_CONTEXT_BUDGET_EXCEEDED = 'OPENH3_CONTEXT_BUDGET_EXCEEDED';
 
 /** 原始入参(adapter 的 request 字段或预热端点 body,均未经反AI后缀/标签转换) */
 export interface MinimaxH3IrRawInput {
@@ -179,6 +199,53 @@ export interface IrImportRow {
    * 前端复现会与提交路径漂移(反AI后缀是后端 prompt 模板,前端无权威副本)。
    */
   videoPrompt?: string;
+}
+
+/**
+ * IR 缓存判定结果(权威口径,只读)
+ * - cached: 缓存产物与当前提示词一致,可直接复用
+ * - stale : 缓存存在但已失效(提示词/输入族变了/产物为空),需要重做 IR
+ * - absent: 从未优化过,需要重做 IR
+ */
+export interface IrCacheCheckResult {
+  status: 'cached' | 'stale' | 'absent';
+  /** 人类可读原因(日志与前端提示用) */
+  reason: string;
+  /** 提示词差异摘要(仅 stale 且因提示词不一致时给出) */
+  diff?: SnapshotDiff;
+}
+
+/** 提示词快照差异摘要 */
+export interface SnapshotDiff {
+  summary: string;
+  /** 首个分歧点下标(-1 表示无分歧) */
+  at: number;
+  oldHead: string;
+  newHead: string;
+}
+
+/**
+ * 两个提示词快照的差异摘要(厂商层纯函数,便于单测)
+ *
+ * 只报「长度 + 首个分歧点前后各 40 字」——足够定位是提示词头部(主体清单)
+ * 还是正文变了,又不会把整条提示词打进日志。
+ */
+export function describeSnapshotDiff(oldText: string, newText: string): SnapshotDiff {
+  const a = oldText || '';
+  const b = newText || '';
+  const limit = Math.min(a.length, b.length);
+  let at = 0;
+  while (at < limit && a[at] === b[at]) at += 1;
+  const window = 40;
+  const start = Math.max(0, at - window);
+  return {
+    summary:
+      `旧${a.length}字/现${b.length}字,首个分歧在第${at}字` +
+      (at >= limit ? '(一方为另一方的前缀)' : ''),
+    at,
+    oldHead: a.slice(start, at + window).replace(/\s+/g, ' '),
+    newHead: b.slice(start, at + window).replace(/\s+/g, ' '),
+  };
 }
 
 /** 解析行内参考图 URL 序列(实体存 JSON 数组字符串;旧行为空) */
@@ -281,6 +348,64 @@ const H3_RATIOS = ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'];
 // Context-IR 参考图上限(实测超 9 张报 400: invalid params, reference 场景参考图最多 9 张 (2013));
 // 仅截 IR 输入,ComfyUI 生成仍用全量参考图
 const MAX_IR_REFERENCE_IMAGES = 9;
+/**
+ * openh3 direct 参考图下载超时(2026-11-20):平台侧下载(取代 vLLM 侧抓图)。
+ * 5MB 级大图实测要 6s,给 30s 余量;超时按「瞬时抖动」重试,仍失败则跳过该图。
+ */
+/**
+ * 参考图下载超时(仅内联模式用)
+ *
+ * 2026-11-20 stable 实测:本机到自有存储的公网隧道 ~500KB/s,5.5MB 的图单张要 11s,
+ * 并发摊薄后单张可达 30~60s → 超时必须给足(120s),否则大图会被误判失败。
+ */
+const IR_IMAGE_FETCH_TIMEOUT_MS = 120_000;
+/**
+ * 参考图可达性预检超时(2026-11-20,HEAD 轻量探测,不下正文)
+ *
+ * stable 实测单张 HEAD 0.2~0.6s、8 张并发 0.34s;给 15s 余量。
+ * 预检只用于识别「确认已死」的地址(404/410/403/拒连/解析失败)——
+ * 超时/5xx 一律按「活着但慢」处理,绝不因此丢图。
+ */
+const IR_PROBE_TIMEOUT_MS = 15_000;
+/**
+ * vLLM 上下文上限(env MINIMAXH3_IR_MAX_MODEL_LEN 覆盖,默认 61440:
+ * 与服务器端 run-vllm.sh 的 --max-model-len 61440 对齐——65536 起不来:
+ * KV 池需 8.00GiB > 7.87GiB 可用)。
+ * 用于 direct 请求的预算保护:提示词文本 + 参考图视觉 token + 输出预算 超上限时,
+ * 压缩输出预算或提前失败,而不是把必然 400 的请求发出去再重试 3 次。
+ */
+const IR_MAX_MODEL_LEN = (() => {
+  const n = parseInt((process.env.MINIMAXH3_IR_MAX_MODEL_LEN || '').trim(), 10);
+  return Number.isFinite(n) && n >= 8192 ? n : 61_440;
+})();
+/** direct 写作的输出 token 预算(IR 产物约 4~6k tokens,8192 是有余量的档) */
+const IR_OUTPUT_TOKEN_BUDGET = 8192;
+/** 输出预算下限:低于此值 IR 产物必被截断,不如早点失败 */
+const IR_MIN_OUTPUT_TOKEN_BUDGET = 4096;
+/**
+ * 参考图内联预算(2026-11-20,env MINIMAXH3_IR_INLINE_MAX_BYTES 覆盖,单位字节)
+ *
+ * base64 内联让请求体按 ~1.33× 图片体积膨胀:6 张 5MB 大图 ≈ 40MB 请求体,
+ * 且视频任务并发 5~15(各自触发一次 IR)→ Node 内存峰值不可忽视。
+ * 超过预算就不内联,改送原始 URL(平台侧已下载成功,地址当下必然可达)。
+ * 0 = 完全关闭内联(只做平台侧可达性校验,图仍由 vLLM 抓)。
+ */
+const IR_INLINE_MAX_BYTES = (() => {
+  const n = parseInt((process.env.MINIMAXH3_IR_INLINE_MAX_BYTES || '').trim(), 10);
+  // 默认 16MB(开启):vLLM 自己抓远程图会撞抓图超时(默认 5s,大图 11s+ → 500 空 message),
+  // 平台侧下载+压缩后内联可彻底消除这个失败模式(请求体 22MB → 1.1MB)。
+  // 平台侧下载慢(隧道 ~500KB/s)由「跨请求去重 + 全局并发闸门 + 120s 超时」兜住,
+  // 且下载失败的图会退回原始 URL(不丢图)。
+  return Number.isFinite(n) && n >= 0 ? n : 16 * 1024 * 1024;
+})();
+/**
+ * 进程级「内联不可用」标记(2026-11-20)
+ *
+ * 服务器端 vLLM 若不接受 data URL,第一次被 4xx 拒绝后本进程内一律改送原始 URL,
+ * 不在每条片段上重复试错(每个片段重试一次 = 多烧一次 60~90s 的 GPU 写作)。
+ * 进程重启即复位;也可直接用 MINIMAXH3_IR_INLINE_MAX_BYTES=0 永久关闭内联。
+ */
+let inlineUnsupported = false;
 
 /**
  * IR 输入口径版本号:混入 imagesSig 哈希,参考媒体组装规则变化时 +1,全部旧缓存行
@@ -795,7 +920,17 @@ export class MinimaxH3IrService {
       const missReasons: string[] = [];
       // 2026-11-10 放宽:缓存复用仅保留结构级两项(提示词快照逐字一致 + 模型同族),
       // 后端/时长/画幅/参考图签名/已优化标志这 5 项参数级判断已去掉,不再导致重跑。
-      if (row.prompt_snapshot !== inputs.prompt) missReasons.push('prompt_snapshot 与现算不一致');
+      if (row.prompt_snapshot !== inputs.prompt) {
+        // 差异摘要:只说「不一致」无法排障(2026-11-14 build 实测踩坑)——
+        // 给出长度与首个分歧点,才能立刻看出是提示词头部(主体清单)还是正文变了
+        const diff = describeSnapshotDiff(row.prompt_snapshot, inputs.prompt);
+        missReasons.push('prompt_snapshot 与现算不一致');
+        this.emit(
+          'warn',
+          `[IR缓存失效] episode=${raw.episodeId} ${diff.summary} ` +
+            `旧快照前段=${diff.oldHead} 现算前段=${diff.newHead}`,
+        );
+      }
       if (!this.isSameIrModelClass(row.model_variant, modelId)) {
         // 跨族(r2v↔fl2v)才算失效:IR 输入结构、产物格式完全不同,不可复用
         missReasons.push(
@@ -1194,6 +1329,92 @@ export class MinimaxH3IrService {
   /** 行可用条件(2026-11-10 放宽):仅保留结构级两项——提示词快照逐字一致 + 模型同族。
    * 后端/时长/画幅/参考图签名/已优化标志这 5 项参数级判断已去掉;产物非空是复用前提
    * (去掉 ir_processed 后,失败片段 processed_prompt 为空,不能复用 null)。 */
+  /**
+   * IR 缓存权威判定(只读,不触发 IR、不写表)
+   *
+   * 2026-11-14 根治:此前「是否要重做 IR」有两套口径——
+   *   ① 前端 irPrewarmSignature(前端提示词 + 时长/画幅/参考图 URL)
+   *   ② 后端 isRowUsable(后端**组装后**的提示词快照 + IR 输入族)
+   * 两口径不一致时(前端模板/后端反AI后缀/标签转换任一侧变动),
+   * 前端会认为「本会话已用相同入参跑过 IR」而跳过并行预热,
+   * 后端却判定快照失效 → IR 退化成**视频提交内串行同步执行**(每段阻塞 2~3 分钟)。
+   * build 环境 2026-11-14 实测:前端重建把主体清单从简版升级成完整版(含 <Picture N> 绑定),
+   * 17 个片段的 IR 快照全量失效,批量生成视频时逐段重做。
+   *
+   * 本方法把判定收敛到后端唯一权威:前端先用它问「缓存还有效吗」,
+   * 有效才跳过预热,无效才并行预热 —— 不再由前端猜。
+   */
+  async checkIrCache(raw: MinimaxH3IrRawInput): Promise<IrCacheCheckResult> {
+    if (!raw.episodeId) {
+      return { status: 'absent', reason: 'episodeId 缺失,无法查缓存' };
+    }
+    // 非 H3 / 未配置 IR 后端的模型:与 preprocessEpisode 同一口径(直接跳过,不判失效)
+    if (!this.isH3IrModel(raw.modelId)) {
+      return { status: 'absent', reason: '当前模型不支持 IR,无需优化' };
+    }
+    let modelId: string;
+    let inputs: MinimaxH3IrInputs;
+    try {
+      ({ modelId, inputs } = this.buildInputs(raw));
+    } catch (e) {
+      // 变体未配置工作流模板等:返回「需要重做」而不是抛 500
+      return {
+        status: 'stale',
+        reason: `IR 入参组装失败:${(e as Error)?.message || e}`,
+      };
+    }
+    const row = await this.repo.findOne({ where: { episode_id: raw.episodeId } });
+    if (!row) {
+      return { status: 'absent', reason: '尚无 IR 记录' };
+    }
+    if (!row.processed_prompt) {
+      return { status: 'stale', reason: 'IR 产物为空(从未成功),需重新优化' };
+    }
+    if (row.prompt_snapshot !== inputs.prompt) {
+      const diff = describeSnapshotDiff(row.prompt_snapshot, inputs.prompt);
+      return {
+        status: 'stale',
+        reason: '提示词已变更,缓存产物与当前提示词不一致',
+        diff,
+      };
+    }
+    if (!this.isSameIrModelClass(row.model_variant, modelId)) {
+      return {
+        status: 'stale',
+        reason: `IR 输入族不同(表=${row.model_variant || '(空)'} 现=${modelId})`,
+      };
+    }
+    return { status: 'cached', reason: '缓存命中' };
+  }
+
+  /**
+   * 批量缓存判定(只读,不触发 IR、不写表、不建任务)
+   *
+   * 批量生成视频前前端需要知道「哪些片段的 IR 需要重做」——
+   * 逐片段调 checkOnly 会撞全局 100 次/分钟限流(17 段批量 = 17 次额外请求,
+   * 加上预热/提交/轮询极易超限 → 429 → 前端静默降级回旧口径 → 老问题复发),
+   * 故提供批量接口:一次请求问完所有片段。
+   */
+  async checkIrCacheBatch(
+    items: MinimaxH3IrRawInput[],
+  ): Promise<Array<IrCacheCheckResult & { episodeId: string }>> {
+    const list = (items || []).slice(0, 200);
+    const results: Array<IrCacheCheckResult & { episodeId: string }> = [];
+    for (const raw of list) {
+      try {
+        const res = await this.checkIrCache(raw);
+        results.push({ episodeId: raw.episodeId || '', ...res });
+      } catch (e) {
+        results.push({
+          episodeId: raw.episodeId || '',
+          status: 'stale',
+          reason: `缓存判定异常:${(e as Error)?.message || e}`,
+        });
+      }
+    }
+    return results;
+  }
+
   private isRowUsable(
     row: MinimaxH3PromptCacheEntity | null | undefined,
     modelId: string,
@@ -1494,10 +1715,12 @@ export class MinimaxH3IrService {
             attempt > 1 ? `(已自动重试${attempt - 1}次)` : '';
           if (
             lastError instanceof ModelException &&
-            lastError.code === OPENH3_DIRECT_OUTPUT_VALIDATION_FAILED
+            (lastError.code === OPENH3_DIRECT_OUTPUT_VALIDATION_FAILED ||
+              lastError.details?.unrecoverable === true)
           ) {
-            // direct 校验已按预算重采样仍失败:给公共队列一个通用、结构化的终止信号。
-            // 仅这一厂商错误类型标记,网络/UNKNOWN/其他后端绝不附带 unrecoverable。
+            // direct 校验已按预算重采样仍失败 / 参考图全不可达 / 上下文预算不足:
+            // 给公共队列一个通用、结构化的终止信号。
+            // 仅这几类厂商错误标记,网络/UNKNOWN/其他后端绝不附带 unrecoverable。
             throw new ModelException(
               `${lastError.message}${suffix}`,
               lastError.code,
@@ -1556,6 +1779,14 @@ export class MinimaxH3IrService {
         '原因:本地改写后端产出的提示词未通过质量校验(台词丢失/格式不符等)|建议:重试(每次会重新生成),多次失败请联系管理员检查 IR 后端'],
       [/openh3 direct 输出校验失败/,
         '原因:IR 改写模型产出的提示词未通过台词逐字/格式校验|建议:重试(每次重新采样),多次失败请联系管理员检查 IR 后端'],
+      [/^openh3 参考图全部不可达/,
+        '原因:该片段的全部参考图地址都已失效(生成它们的 ComfyUI 托管实例被回收,平台侧已取不到字节)|建议:重新生成角色的多视图/形象照与场景图,再点「重新 IR 优化」'],
+      [/^openh3 参考图不可达/,
+        '原因:参考图地址已失效(生成它的 ComfyUI 托管实例被回收,平台侧已取不到字节)|建议:重新生成该角色的多视图/形象照,再点「重新 IR 优化」'],
+      [/上下文预算不足/,
+        '原因:提示词与参考图合计超出 IR 模型上下文上限|建议:减少参考图数量,或让管理员上调 vLLM --max-model-len'],
+      [/max_model_len|maximum context length/i,
+        '原因:提示词与参考图合计超出 IR 模型上下文上限(上游 400)|建议:减少参考图数量,或让管理员上调 vLLM --max-model-len'],
       [/角色参考图绑定错误/,
         '原因:IR 改写模型把角色的参考图编号绑定错了(面部/服装图错位或丢失,出片人物会不像本人)|建议:点『重新 IR 优化』重采样(每次会重新生成);多次失败请联系管理员检查 IR 后端'],
       [/牌面事实漂移|源视觉语义冲突/,
@@ -1589,12 +1820,21 @@ export class MinimaxH3IrService {
   private isIrRetryable(e: Error): boolean {
     if (
       e instanceof ModelException &&
-      e.code === OPENH3_DIRECT_OUTPUT_VALIDATION_FAILED
+      (e.code === OPENH3_DIRECT_OUTPUT_VALIDATION_FAILED ||
+        e.code === OPENH3_REFERENCE_IMAGE_UNAVAILABLE ||
+        e.code === OPENH3_CONTEXT_BUDGET_EXCEEDED)
     ) {
       return e.retryable;
     }
     const m = (e?.message || '').trim();
     if (m.startsWith('IR 已中止')) return false;
+    // 上游上下文超限(vLLM 400 decoder prompt longer than max_model_len,被 sidecar 包成 502):
+    // 同一份提示词重发必然同样超限 → 不可重试,否则白等 3 轮。
+    if (
+      /max_model_len|maximum context length|longer than the maximum/i.test(m)
+    ) {
+      return false;
+    }
     const http = m.match(/^HTTP\s+(\d{3})/);
     if (http) {
       const code = Number(http[1]);
@@ -1698,6 +1938,11 @@ export class MinimaxH3IrService {
       inputs.duration,
       inputs.ratio || '',
       refList,
+      // 角色音色保留护栏(厂商层补充规则):官方 REF2V 指南只把音色放在「说话人首次出现」
+      // 与 `<Audio N>` 两个槽位,而 H3 r2v 无音频输入口 → 实测 292 条真实改写里音色在
+      // subject_definitions 只保留 58%,不开口的角色音色彻底消失。护栏追加在末尾(近因效应)。
+      undefined,
+      [VOICE_TIMBRE_OVERLAY_FILE],
     );
     const userMsg =
       `请把下面这段 MiniMax H3 视频片段提示词改写为符合系统提示词规范与所选模式(${mode})的最终提示词。` +
@@ -1741,17 +1986,21 @@ export class MinimaxH3IrService {
     // 部分模型会包 markdown 代码围栏,剥掉再校验
     text = text.replace(/^```[a-zA-Z]*\s*\n/, '').replace(/\n```\s*$/, '').trim();
     const { dialogue } = extractOpenH3Dialogue(inputs.prompt);
+    // 源文可溯口播:剧本分解偶尔把台词写成散文(如「说晚上饭局改八点」)且 dialogue 留空,
+    // H3 skill 规范要求所有口播写进 <d>,模型照做后多出的 <d> 不能算「新增语音」
+    const groundedSpeech = extractGroundedSpeech(inputs.prompt);
     const { invalid, metrics } = inspectH3OutputQuality({
       mode,
       text,
       dialogue,
       pictureCount: inputs.imageUrls.length,
+      groundedSpeech,
     });
     this.emit(
       'log',
       `[IR台词指标](skill) episode=${episodeId || '(无)'} locked=${metrics.lockedCount} ` +
         `verbatim=${metrics.verbatimCount} missing=${metrics.missingCount} duplicate=${metrics.duplicateCount} ` +
-        `unlocked=${metrics.unlockedCount} voiceoverBad=${metrics.voiceoverInvalidCount} ` +
+        `unlocked=${metrics.unlockedCount} grounded=${metrics.groundedCount} voiceoverBad=${metrics.voiceoverInvalidCount} ` +
         `musicConflict=${metrics.musicContradictionCount} accepted=${invalid === null}`,
     );
     if (invalid) {
@@ -2053,22 +2302,152 @@ export class MinimaxH3IrService {
     const startedAt = Date.now();
     const mode = this.deriveSkillMode(inputs);
     const notes = extractOpenH3AssetNotes(inputs.prompt, inputs.imageUrls.length);
-    const { system, user } = buildOpenH3DirectMessages({
-      mode,
-      duration: inputs.duration,
-      ratio: inputs.ratio || '',
-      prompt: inputs.prompt,
-      imageUrls: inputs.imageUrls,
-      imageRoles: inputs.imageRoles,
-      notes,
+    // 2026-11-20 第一版:参考图改由平台侧下载并以 data URL 内联(不再让 vLLM 远程抓图)。
+    // 2026-11-20 stable 实测翻车复盘:**平台侧下载正文这条路在当前网络下不可行**
+    //   —— 参考图是 2048² PNG(4~6MB),本机到自有存储的公网隧道只有 ~310KB/s,
+    //      单张 5.8MB 要 18.4s;并发下载把带宽摊薄 → 大图必然 30s 超时
+    //      → 被当坏图剔除 → IR 请求只剩 2 张 → 产物把三个角色全绑到 <Picture 1>
+    //      (IR 详情弹窗也跟着只剩 1 张图)。
+    // 因此改成两级策略:
+    //   ① 默认只做 **HEAD 预检**(单张 0.2~0.6s,8 张并发 0.34s):只把「确认已死」
+    //      的地址(404/410/403/拒连/解析失败)剔除并重编号;超时/5xx 一律**保留**
+    //      (宁可慢,也不能丢图——丢图会让多个角色共用同一张参考图)。
+    //   ② 内联(下载+压缩+base64)改为**可选**(env MINIMAXH3_IR_INLINE_MAX_BYTES>0),
+    //      默认关闭;开启时若下载瞬时失败,该图**退回原始 URL**,依然不丢图。
+    // 预检结果同时给出 content-length,便于日志观测与体积统计。
+    const probes = await probeOpenH3Images(inputs.imageUrls, {
+      timeoutMs: IR_PROBE_TIMEOUT_MS,
     });
+    const deadIdx: number[] = [];
+    probes.forEach((p, i) => {
+      if (p.alive) return;
+      deadIdx.push(i);
+      this.emit(
+        'warn',
+        `[IR参考图](openh3-direct) episode=${episodeId || '(无)'} 第${p.index}张确认已失效,` +
+          `本片段剔除并重编号: ${p.reason || ''} | ${p.url.slice(0, 120)}`,
+      );
+    });
+    // 可选内联:只对存活图尝试下载正文;瞬时失败 → 保留原 URL;永久失效 → 二次确认剔除
+    const inlineByIndex = new Map<number, OpenH3InlineImagePayload>();
+    if (!inlineUnsupported && IR_INLINE_MAX_BYTES > 0) {
+      const aliveIdx = probes
+        .map((p, i) => (p.alive ? i : -1))
+        .filter((i) => i >= 0);
+      const outcomes = await fetchAndInlineOpenH3Images(
+        aliveIdx.map((i) => inputs.imageUrls[i]),
+        {
+          timeoutMs: IR_IMAGE_FETCH_TIMEOUT_MS,
+          // note 按原始下标对齐到「存活子集」,否则错误消息里的绑定说明会串图
+          notes: aliveIdx.map((i) => notes[i]),
+        },
+      );
+      outcomes.forEach((o, k) => {
+        const i = aliveIdx[k];
+        if (o.error) {
+          if (o.error.permanent) {
+            deadIdx.push(i);
+            this.emit(
+              'warn',
+              `[IR参考图](openh3-direct) episode=${episodeId || '(无)'} ${o.error.message}`,
+            );
+          } else {
+            this.emit(
+              'warn',
+              `[IR参考图](openh3-direct) episode=${episodeId || '(无)'} 第${o.index}张平台侧下载失败(` +
+                `${o.error.reason}),该图**保留原始 URL** 交由 IR 服务器抓取(不丢图)`,
+            );
+          }
+          return;
+        }
+        inlineByIndex.set(i, o.payload!);
+      });
+    }
+    // 存活图(按原顺序);死链已剔除
+    const keptIdx = probes
+      .map((_, i) => i)
+      .filter((i) => !deadIdx.includes(i));
+    const keptRoles: string[] = [];
+    const keptUrls: string[] = [];
+    keptIdx.forEach((i) => {
+      keptRoles.push(inputs.imageRoles[i] || 'reference_image');
+      keptUrls.push(inputs.imageUrls[i]);
+    });
+    if (inputs.imageUrls.length > 0 && keptIdx.length === 0) {
+      throw new ModelException(
+        `openh3 参考图全部确认失效(共${inputs.imageUrls.length}张),不降级为纯文本写作:` +
+          `${probes.find((p) => !p.alive)?.reason || ''}`,
+        OPENH3_REFERENCE_IMAGE_UNAVAILABLE,
+        400,
+        false,
+        { unrecoverable: true, total: inputs.imageUrls.length },
+      );
+    }
+    // 坏图标签重编号(与 briefs 路径 / 视频适配器同语义:坏图标记删除,其余按存活序重排)
+    const effectivePrompt =
+      deadIdx.length > 0
+        ? renumberPictureTags(
+            inputs.prompt,
+            deadIdx,
+            inputs.imageUrls.length,
+          )
+        : inputs.prompt;
+    // 绑定说明按「重编号后的提示词」重算:编号口径必须与实际送出的图片顺序一致
+    const keptNotes = extractOpenH3AssetNotes(effectivePrompt, keptIdx.length);
+    // 最终送出的图:**按图混合**——内联成功用 data URL,下载失败的用原始 URL。
+    // 不做「全有或全无」:一张图下载失败不该把其余 6 张也拖回远程抓图
+    // (vLLM 抓远程图正是那个 500 空 message 的来源)。
+    // 内联总预算只作闸门:超预算的那几张退回原始 URL(请求体不能无限膨胀)。
+    let inlineBudgetLeft = IR_INLINE_MAX_BYTES;
+    const inlinedPayloads: OpenH3InlineImagePayload[] = [];
+    const finalImageUrls = keptIdx.map((i) => {
+      const p = inlineByIndex.get(i);
+      if (!p) return inputs.imageUrls[i];
+      if (p.base64Length > inlineBudgetLeft) return inputs.imageUrls[i];
+      inlineBudgetLeft -= p.base64Length;
+      inlinedPayloads.push(p);
+      return p.dataUrl;
+    });
+    const useInline = inlinedPayloads.length > 0;
+    const buildUser = (imageUrls: string[]) =>
+      buildOpenH3DirectMessages({
+        mode,
+        duration: inputs.duration,
+        ratio: inputs.ratio || '',
+        prompt: effectivePrompt,
+        imageUrls,
+        imageRoles: keptRoles,
+        notes: keptNotes,
+      });
+    const { system, user } = buildUser(finalImageUrls);
     // 台词剥离仅用于输出校验(原文保留 {…} 标记进消息,与 skill 路径一致)
-    const { dialogue } = extractOpenH3Dialogue(inputs.prompt);
+    const { dialogue } = extractOpenH3Dialogue(effectivePrompt);
+    // 参考图主机分布(2026-11-20):本平台存储(自建域名/OSS bucket)的地址是稳定地址;
+    // 托管网关(ComfyUI /view、豆包 TOS 签名等)是短命地址,实例回收/签名过期即失效。
+    // 平台侧已逐张下载验证可达,但短命地址随时可能失效 → 这里把主机分布打进常规日志,
+    // 让"哪些参考图还是外链"一眼可见(外链图建议重新生成,转存后才是稳定地址)。
+    const hostSummary = new Map<string, number>();
+    for (const u of keptUrls) {
+      let host = '(相对路径)';
+      try {
+        host = new URL(u).host;
+      } catch {
+        /* 非法 URL 保持占位 */
+      }
+      hostSummary.set(host, (hostSummary.get(host) || 0) + 1);
+    }
+    const hosts = Array.from(hostSummary.entries())
+      .map(([h, n]) => `${h}×${n}`)
+      .join(',');
     this.emit(
       'log',
       `[IR提交](openh3-direct) episode=${episodeId || '(无)'} url=${IR_OPENH3_URL} mode=${mode} ` +
-        `参考图=${inputs.imageUrls.length}张 dialogue校验=${dialogue.length}句 ` +
-        `duration=${inputs.duration}s 提示词=${inputs.prompt.length}字 system=${system.length}字`,
+        `参考图=${keptIdx.length}/${inputs.imageUrls.length}张` +
+        `${deadIdx.length ? `(剔除${deadIdx.length}张确认失效)` : ''} ` +
+        `内联${inlinedPayloads.length}张/送URL${keptIdx.length - inlinedPayloads.length}张 ` +
+        `${hosts ? `主机=${hosts} ` : ''}` +
+        `dialogue校验=${dialogue.length}句 ` +
+        `duration=${inputs.duration}s 提示词=${effectivePrompt.length}字 system=${system.length}字`,
     );
     this.dbg(
       `[IR提交](openh3-direct) 参考清单: ${inputs.imageUrls
@@ -2078,8 +2457,8 @@ export class MinimaxH3IrService {
     // 角色→参考图绑定(2026-11-04 错位根治):打印源提示词里的权威分工,
     // 事后可与产物 subject_definitions 逐条比对,定位是哪一张图被模型丢掉/错配
     const roleBindings = extractOpenH3CharacterPictureRoles(
-      inputs.prompt,
-      inputs.imageUrls.length,
+      effectivePrompt,
+      keptIdx.length,
     );
     this.dbg(
       `[IR绑定](openh3-direct) episode=${episodeId || '(无)'} ${roleBindings
@@ -2089,16 +2468,82 @@ export class MinimaxH3IrService {
         )
         .join(' | ') || '(源提示词未解析出角色绑定)'}`,
     );
-    const resp = await postOpenH3DirectWrite(
-      IR_OPENH3_URL,
-      {
-        messages: toOpenAIMessages(system, user),
-        maxTokens: 8192,
-        temperature: 0.3,
-        dialogue,
-      },
-      600_000,
+    // 上下文预算(2026-11-20):system+原文文本 token 与参考图视觉 token 一起占 vLLM 上下文;
+    // 超上限时上游报 400(decoder prompt longer than max_model_len),必然失败且重试无意义 →
+    // 这里提前压缩输出预算,或直接失败并给出可执行提示。
+    const budget = estimateOpenH3RequestBudget({
+      system,
+      userParts: user,
+      images: inlinedPayloads,
+    });
+    let outputTokens = IR_OUTPUT_TOKEN_BUDGET;
+    // 视觉 token 只有在内联(拿到真实像素尺寸)时才算得准;送原始 URL 时尺寸未知 →
+    // 日志里显式标「未计」,避免把"文本够用"误读成"整个 prompt 够用"。
+    const visionDesc = useInline
+      ? `视觉 ${budget.visionTokens}`
+      : `视觉未计(${keptIdx.length}张图按原尺寸由 IR 服务器自行读取)`;
+    this.emit(
+      'log',
+      `[IR预算](openh3-direct) episode=${episodeId || '(无)'} 估算文本prompt≈${budget.systemTokens + budget.userTokens} tokens` +
+        `(system ${budget.systemTokens}+原文 ${budget.userTokens}+${visionDesc}) ` +
+        `输出预算=${outputTokens} 上下文上限=${IR_MAX_MODEL_LEN}`,
     );
+    if (budget.totalTokens + outputTokens > IR_MAX_MODEL_LEN) {
+      // 连最小输出都放不下(且留 15% 估算误差余量)→ 必然 400,提前失败省掉上游往返与重试
+      if (
+        budget.totalTokens + IR_MIN_OUTPUT_TOKEN_BUDGET >
+        IR_MAX_MODEL_LEN * 1.15
+      ) {
+        throw new ModelException(
+          `openh3 IR 上下文预算不足: 估算prompt≈${budget.totalTokens} tokens` +
+            `(system ${budget.systemTokens}+原文 ${budget.userTokens}+${visionDesc})` +
+            ` + 最小输出 ${IR_MIN_OUTPUT_TOKEN_BUDGET} > 上限 ${IR_MAX_MODEL_LEN}` +
+            `(参考图视觉 token 占大头;请减少参考图数量,或让管理员上调 vLLM --max-model-len)`,
+          OPENH3_CONTEXT_BUDGET_EXCEEDED,
+          400,
+          false,
+          { unrecoverable: true, ...budget, limit: IR_MAX_MODEL_LEN },
+        );
+      }
+      outputTokens = Math.max(
+        IR_MIN_OUTPUT_TOKEN_BUDGET,
+        IR_MAX_MODEL_LEN - budget.totalTokens,
+      );
+      this.emit(
+        'warn',
+        `[IR预算](openh3-direct) episode=${episodeId || '(无)'} 输出预算压缩 ` +
+          `${IR_OUTPUT_TOKEN_BUDGET}→${outputTokens}(提示词+输出超出上限 ${IR_MAX_MODEL_LEN})`,
+      );
+    }
+    const writeReq = (userParts: unknown[]) =>
+      postOpenH3DirectWrite(
+        IR_OPENH3_URL,
+        {
+          messages: toOpenAIMessages(system, userParts),
+          maxTokens: outputTokens,
+          temperature: 0.3,
+          dialogue,
+        },
+        600_000,
+      );
+    let resp: Awaited<ReturnType<typeof postOpenH3DirectWrite>>;
+    try {
+      resp = await writeReq(user);
+    } catch (e) {
+      // 内联(data URL)模式被上游以 4xx 拒绝 → 退回原始 URL 再试一次:
+      // 兼容不接受 data URL 的 vLLM 版本,避免内联把整条 IR 打死。
+      // 只在「上游明确 4xx」时降级(网络异常/5xx 换载荷也没用,不做无谓的二次写入),
+      // 并记进程级标记:后续 direct 写作一律用原始 URL,不在每条片段上重复试错。
+      const msg = (e as Error)?.message || '';
+      if (!useInline || !isOpenH3UpstreamPayloadRejected(msg)) throw e;
+      inlineUnsupported = true;
+      this.emit(
+        'warn',
+        `[IR参考图](openh3-direct) episode=${episodeId || '(无)'} 内联(data URL)被上游拒绝,` +
+          `退回原始 URL 重试一次,后续 direct 写作一律用 URL: ${msg.slice(0, 200)}`,
+      );
+      resp = await writeReq(buildUser(keptUrls).user);
+    }
     // 部分模型会包 markdown 代码围栏,剥掉再校验(与 skill 路径同款处理)
     const text = resp.text
       .replace(/^```[a-zA-Z]*\s*\n/, '')
@@ -2108,14 +2553,15 @@ export class MinimaxH3IrService {
       mode,
       text,
       dialogue,
-      inputs.imageUrls.length,
-      inputs.prompt,
+      keptIdx.length,
+      effectivePrompt,
+      extractGroundedSpeech(effectivePrompt),
     );
     this.emit(
       'log',
       `[IR台词指标](openh3-direct) episode=${episodeId || '(无)'} attempt=${attempt}/${maxAttempts} ` +
         `locked=${metrics.lockedCount} verbatim=${metrics.verbatimCount} missing=${metrics.missingCount} ` +
-        `duplicate=${metrics.duplicateCount} unlocked=${metrics.unlockedCount} markerLeak=${metrics.markerLeakCount} ` +
+        `duplicate=${metrics.duplicateCount} unlocked=${metrics.unlockedCount} grounded=${metrics.groundedCount} markerLeak=${metrics.markerLeakCount} ` +
         `bareLang=${metrics.bareLanguageTagCount} malformed=${metrics.malformedDialogueTagCount} ` +
         `voiceover=${metrics.voiceoverCount} voiceoverBad=${metrics.voiceoverInvalidCount} ` +
         `musicConflict=${metrics.musicContradictionCount} subjectBad=${metrics.subjectInvalidCount} ` +

@@ -20,6 +20,7 @@ import { message } from '../../utils/message';
 import { useResolvedImageUrls } from '@/modules/create/drama/workflow/hooks/useWorkflowImageResolver';
 import { buildSeedanceCompliance, type SeedanceCompliance } from '@/modules/create/drama/workflow/providers/volcengine/compliance';
 import { assetDropTarget, type DraggedProjectAsset } from '@/shared/utils/assetDragDrop';
+import { resolveImageModelForMode } from '@/shared/utils/imageModelCapability';
 
 interface CharacterCardProps {
   character: Character;
@@ -55,12 +56,12 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [character.id]);
 
-  const [selectedViewsModel, setSelectedViewsModel] = useState(character.model);
+  const [selectedViewsModel, setSelectedViewsModel] = useState(character.viewsModel || character.model);
 
   // 初值竞态修复:后端数据晚到时 character.model 才有值,同步到本地下拉
   useEffect(() => {
-    setSelectedViewsModel(character.model);
-  }, [character.model]);
+    setSelectedViewsModel(character.viewsModel || character.model);
+  }, [character.viewsModel, character.model]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const fullbodyFileInputRef = useRef<HTMLInputElement>(null);
@@ -87,15 +88,23 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
 
   const [isUploadingVoice, setIsUploadingVoice] = useState(false);
 
-  // 模型选择写回:即时保存到 character.model(随角色数据持久化)
+  // 头像模型选择写回:即时保存到 character.avatarModel(随角色数据持久化)
+  // 头像=文生图,形象照/多视图=图生图编辑,三者能力口径不同,必须分字段存储,
+  // 否则共用 character.model 会互相覆盖(选完形象照模型,头像下拉框就被顶掉)
   const handleModelChange = (model: string) => {
-    updateCharacter(character.id, { model });
+    updateCharacter(character.id, { avatarModel: model });
   };
 
   // 多视图模型选择:本地 state + 即时写回保存(原先仅改本地 state,刷新后丢失选择)
   const handleViewsModelChange = (model: string) => {
     setSelectedViewsModel(model);
-    handleModelChange(model);
+    updateCharacter(character.id, { viewsModel: model });
+  };
+
+  // 形象照模型选择写回:即时保存到 character.portraitModel
+  // (形象照=图生图编辑,与头像的文生图口径不同,必须独立字段)
+  const handlePortraitModelChange = (model: string) => {
+    updateCharacter(character.id, { portraitModel: model });
   };
 
   const {
@@ -184,7 +193,7 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
         console.error('[CharacterCard] 同步到云端失败:', e);
       }
     },
-    onModelChange: handleModelChange,
+    onPortraitModelChange: handlePortraitModelChange,
     imageModels,
   });
 
@@ -233,9 +242,13 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
     }
   };
 
-  // 下拉框恢复全量图片模型(文生图+图生图):纯文生图模型不支持消费头像参考
-  // (adapter 按 supports.image_to_image 静默丢弃),由 CharacterFullBodySection 在选项上标注提示
-  const effectiveViewsModel = selectedViewsModel;
+  // 全身照/多视图 = 图生图编辑口径:以头像为参考图,必须选能消费参考图的模型。
+  // 存量数据的 character.model 可能是纯文生图模型 → 回退到图生图首个可用模型,
+  // 保证「下拉框显示」与「实际提交给后端」一致
+  const effectiveViewsModel = useMemo(
+    () => resolveImageModelForMode(imageModels, 'image2image', selectedViewsModel),
+    [imageModels, selectedViewsModel],
+  );
 
   const handleGenerateViews = async () => {
     // 使用当前显示的头像作为参考
@@ -360,7 +373,7 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
     }
     updateCharacterFullBody(character.id, actualIndex, { isGenerating: true });
     try {
-      const result = await generatePortrait(character.id, prompt, character.model, img.name || undefined, img.assetId);
+      const result = await generatePortrait(character.id, prompt, character.portraitModel, img.name || undefined, img.assetId);
       if (result) {
         updateCharacterFullBody(character.id, actualIndex, {
           imageUrl: result.imageUrl,

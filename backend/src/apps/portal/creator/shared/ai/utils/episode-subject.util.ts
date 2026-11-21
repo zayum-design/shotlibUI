@@ -17,7 +17,7 @@
  * `EpisodeSubjectSpec` 一一对应（kind/id/name/age/portraitName），
  * 改一处必须同步另一处。
  */
-import { parseCharacterTokenBody, stripAgeStageSuffix } from './character-token.util';
+import { parseCharacterTokenBody, stripAgeStageSuffix, normalizeSubjectMarkerColons } from './character-token.util';
 
 /** 主体类型（同时是主体 key 的前缀：char:{id} / scene:{id} / prop:{id}） */
 export type SubjectKind = 'char' | 'scene' | 'prop';
@@ -94,8 +94,10 @@ export function collectEpisodeSubjects(
     return undefined;
   };
 
-  for (const text of texts) {
-    if (!text) continue;
+  for (const rawText of texts) {
+    if (!rawText) continue;
+    // 主体标记的冒号归一（LLM 常写全角「：」→ 解析链只认半角 ⇒ 道具/场景/角色整个收不到）
+    const text = normalizeSubjectMarkerColons(rawText);
 
     // ① 角色令牌（新契约）：能同时拿到年龄与形象照名
     for (const m of text.matchAll(CHARACTER_TOKEN_RE)) {

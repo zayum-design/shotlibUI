@@ -57,3 +57,23 @@
   .pilot-root .ant-card-head-title > * { min-width: 0; }
   .pilot-root .ant-card-head-title .ant-typography { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 }
+
+/* ========== 平板档（768px ~ 1366px，含 iPad 竖屏/横屏，含 12.9" 横屏 1366）：步骤条左置竖排 ==========
+   与手机端（<768px，纯图标窄栏 70px）区分：平板有宽度，显示「图标+文字」竖排步骤条，
+   侧栏 180px；顶部横向步骤条只在 ≥1367px 桌面端出现。
+   类名与手机端 .pilot-steps-sider 互斥（手机端那条带 width:70px !important，
+   若共用类名会在 768px 临界点把平板侧栏压回 70px）。 */
+@media (min-width: 768px) and (max-width: 1366px) {
+  /* 徽标 28px 大于 antd 图标容器 24px：去掉默认左外边距，改为居中对齐竖线 */
+  .pilot-root .pilot-steps-sider-tablet .ant-steps-item-icon { margin: 0 !important; }
+  /* 步骤名：紧凑单行，超长省略 */
+  .pilot-root .pilot-steps-sider-tablet .ant-steps-item-content { min-width: 0; }
+  .pilot-root .pilot-steps-sider-tablet .ant-steps-item-title {
+    font-size: 13px;
+    line-height: 20px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .pilot-root .pilot-steps-sider-tablet .ant-steps-item { padding-bottom: 10px; }
+}

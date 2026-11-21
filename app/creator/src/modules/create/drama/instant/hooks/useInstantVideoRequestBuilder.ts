@@ -9,6 +9,7 @@ import {
 } from '@/modules/create/drama/instant/utils/instantVideoPromptUtils';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { readAnyCompliance } from '@/modules/create/drama/workflow/providers/compliance-factory';
+import { supportsFirstLastFrameVideo } from '@/shared/utils/videoModelCapability';
 
 export function useInstantVideoRequestBuilder({
   canvasItems,
@@ -64,7 +65,7 @@ export function useInstantVideoRequestBuilder({
         modelConfig = fallback;
         modelName = fallback.name;
       }
-      const supportsFirstLastFrame = modelConfig?.supports?.first_frame === true && modelConfig?.supports?.last_frame === true;
+      const supportsFirstLastFrame = supportsFirstLastFrameVideo(modelConfig?.supports);
       const supportsReferenceImage = modelConfig?.supports?.reference_image === true;
 
       if (mode === 'first_last_frame') {

@@ -3,6 +3,8 @@
  * 相对路径，通过 Vite 代理转发
  */
 
+import { resolveRequestTimeout } from '../utils/modelTimeout';
+
 // API 路径前缀 - 从环境变量读取
 // 开发环境下使用相对路径 /api，Vite 代理会转发到 localhost:3000
 // 生产环境下可设置 VITE_API_BASE_URL 为完整后端地址（如 https://api.shotlib.com）
@@ -48,6 +50,7 @@ export const API_ENDPOINTS = {
   EPISODE_MINIMAXH3_IR_RESET: "/api/creator/episode/{id}/minimaxh3-ir-reset",
   EPISODE_MINIMAXH3_IR_DETAIL: "/api/creator/episode/{id}/minimaxh3-ir-detail",
   EPISODE_MINIMAXH3_IR_PREPROCESS: "/api/creator/episode/{id}/minimaxh3-ir-preprocess",
+  EPISODE_MINIMAXH3_IR_CHECK_CACHE: "/api/creator/episode/minimaxh3-ir/check-cache",
   MINIMAXH3_IR_LOGS: "/api/creator/episode/minimaxh3-ir/logs",
   MINIMAXH3_IR_STATUS: "/api/creator/episode/minimaxh3-ir/status",
   MINIMAXH3_IR_EXPORT: "/api/creator/episode/minimaxh3-ir/export",
@@ -146,6 +149,45 @@ export function getMemberTokenFromCookie(): string | null {
   return match ? decodeURIComponent(match[2]) : null;
 }
 
+/**
+ * 登录 token 的本地兜底存储 key。
+ *
+ * 为什么需要：token 原本只存在 cookie 里，而 cookie 在某些环境会存不住——
+ * 最典型是**明文 origin**（如 http://192.168.x.x:5177）下后端误加 Secure 标记，
+ * 浏览器直接丢弃 cookie ⇒ 前端读不到 token ⇒ 登录后所有接口 401。
+ * 兜底存一份到 localStorage，登录态不再单点依赖 cookie。
+ */
+const TOKEN_STORAGE_KEY = "shotlib_member_token";
+
+/** 读取登录 token：cookie 优先，cookie 不可用时回退 localStorage */
+export function getAuthToken(): string | null {
+  const fromCookie = getMemberTokenFromCookie();
+  if (fromCookie) return fromCookie;
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+/** 写入/清除本地兜底 token */
+export function setAuthToken(token: string | null): void {
+  try {
+    if (token) {
+      localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    } else {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    /* ignore（隐私模式等场景 localStorage 不可用时只靠 cookie） */
+  }
+}
+
+/** 清除本地兜底 token（登出 / 登录态失效时调用） */
+export function clearAuthToken(): void {
+  setAuthToken(null);
+}
+
 // 从嵌套响应中提取原始模型响应
 function extractRawResponse(responseData: unknown): unknown {
   if (!responseData || typeof responseData !== "object") return undefined;
@@ -158,6 +200,29 @@ function extractRawResponse(responseData: unknown): unknown {
   return (metadata as Record<string, unknown>).rawResponse;
 }
 
+/**
+ * 从请求体推断模型 ID
+ * 用于日志展示 + 模型级超时预算（慢速模型按 model.json 声明的预算放宽超时）
+ * 请求体可能是对象，也可能已是 JSON 字符串（SSE 场景）
+ */
+function extractModelId(body: unknown): string | undefined {
+  if (!body) return undefined;
+  if (typeof body === 'string') {
+    const trimmed = body.trim();
+    if (!trimmed.startsWith('{')) return undefined;
+    try {
+      return extractModelId(JSON.parse(trimmed));
+    } catch {
+      return undefined;
+    }
+  }
+  if (typeof body !== 'object') return undefined;
+  const bodyObj = body as Record<string, unknown>;
+  if ('model' in bodyObj && typeof bodyObj.model === 'string') return bodyObj.model;
+  if ('modelId' in bodyObj && typeof bodyObj.modelId === 'string') return bodyObj.modelId;
+  return undefined;
+}
+
 // 通用请求函数
 export async function apiRequest<T>(
   url: string,
@@ -165,15 +230,19 @@ export async function apiRequest<T>(
 ): Promise<T> {
   const { method = "GET", headers = {}, body, timeout = API_TIMEOUT } = config;
 
+  // 模型级超时预算：模型声明了更长的时长预算时按预算放宽（公共层不含厂商知识）
+  const requestModelId = extractModelId(body);
+  const effectiveTimeout = resolveRequestTimeout(requestModelId, timeout);
+
   // 自动注入认证头
-  const token = getMemberTokenFromCookie();
+  const token = getAuthToken();
   const authHeaders: Record<string, string> = {};
   if (token) {
     authHeaders["Authorization"] = `Bearer ${token}`;
   }
 
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeout);
+  const timeoutId = setTimeout(() => controller.abort(), effectiveTimeout);
 
   // 记录请求开始
   const startTime = Date.now();
@@ -188,15 +257,7 @@ export async function apiRequest<T>(
     const addLog = useLogStore.getState().addLog;
 
     // 从请求体推断模型信息
-    let model: string | undefined;
-    if (body && typeof body === "object" && body !== null) {
-      const bodyObj = body as Record<string, unknown>;
-      if ("model" in bodyObj && typeof bodyObj.model === "string") {
-        model = bodyObj.model;
-      } else if ("modelId" in bodyObj && typeof bodyObj.modelId === "string") {
-        model = bodyObj.modelId;
-      }
-    }
+    const model = requestModelId;
     logId = `${Date.now()}-${Math.random().toString(36).substring(2, 11)}`;
 
     addLog({
@@ -416,11 +477,15 @@ export async function loggedFetch(
     ...rest
   } = options;
 
-  const token = getMemberTokenFromCookie();
+  const token = getAuthToken();
   const authHeaders: Record<string, string> = {};
   if (token) {
     authHeaders["Authorization"] = `Bearer ${token}`;
   }
+
+  // 模型级超时预算：模型声明了更长的时长预算时按预算放宽（公共层不含厂商知识）
+  const requestModelId = model ?? extractModelId(rest.body);
+  const effectiveTimeout = resolveRequestTimeout(requestModelId, timeout);
 
   const targetUrl = buildUrl(url);
   const method = options.method || "GET";
@@ -445,7 +510,7 @@ export async function loggedFetch(
     logAdded = true;
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeout);
+    const timeoutId = setTimeout(() => controller.abort(), effectiveTimeout);
 
     const response = await fetch(targetUrl, {
       ...rest,

@@ -398,6 +398,29 @@ export function collectOutputUrls(
   return urls;
 }
 
+/**
+ * 从 history 记录收集音频产物(SaveAudioAdvanced 落在 outputs[node].audio)
+ *
+ * 与 collectOutputUrls 分开：图片/视频产物在 outputs[].images / .gifs，
+ * 音频在 outputs[].audio（ComfyUI 的 AUDIO 输出类型），两者不可混用。
+ */
+export function collectAudioOutputUrls(
+  baseUrl: string,
+  entry: ComfyHistoryEntry,
+  onlyTypes?: string[],
+): string[] {
+  const urls: string[] = [];
+  for (const outputs of Object.values(entry.outputs || {})) {
+    const files = (outputs.audio || []) as unknown as ComfyOutputFile[];
+    for (const f of files) {
+      if (!f || typeof f !== 'object') continue;
+      if (onlyTypes && !onlyTypes.includes(f.type || 'output')) continue;
+      urls.push(buildViewUrl(baseUrl, f));
+    }
+  }
+  return urls;
+}
+
 /** 从 history 的执行错误消息里提取人类可读文本 */
 export function extractHistoryError(entry: ComfyHistoryEntry): string {
   const messages = entry.status?.messages;

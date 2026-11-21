@@ -14,9 +14,10 @@ import {
   MOBILE_HOST_RESOLVER,
   NoopMobileHostResolver,
 } from './application/services/mobile-host-resolver';
+import { resolveJwtSecret } from '@core/auth/jwt.config';
 
 export interface MobileModuleOptions {
-  /** 会话签发实现（默认 Noop，商业版注入真实实现） */
+  /** 会话签发实现（默认 Noop；开源版注入 OssMobileSessionIssuer，签发会员票据 + 种 cookie） */
   sessionIssuer?: Type<MobileSessionIssuer>;
   /** 扫码主机地址解析实现（默认 Noop 返回 null，开源版本地运行注入局域网 IP 实现） */
   hostResolver?: Type<MobileHostResolver>;
@@ -35,12 +36,12 @@ export class MobileModule {
     return {
       module: MobileModule,
       imports: [
+        ConfigModule,
         JwtModule.registerAsync({
           imports: [ConfigModule],
           useFactory: (configService: ConfigService) => ({
-            secret:
-              configService.get<string>('JWT_SECRET') ||
-              'your-super-secret-key-change-in-production',
+            // 与会员登录票据共用同一把密钥（统一出口，避免两处 fallback 不一致）
+            secret: resolveJwtSecret(configService),
           }),
           inject: [ConfigService],
         }),
@@ -50,16 +51,12 @@ export class MobileModule {
       providers: [
         MobileTicketService,
         MobileTicketStore,
-        // 未注入外部实现时回退 Noop；
-        // 注入时由 options.imports 中模块导出的同名令牌（MOBILE_SESSION_ISSUER）接管
-        ...(options.sessionIssuer
-          ? []
-          : [
-              {
-                provide: MOBILE_SESSION_ISSUER,
-                useClass: NoopMobileSessionIssuer,
-              },
-            ]),
+        // 会话签发实现：显式注入优先（开源版 OssMobileSessionIssuer），
+        // 未注入时回退 Noop（不种任何登录态）
+        {
+          provide: MOBILE_SESSION_ISSUER,
+          useClass: options.sessionIssuer || NoopMobileSessionIssuer,
+        },
         // 扫码主机地址解析：注入实现直接用 useClass 注册，未注入时回退 Noop
         ...(options.hostResolver
           ? [

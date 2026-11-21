@@ -1,7 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Modal, Button, Input, Select, Tooltip } from 'antd';
 import { Plus, Sparkles } from 'lucide-react';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
+import {
+  filterImageModelsByMode,
+  resolveImageModelForMode,
+} from '@/shared/utils/imageModelCapability';
 import type { Character } from '@/shared/types';
 import { ImagePreview } from './ImagePreview';
 import { useResolvedImageUrl } from '@/modules/create/drama/workflow/hooks/useWorkflowImageResolver';
@@ -14,7 +18,12 @@ interface ImageModel {
   name: string;
   description?: string;
   disabled?: boolean;
-  supports?: { image_to_image?: boolean; [key: string]: unknown };
+  supports?: {
+    text_to_image?: boolean;
+    image_to_image?: boolean;
+    reference_image_max_count?: number;
+    [key: string]: unknown;
+  };
 }
 
 interface CharacterPortraitDialogProps {
@@ -65,9 +74,17 @@ export const CharacterPortraitDialog: React.FC<CharacterPortraitDialogProps> = (
   firstAvatarIndex,
   isConfirming = false,
 }) => {
-  // 下拉框恢复全量图片模型(文生图+图生图):纯文生图模型不支持消费头像参考
-  // (adapter 按 supports.image_to_image 静默丢弃),选项上标注提示,由用户自行权衡
-  const refImageModels = imageModels;
+  // 形象照 = 图生图编辑：必须以头像为参考图（保证人物一致性），
+  // 下拉框只列支持参考图的模型，避免选到纯文生图模型导致参考图被 adapter 静默丢弃。
+  const refImageModels = useMemo(
+    () => filterImageModelsByMode(imageModels, 'image2image'),
+    [imageModels],
+  );
+  // 实际生效的模型：存量数据的 character.model 可能是纯文生图模型，需回退到图生图首个可用模型
+  const effectivePortraitModel = useMemo(
+    () => resolveImageModelForMode(imageModels, 'image2image', selectedPortraitModel),
+    [imageModels, selectedPortraitModel],
+  );
 
   // 图片预览状态
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -197,24 +214,13 @@ export const CharacterPortraitDialog: React.FC<CharacterPortraitDialogProps> = (
           {/* 图片模型选择：下拉框与积分标签同行，放在生成按钮正上方 */}
           <div className="flex items-center gap-1.5">
             <Select
-              value={selectedPortraitModel}
+              value={effectivePortraitModel}
               onChange={setSelectedPortraitModel}
               options={refImageModels.map((m) => ({
                 value: m.id,
                 label: (
-                  <Tooltip
-                    title={
-                      m.supports?.image_to_image === true
-                        ? m.description
-                        : `${m.description || m.name}（文生图：不使用头像参考，仅按描述生成）`
-                    }
-                  >
-                    <span>
-                      {m.name}
-                      {m.supports?.image_to_image !== true && (
-                        <span className="text-text-muted text-xs ml-1">·文生图</span>
-                      )}
-                    </span>
+                  <Tooltip title={m.description}>
+                    <span>{m.name}</span>
                   </Tooltip>
                 ),
                 disabled: m.disabled,
@@ -224,7 +230,7 @@ export const CharacterPortraitDialog: React.FC<CharacterPortraitDialogProps> = (
               disabled={isGeneratingPortrait}
               popupMatchSelectWidth={false}
             />
-            <ModelPriceTag model={imageModels.find((m) => m.id === selectedPortraitModel)} className="whitespace-nowrap" />
+            <ModelPriceTag model={imageModels.find((m) => m.id === effectivePortraitModel)} className="whitespace-nowrap" />
           </div>
           <Button
             type="primary"

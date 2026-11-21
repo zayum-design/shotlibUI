@@ -160,6 +160,25 @@ export interface ProjectAssetRow {
 }
 
 /**
+ * PUT /api/creator/projects/:id/assets
+ * 按「类别 + 分集号」upsert 单行资产（creator 口径：一集一行，不新增行）
+ *
+ * ⚠️ 与 `assets/bulk` 的区别：bulk 是「按 id 落行」，每次保存都新增一行
+ * （script 不在同名合并类里 ⇒ 会一行行堆积，且 PC 读剧本可能取到旧行）；
+ * 单行 upsert 按 `category + episode_number` 命中同一行 ⇒ 覆盖写。
+ */
+export async function saveProjectAssetApi(
+  projectId: string,
+  body: { category: string; data: Record<string, any>; episode_number?: number },
+): Promise<ApiResponse<any>> {
+  console.log('[pilot-api] PUT /projects/{id}/assets projectId:', projectId, 'category:', body.category, 'episode:', body.episode_number);
+  return apiRequest<any>(
+    buildUrl('/api/creator/projects/{id}/assets', { id: projectId }),
+    { method: 'PUT', body },
+  );
+}
+
+/**
  * GET /api/creator/projects/:id/assets/list?categories=character,scene,prop
  * 按行读资产（按 orderIndex 排序）
  */

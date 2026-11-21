@@ -63,11 +63,14 @@ export function buildSceneFullPrompt(
   scene: { imagePrompt?: string },
   artStylePromptHint?: string,
 ): string {
-  let fullPrompt = scene.imagePrompt || '';
-  if (artStylePromptHint) {
-    fullPrompt = fullPrompt ? `${fullPrompt},${artStylePromptHint}` : artStylePromptHint;
-  }
-  return `${fullPrompt},纯场景画面,无人物,无角色,空镜头,环境特写。画风仅作为整体色调/光影/质感参考，不改变场景本身的结构、空间关系与物体形态，严禁出现融化的时钟、漂浮的物体、不可能几何等艺术家标志性符号`;
+  // 画风置尾（2026-11-14）：画风片段若夹在"画风仅作为整体色调/光影/质感参考"这句
+  // 降级说明之前，模型会把画风当"参考"而非渲染方式（3D/2D 不生效）。
+  // 置尾后当前画风成为末位权威信号，结构约束句仍在前（不改结构/物体形态）。
+  const constraint = `纯场景画面,无人物,无角色,空镜头,环境特写。画风仅作为整体色调/光影/质感参考，不改变场景本身的结构、空间关系与物体形态，严禁出现融化的时钟、漂浮的物体、不可能几何等艺术家标志性符号`;
+  const base = scene.imagePrompt || '';
+  return artStylePromptHint
+    ? `${base ? `${base},` : ''}${constraint},${artStylePromptHint}`
+    : `${base ? `${base},` : ''}${constraint}`;
 }
 
 /**

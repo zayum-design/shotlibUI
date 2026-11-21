@@ -181,6 +181,9 @@ export function useMobileDrama(projectId: string): MobileDramaState {
         props: result.props,
         ...result.episodeData,
         activePropIds: result.episodeData.activePropIds ?? [],
+        // 显式覆盖 episodes：服务端没有该键时（该集无片段，服务端会删掉 episodes 键），
+        // 浅合并不会覆盖 store 里上一集残留的片段 → 切集后旧片段泄漏到新分集
+        episodes: (result.episodeData as any)?.episodes ?? [],
         script: result.script,
         currentProjectId: projectId,
         currentEpisodeNumber: episodeNumber,

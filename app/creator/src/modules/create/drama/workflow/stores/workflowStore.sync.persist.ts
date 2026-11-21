@@ -147,7 +147,27 @@ export async function persistWorkflowState(
   }
 
   const assets = extractProjectData(state);
-  const episode = extractEpisodeData(state);
+
+  // 归属校验（2026-11-15）：载荷归属的分集号与要写入的缓存键不一致时，
+  // **不写分集缓存** —— 写下去就是把 A 集的载荷塞进 B 集的缓存键，
+  // 下次加载会把串集数据当本集数据载入（生产事故链的一环：
+  // 第1集缓存被写成第2集的数据，随后自动保存把第2集载荷写进第1集的行）。
+  const owner = (state as any).episodeDataOwner;
+  if (typeof owner === 'number' && owner > 0 && owner !== episodeNumber) {
+    console.error(
+      `[persistWorkflowState] 拒绝写分集缓存：载荷归属第${owner}集 ≠ 目标第${episodeNumber}集`,
+    );
+    return;
+  }
+
+  // 必须传 episodeNumber 覆盖：extractEpisodeData 默认用 state.currentEpisodeNumber，
+  // 而下面写缓存用的是传入的 episodeNumber —— 两者不一致时会把 A 集的载荷
+  // 写进 B 集的缓存键（切集/新建集窗口期），下次加载即读到串集的数据
+  // （生产事故链的一环：第1集缓存被写成第2集的数据）。
+  const episode = extractEpisodeData(state, episodeNumber);
+  // 缓存归属标记：写缓存时记录「这份数据属于第几集」，读取时据此判定串集污染
+  // （loadWorkflowFromCache 会丢弃归属不符的缓存）。
+  episode.episodeDataOwner = episodeNumber;
 
   let category = 'drama';
   try {

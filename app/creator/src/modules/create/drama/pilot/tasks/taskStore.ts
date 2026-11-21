@@ -4,6 +4,7 @@ import { getJobStatusApi, cancelQueueJobApi } from '@/modules/create/drama/pilot
 import { workerSleep } from '@/shared/utils/workerTimer'
 import { createLlmTaskApi, updateLlmTaskApi } from '@/modules/create/drama/pilot/api/taskHistoryApi'
 import { usePilotStore } from '@/modules/create/drama/pilot/persistence/projectStore'
+import { resolveRequestTimeout } from '@/shared/utils/modelTimeout'
 import { queryVideoTaskStatusApi } from '@/modules/create/drama/pilot/api/episodeApi'
 
 /**
@@ -142,10 +143,42 @@ function patchMeta(taskId: string, patch: Record<string, unknown>) {
   updateTask(taskId, { metadata: { ...(cur?.metadata ?? {}), ...patch } })
 }
 
-/** 轮询 Bull job 到终态（completed 取 result.data；failed 取 failedReason）。上限 60 分钟。 */
+/**
+ * 把远端任务 ID 回写后端 llm_tasks.request_data（2026-11-15 补齐，对齐 creator 同款实现）。
+ *
+ * 为什么必须有：
+ * ① 后端 `checkDuplicateVideoTask` 的远端核验以 request_data 里的 taskId 为判据
+ *    ⇒ 不回写则同片段重复提交**不被拦**（可能重复计费）；
+ * ② 刷新页面后 `backendTaskToEntry` 凭「可恢复 ID」接续轮询
+ *    ⇒ 不回写则已出片的片段被判「页面刷新，任务中断（不可恢复）」，成片拿不回。
+ *
+ * 后端 update 的 request_data 是**整列替换** ⇒ 以条目最新 metadata 为底合并，避免丢字段。
+ */
+async function syncRemoteIds(taskEntryId: string, ids: { videoTaskId?: string; videoJobId?: string }) {
+  const entry = useTaskStore.getState().tasks.find((t) => t.id === taskEntryId)
+  const backendId = entry?.metadata?.backendId as number | undefined
+  if (!backendId) return // 建单 Promise 未回时跳过（与 completeTask 回写同口径）
+  try {
+    await updateLlmTaskApi(backendId, {
+      request_data: {
+        ...(entry?.metadata ?? {}),
+        ...ids,
+        // backendTaskToEntry 的可恢复 ID 认 jobId/videoJobId/videoTaskId/taskId 任一
+        ...(ids.videoJobId ? { jobId: ids.videoJobId } : {}),
+      },
+    })
+    console.log('[pilot-task] 远端任务 ID 已回写后端行:', backendId, JSON.stringify(ids))
+  } catch (e) {
+    console.warn('[pilot-task] 远端任务 ID 回写失败（不影响本次生成）:', e)
+  }
+}
+
+/** 轮询 Bull job 到终态（completed 取 result.data；failed 取 failedReason）。上限 60 分钟（慢速模型按预算放宽）。 */
 async function pollBullJob<T>(taskId: string, jobId: string): Promise<T> {
   const start = Date.now()
-  const MAX_WAIT = 60 * 60 * 1000
+  // 慢速模型（本机 oMLX 推理实测整集剧本 28 分钟）按后端声明的 requestTimeoutMs
+  // 预算放宽轮询上限，避免前端先放弃误报「任务轮询超时」
+  const MAX_WAIT = resolveRequestTimeout(usePilotStore.getState().textModel, 60 * 60 * 1000)
   while (Date.now() - start < MAX_WAIT) {
     await workerSleep(3000)
     const cur = useTaskStore.getState().tasks.find((t) => t.id === taskId)
@@ -256,6 +289,8 @@ export async function runVideoTask<T extends { videoUrl?: string; status?: strin
       if (!videoTaskId) throw new Error('获取远端 taskId 超时')
     }
     if (!videoTaskId) throw new Error('提交响应缺少 taskId/jobId')
+    // 回写远端 ID 到后端 llm_tasks（防重 + 刷新可恢复，见 syncRemoteIds 注释）
+    void syncRemoteIds(taskId, { videoTaskId, videoJobId: jobId })
     // 阶段2：远端轮询
     updateTask(taskId, { status: 'polling' })
     patchMeta(taskId, { jobId, videoTaskId, stage: '生成中' })

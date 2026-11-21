@@ -64,6 +64,8 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
   // 按钮旁状态:undefined=查询中(不展示),null=无记录/未优化;输入变化或后台任务完成后自动刷新
   const [irButtonDetail, setIrButtonDetail] = useState<EpisodeIrDetail | null | undefined>(undefined);
   const videoModels = useWorkflowStore((state) => state.videoModels);
+  // 道具清单：渲染分镜提示词里的【道具:名】标记用（2026-11-13）
+  const workflowProps = useWorkflowStore((state) => state.props);
   const isH3IrModel = useMemo(
     () =>
       // IR 能力按**模型能力位**判定(supports.context_ir),与后端 isH3IrModel 同口径。
@@ -373,7 +375,7 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
                               className="text-sm text-text-secondary html-content whitespace-pre-wrap break-words rounded-lg bg-bg-secondary p-2 cursor-pointer hover:bg-bg-secondary/80 transition-colors min-h-[60px] max-h-40 overflow-y-auto"
                               onClick={handlePromptClick}
                               dangerouslySetInnerHTML={{
-                                __html: sanitizeHtml(renderVisualPrompt(stripSubjectDetails(generateShotPrompt(shot)), characters, scenes, currentEpisodeNumber))
+                                __html: sanitizeHtml(renderVisualPrompt(stripSubjectDetails(generateShotPrompt(shot)), characters, scenes, currentEpisodeNumber, workflowProps))
                               }}
                             />
                           </div>
@@ -469,7 +471,7 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
                               className="text-sm text-text-secondary html-content whitespace-pre-wrap break-words rounded-lg bg-bg-secondary p-2 max-h-32 overflow-y-auto"
                               onClick={handlePromptClick}
                               dangerouslySetInnerHTML={{
-                                __html: sanitizeHtml(renderVisualPrompt(shot.referencePrompt, characters, scenes, currentEpisodeNumber))
+                                __html: sanitizeHtml(renderVisualPrompt(shot.referencePrompt, characters, scenes, currentEpisodeNumber, workflowProps))
                               }}
                             />
                           )}

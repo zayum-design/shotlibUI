@@ -6,12 +6,14 @@
  * 这里兼容「已剥 / 未剥」两种形态，统一返回 ApiResponse 形状。
  *
  * 与 creator 的 shared/config/api.ts 差异：
- * - 认证头：优先 cookie member_token（creator 登录态，手机扫码免登票据兑换后种的跨端口 cookie），
- *   为空回退固定 `pilot-local`（开源版 guard 直通本地固定用户，任意非空 token 即可）
+ * - 认证头：cookie member_token（creator 登录态，手机扫码免登票据兑换后种的跨端口 cookie）；
+ *   开源版已启用全站强制登录，**没有任意非空 token 直通**这回事，取不到 cookie 就是未登录
+ *   （后端返 401，前端由 PilotPage 的登录门接管）
  * - 无 logStore 依赖，仅 console.log
  */
 
-import { getMemberTokenFromCookie } from '@/shared/config/api';
+import { getAuthToken } from '@/shared/config/api';
+import { resolveRequestTimeout } from '@/shared/utils/modelTimeout';
 import type { ApiResponse } from '../contracts/types';
 
 // API 路径前缀 - 从环境变量读取（空串走 vite 代理相对路径）
@@ -20,12 +22,9 @@ export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
 // 默认请求超时时间（毫秒），与 creator 的 API_TIMEOUT 一致
 export const API_TIMEOUT = 180000;
 
-// 开源版本地 guard 直通兜底 token（任意非空值即可）；creator 登录态优先
-const PILOT_AUTH_TOKEN = 'pilot-local';
-
-/** 认证头：cookie member_token 优先（creator 同源），为空回退 pilot-local 直通 */
+/** 认证头：cookie member_token（creator 同源）；取不到即未登录，由后端 401 兜住 */
 function authToken(): string {
-  return getMemberTokenFromCookie() || PILOT_AUTH_TOKEN;
+  return getAuthToken() || '';
 }
 
 // 请求配置
@@ -120,6 +119,17 @@ function unwrap<T>(json: unknown): ApiResponse<T> {
 }
 
 /**
+ * 从请求体推断模型 ID（用于模型级超时预算：慢速模型按后端声明的预算放宽）
+ */
+function extractModelId(body: unknown): string | undefined {
+  if (!body || typeof body !== 'object') return undefined;
+  const bodyObj = body as Record<string, unknown>;
+  if ('model' in bodyObj && typeof bodyObj.model === 'string') return bodyObj.model;
+  if ('modelId' in bodyObj && typeof bodyObj.modelId === 'string') return bodyObj.modelId;
+  return undefined;
+}
+
+/**
  * 通用请求函数。
  * - 注入 Authorization: Bearer pilot-local
  * - JSON 序列化 body
@@ -132,8 +142,11 @@ export async function apiRequest<T>(
 ): Promise<ApiResponse<T>> {
   const { method = 'GET', headers = {}, body, timeoutMs = API_TIMEOUT } = config;
 
+  // 模型级超时预算：慢速模型（本机 oMLX 推理）按后端声明的 requestTimeoutMs 预算放宽
+  const effectiveTimeoutMs = resolveRequestTimeout(extractModelId(body), timeoutMs);
+
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  const timeoutId = setTimeout(() => controller.abort(), effectiveTimeoutMs);
 
   const targetUrl = buildUrl(url);
 
