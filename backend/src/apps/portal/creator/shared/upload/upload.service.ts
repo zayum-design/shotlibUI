@@ -3,10 +3,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import { AppConfigService } from '@/shared/config/config.service';
+import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
 import {
   CloudStorageService,
   CloudProvider,
-} from '../../modules/workspace/cloud-storage.service';
+} from '../../modules/workspace/application/services/cloud-storage.service';
 import { ImageAssetService } from './image-asset.service';
 
 @Injectable()
@@ -87,7 +88,9 @@ export class UploadService {
     if (!UploadService.ALLOWED_EXTENSIONS.has(ext)) {
       throw new BadRequestException(`不支持的文件扩展名: ${ext || '(无)'}`);
     }
-    const mode = this.configService.get('upload.mode') || 'local';
+    // SaaS 模式感知:会员自备 UPLOAD_MODE(严格自备,未填 → 本地磁盘,存储是基础功能不能没有);
+    // 无上下文回退 env 快照口径(现状)
+    const mode = getMemberEnvValue('UPLOAD_MODE') || 'local';
     const filename = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}${ext}`;
     const prefix = `uploads/${uid}/${moduleName}/${category}`;
 

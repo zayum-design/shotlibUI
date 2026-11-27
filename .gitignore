@@ -35,7 +35,15 @@ workflow-cloud.json
 
 
 # comfyui-test
-comfyui-test
+# 注:用 `comfyui-test/*` 而非 `comfyui-test` —— 后者会连目录本身一起排除,
+# git 就不再进入该目录,子目录的「例外放行」规则会失效。
+comfyui-test/*
+# 例外:shotlib 的 ComfyUI 自定义节点包必须随代码走
+# (平台侧 sage 后端探测依赖它,不入库则换机器/换人部署就拿不到)
+!comfyui-test/shotlib-sage-probe/
+# Python 字节码(节点包本地跑过 py_compile 会生成)
+__pycache__/
+*.pyc
 /.dev-old/
 
 # test-vendor 运行时产物(mock 任务表/渲染的视频图片,重启可重建)

@@ -1,3 +1,4 @@
+import { useEffect } from 'react'
 import { Button, Layout, Typography, Tooltip, theme as antdTheme } from 'antd'
 import {
   AppstoreOutlined, HomeOutlined,
@@ -5,6 +6,8 @@ import {
 import { ThemeToggle } from '@/shared/components/ui/ThemeToggle'
 import { usePilotStore } from '@/modules/create/drama/pilot/persistence/projectStore'
 import { useIsMobile } from '@/modules/create/drama/pilot/hooks/useIsMobile'
+import { useProjectEditLockStore } from '@/shared/stores/projectEditLockStore'
+import { ProjectReadOnlyBanner } from '@/shared/components/ui/ProjectReadOnlyBanner'
 
 /**
  * pilot 统一头部（步骤向导页与分集选择页共用）：
@@ -17,7 +20,14 @@ export default function PilotHeader(props: { showBackToEpisodes?: boolean }) {
   const isMobile = useIsMobile()
   const { projectId, projectName, episodeIdMap, backToEpisodes } = usePilotStore()
 
+  useEffect(() => {
+    if (projectId) void useProjectEditLockStore.getState().load(projectId)
+    else useProjectEditLockStore.getState().clear()
+  }, [projectId])
+
   return (
+    <>
+    <ProjectReadOnlyBanner />
     <Layout.Header
       className="pilot-header"
       style={{
@@ -62,5 +72,6 @@ export default function PilotHeader(props: { showBackToEpisodes?: boolean }) {
         <Button onClick={() => usePilotStore.getState().resetSession()}>返回项目列表</Button>
       )}
     </Layout.Header>
+    </>
   )
 }

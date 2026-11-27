@@ -17,11 +17,12 @@ import { TEXT_MODELS, IMAGE_MODELS, VIDEO_MODELS } from '@/shared/types/index';
 import type { Character, Episode, Scene, Prop, Era, RelationshipNetwork, ModelConfig, AudioAsset, MusicPromptProjectState, MusicPromptItemRecord } from '@/shared/types/index';
 import { setApiPreviewEnabled, getApiPreviewEnabled } from '@/shared/stores/apiPreviewStore';
 import { persistWorkflowState } from './workflowStore.sync';
+import { isForeignMusicPrompts, resolveMusicPromptsWrite } from './workflowStore.ownership';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import type { PreviewRequestData } from '@/shared/hooks/usePreviewRequest';
 import { isPreviewCancelled } from '@/shared/hooks/usePreviewRequest';
 import { saveGuard } from '../utils/workflowSaveGuard';
-import { getEpisodeVideoUrl, buildDuplicateName } from '../utils/workflowUtils';
+import { getEpisodeVideoUrl, buildDuplicateName, saveWorkflowStateToLocal } from '../utils/workflowUtils';
 import { message } from '@/shared/utils/message';
 import { createScriptSlice } from './workflowStore.script';
 import type { AssetPromptChanges, AssetPromptChangeItem, EpisodePromptChanges, EpisodePromptChangeItem, CharacterRevisionSuggestions, MissingCharacterInput } from '../api/scriptApi';
@@ -98,6 +99,32 @@ export interface WorkflowState {
   agentType: string;  // 智能体类型（小说类型）
   artStyle: string;   // 画风选择
   artStylePromptHint: string; // 画风的提示词
+  /**
+   * 画风按**素材子分类**派生的系统提示词（4 组互不干扰的独立提示词）。
+   *
+   * 键为子分类 id：avatar（头像）/ portrait（形象照多视图）/ scene（场景）/ prop（道具）。
+   * - avatar   着重点：画风相关的头饰、耳饰、帽冠
+   * - portrait 着重点：符合年代的服饰、鞋履、手上的饰物
+   * - scene    着重点：符合年代的建筑、室内装饰、家具
+   * - prop     着重点：符合年代的产物
+   *
+   * 与 artStylePromptHint 的分工：artStylePromptHint 是画风**通用**风格词
+   * （单画风语义，参与后端渲染方式判定与前端视频锚定句选择，语义不可变）；
+   * 本字段承载各子分类的着重点与硬约束，**不参与渲染方式判定**。
+   *
+   * 数据源：后端 GET /api/creator/script/art-style-hints（派生逻辑单源在后端）。
+   * 未就绪/拉取失败时为空对象 ⇒ 各链路退化为旧行为（不传该段，提示词逐字节不变）。
+   */
+  artStyleSystemPrompts: Record<string, string>;
+  /**
+   * 图片交付分辨率档位（业务语义 2k/4k）
+   *
+   * 统一口径：批量生成与**下面的单张生成**都用这一个值——
+   * 用户在批量按钮前选定档位后，单张重新生成也按同档位出图。
+   * 厂商侧按各自 model.json 的能力声明决定实际尺寸（支持 4K 的出 4K，
+   * 不支持的自动降级到自身最高档）。
+   */
+  imageResolutionTier: '2k' | '4k';
   subStyle: string;   // 子风格选择（step1，电影风格下的二级分类 id）
   subStyleHint: string; // 子风格的提示词（promptHint，供视频/首末帧后缀与片段分解透传）
   skills: string[];       // 技能选择
@@ -256,6 +283,17 @@ export interface WorkflowState {
   setTextModel: (model: string) => void;
   setAgentType: (type: string) => void;
   setArtStyle: (artStyle: string, promptHint?: string) => void;
+  /**
+   * 拉取并写入画风素材子分类系统提示词（头像/形象照多视图/场景/道具 4 组）。
+   *
+   * 派生逻辑单源在后端（GET /api/creator/script/art-style-hints）——
+   * 前端与 pilot-auto-run skill 共用同一端点，避免两端各写一份拼装规则而漂移。
+   *
+   * 失败或未选画风时写入空对象 ⇒ 各链路退化为旧行为（不传该段，提示词逐字节不变）。
+   */
+  refreshArtStyleSystemPrompts: () => Promise<void>;
+  /** 设置图片交付分辨率档位（2k/4k）：批量与单张生成统一遵循 */
+  setImageResolutionTier: (tier: '2k' | '4k') => void;
   setSubStyle: (subStyle: string, promptHint?: string) => void;
   setSkills: (skills: string[]) => void;
   setGenre: (genre: string) => void;
@@ -360,7 +398,8 @@ export interface WorkflowState {
   removeEpisode: (episodeId: string) => void;
   deriveEpisodeFromVideo: (episodeId: string) => Promise<{ newEpisodeId: string } | null>;
   prepareDerivativeFirstFrame: (episodeId: string) => Promise<boolean>;
-  generateEpisodeVideo: (episodeId: string, assetIdMap?: Map<string, string>) => Promise<void>;
+  /** disableIrFirstFrame=true 时强制走基础态 IR（批量生成视频用：批量不支持「首帧进 IR」） */
+  generateEpisodeVideo: (episodeId: string, assetIdMap?: Map<string, string>, opts?: { disableIrFirstFrame?: boolean }) => Promise<void>;
   /** 取消片段的视频生成：二次确认后调用——未提交的移出批量队列并取消任务条目，已提交的停止轮询并清除任务状态 */
   cancelEpisodeVideo: (episodeId: string) => void;
   getEpisodeVideoPreviewData: (episodeId: string) => { endpoint: string; body: any } | null;
@@ -379,7 +418,8 @@ export interface WorkflowState {
   cancelBatchVideoItem: (episodeId: string) => void;
   resumeBatchVideoQueueIfNeeded: () => void;
   /** 手动重试某片段的 H3 Context-IR 提示词优化（任务抽屉 IR 失败条目「重试」按钮） */
-  retryIrTask: (episodeId: string) => Promise<string | null>;
+  /** 「首帧进 IR」开关（2026-11-23）：includeFirstFrameInIr=true 时本次 IR 的参考图输入并入首帧图 */
+  retryIrTask: (episodeId: string, opts?: { includeFirstFrameInIr?: boolean }) => Promise<string | null>;
   /** [Step5] 合并当前分集已生成的片段视频为完整短片 */
   composeEpisodeVideos: () => Promise<void>;
   checkPendingVideoTasks: () => void;
@@ -415,6 +455,65 @@ export interface WorkflowState {
   bumpImageComplianceVersion: () => void;
 }
 
+/**
+ * 从当前分集片段的主体清单（episode.subjects）里移除指定主体
+ *
+ * 为什么删了资产还要清清单：清单里残留的条目在装配层是「幽灵主体」——
+ * 名字还在、参考图没了（`renderSubjectPrefix` 里 `if (!img) continue` 不会产出行，
+ * 所以不会生成坏提示词，但主体清单面板会显示一个没有参考图的条目）。
+ *
+ * ⚠️ **不清空到 0**：`subjects` 全空会让装配层从「IR 清单路径」切回
+ *   「分镜文本兜底反解」路径（workflowStore.episode.utils.ts 的 `hasIrSubjects`），
+ *   整段片段的参考图收集口径突变 ⇒ 角色/场景参考图可能整批丢失。
+ *   所以只剩最后一个主体时保留原样（宁可留一个幽灵条目，也不动装配口径）。
+ *
+ * @returns 有变化时返回新数组；无变化返回 null
+ */
+function stripSubjectFromEpisodes(
+  episodes: Episode[] | undefined,
+  kind: 'scene' | 'prop',
+  targetId: string,
+): Episode[] | null {
+  if (!Array.isArray(episodes) || episodes.length === 0 || !targetId) return null;
+  let changed = false;
+  const next = episodes.map((ep) => {
+    const subjects = ep?.subjects;
+    if (!Array.isArray(subjects) || subjects.length === 0) return ep;
+    const kept = subjects.filter((s) => !(s?.kind === kind && s?.id === targetId));
+    if (kept.length === subjects.length) return ep;
+    if (kept.length === 0) return ep; // 不清空到 0（见上方说明）
+    changed = true;
+    return { ...ep, subjects: kept };
+  });
+  return changed ? next : null;
+}
+
+/**
+ * 把项目级资产 + 各集活跃 id 落盘到本地缓存
+ *
+ * 删除资产后**必须**调用：否则 localStorage/IndexedDB 里仍是删除前的旧条目，
+ * 刷新页面时缓存会把被删的场景/道具「复活」（删除等于没做）。
+ * `allowEmptyAssetArrays` 让「删掉最后一个资产」的空数组也能覆盖缓存
+ * （smartMerge 默认的空数组保护会保留旧条目）。
+ */
+function persistAssetsToLocal(state: WorkflowState): void {
+  const projectId = state.currentProjectId;
+  if (!projectId || projectId === 'default') return;
+  saveWorkflowStateToLocal(
+    projectId,
+    state.currentEpisodeNumber ?? 1,
+    {
+      characters: state.characters,
+      scenes: state.scenes,
+      props: state.props,
+      activeCharacterIds: state.activeCharacterIds,
+      activeSceneIds: state.activeSceneIds,
+      activePropIds: state.activePropIds,
+    },
+    { allowEmptyAssetArrays: true },
+  );
+}
+
 export const useWorkflowStore = create<WorkflowState>()(
   (set, get) => {
     // 注册全局引用，供 sync.save/sync.beforeunload 等同步上下文使用（避免循环依赖）
@@ -432,6 +531,8 @@ export const useWorkflowStore = create<WorkflowState>()(
     agentType: 'realism', // 默认写实主义
     artStyle: '', // 画风，默认空，会在第1步自动设置
     artStylePromptHint: '', // 画风的提示词
+    artStyleSystemPrompts: {}, // 画风素材子分类系统提示词（未拉取时为空 ⇒ 各链路退化旧行为）
+    imageResolutionTier: '4k', // 图片交付分辨率档位（默认 4K）
     subStyle: '', // 子风格，默认空，会在第1步自动设置
     subStyleHint: '', // 子风格的提示词
     skills: ['character', 'scene', 'dialogue', 'plot'], // 默认技能
@@ -502,6 +603,41 @@ export const useWorkflowStore = create<WorkflowState>()(
     setAgentType: (agentType) => set({ agentType }),
 
     setArtStyle: (artStyle, promptHint) => set({ artStyle, artStylePromptHint: promptHint || '' }),
+
+    /**
+     * 拉取画风素材子分类系统提示词（4 组互不干扰的独立提示词）。
+     *
+     * 为什么走后端端点而不是前端本地拼：画风的族级基调（11 个一级分类各 4 段）
+     * 与画风级专属段（年代/特征强相关的画风各 4 段）都存在 agent-types.json 里，
+     * 但"哪几段按什么顺序拼成一段子分类提示词"是一条**规则**——规则单源放后端，
+     * 前端与 pilot-auto-run skill 都只做消费者，两端不会各写一份而漂移。
+     *
+     * 失败/未选画风 ⇒ 写入空对象，各链路退化为旧行为（不传该段）。
+     */
+    refreshArtStyleSystemPrompts: async () => {
+      const { agentType, artStyle } = get();
+      if (!agentType || !artStyle) {
+        set({ artStyleSystemPrompts: {} });
+        return;
+      }
+      try {
+        // 动态引入：scriptApi 依赖 workflowStore，静态引入会形成循环依赖
+        const { getArtStyleHintsApi } = await import('../api/scriptApi');
+        const res = await getArtStyleHintsApi(agentType, artStyle);
+        const hints = (res?.success && res.data) || {};
+        set({ artStyleSystemPrompts: hints });
+        console.log(
+          `[WorkflowStore] 画风素材子分类系统提示词已更新: agentType=${agentType} artStyle=${artStyle} → ` +
+            Object.entries(hints)
+              .map(([k, v]) => `${k}=${(v as string).length}字`)
+              .join(' '),
+        );
+      } catch (e) {
+        console.warn('[WorkflowStore] 画风素材子分类系统提示词拉取失败，退化为旧行为:', e);
+        set({ artStyleSystemPrompts: {} });
+      }
+    },
+    setImageResolutionTier: (tier: '2k' | '4k') => set({ imageResolutionTier: tier }),
     setSubStyle: (subStyle, promptHint) => set({ subStyle, subStyleHint: promptHint || '' }),
 
     setSkills: (skills) => set({ skills }),
@@ -639,6 +775,19 @@ export const useWorkflowStore = create<WorkflowState>()(
         activeSceneIds: state.activeSceneIds.filter((sid) => sid !== id),
       }));
 
+      // 主体清单里的该场景条目一并清掉（否则清单面板留下无参考图的幽灵条目）
+      const nextEpisodes = stripSubjectFromEpisodes(get().episodes, 'scene', id);
+      if (nextEpisodes) set({ episodes: nextEpisodes });
+
+      // 本地缓存落盘：否则刷新页面后场景会从缓存复活（删除等于没做）
+      persistAssetsToLocal(get());
+
+      // ⚠️ 必须更新保存守卫的基准快照：守卫按「场景数骤降 ≥80% 判定为数据被清空」
+      //   （workflowSaveGuard.validateSave → BLOCKED）而**阻止整次保存**。
+      //   用户主动删场景就是合法的大幅下降，不更新基准 ⇒ 删除永远存不进服务端
+      //   （刷新后场景复活）。快照在防抖自动保存触发前就已更新 ✓
+      saveGuard.recordSnapshot(get());
+
       // 同步删除后端资产行
       const projectId = get().currentProjectId;
       if (projectId && projectId !== 'default') {
@@ -646,6 +795,7 @@ export const useWorkflowStore = create<WorkflowState>()(
           console.error(`[workflowStore] 删除场景资产失败: ${id}`, e);
         });
       }
+      console.log(`[workflowStore] 已删除场景: ${id}`);
     },
 
     updateProp: (id, updates) => {
@@ -666,6 +816,17 @@ export const useWorkflowStore = create<WorkflowState>()(
         activePropIds: (state.activePropIds || []).filter((pid) => pid !== id),
       }));
 
+      // 主体清单里的该道具条目一并清掉（否则清单面板留下无参考图的幽灵条目）
+      const nextEpisodes = stripSubjectFromEpisodes(get().episodes, 'prop', id);
+      if (nextEpisodes) set({ episodes: nextEpisodes });
+
+      // 本地缓存落盘：否则刷新页面后道具会从缓存复活（删除等于没做）
+      persistAssetsToLocal(get());
+
+      // 同步更新保存守卫基准（守卫不监控道具数，但保持基准与实际一致，
+      // 避免随后删场景时用「旧基准」算出虚假的骤降比例）
+      saveGuard.recordSnapshot(get());
+
       // 同步删除后端资产行
       const projectId = get().currentProjectId;
       if (projectId && projectId !== 'default') {
@@ -673,6 +834,7 @@ export const useWorkflowStore = create<WorkflowState>()(
           console.error(`[workflowStore] 删除道具资产失败: ${id}`, e);
         });
       }
+      console.log(`[workflowStore] 已删除道具: ${id}`);
     },
 
     // ============ 复制资产（只复制文字字段，不带图片/音频/生成状态） ============
@@ -818,14 +980,27 @@ export const useWorkflowStore = create<WorkflowState>()(
 
     setMusicPrompts: (data) => {
       // 局部更新语义：只覆盖传入的字段，避免「存基调」把「音乐参数」清掉
-      set((state) => ({
-        musicPrompts: {
-          ...state.musicPrompts,
-          ...(data.styleAxis !== undefined ? { styleAxis: data.styleAxis } : {}),
-          ...(data.music !== undefined ? { music: data.music } : {}),
-          ...(data.items !== undefined ? { items: data.items } : {}),
-        },
-      }));
+      // ★归属安全（2026-11-23）：外来归属时绝不「重新盖章」——
+      //   规则与判定见 workflowStore.ownership.ts 的 resolveMusicPromptsWrite。
+      set((state) => {
+        const currentProjectId = get().currentProjectId;
+        const { next, action } = resolveMusicPromptsWrite(
+          state.musicPrompts,
+          data,
+          currentProjectId,
+        );
+        const prevOwner = (state.musicPrompts as any)?.projectId;
+        if (action === 'drop-items') {
+          console.warn(
+            `[setMusicPrompts] 音乐提示词归属项目 ${prevOwner}，当前项目 ${currentProjectId}，本次为残留搬运，已丢弃 items`,
+          );
+        } else if (action === 'takeover') {
+          console.warn(
+            `[setMusicPrompts] 音乐提示词原归属项目 ${prevOwner}，当前项目 ${currentProjectId}，本次为整份替换，已接管归属`,
+          );
+        }
+        return { musicPrompts: next };
+      });
       // 与 addAudioAsset 同例：立即落本地缓存（不等防抖窗口），云端保存由 store 订阅触发
       const { currentProjectId: pid, currentEpisodeNumber: epNum } = get();
       if (pid && pid !== 'default') {
@@ -834,6 +1009,17 @@ export const useWorkflowStore = create<WorkflowState>()(
     },
 
     updateMusicPrompt: (id, patch) => {
+      // ★残留归属（2026-11-23）：单条更新是在**内存现有 items** 上打补丁，
+      //   若这些 items 属于别的项目，就绝不能把它们盖章成当前项目 ⇒ 整条写入拒绝。
+      const currentProjectId = get().currentProjectId;
+      const prevOwner = (get().musicPrompts as any)?.projectId;
+      if (isForeignMusicPrompts(prevOwner, currentProjectId)) {
+        console.warn(
+          `[updateMusicPrompt] 音乐提示词归属项目 ${prevOwner}，当前项目 ${currentProjectId}，本次更新已忽略`,
+        );
+        message.warning('音乐提示词归属异常（残留自其他项目），本次修改未保存，请刷新页面后重试');
+        return;
+      }
       set((state) => {
         const items = [...(state.musicPrompts?.items || [])];
         const idx = items.findIndex((i) => i.id === id);
@@ -842,7 +1028,13 @@ export const useWorkflowStore = create<WorkflowState>()(
         } else {
           items.push({ id, prompt: patch.prompt || '', updatedAt: Date.now(), ...patch });
         }
-        return { musicPrompts: { ...state.musicPrompts, items } };
+        return {
+          musicPrompts: {
+            ...state.musicPrompts,
+            items,
+            projectId: currentProjectId || undefined,
+          },
+        };
       });
       const { currentProjectId: pid, currentEpisodeNumber: epNum } = get();
       if (pid && pid !== 'default') {

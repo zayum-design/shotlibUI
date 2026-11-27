@@ -13,6 +13,7 @@ import { KeyRound, LogOut, User, UserPlus } from 'lucide-react';
 import { useAuthStore } from '@/shared/stores/authStore';
 import { message } from '@/shared/utils/message';
 import { PasswordInput } from '@/shared/components/ui/PasswordInput';
+import { MemberEnvSettingsButton } from '@/shared/components/ui/MemberEnvSettingsButton';
 
 export const UserMenu: React.FC<{ compact?: boolean }> = ({ compact }) => {
   const navigate = useNavigate();
@@ -111,6 +112,9 @@ export const UserMenu: React.FC<{ compact?: boolean }> = ({ compact }) => {
   return (
     <>
       <div className="flex items-center gap-2">
+        {/* 会员个人设定(SaaS 模式,2026-11-26):内部自带 saasMode 探测与面板,
+            未开启时整块不渲染,这里无条件挂载即可 */}
+        <MemberEnvSettingsButton compact={compact} />
         {member.isSuperAdmin && (
           <Button
             icon={<UserPlus size={16} />}

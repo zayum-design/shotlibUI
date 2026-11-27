@@ -45,15 +45,11 @@ export class NanoBananaImageAdapter extends BaseAdapter {
     baseUrl: 'https://www.nananobanana.com/api/v1',
   };
 
-  private apiKey: string = '';
-
   protected createErrorParser(): NanoBananaErrorParser {
     return new NanoBananaErrorParser();
   }
 
   protected async doInitialize(): Promise<void> {
-    this.apiKey = this.getApiKey();
-
     const configPath = path.resolve(__dirname, 'model.json');
     if (fs.existsSync(configPath)) {
       const modelConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
@@ -68,14 +64,14 @@ export class NanoBananaImageAdapter extends BaseAdapter {
       this.config.apiDocUrl = firstVariant?.apiDocUrl || this.config.apiDocUrl;
     }
 
-    if (!this.apiKey) {
+    if (this.disableIfNoEnvApiKey()) {
       this.logger.warn('[NanoBananaImageAdapter] API密钥未配置');
-      this.config.enabled = false;
     }
   }
 
   async healthCheck(): Promise<HealthStatus> {
-    if (!this.config.enabled || !this.apiKey) return HealthStatus.UNHEALTHY;
+    if (!this.config.enabled || !this.hasApiKeyForHealthCheck())
+      return HealthStatus.UNHEALTHY;
     return HealthStatus.HEALTHY;
   }
 

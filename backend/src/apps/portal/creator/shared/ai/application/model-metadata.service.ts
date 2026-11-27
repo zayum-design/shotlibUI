@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
 import { ModelConfigService } from '@/shared/providers/model-config.service';
 import { ModelRouterService } from './model-router.service';
 import { IModelAdapter } from '@/shared/ai/domain/types/model-adapter.type';
@@ -61,7 +62,8 @@ export class ModelMetadataService {
     }
     const env = adapter?.config?.apiKeyEnv;
     if (!env) return '****';
-    const key = process.env[env] || '';
+    // SaaS 模式感知:有会员上下文时按该会员自备 Key 脱敏,无上下文回退 env
+    const key = getMemberEnvValue(env);
     if (!key || key.length <= 8) return '****';
     return key.substring(0, 4) + '****' + key.substring(key.length - 4);
   }

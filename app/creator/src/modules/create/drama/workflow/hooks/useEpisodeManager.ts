@@ -17,6 +17,11 @@ import {
 } from '@/modules/create/drama/workflow/stores/workflowStore.sync.load';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { isEpisodeInRunningBatchQueue } from '@/modules/create/drama/workflow/stores/workflowStore.batchVideoQueue';
+import {
+  isProjectSwitched,
+  resolveLoadedValue,
+  resolveLoadedMusicPrompts,
+} from '@/modules/create/drama/workflow/stores/workflowStore.ownership';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import {
   clearEpisodeStorage,
@@ -409,6 +414,11 @@ export function useEpisodeManager(
     setEpisodeDataVersion(result.episodeDataVersion, targetEpisode);
     const ep = result.episodeData;
     const isSimplified = ep.isSimplifiedMode ?? (targetEpisode !== 1);
+    // ★项目切换判定（2026-11-23）：载入前 store 里的项目与本次载入的项目不一致
+    //   ⇒ 视为切换 ⇒ 音乐提示词/音频资产不再沿用内存里的上个项目残留
+    //   （分集切换是同项目，不受影响；跨项目时走这条兜底）。
+    const prevState = useWorkflowStore.getState();
+    const projectChanged = isProjectSwitched(pid, prevState.currentProjectId);
     return {
       // 项目级字段
       ...result.projectData,
@@ -416,6 +426,19 @@ export function useEpisodeManager(
       scenes: result.scenes,
       // 道具同为项目级资产，与角色/场景一同从服务端恢复（复用）
       props: result.props,
+      // 项目切换时不沿用上个项目的残留（载荷里有的仍以载荷为准）
+      audioAssets: resolveLoadedValue(
+        (result.projectData as any)?.audioAssets,
+        projectChanged,
+        prevState.audioAssets,
+        [],
+      ),
+      musicPrompts: resolveLoadedMusicPrompts(
+        (result.projectData as any)?.musicPrompts,
+        pid,
+        projectChanged,
+        prevState.musicPrompts,
+      ),
       // 分集级字段（显式赋值，防止空 episodeData 时上一集数据残留）
       // currentStep 根据实际数据校准，避免有片段但 step 不可点击
       currentStep: calibrateCurrentStep(

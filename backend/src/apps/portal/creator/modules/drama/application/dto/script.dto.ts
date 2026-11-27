@@ -798,6 +798,46 @@ export class AgentTypeItem {
   promptHint: string;
 }
 
+/** agent-types 端点的数据体 */
+export class AgentTypesData {
+  @ApiProperty({
+    example: [
+      {
+        id: 'realism',
+        name: '写实主义',
+        icon: '📷',
+        description: '贴近现实生活，真实细腻的叙事风格',
+        promptHint: '写实风格，真实感强，细腻描写日常生活细节',
+      },
+    ],
+    description: '电影风格列表',
+    type: Object,
+  })
+  items: AgentTypeItem[];
+
+  /**
+   * 画风素材子分类（头像/形象照多视图/场景/道具）。
+   *
+   * 每个子分类带一段**独立的系统提示词**（systemPrompt），描述"画风在该素材上
+   * 如何落地"与该素材的着重点。四段互不干扰——头像靠头饰耳饰帽冠、形象照多视图
+   * 靠年代服饰鞋履手上饰物、场景靠年代建筑室内装饰家具、道具靠年代产物。
+   */
+  @ApiProperty({
+    example: [
+      {
+        id: 'avatar',
+        name: '头像',
+        description: '角色头像/面部特写',
+        focus: ['头饰', '耳饰', '帽冠与发髻'],
+        systemPrompt: '头像子类的画风落地要求：…',
+      },
+    ],
+    description: '画风素材子分类及其独立系统提示词',
+    type: Object,
+  })
+  artStyleCategories?: ArtStyleCategoryItem[];
+}
+
 export class AgentTypesResponse {
   @ApiProperty({ example: true, description: '请求是否成功' })
   success: boolean;
@@ -817,9 +857,54 @@ export class AgentTypesResponse {
     description: '电影风格列表',
     type: Object,
   })
-  data: {
-    items: AgentTypeItem[];
-  };
+  data: AgentTypesData;
+}
+
+/** 画风素材子分类定义（画风在某一类素材上的独立落地要求） */
+export class ArtStyleCategoryItem {
+  @ApiProperty({ example: 'avatar', description: '子分类 id' })
+  id: string;
+
+  @ApiProperty({ example: '头像', description: '子分类名称' })
+  name: string;
+
+  @ApiProperty({ example: '角色头像/面部特写', description: '子分类说明' })
+  description: string;
+
+  @ApiProperty({
+    example: ['头饰', '耳饰', '帽冠与发髻'],
+    description: '该子分类的着重点清单',
+    type: [String],
+  })
+  focus: string[];
+
+  @ApiProperty({
+    example: '头像子类的画风落地要求：…',
+    description:
+      '该子分类的独立系统提示词；严禁含渲染方式判定词（三渲二/赛璐璐/油画/水墨/动漫/3D 等），' +
+      '否则会把该子分类下的所有画风拉向同一种渲染方式',
+  })
+  systemPrompt: string;
+}
+
+/**
+ * 画风素材子分类系统提示词响应（4 组互不干扰的独立提示词）。
+ */
+export class ArtStyleHintsResponse {
+  @ApiProperty({ example: true, description: '请求是否成功' })
+  success: boolean;
+
+  @ApiProperty({
+    example: {
+      avatar: '头像子类的画风落地要求：…',
+      portrait: '形象照与多视图子类的画风落地要求：…',
+      scene: '场景子类的画风落地要求：…',
+      prop: '道具子类的画风落地要求：…',
+    },
+    description: '按素材子分类派生的画风系统提示词（键为子分类 id）',
+    type: Object,
+  })
+  data: Record<string, string>;
 }
 
 // ============ AI 技能 DTO ============

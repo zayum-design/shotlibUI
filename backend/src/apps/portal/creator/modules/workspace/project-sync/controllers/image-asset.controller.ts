@@ -9,6 +9,7 @@ import {
   UseInterceptors,
   UploadedFile,
   BadRequestException,
+  UseGuards,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { diskStorage, memoryStorage } from 'multer';
@@ -20,12 +21,14 @@ import {
   ApiConsumes,
 } from '@nestjs/swagger';
 import { CurrentUser } from '@core/common/decorators/current-user.decorator';
+import { ProjectEditLockGuard } from '../guards/project-edit-lock.guard';
 import { ImageAssetService } from '@/shared/upload/image-asset.service';
 import { UploadService } from '@/shared/upload/upload.service';
 
 @ApiTags('image-assets')
 @ApiBearerAuth()
 @Controller('api/creator')
+@UseGuards(ProjectEditLockGuard)
 export class ImageAssetController {
   constructor(
     private readonly imageAssetService: ImageAssetService,
@@ -37,6 +40,9 @@ export class ImageAssetController {
   @ApiConsumes('multipart/form-data')
   @UseInterceptors(
     FileInterceptor('file', {
+      // multer 的 storage 策略在类定义时定死(框架限制),只能走 env 口径;
+      // SaaS 模式下会员自备 UPLOAD_MODE 与 env 不一致时,下游写入按 buffer/path
+      // 双分支自适应(功能不受影响,仅落盘介质不同)
       storage:
         process.env.UPLOAD_MODE === 'oss'
           ? memoryStorage()

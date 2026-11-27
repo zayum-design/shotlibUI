@@ -14,6 +14,7 @@ import { MiniMaxVideoAdapter } from '@/shared/providers/minimaxi/minimaxi-video.
 import { SunoAdapter } from '@/shared/providers/suno/suno.adapter';
 import { H3CVideoAdapter } from '@/shared/providers/h3c/h3c-video.adapter';
 import { OmlxAdapter } from '@/shared/providers/omlx/omlx.adapter';
+import { SelfHostedAdapter } from '@/shared/providers/selfhosted/selfhosted.adapter';
 import { MinimaxH3IrService } from '@/shared/providers/comfyui/minimaxh3-ir.service';
 import type { BaseAdapter } from '@/shared/ai/domain/adapters/base.adapter';
 
@@ -41,6 +42,7 @@ export class AdapterInitService implements OnModuleInit {
     private readonly sunoAdapter: SunoAdapter,
     private readonly h3cVideoAdapter: H3CVideoAdapter,
     private readonly omlxAdapter: OmlxAdapter,
+    private readonly selfHostedAdapter: SelfHostedAdapter,
     private readonly minimaxH3Ir: MinimaxH3IrService,
   ) {}
 
@@ -62,6 +64,7 @@ export class AdapterInitService implements OnModuleInit {
       this.sunoAdapter,
       this.h3cVideoAdapter,
       this.omlxAdapter,
+      this.selfHostedAdapter,
     ];
 
     for (const adapter of adapters) {
@@ -140,6 +143,17 @@ export class AdapterInitService implements OnModuleInit {
           `[AdapterInit] ComfyUI 音乐适配器加载失败(跳过,不影响图片/视频): ${musicLoadError?.message}`,
         );
       }
+      // 音乐(MiniMax Music 3):与 ACE-Step 的提示词格式不同,独立适配器
+      let ComfyUIMusicMiniMaxAdapter: any = null;
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const musicMiniMaxModule = require(path.join(comfyDir, 'comfyui-music-minimax.adapter'));
+        ComfyUIMusicMiniMaxAdapter = musicMiniMaxModule.ComfyUIMusicMiniMaxAdapter;
+      } catch (musicMiniMaxLoadError: any) {
+        this.logger.warn(
+          `[AdapterInit] ComfyUI 音乐(MiniMax)适配器加载失败(跳过,不影响其它链路): ${musicMiniMaxLoadError?.message}`,
+        );
+      }
       const adapters: BaseAdapter[] = [
         new ComfyUIImageAdapter(),
         // 注入 MinimaxH3IrService:H3 Context-IR 本地化处理(minimaxh3_prompt_cache 专用表)
@@ -147,6 +161,9 @@ export class AdapterInitService implements OnModuleInit {
       ];
       if (ComfyUIMusicAdapter) {
         adapters.push(new ComfyUIMusicAdapter());
+      }
+      if (ComfyUIMusicMiniMaxAdapter) {
+        adapters.push(new ComfyUIMusicMiniMaxAdapter());
       }
       for (const adapter of adapters) {
         try {

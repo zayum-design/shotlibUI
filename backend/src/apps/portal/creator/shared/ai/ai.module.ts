@@ -26,6 +26,7 @@ import { MiniMaxVideoAdapter } from '@/shared/providers/minimaxi/minimaxi-video.
 import { SunoAdapter } from '@/shared/providers/suno/suno.adapter';
 import { H3CVideoAdapter } from '@/shared/providers/h3c/h3c-video.adapter';
 import { OmlxAdapter } from '@/shared/providers/omlx/omlx.adapter';
+import { SelfHostedAdapter } from '@/shared/providers/selfhosted/selfhosted.adapter';
 
 @Global()
 @Module({
@@ -58,6 +59,7 @@ import { OmlxAdapter } from '@/shared/providers/omlx/omlx.adapter';
     SunoAdapter,
     H3CVideoAdapter,
     OmlxAdapter,
+    SelfHostedAdapter,
   ],
   exports: [
     // Core services
@@ -86,6 +88,7 @@ import { OmlxAdapter } from '@/shared/providers/omlx/omlx.adapter';
     SunoAdapter,
     H3CVideoAdapter,
     OmlxAdapter,
+    SelfHostedAdapter,
   ],
 })
 export class AiSdkModule {}

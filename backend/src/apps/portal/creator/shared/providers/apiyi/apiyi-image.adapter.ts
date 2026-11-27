@@ -17,6 +17,11 @@ import {
 import { ApiYiErrorParser } from './error-parser';
 import { writeLLMLog } from '@/shared/core/utils/log-writer.util';
 import { sanitizeErrorMessage } from '@core/common/utils/sanitize-error.util';
+import {
+  normalizeImageResolutionTier,
+  parseMaxResolution,
+  resolveImageLongSide,
+} from '@/shared/processing/image/image-resolution';
 
 /**
  * API易(apiyi.com)图片生成适配器
@@ -46,7 +51,6 @@ export class ApiYiImageAdapter extends BaseAdapter {
     baseUrl: 'https://api.apiyi.com/v1',
   };
 
-  private apiKey: string = '';
   /** Gemini 原生端点根地址（model.json config.geminiBaseUrl 配置驱动） */
   private geminiBaseUrl: string = 'https://api.apiyi.com';
 
@@ -55,8 +59,6 @@ export class ApiYiImageAdapter extends BaseAdapter {
   }
 
   protected async doInitialize(): Promise<void> {
-    this.apiKey = this.getApiKey();
-
     const configPath = path.resolve(__dirname, 'model.json');
     if (fs.existsSync(configPath)) {
       const modelConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
@@ -73,14 +75,14 @@ export class ApiYiImageAdapter extends BaseAdapter {
       this.config.apiDocUrl = firstVariant?.apiDocUrl || this.config.apiDocUrl;
     }
 
-    if (!this.apiKey) {
+    if (this.disableIfNoEnvApiKey()) {
       this.logger.warn('[ApiYiImageAdapter] API密钥未配置(APIYI_API_KEY)');
-      this.config.enabled = false;
     }
   }
 
   async healthCheck(): Promise<HealthStatus> {
-    if (!this.config.enabled || !this.apiKey) return HealthStatus.UNHEALTHY;
+    if (!this.config.enabled || !this.hasApiKeyForHealthCheck())
+      return HealthStatus.UNHEALTHY;
     return HealthStatus.HEALTHY;
   }
 
@@ -109,6 +111,8 @@ export class ApiYiImageAdapter extends BaseAdapter {
    * POST {geminiBaseUrl}/v1beta/models/{model}:generateContent
    * - 比例经 generationConfig.imageConfig.aspectRatio 控制(chat 通道顶层尺寸参数
    *   不被 Gemini 协议识别,曾导致 nano-banana 全部输出 1:1)
+   * - 交付档位经 generationConfig.imageConfig.imageSize 控制(厂商文档:1K/2K/4K,
+   *   大写 K 必须;未传则用厂商默认 1K)
    * - 参考图:http(s) URL 用 fileData.fileUri 直传,data URI 用 inlineData
    * - 响应 candidates[].content.parts[].inlineData(base64),由 AiAssetProxyService 转存 OSS
    */
@@ -123,6 +127,7 @@ export class ApiYiImageAdapter extends BaseAdapter {
           id: string;
           upstreamModel?: string;
           reference_image_max_count?: number;
+          supports?: { resolutions?: string[] };
         }>
       | undefined;
     const variant = variants?.find((v) => v.id === request.modelId);
@@ -160,6 +165,27 @@ export class ApiYiImageAdapter extends BaseAdapter {
     );
     if (ratio) imageConfig.aspectRatio = ratio;
 
+    // 交付分辨率档位 → Gemini 的 generationConfig.imageConfig.imageSize
+    //   （厂商文档 https://docs.apiyi.com/api-capabilities/nano-banana-dev-guide：
+    //    「分辨率 imageSize：支持 1K / 2K / 4K」，请求体原样透传给 Google；
+    //    ⚠️ 大写 K 必须——小写 k（1k）会被 Google 直接拒）
+    //   未识别/未声明的档位一律**不下发**（厂商默认 1K），避免把不支持的档位发过去报错
+    //   （厂商文档：Lite 只接受 1K，传 2K/4K 会报错）。
+    const tier = normalizeImageResolutionTier(params.resolution);
+    const declaredTiers = variant?.supports?.resolutions;
+    if (
+      tier &&
+      (!Array.isArray(declaredTiers) ||
+        declaredTiers.length === 0 ||
+        declaredTiers.includes(tier))
+    ) {
+      imageConfig.imageSize = tier.toUpperCase();
+    }
+
+    // 4K 档明显更慢（厂商文档：4K 建议 600s，1K/2K 300s）⇒ 超时按档位取
+    const requestTimeoutMs =
+      imageConfig.imageSize === '4K' ? 10 * 60 * 1000 : 5 * 60 * 1000;
+
     const body: Record<string, any> = {
       contents: [{ role: 'user', parts }],
       generationConfig: {
@@ -170,7 +196,9 @@ export class ApiYiImageAdapter extends BaseAdapter {
 
     const requestUrl = `${this.geminiBaseUrl}/v1beta/models/${model}:generateContent`;
     this.logger.log(
-      `[ApiYi:gemini] 提交生成: model=${model}, 参考图 ${refImages.length} 张, aspectRatio=${ratio || '默认(跟随参考图)'}`,
+      `[ApiYi:gemini] 提交生成: model=${model}, 参考图 ${refImages.length} 张, ` +
+        `aspectRatio=${ratio || '默认(跟随参考图)'}, ` +
+        `imageSize=${imageConfig.imageSize || '默认(厂商 1K)'}`,
     );
 
     let response: Response;
@@ -182,12 +210,12 @@ export class ApiYiImageAdapter extends BaseAdapter {
           Authorization: `Bearer ${this.apiKey}`,
         },
         body: JSON.stringify(body),
-        // NB Pro/2 在 4K 下约 30-150s,4K 建议更长;统一 5 分钟与其他通道一致
-        timeout: 5 * 60 * 1000,
+        // NB Pro/2 在 4K 下约 30-150s；厂商文档：4K 建议 600s、1K/2K 300s
+        timeout: requestTimeoutMs,
       });
     } catch (error) {
       if ((error as Error)?.name === 'AbortError') {
-        throw new ModelTimeoutException(request.modelId, 5 * 60 * 1000);
+        throw new ModelTimeoutException(request.modelId, requestTimeoutMs);
       }
       throw error;
     }
@@ -364,7 +392,12 @@ export class ApiYiImageAdapter extends BaseAdapter {
     const model = variant?.upstreamModel ?? request.modelId;
     const prompt = input.text || params.prompt || '';
     const ratio = this.resolveAspectRatio(params.width, params.height, params.aspectRatio);
-    const size = ratio ? this.ratioToSize(ratio) : undefined;
+    const size = ratio
+      ? this.ratioToSize(
+          ratio,
+          this.resolveMaxLongSide(request.modelId, params.resolution),
+        )
+      : undefined;
     const refImages = input.images || [];
 
     let requestUrl: string;
@@ -507,8 +540,13 @@ export class ApiYiImageAdapter extends BaseAdapter {
     if (ratio) {
       body.aspect_ratio = ratio;       // OpenAI 兼容格式
       body.aspectRatio = ratio;        // Google / Vertex AI 格式
-      const size = this.ratioToSize(ratio);
-      if (size) body.size = size;      // OpenAI size 格式（长边 2048）
+      // 长边按厂商能力声明（supports.max_resolution）封顶：
+      // 声明 2K 的模型即使业务层要 4K 档也只出 2K（降级在厂商层完成）
+      const size = this.ratioToSize(
+        ratio,
+        this.resolveMaxLongSide(request.modelId, params.resolution),
+      );
+      if (size) body.size = size;      // OpenAI size 格式
     }
 
     return body;
@@ -538,6 +576,8 @@ export class ApiYiImageAdapter extends BaseAdapter {
         width: params.width,
         height: params.height,
         aspectRatio: params.aspectRatio,
+        // 交付分辨率档位：与真实提交同口径（变体一旦声明 4K，预览与提交会分叉）
+        resolution: params.resolution,
       },
     };
     return this.transformRequest(request);
@@ -548,16 +588,20 @@ export class ApiYiImageAdapter extends BaseAdapter {
   }
 
   /**
-   * 业务语义比例 → OpenAI size 格式（长边 2048，按比例计算短边）。
+   * 业务语义比例 → OpenAI size 格式（长边按厂商能力声明，按比例计算短边）。
    * 例如 "16:9" → "2048x1152", "3:4" → "1536x2048", "1:1" → "2048x2048"
+   *
+   * 长边上限来自 model.json 的 supports.max_resolution（厂商能力声明）——
+   * 声明 2048x2048 的模型只能出 2K（业务层即使请求 4K 档也在此降级）；
+   * 声明 4096x4096 的模型才会真正出 4K。未声明时按历史口径兜底 2048。
    */
-  private ratioToSize(ratio: string): string | undefined {
+  private ratioToSize(ratio: string, maxSide: number): string | undefined {
     const m = ratio.match(/^(\d+):(\d+)$/);
     if (!m) return undefined;
     const rw = Number(m[1]);
     const rh = Number(m[2]);
     if (!rw || !rh) return undefined;
-    const MAX_SIDE = 2048;
+    const MAX_SIDE = maxSide;
     let w: number;
     let h: number;
     if (rw >= rh) {
@@ -571,6 +615,25 @@ export class ApiYiImageAdapter extends BaseAdapter {
     w = w % 2 === 0 ? w : w + 1;
     h = h % 2 === 0 ? h : h + 1;
     return `${w}x${h}`;
+  }
+
+  /**
+   * 读取实际出图长边 = 请求档位 ∩ 厂商声明的最大画布
+   * （model.json 的 supports.max_resolution）
+   *
+   * - 传 4k 且厂商声明 4K ⇒ 4096；传 4k 但厂商只声明 2K ⇒ 2048（降级）
+   * - 未传档位 ⇒ min(声明, 2048) ⇒ 与历史硬编码口径逐字节一致
+   */
+  private resolveMaxLongSide(
+    modelId: string,
+    resolution?: string,
+  ): number {
+    const variants = this.config.variants as
+      | Array<{ id: string; supports?: Record<string, any> }>
+      | undefined;
+    const variant = variants?.find((v) => v.id === modelId);
+    const max = parseMaxResolution(variant?.supports?.max_resolution);
+    return resolveImageLongSide(resolution, max);
   }
 
   /**

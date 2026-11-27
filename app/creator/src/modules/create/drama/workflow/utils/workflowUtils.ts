@@ -711,14 +711,23 @@ export function buildDuplicateName(
  */
 /**
  * 智能合并：避免空数组覆盖非空数组，避免 undefined 覆盖已有值
+ *
+ * @param forceOverrideKeys 这些键**允许空数组覆盖非空数组**。
+ *   用于「删除资产」场景：删掉最后一个角色/场景/道具后数组为空，
+ *   若沿用空数组保护，缓存里的旧条目会被保留 ⇒ 刷新页面资产复活（删除失效）。
+ *   仅供删除路径显式传入，正常保存路径不传（保护生成中的中间态）。
  */
-function smartMerge(existing: Record<string, any>, incoming: Record<string, any>): Record<string, any> {
+function smartMerge(
+  existing: Record<string, any>,
+  incoming: Record<string, any>,
+  forceOverrideKeys?: string[],
+): Record<string, any> {
   const result = { ...existing };
   for (const key of Object.keys(incoming)) {
     const val = incoming[key];
     if (val === undefined) continue;
     // 保护：空数组不覆盖非空数组（防止生成过程中间状态清空已有数据）
-    if (Array.isArray(val) && val.length === 0) {
+    if (Array.isArray(val) && val.length === 0 && !forceOverrideKeys?.includes(key)) {
       const existingVal = existing[key];
       if (Array.isArray(existingVal) && existingVal.length > 0) {
         console.log(`[smartMerge] 保护: ${key} (existing=${existingVal.length}, incoming=0)`);
@@ -736,9 +745,36 @@ function smartMerge(existing: Record<string, any>, incoming: Record<string, any>
 }
 
 /**
- * 将 workflow 状态保存到 localStorage（v2 格式：项目资产 + 分集数据分离）
+ * 删除资产时允许「空数组覆盖缓存」的键
+ *
+ * 资产列表（characters/scenes/props）+ 各集的活跃 id 列表（activeXxxIds）。
+ * 删掉最后一个资产时数组为空，若走 smartMerge 的空数组保护 ⇒ 缓存保留旧条目
+ * ⇒ 刷新页面后被删的资产复活（删除功能等于没做）。
  */
-export function saveWorkflowStateToLocal(projectId: string, episodeNumber: number, state: any) {
+const EMPTY_OVERRIDE_KEYS = [
+  'characters',
+  'scenes',
+  'props',
+  'activeCharacterIds',
+  'activeSceneIds',
+  'activePropIds',
+];
+
+/**
+ * 将 workflow 状态保存到 localStorage（v2 格式：项目资产 + 分集数据分离）
+ *
+ * @param options.allowEmptyAssetArrays 删除资产时传 true：资产数组为空也覆盖缓存
+ *   （否则删掉最后一个场景/道具后刷新会复活）
+ */
+export function saveWorkflowStateToLocal(
+  projectId: string,
+  episodeNumber: number,
+  state: any,
+  options?: { allowEmptyAssetArrays?: boolean },
+) {
+  const forceOverrideKeys = options?.allowEmptyAssetArrays
+    ? EMPTY_OVERRIDE_KEYS
+    : undefined;
   // 只保存非 undefined 的字段，避免传入 partialState 时覆盖已有资产
   const assets: Record<string, any> = {};
   // 项目级字段（与 PROJECT_DATA_FIELDS 对齐）
@@ -777,7 +813,7 @@ export function saveWorkflowStateToLocal(projectId: string, episodeNumber: numbe
     const assetsKey = getProjectAssetsKey(projectId);
     const existingAssetsRaw = userStorage.getItem(assetsKey);
     const mergedAssets = existingAssetsRaw
-      ? smartMerge(JSON.parse(existingAssetsRaw), assets)
+      ? smartMerge(JSON.parse(existingAssetsRaw), assets, forceOverrideKeys)
       : assets;
     mergedAssets._savedAt = now;  // 记录保存时间戳
 
@@ -793,7 +829,7 @@ export function saveWorkflowStateToLocal(projectId: string, episodeNumber: numbe
     const episodeKey = getEpisodeDataKey(projectId, episodeNumber);
     const existingEpisodeRaw = userStorage.getItem(episodeKey);
     const mergedEpisode = existingEpisodeRaw
-      ? smartMerge(JSON.parse(existingEpisodeRaw), episode)
+      ? smartMerge(JSON.parse(existingEpisodeRaw), episode, forceOverrideKeys)
       : episode;
     mergedEpisode._savedAt = now;  // 记录保存时间戳
 

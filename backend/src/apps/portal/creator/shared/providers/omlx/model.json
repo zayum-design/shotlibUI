@@ -54,6 +54,21 @@
       "fallback": false,
       "requestTimeoutMs": 3600000,
       "rpm": 60
+    },
+    {
+      "id": "DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-OptiQ-4bit",
+      "name": "[ShotLib] DeepSeek-V4-Pro-Qwen3.5-9B（本地）",
+      "type": "text",
+      "baseUrl": "http://127.0.0.1:8000",
+      "apiDocUrl": "http://127.0.0.1:8000/docs",
+      "description": "本机 oMLX 运行的 DeepSeek-V4-Pro × Qwen3.5 9B 融合模型（UNCENSORED heretic 微调、OptiQ 4bit 量化），支持深度思考（thinking 增量），上下文 26 万，输出上限 32768 token。本地推理无 API 费用。",
+      "enabled": true,
+      "reasoning": true,
+      "maxOutputTokens": 32768,
+      "priceType": "free",
+      "fallback": false,
+      "requestTimeoutMs": 3600000,
+      "rpm": 60
     }
   ]
 }

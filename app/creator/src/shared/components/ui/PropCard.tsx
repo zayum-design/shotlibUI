@@ -18,6 +18,7 @@ import { AvatarUploadDialog } from './AvatarUploadDialog';
 import { message } from '../../utils/message';
 import { useResolvedImageUrls } from '@/modules/create/drama/workflow/hooks/useWorkflowImageResolver';
 import { assetDropTarget, type DraggedProjectAsset } from '@/shared/utils/assetDragDrop';
+import { AssetDeleteButton } from './AssetDeleteButton';
 
 interface PropCardProps {
   prop: Prop;
@@ -222,8 +223,15 @@ export const PropCard: React.FC<PropCardProps> = ({ prop }) => {
           <Input
             value={prop.name}
             onChange={(e) => handleFieldChange('name', e.target.value)}
-            className="text-lg font-semibold bg-transparent border-border"
+            className="text-lg font-semibold bg-transparent border-border flex-1 min-w-0"
             placeholder="道具名称"
+          />
+          {/* 删除道具（内部自带 Tooltip；已被片段引用时禁止删除） */}
+          <AssetDeleteButton
+            kind="prop"
+            assetId={prop.id}
+            assetName={prop.name}
+            className="flex items-center justify-center w-8 h-8 flex-shrink-0 rounded-lg text-text-secondary hover:text-red-500 hover:bg-bg-tertiary transition-colors"
           />
         </div>
         <Input.TextArea

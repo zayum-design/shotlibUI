@@ -39,7 +39,6 @@ export class AliyunVideoAdapter extends BaseAdapter {
     baseUrl: 'https://dashscope.aliyuncs.com/api/v1',
   };
 
-  private apiKey: string = '';
   private variantBaseUrlMap = new Map<string, string>();
   private variantSupportsMap = new Map<string, Record<string, any>>();
   private variantAsyncConfigMap = new Map<
@@ -52,8 +51,6 @@ export class AliyunVideoAdapter extends BaseAdapter {
   }
 
   protected async doInitialize(): Promise<void> {
-    this.apiKey = this.getApiKey();
-
     // 尝试多个可能的路径（编译输出、NestJS asset 输出、源码目录）
     const possiblePaths = [
       path.resolve(__dirname, 'model.json'),
@@ -146,14 +143,14 @@ export class AliyunVideoAdapter extends BaseAdapter {
       this.logger.warn('[AliyunVideoAdapter] 未找到 model.json');
     }
 
-    if (!this.apiKey) {
+    if (this.disableIfNoEnvApiKey()) {
       this.logger.warn('[AliyunVideoAdapter] API密钥未配置');
-      this.config.enabled = false;
     }
   }
 
   async healthCheck(): Promise<HealthStatus> {
-    if (!this.config.enabled || !this.apiKey) return HealthStatus.UNHEALTHY;
+    if (!this.config.enabled || !this.hasApiKeyForHealthCheck())
+      return HealthStatus.UNHEALTHY;
     return HealthStatus.HEALTHY;
   }
 

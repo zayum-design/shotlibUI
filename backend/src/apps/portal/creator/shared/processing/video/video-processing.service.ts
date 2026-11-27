@@ -183,17 +183,38 @@ export class VideoProcessingService {
   private antiAiDirective?: string;
   /** 视频禁止项缓存：undefined=未加载，''=加载失败（优雅降级不追加） */
   private videoNegatives?: string;
+  /** 视频音频业务口径缓存：undefined=未加载，''=加载失败（优雅降级不追加） */
+  private videoAudioDirective?: string;
 
   /**
    * 加载视频生成禁止项（drama/workflow/VIDEO_NEGATIVES.md），
    * 剥离 Markdown 标题/加粗记号后得到可直接追加的纯文本约束。
    */
   private loadVideoNegatives(): string {
-    const raw = this.promptLoaderService
-      .loadPromptTemplate('', 'drama/video-negatives')
-      .trim();
+    return this.stripPromptAsset(
+      this.promptLoaderService.loadPromptTemplate('', 'drama/video-negatives'),
+    );
+  }
+
+  /**
+   * 加载视频音频业务口径（drama/workflow/VIDEO_AUDIO_DIRECTIVE.md）。
+   *
+   * 该口径**只用于 H3 Context-IR 的出口**（IR 改写会把源提示词整体替换掉，
+   * 源提示词里的中文音频约束随之丢失）；不进通用禁令块、不进 IR 输入 ——
+   * 放进 VIDEO_NEGATIVES 会让 IR 输入快照变化 → 全部缓存行失效一次，
+   * 而前端 VIDEO_PROMPT_SUFFIX 里同一句本来就在 IR 输入里 → 纯浪费一次全量冲刷。
+   */
+  private loadVideoAudioDirective(): string {
+    return this.stripPromptAsset(
+      this.promptLoaderService.loadPromptTemplate('', 'drama/video-audio-directive'),
+    );
+  }
+
+  /** 剥离 Markdown 标题/分隔线/加粗记号，得到可直接追加的纯文本约束 */
+  private stripPromptAsset(raw: string): string {
     if (!raw) return '';
     return raw
+      .trim()
       .split('\n')
       .map((line) => line.trim())
       .filter(
@@ -204,6 +225,24 @@ export class VideoProcessingService {
       )
       .map((line) => line.replace(/\*\*/g, '')) // 去掉加粗记号
       .join('\n');
+  }
+
+  /**
+   * 公开出口：追加视频音频业务口径（禁背景音乐、环境音必须有）。
+   *
+   * **仅供 H3 Context-IR 出口调用**（minimaxh3-ir.service 的 spliceSupplementaryBlocks），
+   * 指纹幂等（指令前 20 字防重），重复调用不会叠加。
+   */
+  appendVideoAudioDirective(prompt: string): string {
+    if (!prompt) return prompt;
+    if (this.videoAudioDirective === undefined) {
+      this.videoAudioDirective = this.loadVideoAudioDirective();
+    }
+    const directive = this.videoAudioDirective;
+    if (!directive) return prompt;
+    const marker = directive.slice(0, 20);
+    if (prompt.includes(marker)) return prompt;
+    return `${prompt}\n${directive}`;
   }
 
   /**

@@ -39,6 +39,17 @@ export class CreatorLlmTaskService {
 
     const updateData: Partial<CreatorLlmTaskEntity> = { ...dto };
 
+    // request_data **合并**而不是整体覆盖：
+    // 前端常只回写局部字段（如绑定队列 jobId、远端 taskId），
+    // 整体覆盖会把已落库的其它字段（prompt / episodeId / subId…）冲掉，
+    // 导致刷新后恢复逻辑拿不到必要信息。合并对"整体回写"的存量调用无差别。
+    if (dto.request_data) {
+      updateData.request_data = {
+        ...(task.request_data || {}),
+        ...dto.request_data,
+      };
+    }
+
     // 如果状态变为 completed/failed/cancelled，记录完成时间
     if (['completed', 'failed', 'cancelled'].includes(dto.status || '')) {
       updateData.completed_at = new Date();
@@ -48,6 +59,81 @@ export class CreatorLlmTaskService {
     return this.taskRepo.findOne({
       where: { id: taskId },
     }) as Promise<CreatorLlmTaskEntity>;
+  }
+
+  /**
+   * 按 id 查单条任务（前端轮询兜底用）
+   *
+   * 为什么需要：队列 job（Bull）被清理后，前端轮询 /queue/job/:id 会拿到 404，
+   * 音乐弹窗就会一直 loading。任务行是可靠的数据源（前端提交时已落库），
+   * 轮询 404 时改查行，就能拿到终态与产物。
+   */
+  async findOneById(userId: number, taskId: number): Promise<CreatorLlmTaskEntity> {
+    return this.findOneOrFail(userId, taskId);
+  }
+
+  /**
+   * 按队列 jobId 完成音乐任务行（worker 侧调用）
+   *
+   * 为什么需要（2026-11-21）：任务的产物此前**只存在 Bull job 的返回值**里，
+   * Bull job 被清理（removeOnComplete / Redis 抖动）后前端永远拿不到结果
+   * → 音乐弹窗卡在 loading。worker 完成时把结果写回任务行，
+   * 前端刷新或 404 兜底都能从行里取到产物。
+   *
+   * 关联键：前端提交后会把队列 jobId 回写进行的 request_data（attachJobId）。
+   *
+   * 幂等性（2026-11-23 修复）：白名单里**必须包含 'failed'**。
+   *   Bull 全局 defaultJobOptions.attempts=3 → 任务第 1 次失败时行会被写成 'failed'，
+   *   第 2/3 次重试成功后如果只认 running/polling/pending/queued 就**查不到这行**
+   *   → 产物永远写不回任务行（前端刷新后只能看到「失败」，真实产物丢失）。
+   *   同时过滤软删行（deleted_at IS NULL），避免把用户已删除的任务复活。
+   */
+  async completeByJobId(
+    jobId: string,
+    payload: {
+      responseData?: Record<string, unknown>;
+      resourceUrls?: string[];
+      durationMs?: number;
+      errorMessage?: string;
+      /** 远端任务 ID（ComfyUI prompt_id）：一并写进 request_data，
+       *  刷新后即使队列记录已消失，也能凭它反查 ComfyUI 产物 */
+      remoteTaskId?: string;
+    },
+  ): Promise<boolean> {
+    const row = await this.taskRepo
+      .createQueryBuilder('t')
+      .where(`t.request_data->>'jobId' = :jobId`, { jobId })
+      .andWhere(`t.status IN (:...statuses)`, {
+        // 'failed' 也允许覆盖：Bull 重试成功后要把 failed 的行改回 completed 并写入产物
+        statuses: ['running', 'polling', 'pending', 'queued', 'failed'],
+      })
+      // 软删行不复活：用户删掉的任务不该被队列回写重新「点亮」
+      .andWhere(`t.deleted_at IS NULL`)
+      .orderBy('t.id', 'DESC')
+      .getOne();
+    if (!row) return false;
+    const updateData: Partial<CreatorLlmTaskEntity> = {
+      status: payload.errorMessage ? 'failed' : 'completed',
+      error_message: payload.errorMessage || null,
+      completed_at: new Date(),
+    };
+    if (payload.responseData) {
+      updateData.response_data = payload.responseData;
+    }
+    if (payload.resourceUrls && payload.resourceUrls.length > 0) {
+      updateData.resource_urls = payload.resourceUrls;
+    }
+    if (payload.durationMs !== undefined) {
+      updateData.duration_ms = payload.durationMs;
+    }
+    if (payload.remoteTaskId) {
+      updateData.request_data = {
+        ...(row.request_data || {}),
+        remoteTaskId: payload.remoteTaskId,
+      };
+    }
+    await this.taskRepo.update(row.id, updateData as any);
+    return true;
   }
 
   async findAll(

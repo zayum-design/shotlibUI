@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Signer } from '@volcengine/openapi';
 import { sanitizeErrorMessage } from '@core/common/utils/sanitize-error.util';
+import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
 
 interface VerifySessionResult {
   bytedToken: string;
@@ -40,17 +41,23 @@ interface ListAssetsResult {
 @Injectable()
 export class VolcengineSeedanceAssetService {
   private readonly logger = new Logger(VolcengineSeedanceAssetService.name);
-  private readonly ak: string;
-  private readonly sk: string;
   private readonly region = 'cn-north-1';
   private readonly service = 'ark';
   private readonly host = 'open.volcengineapi.com';
   private readonly baseUrl = 'https://open.volcengineapi.com';
   private readonly version = '2024-01-01';
 
-  constructor() {
-    this.ak = (process.env.VOLCENGINE_AK || '').trim();
-    this.sk = (process.env.VOLCENGINE_SK || '').trim();
+  /**
+   * 火山 AK/SK(SaaS 模式感知,getter 每次现取):
+   * 有会员上下文时用该会员自备的 AK/SK(严格自备),无上下文回退 process.env。
+   * 服务是单例,禁止构造函数缓存(并发请求会串凭据)。
+   */
+  private get ak(): string {
+    return getMemberEnvValue('VOLCENGINE_AK').trim();
+  }
+
+  private get sk(): string {
+    return getMemberEnvValue('VOLCENGINE_SK').trim();
   }
 
   isEnabled(): boolean {

@@ -10,7 +10,7 @@ import { CreatorProjectDataEntity } from '../entities/creator-project-data.entit
 import { CreatorEpisodeDataEntity } from '../entities/creator-episode-data.entity';
 import { CreatorProjectEntity } from '../entities/creator-project.entity';
 import { CreateSnapshotDto } from '../dto/snapshot.dto';
-import { ProjectSyncCacheService } from '../project-sync.cache.service';
+import { ProjectSyncCacheService } from './project-sync.cache.service';
 
 /**
  * 快照管理服务

@@ -12,7 +12,7 @@ import {
   CreateAgreementDto,
   UpdateAgreementDto,
 } from '../dto/project-sync.dto';
-import { ProjectSyncCacheService } from '../project-sync.cache.service';
+import { ProjectSyncCacheService } from './project-sync.cache.service';
 
 /**
  * 用户偏好与协议服务

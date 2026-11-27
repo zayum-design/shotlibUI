@@ -54,6 +54,7 @@ export class MemberJwtGuard implements CanActivate {
       username: session.username,
       userType: 'member',
       isSuperAdmin: session.isSuperAdmin,
+      via: session.via,
       roles: session.isSuperAdmin ? ['super_admin', 'member'] : ['member'],
     };
 

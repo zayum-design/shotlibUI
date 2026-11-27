@@ -1,0 +1,211 @@
+{
+ "unet": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+   "weight_dtype": "default"
+  }
+ },
+ "clip": {
+  "class_type": "CLIPLoader",
+  "inputs": {
+   "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+   "type": "minimax",
+   "device": "default"
+  }
+ },
+ "vae": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
+  }
+ },
+ "audio_vae": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+  }
+ },
+ "lora": {
+  "class_type": "LoraLoaderModelOnly",
+  "inputs": {
+   "model": [
+    "unet",
+    0
+   ],
+   "lora_name": "pika_h3_flex_ref2va_v1_bf16.safetensors",
+   "strength_model": 1.0
+  }
+ },
+ "r2v": {
+  "class_type": "MiniMaxH3ReferenceToVideo",
+  "inputs": {
+   "clip": [
+    "clip",
+    0
+   ],
+   "vae": [
+    "vae",
+    0
+   ],
+   "audio_vae": [
+    "audio_vae",
+    0
+   ],
+   "prompt": "__PROMPT__",
+   "width": "__WIDTH__",
+   "height": "__HEIGHT__",
+   "length": "__LENGTH__",
+   "ref_image_size": "match"
+  }
+ },
+ "noise": {
+  "class_type": "RandomNoise",
+  "inputs": {
+   "noise_seed": "__SEED__"
+  }
+ },
+ "sampler_select": {
+  "class_type": "KSamplerSelect",
+  "inputs": {
+   "sampler_name": "lcm"
+  }
+ },
+ "sigmas": {
+  "class_type": "ManualSigmas",
+  "inputs": {
+   "sigmas": "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
+  }
+ },
+ "guider": {
+  "class_type": "BasicGuider",
+  "inputs": {
+   "model": [
+    "lora",
+    0
+   ],
+   "conditioning": [
+    "r2v",
+    0
+   ]
+  }
+ },
+ "sample": {
+  "class_type": "SamplerCustomAdvanced",
+  "inputs": {
+   "noise": [
+    "noise",
+    0
+   ],
+   "guider": [
+    "guider",
+    0
+   ],
+   "sampler": [
+    "sampler_select",
+    0
+   ],
+   "sigmas": [
+    "sigmas",
+    0
+   ],
+   "latent_image": [
+    "r2v",
+    1
+   ]
+  }
+ },
+ "decode": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "sample",
+    0
+   ],
+   "vae": [
+    "vae",
+    0
+   ]
+  }
+ },
+ "decode_audio": {
+  "class_type": "VAEDecodeAudio",
+  "inputs": {
+   "samples": [
+    "sample",
+    0
+   ],
+   "vae": [
+    "audio_vae",
+    0
+   ]
+  }
+ },
+ "create_video": {
+  "class_type": "CreateVideo",
+  "inputs": {
+   "images": [
+    "decode",
+    0
+   ],
+   "audio": [
+    "decode_audio",
+    0
+   ],
+   "fps": 24.0
+  }
+ },
+ "video_components": {
+  "class_type": "GetVideoComponents",
+  "inputs": {
+   "video": [
+    "create_video",
+    0
+   ]
+  }
+ },
+ "rtx_vsr": {
+  "class_type": "RTXVideoSuperResolution",
+  "inputs": {
+   "images": [
+    "video_components",
+    0
+   ],
+   "resize_type": "target dimensions",
+   "resize_type.width": "__RTX_WIDTH__",
+   "resize_type.height": "__RTX_HEIGHT__",
+   "quality": "HIGHBITRATE_HIGH",
+   "strength": 1.0,
+   "image_encoding": "8-bit RGB"
+  }
+ },
+ "create_video_out": {
+  "class_type": "CreateVideo",
+  "inputs": {
+   "images": [
+    "rtx_vsr",
+    0
+   ],
+   "audio": [
+    "video_components",
+    1
+   ],
+   "fps": [
+    "video_components",
+    2
+   ]
+  }
+ },
+ "save_video": {
+  "class_type": "SaveVideo",
+  "inputs": {
+   "video": [
+    "create_video_out",
+    0
+   ],
+   "filename_prefix": "shotlib/pika_h3_flex_r2v_4k_rt",
+   "format": "mp4",
+   "codec": "auto"
+  }
+ }
+}

@@ -143,6 +143,9 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
         [state.subStyleHint || undefined, state.artStylePromptHint || undefined],
         // 预览用途：抑制装配诊断日志，避免每次渲染刷屏
         true,
+        undefined,
+        // 「首帧进 IR」打开时首帧图占参考图1位 → 计数需与实际提交同口径
+        episode.irIncludeFirstFrame === true ? { includeFirstFrameInIr: true } : undefined,
       );
       return (refData.referenceImages || []).length;
     } catch {
@@ -182,6 +185,11 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
         '',
         cnum,
         [state.subStyleHint || undefined, state.artStylePromptHint || undefined],
+        false,
+        undefined,
+        // 「首帧进 IR」打开时参考图数组首位是首帧图 → 图片编号整体前移一位,
+        // 必须与 IR 实际输入同口径,否则弹窗里 图片N ↔ 参考图 对照错位
+        episode.irIncludeFirstFrame === true ? { includeFirstFrameInIr: true } : undefined,
       );
       // referenceImages 顺序即提交提示词 [图片N] 编号顺序(下标 N-1 = 图片N)
       setIrReferenceImages(refData.referenceImages || []);
@@ -190,11 +198,45 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
     }
   };
 
-  /** 弹窗「重新 IR 优化」:返回任务条目ID,由弹窗订阅真实终态;旧缓存重置后按钮立即改为未优化 */
+  /** 弹窗「重新 IR 优化」:返回任务条目ID,由弹窗订阅真实终态;旧缓存重置后按钮立即改为未优化
+   *  「首帧进 IR」开关随本次调用传入(片段级 episode.irIncludeFirstFrame,与弹窗 checkbox 同一事实源) */
   const handleIrReoptimize = () => {
     setIrButtonDetail((current) => (current ? { ...current, irProcessed: false } : null));
-    return useWorkflowStore.getState().retryIrTask(episode.id);
+    return useWorkflowStore.getState().retryIrTask(episode.id, {
+      includeFirstFrameInIr: episode.irIncludeFirstFrame === true,
+    });
   };
+
+  /** 「首帧进 IR」勾选变化:写回片段级开关(片段对象整体持久化,无需后端 DTO 改动) */
+  const handleIrFirstFrameChange = (checked: boolean) => {
+    updateEpisode(episode.id, { irIncludeFirstFrame: checked });
+    // 开关改变 IR 的参考图输入 → 已有产物与新输入失配 → 按钮立即回退「未优化」
+    // (与改提示词同口径:updateEpisode 会异步重置后端 IR 行,这里先本地回退避免用户误以为已优化)
+    setIrButtonDetail((current) => (current ? { ...current, irProcessed: false } : null));
+    console.log(
+      `[EpisodeShotListSection] 「首帧进IR」开关=${checked} episode=${episode.id.slice(0, 8)} title=${episode.title}`,
+    );
+  };
+
+  /**
+   * 「首帧进 IR」开关的可用性(禁用时给出真实原因,不静默吞掉):
+   * - 非 IR 模型:没有 IR 环节,开关无意义
+   * - 非「衍生片段·首帧参考」方式:参考图模式下本就没有可并入的首帧图
+   *   (首尾帧模式的首帧本就进 IR,无需开关)
+   * - 衍生片段但还没有首帧图:需先生成上一片段视频(尾帧截图)才会有
+   */
+  const firstFrameDisabledReason = useMemo(() => {
+    if (!isH3IrModel) return '当前视频模型不支持 IR 优化';
+    const isDerivativeFirstFrame =
+      episode.isDerivative === true && (episode.derivativeRefMode ?? 'first_frame') === 'first_frame';
+    if (!isDerivativeFirstFrame) {
+      return '仅「衍生片段·首帧参考」方式的首帧图可并入 IR（首尾帧模式的首帧本就进 IR）';
+    }
+    if (!episode.firstFrameImageUrl) {
+      return '该片段暂无首帧图：需先生成上一片段视频（截取尾帧）才会有';
+    }
+    return undefined;
+  }, [isH3IrModel, episode.isDerivative, episode.derivativeRefMode, episode.firstFrameImageUrl]);
 
   // 计算分镜起始时间
   const getShotStartTime = (index: number) =>
@@ -510,6 +552,9 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
         scenes={scenes}
         currentEpisodeNumber={currentEpisodeNumber}
         referenceImages={irReferenceImages}
+        includeFirstFrame={episode.irIncludeFirstFrame === true}
+        onIncludeFirstFrameChange={handleIrFirstFrameChange}
+        firstFrameDisabledReason={firstFrameDisabledReason}
       />
     </div>
   );

@@ -25,6 +25,10 @@ function getProjectId(): string | undefined {
 /**
  * 构建头像生成请求体（业务语义 body）。service 固定 2048x2048，不携带尺寸字段。
  * generateAvatarApi 与预览 triggerPreview 共用此函数。
+ *
+ * resolution：交付分辨率档位（业务语义 1k/2k/4k）。厂商按各自 model.json 的
+ * 能力声明出图——支持 4K 的出 4K，不支持的自动降级到自身最高档；
+ * 不传则走厂商默认档（非目标路径零改动）。
  */
 export function buildGenerateAvatarRequestBody(
   avatarPrompt: string,
@@ -36,6 +40,9 @@ export function buildGenerateAvatarRequestBody(
   referenceAvatarUrl?: string,
   overwriteAssetId?: string,
   styleHint?: string,
+  resolution?: string,
+  /** 画风素材子分类系统提示词（头像段）：后端拼在角色描述之后、画风片段之前 */
+  styleSystemPrompt?: string,
 ): any {
   return {
     avatarPrompt,
@@ -50,6 +57,14 @@ export function buildGenerateAvatarRequestBody(
     overwriteAssetId,
     // 画风提示词（纯风格词）：后端拼在模板段之后、角色描述之前
     styleHint,
+    // 交付分辨率档位（4k）
+    resolution,
+    // 头像恒为 1:1（正方形大头照）：与后端一致，预览体与真实提交同口径。
+    // ⚠️ 不声明的话，厂商层在「清空宽高改走画幅基准表」的分支里会回落默认 16:9
+    //   ⇒ 单独生成的头像出成横图（批量 1:1 / 单个 16:9 的根因）。
+    aspectRatio: '1:1',
+    // 画风素材子分类系统提示词（头像段：画风相关的头饰/耳饰/帽冠）
+    styleSystemPrompt,
   };
 }
 
@@ -67,6 +82,10 @@ export function buildGenerateCharacterViewsRequestBody(
   async?: boolean,
   episodeNumber?: number,
   styleHint?: string,
+  /** 画风素材子分类系统提示词（形象照多视图段） */
+  styleSystemPrompt?: string,
+  /** 交付分辨率档位（业务语义 2k/4k）：厂商按能力声明出图，不支持的自动降级 */
+  resolution?: string,
 ): any {
   return {
     model,
@@ -80,6 +99,10 @@ export function buildGenerateCharacterViewsRequestBody(
     episodeNumber,
     // 画风提示词（纯风格词）：后端拼在模板段之后、角色描述之前
     styleHint,
+    // 画风素材子分类系统提示词（形象照多视图段：年代服饰/鞋履/手上饰物）
+    styleSystemPrompt,
+    // 交付分辨率档位（2k/4k）
+    resolution,
   };
 }
 
@@ -98,6 +121,10 @@ export function buildRegenerateViewRequestBody(
   overwriteAssetId?: string,
   styleHint?: string,
   imagePrompt?: string,
+  /** 画风素材子分类系统提示词（形象照多视图段） */
+  styleSystemPrompt?: string,
+  /** 交付分辨率档位（业务语义 2k/4k） */
+  resolution?: string,
 ): any {
   return {
     index,
@@ -116,6 +143,10 @@ export function buildRegenerateViewRequestBody(
     // 用户描述（槽位 prompt）：此前完全没传 ⇒ 重生成只剩「模板 + globalPrompt」，
     // 角色外观/服装信息全丢
     imagePrompt,
+    // 画风素材子分类系统提示词（形象照多视图段）
+    styleSystemPrompt,
+    // 交付分辨率档位（2k/4k）
+    resolution,
   };
 }
 
@@ -184,12 +215,16 @@ export async function generateAvatarApi(
   referenceAvatarUrl?: string,
   overwriteAssetId?: string,
   styleHint?: string,
+  /** 交付分辨率档位（业务语义 2k/4k） */
+  resolution?: string,
+  /** 画风素材子分类系统提示词（头像段） */
+  styleSystemPrompt?: string,
 ): Promise<ApiResponse<GenerateAvatarResponse>> {
   const url = buildUrl(API_ENDPOINTS.CHARACTER_AVATAR, { id: characterId });
 
   return apiRequest<ApiResponse<GenerateAvatarResponse>>(url, {
     method: 'POST',
-    body: buildGenerateAvatarRequestBody(avatarPrompt, model, globalPrompt, preview, async, episodeNumber, referenceAvatarUrl, overwriteAssetId, styleHint),
+    body: buildGenerateAvatarRequestBody(avatarPrompt, model, globalPrompt, preview, async, episodeNumber, referenceAvatarUrl, overwriteAssetId, styleHint, resolution, styleSystemPrompt),
     timeout,
   });
 }
@@ -225,12 +260,16 @@ export async function generateCharacterViewsApi(
   async?: boolean,
   episodeNumber?: number,
   styleHint?: string,
+  /** 画风素材子分类系统提示词（形象照多视图段） */
+  styleSystemPrompt?: string,
+  /** 交付分辨率档位（业务语义 2k/4k） */
+  resolution?: string,
 ): Promise<ApiResponse<GenerateCharacterViewsResponse>> {
   const url = buildUrl(API_ENDPOINTS.CHARACTER_VIEWS, { id: characterId });
 
   return apiRequest<ApiResponse<GenerateCharacterViewsResponse>>(url, {
     method: 'POST',
-    body: buildGenerateCharacterViewsRequestBody(model, referenceAvatarUrl, globalPrompt, imagePrompt, aspectRatio, preview, async, episodeNumber, styleHint),
+    body: buildGenerateCharacterViewsRequestBody(model, referenceAvatarUrl, globalPrompt, imagePrompt, aspectRatio, preview, async, episodeNumber, styleHint, styleSystemPrompt, resolution),
     timeout,
   });
 }
@@ -263,6 +302,10 @@ export async function regenerateViewApi(
   overwriteAssetId?: string,
   styleHint?: string,
   imagePrompt?: string,
+  /** 画风素材子分类系统提示词（形象照多视图段） */
+  styleSystemPrompt?: string,
+  /** 交付分辨率档位（业务语义 2k/4k） */
+  resolution?: string,
 ): Promise<ApiResponse<RegenerateViewResponse>> {
   const url = buildUrl(API_ENDPOINTS.CHARACTER_VIEW_REGENERATE, {
     characterId,
@@ -271,7 +314,7 @@ export async function regenerateViewApi(
 
   return apiRequest<ApiResponse<RegenerateViewResponse>>(url, {
     method: 'POST',
-    body: buildRegenerateViewRequestBody(index, model, globalPrompt, aspectRatio, preview, async, episodeNumber, overwriteAssetId, styleHint, imagePrompt),
+    body: buildRegenerateViewRequestBody(index, model, globalPrompt, aspectRatio, preview, async, episodeNumber, overwriteAssetId, styleHint, imagePrompt, styleSystemPrompt, resolution),
   });
 }
 
@@ -301,6 +344,8 @@ export async function expandCharacterViewApi(
   async?: boolean,
   // 关键修复：扩图产物属于项目级资产（episode_number=0），跨集统一
   episodeNumber: number = 0,
+  /** 交付分辨率档位（业务语义 1k/2k/4k）：厂商按能力声明出图，不支持的自动降级 */
+  resolution?: string,
 ): Promise<ApiResponse<ExpandCharacterViewResponse>> {
   const url = buildUrl(API_ENDPOINTS.CHARACTER_EXPAND_VIEW, { id: characterId });
 
@@ -318,7 +363,11 @@ export interface GenerateCharacterPortraitRequest {
   globalPrompt?: string;
   /** 画风提示词（纯风格词）：后端拼在模板段之后、角色描述之前 */
   styleHint?: string;
+  /** 画风素材子分类系统提示词（形象照多视图段：年代服饰/鞋履/手上饰物） */
+  styleSystemPrompt?: string;
   aspectRatio?: string;
+  /** 交付分辨率档位（业务语义 1k/2k/4k）：厂商按能力声明出图，不支持的自动降级 */
+  resolution?: string;
   preview?: boolean;
   async?: boolean;
   /** 重新生成时携带旧资产 ID：新图覆盖写回同一存储地址（不产生新 URL） */

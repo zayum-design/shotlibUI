@@ -143,6 +143,14 @@ export class ModelItem {
   reasoning?: boolean;
 
   @ApiProperty({
+    example: 72000,
+    description:
+      '单次调用的「正文」输出预算（token）= variant.maxOutputTokens − 推理变体的 config.reasoningTokenBuffer；片段生成据此决定每批节拍数，未配置时为 undefined',
+    required: false,
+  })
+  outputTokenBudget?: number;
+
+  @ApiProperty({
     example: 3600000,
     description:
       '该模型单次请求的最小时长预算（毫秒，model.json variant.requestTimeoutMs）：慢速模型（如本机 oMLX 推理）不被默认超时提前掐断；前端据此放大该模型的请求超时',

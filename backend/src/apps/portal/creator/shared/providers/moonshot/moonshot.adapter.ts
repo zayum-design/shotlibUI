@@ -39,7 +39,6 @@ export class MoonshotAdapter extends BaseAdapter {
     baseUrl: 'https://api.moonshot.cn/v1',
   };
 
-  private apiKey: string = '';
   private variantBaseUrlMap = new Map<string, string>();
   // 变体级强制参数（来自 model.json variant.parameters，如 kimi 仅允许 temperature=1）
   private variantParametersMap = new Map<string, Record<string, any>>();
@@ -61,8 +60,6 @@ export class MoonshotAdapter extends BaseAdapter {
   }
 
   protected async doInitialize(): Promise<void> {
-    this.apiKey = this.getApiKey();
-
     const configPath = path.resolve(__dirname, 'model.json');
     if (fs.existsSync(configPath)) {
       const modelConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
@@ -103,14 +100,14 @@ export class MoonshotAdapter extends BaseAdapter {
       this.config.apiDocUrl = firstVariant?.apiDocUrl || this.config.apiDocUrl;
     }
 
-    if (!this.apiKey) {
+    if (this.disableIfNoEnvApiKey()) {
       this.logger.warn('[MoonshotAdapter] API密钥未配置');
-      this.config.enabled = false;
     }
   }
 
   async healthCheck(): Promise<HealthStatus> {
-    if (!this.config.enabled || !this.apiKey) return HealthStatus.UNHEALTHY;
+    if (!this.config.enabled || !this.hasApiKeyForHealthCheck())
+      return HealthStatus.UNHEALTHY;
     return HealthStatus.HEALTHY;
   }
 

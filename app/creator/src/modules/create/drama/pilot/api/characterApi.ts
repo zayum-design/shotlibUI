@@ -16,6 +16,11 @@ export interface GenerateAvatarBody {
   globalPrompt?: string;
   /** 画风提示词（纯风格词）：后端拼在模板段之后、角色描述之前 */
   styleHint?: string;
+  /**
+   * 画风素材子分类系统提示词（头像/形象照多视图/场景/道具 各自独立的一段）：
+   * 由后端 GET /api/creator/script/art-style-hints 派生，pilot 与 creator 共用同一端点。
+   */
+  styleSystemPrompt?: string;
   /** 参考头像 URL（年龄阶段拆分角色跨阶段参考用） */
   referenceAvatarUrl?: string;
   /** 角色头像属于项目级资产（episode_number=0），跨集统一 */
@@ -54,6 +59,11 @@ export interface GenerateCharacterViewsBody {
   globalPrompt?: string;
   /** 画风提示词（纯风格词）：后端拼在模板段之后、角色描述之前 */
   styleHint?: string;
+  /**
+   * 画风素材子分类系统提示词（头像/形象照多视图/场景/道具 各自独立的一段）：
+   * 由后端 GET /api/creator/script/art-style-hints 派生，pilot 与 creator 共用同一端点。
+   */
+  styleSystemPrompt?: string;
   imagePrompt?: string;
   /** 尺寸业务语义直传（厂商层解析 size），如 '16:9' */
   aspectRatio?: string;
@@ -94,6 +104,11 @@ export interface GenerateCharacterPortraitBody {
   globalPrompt?: string;
   /** 画风提示词（纯风格词）：后端拼在模板段之后、角色描述之前 */
   styleHint?: string;
+  /**
+   * 画风素材子分类系统提示词（头像/形象照多视图/场景/道具 各自独立的一段）：
+   * 由后端 GET /api/creator/script/art-style-hints 派生，pilot 与 creator 共用同一端点。
+   */
+  styleSystemPrompt?: string;
   aspectRatio?: string;
   episodeNumber?: number;
   projectId?: string;

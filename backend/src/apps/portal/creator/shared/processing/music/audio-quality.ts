@@ -341,11 +341,11 @@ export async function trimAudioTail(
 }
 
 /**
- * 响度归一化（EBU R128 → -18 LUFS，峰值 -1.5dBTP）
+ * 响度归一化（EBU R128 → -14 LUFS，峰值 -1.0dBTP）
  *
  * 为什么需要：ACE-Step 的输出电平很不稳定（实测同一台机器上从 -17dB 到 -55dB 都有）。
  * 电平过低时人耳会把底噪放大成"刺耳的沙沙声"，听感极差；影视配乐必须落在
- * 可听的响度区间。用 ffmpeg loudnorm 单遍动态归一化，输出电平统一且不削顶。
+ * 可听的响度区间。用 ffmpeg loudnorm 单遍动态归一化，输出电平统一且不削顶（目标对齐官方 loud ≈ -14.5dB）。
  *
  * @param filePath 输入文件
  * @param outPath 输出文件（与输入同目录的 .norm.<ext>）
@@ -365,7 +365,7 @@ export async function normalizeAudioLoudness(
       [
         '-y', '-v', 'error',
         '-i', filePath,
-        '-af', 'loudnorm=I=-18:TP=-1.5:LRA=11',
+        '-af', 'loudnorm=I=-14:TP=-1.0:LRA=11',
         outPath,
       ],
       { timeout: 240000 },

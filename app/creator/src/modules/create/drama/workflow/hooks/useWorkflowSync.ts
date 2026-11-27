@@ -7,15 +7,13 @@ import {
   syncWorkflowToCloudApi,
   exportWorkflowZipApi,
 } from '@/modules/create/drama/workflow/api/workflowApi';
-import { getEpisodeDataKey, getEpisodeAssetsKey, getScriptAssetKey } from '@/modules/create/drama/workflow/utils/workflowUtils';
+import { getEpisodeAssetsKey, getScriptAssetKey } from '@/modules/create/drama/workflow/utils/workflowUtils';
 import { userStorage } from '@/shared/utils/userScopedStorage';
-import { idbStorage } from '@/shared/utils/indexedDbStorage';
 import { loadEpisodeDataFromStorage } from '@/modules/create/drama/workflow/stores/workflowStore.storage';
 import {
   exportMinimaxH3IrApi,
   type IrExportRow,
 } from '@/modules/create/drama/workflow/api/episodeApi';
-import { extractDramaAssets, saveGeneratedAssets } from '@/shared/utils/generatedAssetsHistory';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { buildUrl } from '@/shared/config/api';
 import { message } from '../../../../../shared/utils/message';
@@ -630,85 +628,12 @@ export function useWorkflowSync(projectId: string | undefined) {
     [projectId],
   );
 
-  // 将后端返回的云端 workflowData 应用到本地状态
-  const applyCloudWorkflowData = useCallback(
-    (
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      data: any,
-      setEpisodeList: (list: number[]) => void,
-      setEpisodeIdMap: (map: Record<number, string>) => void,
-      setCurrentEpisode: (ep: number) => void,
-    ) => {
-      if (!data) return;
-      if (data.version === 2 && data.projectAssets) {
-        useWorkflowStore.setState((prev) => ({
-          ...data.projectAssets,
-          ...data.currentEpisodeData,
-          characters: data.projectAssets.characters ?? prev.characters ?? [],
-          scenes: data.projectAssets.scenes ?? prev.scenes ?? [],
-          episodes: data.currentEpisodeData?.episodes ?? prev.episodes ?? [],
-          skills: data.projectAssets.skills ?? prev.skills ?? ['character', 'scene', 'dialogue', 'plot'],
-          textModels: data.projectAssets.textModels ?? prev.textModels,
-          imageModels: data.projectAssets.imageModels ?? prev.imageModels,
-          videoModels: data.projectAssets.videoModels ?? prev.videoModels,
-          voiceModels: data.projectAssets.voiceModels ?? prev.voiceModels,
-          audioAssets: data.projectAssets.audioAssets ?? prev.audioAssets ?? [],
-          musicPrompts: data.projectAssets.musicPrompts ?? prev.musicPrompts ?? { styleAxis: '', items: [] },
-        }));
-        if (data.episodeList && Array.isArray(data.episodeList)) {
-          setEpisodeList(data.episodeList);
-        }
-        if (data.episodeIdMap && typeof data.episodeIdMap === 'object') {
-          setEpisodeIdMap(data.episodeIdMap);
-        }
-        if (data.currentEpisode && typeof data.currentEpisode === 'number') {
-          setCurrentEpisode(data.currentEpisode);
-        }
-        if (data.episodesData && typeof data.episodesData === 'object') {
-          for (const [epNumStr, epData] of Object.entries(data.episodesData)) {
-            const epNum = Number(epNumStr);
-            if (!isNaN(epNum) && epData) {
-              try {
-                const epKey = getEpisodeDataKey(projectId!, epNum);
-                // 双写：idb 主缓存 + localStorage 降级（localStorage 配额满不视为失败）
-                // 本回调保持同步签名，idb 写用 .catch 兜住，避免浮起 unhandled rejection
-                idbStorage.setItem(epKey, epData).catch((e) => {
-                  console.warn(`[云端同步] 恢复第${epNum}集数据到 IndexedDB 失败:`, e);
-                });
-                try {
-                  userStorage.setItem(epKey, JSON.stringify(epData));
-                } catch (e) {
-                  console.warn(`[云端同步] 恢复第${epNum}集数据到 localStorage 失败(配额):`, e);
-                }
-              } catch (e) {
-                console.warn(`[云端同步] 恢复第${epNum}集数据到缓存失败:`, e);
-              }
-            }
-          }
-        }
-      } else {
-        useWorkflowStore.setState((prev) => ({
-          ...data,
-          characters: data.characters ?? prev.characters ?? [],
-          scenes: data.scenes ?? prev.scenes ?? [],
-          episodes: data.episodes ?? prev.episodes ?? [],
-          skills: data.skills ?? prev.skills ?? ['character', 'scene', 'dialogue', 'plot'],
-          textModels: data.textModels ?? prev.textModels,
-          imageModels: data.imageModels ?? prev.imageModels,
-          videoModels: data.videoModels ?? prev.videoModels,
-          voiceModels: data.voiceModels ?? prev.voiceModels,
-          audioAssets: data.audioAssets ?? prev.audioAssets ?? [],
-          musicPrompts: data.musicPrompts ?? prev.musicPrompts ?? { styleAxis: '', items: [] },
-        }));
-      }
-      const assets = extractDramaAssets(data, projectId!);
-      if (assets.length > 0) {
-        saveGeneratedAssets(assets);
-        console.log(`已保存 ${assets.length} 条 Drama 生成资产到本地历史记录`);
-      }
-    },
-    [projectId],
-  );
+  // 注（2026-11-23）：原先放在本文件里的「项目切换判定」（applyCloudWorkflowData +
+  // lastAppliedProjectRef）已删除 —— 该函数**全仓没有任何调用方**，判定在生产路径上
+  // 一次都不执行，等于没修。判定已下沉到真正的载入点：
+  // - pages/WorkflowPage.tsx（缓存载入 / 服务端载入）
+  // - hooks/useEpisodeManager.ts（buildSetStateFromLoadResult）
+  // 公共判定与取值函数见 stores/workflowStore.ownership.ts。
 
   // 下载数据（直接导出 zip，不再先同步到 OSS）
   const handleDownloadData = useCallback(
@@ -750,7 +675,6 @@ export function useWorkflowSync(projectId: string | undefined) {
   return {
     isSyncing,
     buildCompleteProjectData,
-    applyCloudWorkflowData,
     handleDownloadData,
   };
 }

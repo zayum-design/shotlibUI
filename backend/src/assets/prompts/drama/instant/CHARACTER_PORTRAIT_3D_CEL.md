@@ -15,5 +15,6 @@
 着装要求：人物必须穿着完整、得体且符合角色设定的服装——包括上衣、裤子/裙子/下装与鞋履，服装覆盖身体躯干与四肢。
 
 画面规范：统一光影、比例，三视图等高排列，间距均匀，纯浅灰或纯白无缝背景，无场景、无环境元素、无文字、无水印、无 UI 元素。
+画质要求：超高清 4K 画质，高细节密度，边缘清晰锐利，纹理精细自然，服装与配饰的褶皱与材质细节清晰可辨。
 
 负面提示词（Negative Prompt）：half body, cropped, missing feet, cut off legs, nude, naked, no pants, no clothes, missing clothes, exposed body, underwear only, bare chest, bare legs, bare buttocks, topless, bottomless, undressed, revealing clothes, ripped clothes, torn outfit, photorealistic, realistic photo, flat 2d illustration, line art, hand drawn, watercolor, heavy black outline, thick solid outline

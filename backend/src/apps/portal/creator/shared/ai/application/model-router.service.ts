@@ -1,6 +1,12 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { UnifiedModelRequest } from '@/shared/ai/domain/types/unified-request.type';
 import {
+  currentMemberId,
+  getMemberEnvValue,
+  isSaasMode,
+} from '@/shared/member-env/member-env.context';
+import { isMemberEnvKey } from '@/shared/member-env/member-env.keys';
+import {
   UnifiedModelResponse,
   ModelHealthDetail,
 } from '@/shared/ai/domain/types/unified-response.type';
@@ -49,6 +55,40 @@ export class ModelRouterService implements OnModuleInit {
 
   onModuleInit() {
     this.logger.log('[ModelRouter] 模型路由服务已初始化');
+  }
+
+  // -----------------------------------------------------------------------
+  // SaaS 会员个人配置支持(2026-11-26)
+  //
+  // 严格自备:会员上下文下,apiKeyEnv 在白名单且取值为空 → 该模型对该会员不可用,
+  // 直接抛明确错误引导填写(不静默兜底、不计熔断)。非 SaaS / 无会员上下文时
+  // 本节所有分支短路,行为与改造前逐字节一致。
+  // -----------------------------------------------------------------------
+
+  /** 当前请求是否处于「会员作用域」(SaaS 模式 + 有会员上下文) */
+  private isMemberScoped(): boolean {
+    return isSaasMode() && currentMemberId() !== null;
+  }
+
+  /**
+   * SaaS 凭证闸门:会员上下文下该模型的 Key 未配置 → 返回引导文案;其余恒 null
+   * (非 SaaS 模式、无会员上下文、键不在白名单(如 comfyui 的系统地址键对
+   * 定时器场景)时都不拦截)
+   */
+  private missingMemberCredential(config: { apiKeyEnv?: string }): string | null {
+    if (!this.isMemberScoped()) return null;
+    const env = config.apiKeyEnv;
+    if (!env || !isMemberEnvKey(env)) return null;
+    if (getMemberEnvValue(env)) return null;
+    return `${env} 未配置,请在右上角「设定」中填写你自己的 Key`;
+  }
+
+  /**
+   * 熔断键:SaaS 下按会员隔离(一个会员的坏 Key 不能把模型熔断给所有人)
+   */
+  private circuitKey(modelId: string): string {
+    if (!this.isMemberScoped()) return modelId;
+    return `${modelId}@u${currentMemberId()}`;
   }
 
   /**
@@ -105,6 +145,17 @@ export class ModelRouterService implements OnModuleInit {
       }
     }
 
+    // 主模型声明「不参与静默兜底」(model.json variant.fallback=false,如自建/本地推理模型)
+    // 时,失败直接抛出真实错误,不静默改派到其他模型——用户显式选择这类模型,出错应明确可见,
+    // 而不是被无感知替换成另一个模型(生产现象:自建模型远端未起,被兜底到 deepseek,用户困惑)。
+    const primaryVariant = this.modelConfigService.findVariant(modelId);
+    if (primaryVariant && primaryVariant.fallback === false) {
+      this.logger.warn(
+        `[ModelRouter] 主模型 ${modelId} 声明 fallback:false,失败不兜底,直接抛出: ${lastError?.message}`,
+      );
+      throw lastError;
+    }
+
     // 2. Fallback 逻辑
     const fallbackIds =
       request.options?.fallbackModelIds ||
@@ -159,6 +210,18 @@ export class ModelRouterService implements OnModuleInit {
       throw new ModelNotFoundException(request.modelId);
     }
 
+    // SaaS 凭证闸门:严格自备,缺 Key 直接明确报错(不兜底/不计熔断)
+    const missingCredential = this.missingMemberCredential(adapter.config);
+    if (missingCredential) {
+      throw new ModelException(
+        missingCredential,
+        'MEMBER_TOKEN_MISSING',
+        400,
+        false,
+        { modelId: request.modelId },
+      );
+    }
+
     if (!adapter.submit) {
       throw new ModelUnavailableException(
         request.modelId,
@@ -166,8 +229,9 @@ export class ModelRouterService implements OnModuleInit {
       );
     }
 
-    // 检查熔断器
-    if (!this.circuitBreaker.canExecute(request.modelId)) {
+    // 检查熔断器(SaaS 下按会员隔离)
+    const circuitId = this.circuitKey(request.modelId);
+    if (!this.circuitBreaker.canExecute(circuitId)) {
       throw new ModelUnavailableException(
         request.modelId,
         '模型服务暂时过载，请稍后重试',
@@ -177,16 +241,21 @@ export class ModelRouterService implements OnModuleInit {
     const startTime = Date.now();
     try {
       const response = await adapter.submit(request);
-      this.circuitBreaker.recordSuccess(request.modelId);
-      this.healthMonitor.recordSuccess(request.modelId);
+      this.circuitBreaker.recordSuccess(circuitId);
+      if (!this.isMemberScoped()) {
+        this.healthMonitor.recordSuccess(request.modelId);
+      }
       return response;
     } catch (error) {
       // 仅临时性故障（retryable=true，如 5xx/429/超时）计入熔断与健康降级；
       // 内容审核/参数错误等业务错误（retryable=false，如首尾帧图含真实人物）直接抛出真实根因，
       // 否则熔断器打开后所有重试都会返回"模型服务暂时过载"，掩盖真实失败原因
       if (!(error instanceof ModelException) || error.retryable) {
-        this.circuitBreaker.recordFailure(request.modelId);
-        this.healthMonitor.recordFailure(request.modelId, error.message);
+        this.circuitBreaker.recordFailure(circuitId);
+        // SaaS 会员作用域下不做全局健康降级:会员侧 Key 错误不代表模型不可用
+        if (!this.isMemberScoped()) {
+          this.healthMonitor.recordFailure(request.modelId, error.message);
+        }
       }
       throw error;
     }
@@ -266,12 +335,19 @@ export class ModelRouterService implements OnModuleInit {
       // 避免重复（如果变体和主ID都注册了）
       if (result.some((r) => r.modelId === modelId)) continue;
 
+      // SaaS 会员作用域:enabled 按「该会员凭证是否齐备」判定,不掺全局健康状态
+      // (其他会员的失败会让全局 UNHEALTHY,但不应影响本会员的可用列表);
+      // 非会员作用域保持原口径(config.enabled && isHealthy)
+      const enabled = this.isMemberScoped()
+        ? config.enabled && this.missingMemberCredential(config) === null
+        : config.enabled && this.healthMonitor.isHealthy(modelId);
+
       result.push({
         modelId,
         modelName: config.modelName,
         modelType: config.modelType,
         capabilities: config.capabilities,
-        enabled: config.enabled && this.healthMonitor.isHealthy(modelId),
+        enabled,
       });
     }
 
@@ -297,6 +373,18 @@ export class ModelRouterService implements OnModuleInit {
       throw new ModelNotFoundException(modelId);
     }
 
+    // SaaS 凭证闸门:严格自备,缺 Key 直接明确报错(不兜底/不计熔断)
+    const missingCredential = this.missingMemberCredential(adapter.config);
+    if (missingCredential) {
+      throw new ModelException(
+        missingCredential,
+        'MEMBER_TOKEN_MISSING',
+        400,
+        false,
+        { modelId },
+      );
+    }
+
     // 检查适配器是否启用
     if (!adapter.config.enabled) {
       throw new ModelUnavailableException(
@@ -305,8 +393,9 @@ export class ModelRouterService implements OnModuleInit {
       );
     }
 
-    // 检查熔断器
-    if (!this.circuitBreaker.canExecute(modelId)) {
+    // 检查熔断器(SaaS 下按会员隔离:一个会员的坏 Key 不把模型熔断给所有人)
+    const circuitId = this.circuitKey(modelId);
+    if (!this.circuitBreaker.canExecute(circuitId)) {
       throw new ModelUnavailableException(
         modelId,
         '模型服务暂时过载，请稍后重试',
@@ -322,14 +411,19 @@ export class ModelRouterService implements OnModuleInit {
     const startTime = Date.now();
     try {
       const response = await adapter.process(request);
-      this.circuitBreaker.recordSuccess(modelId);
-      this.healthMonitor.recordSuccess(modelId);
-      this.healthMonitor.recordLatency(modelId, Date.now() - startTime);
+      this.circuitBreaker.recordSuccess(circuitId);
+      if (!this.isMemberScoped()) {
+        this.healthMonitor.recordSuccess(modelId);
+        this.healthMonitor.recordLatency(modelId, Date.now() - startTime);
+      }
       return response;
     } catch (error) {
       if (!(error instanceof ModelException) || error.retryable) {
-        this.circuitBreaker.recordFailure(modelId);
-        this.healthMonitor.recordFailure(modelId, error.message);
+        this.circuitBreaker.recordFailure(circuitId);
+        // SaaS 会员作用域下不做全局健康降级:会员侧 Key 错误不代表模型不可用
+        if (!this.isMemberScoped()) {
+          this.healthMonitor.recordFailure(modelId, error.message);
+        }
       }
       throw error;
     }
@@ -385,6 +479,8 @@ export class ModelRouterService implements OnModuleInit {
       if (modelId === originalModelId) continue;
       if (reg.adapter.config.modelType !== taskType) continue;
       if (!reg.adapter.config.enabled) continue;
+      // SaaS:缺凭证的候选不参与静默兜底(兜底过去也会被闸门拦下,提前排除更省一次尝试)
+      if (this.missingMemberCredential(reg.adapter.config)) continue;
       if (!this.healthMonitor.isHealthy(modelId)) continue;
 
       // 启用范围约束:不在 model.json enabled 集合中的模型不参与兜底

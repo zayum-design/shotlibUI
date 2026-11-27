@@ -81,7 +81,12 @@ export function createPropSlice(set: SetFn, get: GetFn) {
 
       const numImages = PROP_NUM_IMAGES; // 道具固定生成 1 张（默认单图，避免多余计费）
 
-      const fullPrompt = buildPropFullPrompt(prop, artStylePromptHint);
+      // 画风素材子分类系统提示词（道具段：符合年代的产物）
+      const fullPrompt = buildPropFullPrompt(
+        prop,
+        artStylePromptHint,
+        get().artStyleSystemPrompts?.prop || undefined,
+      );
       // 道具与场景同为无人物物体：globalPrompt 对齐场景用 sceneStylePrompt（纯色调/光影/质感，禁人物），
       // 原实现传 undefined 导致道具脱离全片风格（2026-10-22 用户测试反馈）
       const propGlobalPrompt = era?.sceneStylePrompt || undefined;
@@ -130,6 +135,8 @@ export function createPropSlice(set: SetFn, get: GetFn) {
             undefined,
             undefined,
             true, // 异步:入队即返 jobId,轮询取图,根治 180s 超时判死
+            undefined,
+            get().imageResolutionTier, // 交付分辨率档位（2k/4k）
           );
 
           if (!response.success) {
@@ -259,7 +266,12 @@ export function createPropSlice(set: SetFn, get: GetFn) {
       const { artStylePromptHint, imageModels, era } = get();
       if (!prop) return;
 
-      const fullPrompt = buildPropFullPrompt(prop, artStylePromptHint);
+      // 画风素材子分类系统提示词（道具段：符合年代的产物）
+      const fullPrompt = buildPropFullPrompt(
+        prop,
+        artStylePromptHint,
+        get().artStyleSystemPrompts?.prop || undefined,
+      );
       // 与 generatePropImages 同源：globalPrompt 用 sceneStylePrompt（无人物风格，对齐场景图）
       const propGlobalPrompt = era?.sceneStylePrompt || undefined;
       const aspectRatio = get().sceneImageAspectRatio || getCurrentProjectAspectRatio();
@@ -304,6 +316,7 @@ export function createPropSlice(set: SetFn, get: GetFn) {
             undefined,
             true, // 异步:入队即返 jobId,轮询取图,根治 180s 超时判死
             prop.imageAssetIds?.[index],
+            get().imageResolutionTier, // 交付分辨率档位（2k/4k）
           );
 
           if (!response.success) {

@@ -1183,7 +1183,8 @@ export function useWorkflowImport(options: UseWorkflowImportOptions) {
         // 内存中在跑的队列循环一并停止（令牌失效，旧循环下个检查点退出）
         useWorkflowStore.getState().stopBatchVideoQueue();
         try {
-          const queuePrefix = `shotlib:batch-video-queue:${projectId}:`;
+          // 登录隔离：与 batchVideoQueue.storageKey 同口径，只清当前用户前缀下的队列
+          const queuePrefix = `${userStorage.getUserPrefix()}shotlib:batch-video-queue:${projectId}:`;
           for (let i = localStorage.length - 1; i >= 0; i--) {
             const key = localStorage.key(i);
             if (key && key.startsWith(queuePrefix)) {

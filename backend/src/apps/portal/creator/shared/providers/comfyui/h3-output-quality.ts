@@ -233,6 +233,17 @@ function consumeGroundedRegion(
 }
 
 /**
+ * 内心独白/非剧情旁白的声源标记片段(不含捕获与边界)。
+ * 与 off-screen/unseen 声源等价(都是「不会与可见角色口型同步」的安全标记),
+ * 且更进一步:non-diegetic = 不在剧情世界里,天然无口型、不占环境声源。
+ * 官方与本项目护栏(overlay-voiceover-guard.md 规则7)都写 non-diegetic narration / inner voice。
+ * 注意:不含裸 narrator/narration —— 那可能是「unseen narrator」(外部画外音),由 unseenVoice 覆盖。
+ */
+const NARRATION_MARKER_SRC =
+  'non-diegetic[\\s\\S]{0,40}?(?:narration|voice|narrator)' +
+  '|(?:inner|internal)[\\s\\S]{0,20}?(?:voice|monologue|thoughts?|narration)';
+
+/**
  * 模型输出的 <d> 之前是否带了画外音声源标记
  * (grounded 放行路径专用:源文把这段标成画外音时,模型必须按画外音写,
  *  否则可见角色会替画外音开口 → 口型代说)。
@@ -241,19 +252,111 @@ function hasOffscreenMarkerBefore(text: string, tagStart: number): boolean {
   const before = text.slice(Math.max(0, tagStart - 240), tagStart);
   return (
     /in an off-screen voice(?:over)?/i.test(before) ||
-    /\b(?:unseen|off-screen|offscreen|unshown)\b[\s\S]{0,60}?\b(?:voice|announcer|speaker|narrator)\b/i.test(before)
+    /\b(?:unseen|off-screen|offscreen|unshown)\b[\s\S]{0,60}?\b(?:voice|announcer|speaker|narrator)\b/i.test(before) ||
+    new RegExp(`\\b(?:${NARRATION_MARKER_SRC})\\b`, 'i').test(before)
   );
 }
 
+/**
+ * 段标题正则:兼容**装饰型段头**(2026-11-22 复审 MEDIUM-2)
+ *
+ * 背景:`validateH3SkillOutput` 用子串匹配 `t.includes('overall_soundscape:')`,
+ * 而 `section()` 用行首锚定 `^overall_soundscape:` —— 两门严格度不一致时,
+ * `### **overall_soundscape:**` 这类带装饰的段头**过得了字段门、取不到段**,
+ * 于是新门拒收并报「缺少实质环境音」(段其实存在),报错把排障引向错方向。
+ * 且现役 direct 路径**没有自愈器**(自愈只在 brief 的 degraded 分支调用),
+ * 命中即 3 轮重试后 IR 硬失败。
+ *
+ * 口径与自愈器一致(`openh3-client.ts` 的 `rescueOpenH3RejectedWritten` 第 2 项
+ * 专门去 `### **x:**` 装饰):段头允许 `###`/`**` 装饰。
+ */
+function sectionHeaderPattern(name: string): string {
+  return `^[ \\t]*(?:#{1,6}[ \\t]*)?(?:\\*\\*)?[ \\t]*${name}[ \\t]*:(?:\\*\\*)?[ \\t]*\\n?`;
+}
+
 function section(text: string, name: string, nextName?: string): string {
-  // 同时兼容「name:\n内容」与「name: 同行内容」两种形态
-  const startMatch = text.match(new RegExp(`^${name}:\\s*`, 'm'));
+  // 同时兼容「name:\n内容」与「name: 同行内容」两种形态,以及装饰型段头
+  const startMatch = text.match(new RegExp(sectionHeaderPattern(name), 'm'));
   if (!startMatch || startMatch.index === undefined) return '';
   const start = startMatch.index + startMatch[0].length;
   if (!nextName) return text.slice(start).trim();
   const rest = text.slice(start);
-  const endMatch = rest.match(new RegExp(`^${nextName}:`, 'm'));
+  const endMatch = rest.match(new RegExp(sectionHeaderPattern(nextName), 'm'));
   return (endMatch && endMatch.index !== undefined ? rest.slice(0, endMatch.index) : rest).trim();
+}
+
+/**
+ * 取「本项目六段结构里最后一段」(non_diegetic_music)的正文,只取**首段**。
+ *
+ * 背景(2026-11-21):H3 模型的 non_diegetic_music 段之后常跟一段「尾声废话」
+ * (「The video maintains a consistent visual style throughout...」)。旧写法
+ * `section(text, 'non_diegetic_music')` 不传 nextName → 取到**文末**,尾声被并进
+ * 该段 → `music.trim() === 'N/A'` 判定失效(实测 23 条 dev / 4 条 stable 产物),
+ * 配乐语义冲突门(musicContradiction)因此走错分支:该拒的放行、该放的拒。
+ *
+ * 口径与自愈器一致(rescueOpenH3RejectedWritten 第 6 项「non_diegetic_music 段
+ * 只保留首段」):空行分段,取第一段。
+ */
+function sectionFirstParagraph(text: string, name: string): string {
+  const full = section(text, name);
+  if (!full) return '';
+  const paraEnd = full.search(/\n[ \t]*\n/);
+  return (paraEnd >= 0 ? full.slice(0, paraEnd) : full).trim();
+}
+
+/**
+ * 音频业务口径:归一 + 校验(2026-11-22 复审 HIGH-3 引入,四条 IR 路径共用)
+ *
+ * 业务铁律(唯一事实源:前端 VIDEO_PROMPT_SUFFIX + EPISODE_GENERATION.md §符号规范):
+ * - **禁止模型生成背景音乐** —— 背景音乐由后期统一配轨,模型生成的配乐与整集混音冲突;
+ * - **环境音必须有** —— 情绪与氛围由环境音效与对白承载。
+ *
+ * 为何配乐段用「机械归一」而不是「拒收」:
+ * official 后端(MiniMax 云端 Context-IR)按官方指南**必然**写配乐(实测 1852 条产物里
+ * 73 条写了真实配乐,全部来自 official)——若用拒收,该后端将完全不可用。
+ * 归一是确定性的、零误拒的,且与既有自愈器口径一致
+ * (`rescueOpenH3RejectedWritten` 第 6 项本就只保留 non_diegetic_music 段首段、
+ *  裁掉其后的尾声废话)。
+ */
+export interface H3AudioProtocolResult {
+  /** 归一后的文本(配乐段已强制为 N/A) */
+  text: string;
+  /** 环境音段缺少实质内容时的错误信息(非空即拒) */
+  invalid: string | null;
+  /** 配乐段是否被归一过(用于日志) */
+  musicNormalized: boolean;
+}
+
+/**
+ * 把 `non_diegetic_music` 段正文强制归一为 `N/A`,并校验环境音段是否有实质内容。
+ *
+ * 归一范围:该段正文到**下一个段标题或文末**(六段结构里它是末段;其后的散文尾巴
+ * 是模型追加的「尾声废话」,一并裁掉——与自愈器既有口径一致)。
+ */
+export function normalizeAndCheckH3Audio(text: string): H3AudioProtocolResult {
+  const src = text || '';
+  let out = src;
+  let musicNormalized = false;
+  const m = src.match(new RegExp(sectionHeaderPattern('non_diegetic_music'), 'm'));
+  if (m && m.index !== undefined) {
+    const start = m.index + m[0].length;
+    const rest = src.slice(start);
+    // 段正文终点:下一个段标题(装饰型兼容)或文末
+    const nextHeader = rest.match(
+      /^[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*)?[ \t]*[A-Za-z_][A-Za-z0-9_ ]{0,30}[ \t]*:(?:\*\*)?/m,
+    );
+    const end = nextHeader && nextHeader.index !== undefined ? nextHeader.index : rest.length;
+    const body = rest.slice(0, end).trim();
+    if (body !== 'N/A') {
+      out = src.slice(0, start) + 'N/A\n' + rest.slice(end);
+      musicNormalized = true;
+    }
+  }
+  const soundscape = section(out, 'overall_soundscape', 'non_diegetic_music');
+  const invalid = soundscapeHasContent(soundscape)
+    ? null
+    : 'overall_soundscape 缺少实质环境音(不得为空或仅写无信息量的占位底噪)';
+  return { text: out, invalid, musicNormalized };
 }
 
 function sourcePattern(source: OpenH3VoiceSource): RegExp {
@@ -313,11 +416,24 @@ function validateVoiceoverMatch(
   const unseenVoice = before.match(
     /[\s\S]{0,240}?\b(unseen|off-screen|offscreen|unshown)\b[\s\S]{0,60}?\b(?:voice|announcer|speaker|narrator)\b/id,
   );
-  const voiceAnchor = offscreen || unseenVoice;
+  // 内心独白/非剧情旁白(non-diegetic narration / inner voice)是第三种合法声源标记,
+  // 与 off-screen/unseen 声源等价(见 NARRATION_MARKER_SRC 定义)。
+  const narrationVoice = before.match(
+    new RegExp(`[\\s\\S]{0,240}?\\b(${NARRATION_MARKER_SRC})\\b`, 'id'),
+  );
+  const voiceAnchor = offscreen || unseenVoice || narrationVoice;
   // 关键词在 before 内的位置(用于取「锚点所在小句」与挑紧邻的 (Sx))
   const anchorKeywordAt = voiceAnchor?.indices?.[1]?.[0] ?? -1;
   if (!voiceAnchor) {
-    issues.push('缺少画外音声源标记(in an off-screen voiceover 或 unseen … voice)');
+    issues.push('缺少画外音声源标记(in an off-screen voiceover / unseen … voice / non-diegetic narration / inner voice)');
+  }
+  // 内心独白/非剧情旁白走轻量校验:non-diegetic narration / inner voice 本身已证明
+  // 声音不在剧情世界里,天然不与可见角色口型同步、不占环境声源,也无需独立 (Sx)
+  // (它是角色自己的思想)。外部画外音(off-screen/unseen 声源)仍需下面的全套校验。
+  const isNonDiegeticNarration =
+    voiceover.source === 'narration' && !!narrationVoice && !offscreen && !unseenVoice;
+  if (isNonDiegeticNarration) {
+    return issues;
   }
 
   // voiceId 取**紧邻声源锚点**的那个 (Sx),不是窗口内最后一个:
@@ -448,6 +564,114 @@ function musicContradiction(soundscape: string, music: string): boolean {
   }
   if (music.trim() === 'N/A') return affirmative > 0;
   return negative > 0;
+}
+
+/**
+ * 具体声源词表(2026-11-22 复审重整)
+ *
+ * 设计口径:
+ * ① **不用 `\w*` 兜底**。`\w*` 会把 hum→human、cry→crystal、tap→tapestry、
+ *    snap→snapshot、bird→birdcage、bark→barkeeper 一并命中,导致「场景描述」
+ *    被当成环境音放行(实测 4/11 条漏拒)。改为**逐词条显式列出变形**。
+ * ② 变形点前移:把词干写成能接住变形的形式(rattl+e/ed/ing → rattle/rattled/
+ *    rattling;whistl+ing → whistle/whistling),避免英文变形丢 e 时接不上。
+ * ③ 词表覆盖三库 1852 条真实产物里出现过的全部声源形态,含此前缺失的
+ *    hiss/grunt/clack/slap/screech/whistle/roll/bubble/boil/tick/scuff/drag/
+ *    clunk/sizzle/fizz/pluck/squeal/pat/plop/shift/fabric/flutter 等
+ *    (复审实测 build 库 2 条真实产物因缺 grunt/hiss/fabric 被误拒)。
+ */
+const CONCRETE_SOUND_WORDS = [
+  // 场景自然音
+  'wind(?:s|ing)?', 'rain(?:s|es|ed|ing)?', 'storm(?:s|ing)?', 'thunder(?:ing|s)?', 'breez(?:e|es)',
+  'water(?:s|es|ed|ing)?', 'stream(?:s|ing)?', 'river(?:s|es|ed|ing)?', 'wave(?:s|es|ed|ing)?', 'surf(?:ing)?', 'sea(?:s|es|ed|ing)?', 'ocean(?:s|es|ed|ing)?',
+  'puddle(?:s|es|ed|ing)?', 'pond(?:s|es|ed|ing)?', 'lake(?:s|es|ed|ing)?', 'brook(?:s|es|ed|ing)?', 'creek(?:s|es|ed|ing)?', 'hearth', 'fireplac(?:e|es)',
+  'traffic', 'vibrat(?:e|es|ing|ion)', 'friction', 'slid(?:e|es|ing)', 'slide',
+  // 火与光
+  'fire(?:s|es|ed|ing)?', 'crackl(?:e|es|ed|ings|ing)', 'flame(?:s|es|ed|ing)?', 'campfire(?:s|es|ed|ing)?', 'torches', 'brazier(?:s|es|ed|ing)?',
+  // 可动物体(作为声源:纸页翻动/衣料摩擦)
+  'paper(?:s|es|ed|ing)?', 'page(?:s|es|ed|ing)?', 'card(?:s|es|ed|ing)?', 'envelope(?:s|es|ed|ing)?', 'curtain(?:s|es|ed|ing)?', 'flag(?:s|es|ed|ing)?', 'cloth(?:s|es|ed|ing)?',
+  'fabric', 'garment(?:s|es|ed|ing)?', 'coat(?:s|es|ed|ing)?', 'robe(?:s|es|ed|ing)?', 'skirt(?:s|es|ed|ing)?', 'hair', 'feather(?:s|es|ed|ing)?',
+  'leave(?:s|es|ed|ing)?', 'foliage', 'grasse(?:s|es|ed|ing)?', 'branche(?:s|es|ed|ing)?', 'twig(?:s|es|ed|ing)?',
+  // 脚步与身体
+  'footstep(?:s|es|ed|ing)?', 'footfall(?:s|es|ed|ing)?', 'step(?:s|es|ed|ing)?', 'breath(?:s|es|ed|ing)?', 'breathing', 'gasp(?:s|es|ed|ing)?', 'sigh(?:s|es|ed|ing)?',
+  'whisper(?:s|es|ed|ing)?', 'laughter', 'laugh(?:s|es|ed|ing)?', 'cries', 'crying', 'cough(?:s|es|ed|ing)?', 'coughing',
+  'grunt(?:s|es|ed|ing)?', 'grunting', 'voice(?:s|es|ed|ing)?', 'voiceover(?:s|es|ed|ing)?', 'voice-over(?:s)?', 'murmur(?:s|es|ed|ing)?', 'murmuring', 'chatter(?:s|es|ed|ing)?', 'chattering',
+  'crowd(?:s|es|ed|ing)?', 'snort(?:s|ed|ing)?', 'wheez(?:e|es|ing)?', 'sneez(?:e|es|ing)?',
+  'sniff(?:s|ed|ing)?', 'gulp(?:s|ed|ing)?', 'slurp(?:s|ed|ing)?', 'squelch(?:es|ed|ing)?',
+  // 器物碰撞/摩擦
+  'creak(?:s|ed|ing)?', 'groan(?:s|es|ed|ing)?', 'knock(?:s|es|ed|ing)?', 'knocking', 'thud(?:s|es|ed|ing)?', 'thump(?:s|ed|ing)?',
+  'clink(?:s|es|ed|ing)?', 'clatter(?:s|es|ed|ing)?', 'clattering', 'clack(?:s|es|ed|ing)?', 'clacking', 'clunk(?:s|es|ed|ing)?', 'clank(?:s|es|ed|ing)?',
+  'clanging', 'jangle(?:s|es|ed|ing)?', 'rattl(?:e|es|ed|ings|ing)',
+  'rustl(?:e|es|ed|ings|ing)', 'shatter(?:s|es|ed|ing)?', 'shattering', 'crack(?:s|es|ed|ing)?', 'cracking',
+  'snap(?:s|es|ed|ing)?', 'snapped', 'snapping', 'tap(?:s|es|ed|ing)?', 'tapping', 'tapped',
+  'scrap(?:e|es|ed|ing)?', 'scratch(?:es|ed|ing)?',
+  'squeak(?:s|es|ed|ing)?', 'squeal(?:s|es|ed|ing)?', 'swish(?:es|ed|ing)?',
+  'swishing', 'jingle(?:s|es|ed|ing)?', 'jingling', 'bell(?:s|es|ed|ing)?', 'chime(?:s|es|ed|ing)?', 'chiming', 'hum(?:s|es|ed|ing)?', 'humming',
+  'buzz(?:es|ed|ing)?', 'buzzing', 'click(?:s|es|ed|ing)?', 'clicking', 'hiss(?:es|ed|ing)?',
+  'slap(?:s|es|ed|ing)?', 'slapped', 'slapping', 'screech(?:es|ed|ing)?', 'whistl(?:e|es|ed|ings|ing)',
+  'whistle(?:s|es|ed|ing)?', 'roll(?:s|ed|ing)?', 'bubbl(?:e|es|ed|ings|ing)', 'boil(?:s|ed|ing)?',
+  'tick(?:s|es|ed|ing)?', 'ticking', 'scuffl(?:e|es|ed|ings|ing)', 'dragg?(?:s|ged|ging)?',
+  'sizzl(?:e|es|ed|ings|ing)', 'fizz(?:es|ed|ing)?', 'pluck(?:s|es|ed|ing)?', 'pat(?:s|es|ed|ing)?', 'patting', 'plop(?:s|es|ed|ing)?',
+  'shift(?:s|es|ed|ing)?', 'shifting', 'crumpl(?:e|es|ed|ings|ing)', 'crinkl(?:e|es|ed|ings|ing)',
+  'flutter(?:s|ed|ing)?', 'flap(?:s|es|ed|ing)?', 'flapping', 'thrash(?:es|ed|ing)?',
+  'swat(?:s|ted|ting)?', 'smack(?:s|ed|ing)?', 'slam(?:s|med|ming)?',
+  'patter(?:s|ed|ing)?', 'zip(?:s|ped|ping)?', 'zing(?:s|es|ed|ing)?', 'vroom(?:s|ing)?',
+  // 动物/生物
+  'beeps?|beeping', 'alarm(?:s|es|ed|ing)?', 'siren(?:s|es|ed|ing)?', 'horn(?:s|es|ed|ing)?', 'honk(?:s|es|ed|ing)?', 'chirp(?:s|ed|ing)?',
+  'tweet(?:s|ed|ing)?', 'howl(?:s|ed|ing)?', 'yelp(?:s|ed|ing)?', 'whin(?:e|es|ed|ing)',
+  'bark(?:s|es|ed|ing)?', 'roars?|roaring', 'shouts?|shouting', 'yell(?:s|es|ed|ing)?',
+  'screams?|screaming', 'bellow(?:s|ed|ing)?', 'booms?|booming',
+  'rumbl(?:e|es|ed|ing)', 'thunderous', 'shrill', 'harsh', 'gravel(?:ly)?',
+  'rasp(?:y|ing)?', 'hoarse', 'cicada(?:s|es|ed|ing)?', 'cricket(?:s|es|ed|ing)?', 'bird(?:s|es|ed|ing)?',
+  'chew(?:s|ed|ing)?', 'munch(?:es|ed|ing)?', 'chomp(?:s|ed|ing)?', 'crunch(?:es|ed|ing)?',
+  // 剧情内音源
+  'radio', 'television(?:s|es|ed|ing)?', 'speaker(?:s|es|ed|ing)?', 'jukebox(?:es)?', 'gramophone', 'phonograph',
+].join('|');
+
+/** 具体声源识别(词边界严格,不用 \w* 兜底) */
+const CONCRETE_SOUND_PATTERN = new RegExp(
+  `(?:^|[^a-z])(?:${CONCRETE_SOUND_WORDS})(?![a-z])`,
+  'i',
+);
+
+/**
+ * 否定式:只剔除「否定词后紧邻的那个声源词」,**不丢弃整句**。
+ *
+ * 为何不能按小句整体丢弃(2026-11-22 复审实证):official 后端一条真实产物的
+ * soundscape 是单句「…the rustling of heavy cloth, **devoid of any background
+ * music**.」——按句丢弃会把前半句的真实声源(whistling/rustling/footsteps)
+ * 一起丢掉 → 误拒一条完全合格的产物。
+ * 精确剔除(只去否定词后 0~3 个词内的声源)才既治「no footsteps, no wind,
+ * no voices, only silence」又不误杀。
+ *
+ * ⚠️ 否定词**必须带词边界**(`\b`):否则 "Casi**no** ambience with **clinking** chips"
+ * 里的 "no" 会被当成否定词,把后面的 clinking 一起剔掉 → 误拒一条合格产物
+ * (2026-11-22 自查实测)。
+ */
+const NEGATED_SOUND_PATTERN = new RegExp(
+  `\\b(?:no|without|not|devoid\\s+of|devoid\\s+from|free\\s+of|free\\s+from|absence\\s+of|lacking|lacks?|nor|nothing|none|neither|zero)\\b\\s+(?:\\w+\\s+){0,3}?(?:${CONCRETE_SOUND_WORDS})`,
+  'gi',
+);
+
+/**
+ * 环境音段是否「有实质内容」(2026-11-21 新增，2026-11-22 复审重整)。
+ *
+ * 业务约束:平台统一后期配轨,**禁止模型生成背景音乐**,但**环境音必须有**
+ * (情绪与氛围一律由环境音效与对白承载)。所以 `overall_soundscape` 段
+ * 必须是**具体的环境音/动作音描述**,而不是空段或「Room tone.」这类
+ * 无信息量的占位——后者等于没有环境音。
+ *
+ * 放行口径:段内有具体声源(风声/雨声/脚步声/器物碰撞/呼吸…),即使
+ * 句子同时提到 "room tone" 也算有内容(实测 143/358 条含 room tone 且
+ * 同时写满了具体声源,不能误杀)。
+ */
+function soundscapeHasContent(soundscape: string): boolean {
+  const t = (soundscape || '').trim();
+  if (!t) return false;
+  if (/^n\/?a$/i.test(t)) return false;
+  // 先剔除否定式里的声源词(只去被否定的那个),再找剩余的具体声源
+  const stripped = t.replace(NEGATED_SOUND_PATTERN, ' ');
+  return CONCRETE_SOUND_PATTERN.test(stripped);
 }
 
 interface SubjectAlias {
@@ -1055,7 +1279,8 @@ export function inspectH3OutputQuality(
   );
   const musicConflict = musicContradiction(
     section(text, 'overall_soundscape', 'non_diegetic_music'),
-    section(text, 'non_diegetic_music'),
+    // 只取首段:该段之后常跟模型追加的尾声废话,不截断则 N/A 判定失效(见 sectionFirstParagraph)
+    sectionFirstParagraph(text, 'non_diegetic_music'),
   );
   const semantics = opts.sourcePrompt
     ? analyzeDirectSemantics(opts.sourcePrompt, text, matched)
@@ -1120,6 +1345,14 @@ export function inspectH3OutputQuality(
   }
   if (!invalid && semantics && semantics.semanticIssues.length > 0) {
     invalid = `源视觉语义冲突: ${semantics.semanticIssues[0]}`;
+  }
+  // 环境音段必须落到实质内容(2026-11-21 新增,2026-11-22 复审重整):
+  // 业务要求「禁 BGM 但环境音必须有」,缺段(REF2V 旧口径漏检)或写成「Room tone.」
+  // 这类无信息占位都等于没有环境音。放在**最后一道门**:环境音缺失比台词错位/牌面
+  // 漂移轻,不应遮蔽更致命的错误。
+  if (!invalid) {
+    const audio = normalizeAndCheckH3Audio(text);
+    if (audio.invalid) invalid = audio.invalid;
   }
   return { invalid, metrics, skipReasons: semantics?.skipReasons || [] };
 }

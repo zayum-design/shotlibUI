@@ -6,14 +6,17 @@ import {
   ConflictException,
   BadRequestException,
   InternalServerErrorException,
+  ForbiddenException,
+  NotFoundException,
 } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { InjectRepository, InjectDataSource } from '@nestjs/typeorm';
+import { DataSource, Repository } from 'typeorm';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
 import { CreatorMemberEntity } from '../../entities/member.entity';
 import { ChangePasswordDto, CreateMemberDto, LoginDto } from '../dto/auth.dto';
+import { ProjectSyncService } from '@/modules/workspace/project-sync/services/project-sync.service';
 import {
   resolveJwtExpiresInSeconds,
   secondsToMs,
@@ -58,6 +61,8 @@ export interface MemberSession {
   id: number;
   username: string;
   isSuperAdmin: boolean;
+  /** 会话来源：agent 链接授权签发的票据带此标记，网页登录无 */
+  via?: 'agent';
 }
 
 @Injectable()
@@ -72,6 +77,9 @@ export class AuthService implements OnModuleInit {
     private readonly memberRepo: Repository<CreatorMemberEntity>,
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
+    private readonly projectSyncService: ProjectSyncService,
+    @InjectDataSource()
+    private readonly dataSource: DataSource,
   ) {}
 
   /**
@@ -201,7 +209,7 @@ export class AuthService implements OnModuleInit {
    * 不必等 token 自然过期。
    */
   async validateToken(token: string): Promise<MemberSession | null> {
-    let payload: { sub?: number; scope?: string };
+    let payload: { sub?: number; scope?: string; via?: string };
     try {
       payload = await this.jwtService.verifyAsync(token);
     } catch {
@@ -220,6 +228,7 @@ export class AuthService implements OnModuleInit {
       id: member.id,
       username: member.username,
       isSuperAdmin: member.is_super_admin,
+      via: payload.via === 'agent' ? 'agent' : undefined,
     };
   }
 
@@ -230,6 +239,51 @@ export class AuthService implements OnModuleInit {
       throw new UnauthorizedException('登录状态已失效，请重新登录');
     }
     return this.toProfile(member);
+  }
+
+  /**
+   * 为指定会员签发正式会员会话（scope=member），口径与网页登录完全一致
+   * （同一把密钥、同一有效期 JWT_EXPIRES_IN、同样的账号状态校验）。
+   *
+   * 用途：agent 链接授权——用户在网页上登录并同意后，agent 凭此拿到登录信息，
+   * 全程不接触密码。签发前再查一次账号状态：同意与领取之间账号可能已被禁用 / 删除。
+   */
+  async issueMemberToken(memberId: number): Promise<LoginResult> {
+    const member = await this.memberRepo.findOne({ where: { id: memberId } });
+    if (!member || member.status !== 'active') {
+      throw new UnauthorizedException('登录状态已失效，请重新登录');
+    }
+    const expiresInSeconds = resolveJwtExpiresInSeconds(this.configService);
+    const token = await this.jwtService.signAsync(
+      { sub: member.id, scope: 'member' },
+      { expiresIn: expiresInSeconds },
+    );
+    return {
+      token,
+      expiresAt: Date.now() + secondsToMs(expiresInSeconds),
+      member: this.toProfile(member),
+    };
+  }
+
+  /**
+   * 为 agent 链接授权签发会员票据：与网页登录同口径（同一密钥/有效期/账号校验），
+   * 仅多带一个 `via=agent` 声明，供「项目创作锁」区分 skill 写入与网页写入。
+   */
+  async issueAgentMemberToken(memberId: number): Promise<LoginResult> {
+    const member = await this.memberRepo.findOne({ where: { id: memberId } });
+    if (!member || member.status !== 'active') {
+      throw new UnauthorizedException('登录状态已失效，请重新登录');
+    }
+    const expiresInSeconds = resolveJwtExpiresInSeconds(this.configService);
+    const token = await this.jwtService.signAsync(
+      { sub: member.id, scope: 'member', via: 'agent' },
+      { expiresIn: expiresInSeconds },
+    );
+    return {
+      token,
+      expiresAt: Date.now() + secondsToMs(expiresInSeconds),
+      member: this.toProfile(member),
+    };
   }
 
   /** 会员列表（超级管理员） */
@@ -320,6 +374,104 @@ export class AuthService implements OnModuleInit {
     const max = raw?.max == null ? null : Number(raw.max);
     if (max == null || Number.isNaN(max)) return null;
     return max + 1;
+  }
+
+  /**
+   * 禁用/启用会员（超级管理员）
+   *
+   * 禁用后该会员所有在途 token 立即失效——validateToken 每请求回查会员行,
+   * status !== 'active' 即 401（既有机制,无需额外吊销）。
+   * 防呆:不能操作自己（防自锁）;不能操作其他超管（超管账号是系统最后防线）。
+   */
+  async setMemberStatus(
+    operatorId: number,
+    memberId: number,
+    status: 'active' | 'disabled',
+  ): Promise<MemberProfile> {
+    const member = await this.memberRepo.findOne({ where: { id: memberId } });
+    if (!member) {
+      throw new NotFoundException('会员不存在');
+    }
+    this.assertNotSelfAndNotSuperAdmin(operatorId, member);
+
+    member.status = status;
+    await this.memberRepo.save(member);
+    this.logger.log(
+      `[Auth] 超管 uid=${operatorId} ${status === 'disabled' ? '禁用' : '启用'}会员 uid=${member.id} username=${member.username}`,
+    );
+    return this.toProfile(member);
+  }
+
+  /**
+   * 删除会员及其名下全部数据（超级管理员,不可恢复）
+   *
+   * 清理范围:
+   * ① 全部项目及级联表(drama 8 表 / instant 7 表,含回收站软删行)——复用既有 purge 事务
+   * ② creator_llm_tasks 该会员全部任务行(含无项目归属的行,硬删)
+   * ③ creator_member_env_settings 会员环境配置(自备 Key/OSS/ComfyUI 地址等)
+   * ④ creator_user_preferences 会员偏好与协议签署状态
+   * ⑤ creator_members 账号行本身（硬删）
+   *
+   * 防呆:不能删除自己;不能删除其他超管。
+   * 在途 Bull 任务不主动清除:任务自然结束后回写查不到任务行,无害落空;
+   * 远端 ComfyUI 任务照常完成,产物无处落库,不影响系统。
+   * OSS 已转存文件暂不物理删除（与现有「删除项目」行为一致,库里行已清,不泄漏数据）。
+   */
+  async deleteMember(operatorId: number, memberId: number): Promise<void> {
+    const member = await this.memberRepo.findOne({ where: { id: memberId } });
+    if (!member) {
+      throw new NotFoundException('会员不存在');
+    }
+    this.assertNotSelfAndNotSuperAdmin(operatorId, member);
+
+    // ① 项目及级联数据（失败即抛,账号行保留,超管可重试）
+    const purged = await this.projectSyncService.purgeAllMemberProjects(memberId);
+
+    // ②~④ 账号维度数据（按表名硬删,绕过 repo 注册;风格同 purgeDramaProject）
+    await this.dataSource.transaction(async (manager) => {
+      await manager
+        .createQueryBuilder()
+        .delete()
+        .from('creator_llm_tasks')
+        .where('user_id = :memberId', { memberId })
+        .execute();
+      await manager
+        .createQueryBuilder()
+        .delete()
+        .from('creator_member_env_settings')
+        .where('member_id = :memberId', { memberId })
+        .execute();
+      await manager
+        .createQueryBuilder()
+        .delete()
+        .from('creator_user_preferences')
+        .where('member_id = :memberId', { memberId })
+        .execute();
+      // ⑤ 账号行本身
+      await manager
+        .createQueryBuilder()
+        .delete()
+        .from('creator_members')
+        .where('id = :memberId', { memberId })
+        .execute();
+    });
+
+    this.logger.log(
+      `[Auth] 超管 uid=${operatorId} 删除会员 uid=${member.id} username=${member.username}（drama项目=${purged.drama} instant项目=${purged.instant},任务/配置/偏好/账号行已清）`,
+    );
+  }
+
+  /** 删除/禁用防呆:目标是自己 → 拒绝（防自锁）;目标是超管 → 拒绝（系统防线） */
+  private assertNotSelfAndNotSuperAdmin(
+    operatorId: number,
+    target: CreatorMemberEntity,
+  ): void {
+    if (Number(target.id) === Number(operatorId)) {
+      throw new ForbiddenException('不能对自己执行该操作');
+    }
+    if (target.is_super_admin) {
+      throw new ForbiddenException('不能对超级管理员执行该操作');
+    }
   }
 
   private toProfile(member: CreatorMemberEntity): MemberProfile {

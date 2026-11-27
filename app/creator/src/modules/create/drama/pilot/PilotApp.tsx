@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { ConfigProvider, Typography, theme as antdTheme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import { useThemeStore } from '@/shared/stores/themeStore'
-import { usePilotStore, PILOT_LS_PROJECT_KEY } from '@/modules/create/drama/pilot/persistence/projectStore'
+import { usePilotStore, readPilotSession, removePilotSession } from '@/modules/create/drama/pilot/persistence/projectStore'
 import ProjectList from '@/modules/create/drama/pilot/home/ProjectList'
 import EpisodeList from '@/modules/create/drama/pilot/home/EpisodeList'
 import Wizard from '@/modules/create/drama/pilot/steps/Wizard'
@@ -19,7 +19,7 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false
-    const raw = localStorage.getItem(PILOT_LS_PROJECT_KEY)
+    const raw = readPilotSession()
     if (!raw) {
       setBooting(false)
       return
@@ -44,14 +44,14 @@ export default function App() {
         .catch((e) => {
           console.error('[pilot] 刷新恢复项目失败（项目可能已删除）:', e)
           // 恢复失败：清掉标记留在首页，避免每次刷新都重复失败请求
-          localStorage.removeItem(PILOT_LS_PROJECT_KEY)
+          removePilotSession()
         })
         .finally(() => {
           if (!cancelled) setBooting(false)
         })
     } catch (e) {
       console.warn('[pilot] 恢复标记解析失败:', e)
-      localStorage.removeItem(PILOT_LS_PROJECT_KEY)
+      removePilotSession()
       setBooting(false)
     }
     return () => {

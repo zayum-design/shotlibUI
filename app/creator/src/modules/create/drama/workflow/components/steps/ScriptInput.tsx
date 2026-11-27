@@ -116,6 +116,8 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
     setCurrentStep,
     setAgentType,
     setArtStyle,
+    refreshArtStyleSystemPrompts,
+    artStyleSystemPrompts,
     setSubStyle,
     setSkills,
     setGenre,
@@ -251,6 +253,15 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
       if (currentType?.artStyles && currentType.artStyles.length > 0 && !storeArtStyle) {
         const firstArtStyle = currentType.artStyles[0];
         setArtStyle(firstArtStyle.id, firstArtStyle.promptHint);
+        // 拉取画风素材子分类系统提示词（头像/形象照多视图/场景/道具 4 组）
+        void refreshArtStyleSystemPrompts();
+      } else if (
+        // 存量项目：store 里已有画风，但子分类提示词还没拉过（首次进入/预设升级后）
+        // → 补拉一次，让老项目直接拿到新画风的四段独立提示词
+        storeArtStyle &&
+        Object.keys(artStyleSystemPrompts || {}).length === 0
+      ) {
+        void refreshArtStyleSystemPrompts();
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -278,6 +289,8 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
     } else {
       setArtStyle('', '');
     }
+    // 画风变了 ⇒ 素材子分类系统提示词也要跟着重拉（旧画风的段对新画风无效）
+    void refreshArtStyleSystemPrompts();
   };
 
   const handleSubStyleChange = (subStyleId: string) => {
@@ -291,6 +304,8 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
     // 找到选中的画风对象，获取其 promptHint
     const selectedArtStyle = currentArtStyles.find((art) => art.id === artStyleId);
     setArtStyle(artStyleId, selectedArtStyle?.promptHint); // 保存到store
+    // 拉取该画风在四个素材子分类上的独立系统提示词（后端派生，单源）
+    void refreshArtStyleSystemPrompts();
   };
 
   const handleSkillToggle = (skill: string) => {

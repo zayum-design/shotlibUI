@@ -16,7 +16,7 @@ import {
   BulkSaveEpisodesDto,
   ReorderEpisodesDto,
 } from '../dto/episode.dto';
-import { ProjectSyncCacheService } from '../project-sync.cache.service';
+import { ProjectSyncCacheService } from './project-sync.cache.service';
 
 /**
  * 普通分集服务

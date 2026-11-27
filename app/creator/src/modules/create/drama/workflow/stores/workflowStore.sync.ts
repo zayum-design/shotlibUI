@@ -42,6 +42,7 @@ export {
 
 // 静态导入用于 beforeunload 同步写 localStorage（纯函数，无循环依赖）
 import { extractProjectData, extractEpisodeData, isEpisodeRecentlyDeleted } from './workflowStore.storage';
+import { stripForeignMusicPrompts } from './workflowStore.ownership';
 import { getProjectAssetsKey, getEpisodeDataKey, getScriptAssetKey } from '../utils/workflowUtils';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 
@@ -117,6 +118,11 @@ if (typeof window !== 'undefined') {
           assetsData.characters = state.characters;
           assetsData.scenes = state.scenes;
           assetsData.props = state.props;
+          // ★归属校验（2026-11-23）：beforeunload 备份也是一条**写路径** ——
+          //   此前只挡了本地缓存与（新增的）服务端保存，备份路径漏了 ⇒
+          //   别的项目的音乐提示词被写进本项目的缓存键，下次加载即串台。
+          //   三条写路径共用同一份公共函数（workflowStore.ownership.ts）。
+          stripForeignMusicPrompts(assetsData, projectId);
           // 同步写入 localStorage（beforeunload 中不能用 async/IndexedDB）
           // 必须用 userStorage（带用户前缀 sl_u{id}_），与读取方 loadProjectAssetsFromStorage 一致，
           // 否则备份写到无前缀裸 key 永远读不回来

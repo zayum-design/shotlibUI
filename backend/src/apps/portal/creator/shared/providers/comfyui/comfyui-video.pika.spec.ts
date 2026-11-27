@@ -43,6 +43,26 @@ type VariantCfg = {
 const VARIANTS: VariantCfg[] = (modelJson?.variants || []) as VariantCfg[];
 const PIKA_ID = 'pika-h3-flex-r2v';
 const PIKA_FL2V_ID = 'pika-h3-flex-fl2v';
+/**
+ * Pika 家族(底模 = MiniMax-H3 + Pika H3 Flex 适配器)白名单。
+ *
+ * 4K 优化高清版(pika-h3-flex-r2v-4k)也是 Pika 家族:它只在生成之后接一段
+ * RelayVSR 超分,底模/采样契约/帧数公式与标准版**完全一致**,故同样需要
+ * length_mode=pika_flex(向上取整到 17k+5 网格)。
+ *
+ * 三个 Sage 加速版同理:工作流与标准版**逐字节相同**(sage 只换 attention 后端),
+ * 帧数公式必须一致,否则同一个时长在标准版与 sage 版会出不同长度的片子。
+ */
+const PIKA_FAMILY_IDS = [
+  PIKA_ID,
+  PIKA_FL2V_ID,
+  'pika-h3-flex-r2v-4k',
+  'pika-h3-flex-r2v-sage',
+  'pika-h3-flex-fl2v-sage',
+  'pika-h3-flex-r2v-4k-sage',
+  // 4K 保真路线(RTX VSR):同样只换超分实现,底模/采样契约/帧数公式不变
+  'pika-h3-flex-r2v-4k-rt',
+];
 
 describe('Pika H3 Flex 帧数公式(官方:向上取整到 17k+5 网格)', () => {
   it('官方默认:5 秒 → 124 帧', () => {
@@ -270,7 +290,7 @@ describe('Pika 变体声明(model.json)', () => {
 
   it('其余变体一律不声明 length_mode(非目标路径零改动)', () => {
     for (const v of VARIANTS) {
-      if (v.id === PIKA_ID || v.id === PIKA_FL2V_ID) continue;
+      if (PIKA_FAMILY_IDS.includes(v.id)) continue;
       expect(v.length_mode).toBeUndefined();
     }
   });

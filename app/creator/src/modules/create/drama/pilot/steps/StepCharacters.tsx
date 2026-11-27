@@ -39,6 +39,7 @@ export default function StepCharacters() {
     era,
     subStyleHint,
     artStylePromptHint,
+    artStyleSystemPrompts,
     imageModel,
     currentStep,
     setOption,
@@ -132,6 +133,8 @@ export default function StepCharacters() {
               model: imageModel,
               globalPrompt,
               styleHint: artStylePromptHint || undefined,
+              // 画风素材子分类系统提示词（头像段：画风相关的头饰/耳饰/帽冠）
+              styleSystemPrompt: artStyleSystemPrompts?.avatar || undefined,
               episodeNumber: 0,
               projectId: projectId ?? undefined,
               async: true,
@@ -157,6 +160,8 @@ export default function StepCharacters() {
               referenceAvatarUrl: selectedAvatarUrl,
               globalPrompt,
               styleHint: artStylePromptHint || undefined,
+              // 画风素材子分类系统提示词（形象照多视图段：年代服饰/鞋履/手上饰物）
+              styleSystemPrompt: artStyleSystemPrompts?.portrait || undefined,
               imagePrompt: ch.imagePrompt,
               aspectRatio: '16:9',
               episodeNumber: 0,
@@ -189,6 +194,8 @@ export default function StepCharacters() {
               model: imageModel,
               globalPrompt,
               styleHint: artStylePromptHint || undefined,
+              // 画风素材子分类系统提示词（形象照多视图段）
+              styleSystemPrompt: artStyleSystemPrompts?.portrait || undefined,
               episodeNumber: 0,
               projectId: projectId ?? undefined,
               async: true,

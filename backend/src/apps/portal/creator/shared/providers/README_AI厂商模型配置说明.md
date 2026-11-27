@@ -12,6 +12,7 @@
 | `suno` | Suno AI | 音乐生成模型 |
 | `nano-banana` | Nano Banana | 图片生成模型 |
 | `omlx` | oMLX 本地推理 | 本机 oMLX 推理服务（Anthropic Messages 兼容协议），文本模型 |
+| `selfhosted` | 自建文本模型 | 自建 OpenAI 兼容推理服务器（Qwen3.8-27B-Uncensored / XVERSE-Ent），服务地址与 Token 走 env |
 
 ## model.json 结构
 
@@ -65,6 +66,9 @@
 | `maxOutputTokens` | 变体 | **自设**的单次输出上限（毫秒/token），非厂商限制。口径=**思考+正文合计**（推理模型的 reasoning_content 计入该预算）。⚠️ 若它小于 `业务 maxTokens + config.reasoningTokenBuffer`，附加的推理预算会被静默吃掉（思考吃满预算→正文 0 字，2026-11-14 稳定版事故：minimaxi 32768 封顶使 24000 推理缓冲从未生效，厂商实测上限为 524288）|
 | `reasoningEffort` | 变体 | 推理模型的思考深度档位（MiniMax：low/medium/high/xhigh/max）。⚠️ **省略=上游默认 max**（minimaxi 的 `supports.effort_default` 即 max）→ 未约束的推理链会耗尽输出预算导致正文为空/JSON 截断。凡是 reasoning 变体都应显式配置 |
 | `config.apiKeyEnv` | 厂商 | API Key 对应的环境变量名 |
+| `config.baseUrlEnv` | 厂商 | 服务基址对应的环境变量名。适配器从该 env 读取 baseUrl（优先于硬编码/变体 baseUrl），未配置则该变体禁用。适合自建/内网服务，避免把地址写进 model.json |
+| `config.apiPath` | 厂商 | OpenAI 兼容端点路径（如 `/chat/completions`）；当 `baseUrlEnv` 的基址已含 `/v1` 时只拼该路径 |
+| `thinkingDefault` | 变体 | 是否支持思考开关及默认是否开启（仅对内嵌 `<think>…</think>` 的混合推理模型，如自建 Qwen3.8）。声明后适配器注入 `chat_template_kwargs.enable_thinking`；调用方可用 `parameters.enableThinking` / `parameters.thinking` / `parameters.chat_template_kwargs.enable_thinking` 覆盖。**未声明的变体不注入该参数**（避免向不识别的后端发送） |
 
 ## 适配器初始化规范
 
@@ -73,14 +77,18 @@
 1. 读取 `model.json` 解析变体列表
 2. 将 `config.apiKeyEnv` 填充到 `this.config.apiKeyEnv`
 3. 将第一个 enabled 变体的 `apiDocUrl` 填充到 `this.config.apiDocUrl`
-4. 若 API Key 未配置，设置 `this.config.enabled = false`
+4. 若 API Key 未配置，调用 `this.disableIfNoEnvApiKey()`（基类方法，SaaS 模式下不因 env 缺 Key 禁用）
 
-示例（volcengine-image.adapter.ts）：
+> ⚠️ 2026-11-26 SaaS 模式改造后：**禁止在 doInitialize/构造函数把 API Key 缓存进
+> `this.apiKey` 字段**——适配器是单例，缓存字段会让并发请求互相覆盖 Key（会员 A 的
+> Key 被会员 B 覆盖后 A 用错凭据）。基类已提供 `protected get apiKey()` getter（每次
+> 现取、SaaS 模式感知），子类直接用 `this.apiKey` / `this.getApiKey()` 即可；任何对
+> `this.apiKey` 的赋值会因「getter 无 setter」在编译期报错。
+
+示例（volcengine-image.adapter.ts，SaaS 改造后）：
 
 ```typescript
 protected async doInitialize(): Promise<void> {
-  this.apiKey = this.getApiKey();
-
   const configPath = path.resolve(__dirname, 'model.json');
   if (fs.existsSync(configPath)) {
     const modelConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
@@ -93,9 +101,8 @@ protected async doInitialize(): Promise<void> {
     this.config.apiDocUrl = firstVariant?.apiDocUrl || this.config.apiDocUrl;
   }
 
-  if (!this.apiKey) {
+  if (this.disableIfNoEnvApiKey()) {
     this.logger.warn(`[${this.config.modelId}] API密钥未配置`);
-    this.config.enabled = false;
   }
 }
 ```
@@ -187,6 +194,28 @@ this.handleBusinessError(rawData);
 |---------|------|------|
 | `deepseek-v4-flash` | DeepSeek V4 Flash | text |
 | `deepseek-v4-pro` | DeepSeek V4 Pro | text |
+
+### oMLX（本地推理）
+| 变体 ID | 名称 | 类型 |
+|---------|------|------|
+| `Qwen3.5-122B-A10B-4bit` | Qwen3.5-122B-A10B-4bit（本地） | text |
+| `Qwen3.8-27B-Uncensored-MLX-8bit` | Qwen3.8-27B-Uncensored-MLX-8bit（本地） | text |
+| `Qwen3-Coder-Next-MLX-4bit` | Qwen3-Coder-Next-MLX-4bit（本地·代码模型） | text |
+| `DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-OptiQ-4bit` | DeepSeek-V4-Pro-Qwen3.5-9B（本地） | text |
+
+### 自建文本模型（selfhosted）
+| 变体 ID | 名称 | 类型 | reasoning |
+|---------|------|------|-----------|
+| `qwen3.8-27b-uncensored` | [自建] Qwen3.8 27B Uncensored | text | ✅ 深度思考 |
+| `qwen3.8-27b-f16` | [自建] Qwen3.8 27B F16 | text | ✅ 深度思考 |
+| `xverse-ent` | [自建] XVERSE Ent | text | — |
+
+> 服务基址与 Token 全部通过 env 配置：`SELFHOSTED_BASE_URL`（含 `/v1` 的 OpenAI 兼容基址）+ `SELFHOSTED_API_KEY`（Bearer Token）。代码与 model.json 不硬编码。
+>
+> `qwen3.8-27b-uncensored` / `qwen3.8-27b-f16` 为混合推理模型（`reasoning:true`，前端深度思考开关可用），
+> 思考是**英文裸文本**（无 `<think>` 标签、无 `reasoning_content`，混在 content 开头）。经确认
+> **接受英文思考混入正文**，故 `thinkingDefault:true` 默认**开启**思考（注入
+> `chat_template_kwargs.enable_thinking:true`，不剥离裸思考）。需关闭时传 `parameters.enableThinking=false`。
 
 ### MiniMax
 | 变体 ID | 名称 | 类型 |

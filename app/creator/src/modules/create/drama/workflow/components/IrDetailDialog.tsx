@@ -9,7 +9,7 @@
  * 受理后订阅同一历史任务条目的真实终态;完成时刷新详情,关闭弹窗不影响后台结算与通知。
  */
 import React, { useEffect, useRef, useState } from 'react';
-import { Modal, Input, Button, Spin, Image, message, Alert } from 'antd';
+import { Modal, Input, Button, Spin, Image, message, Alert, Checkbox, Tooltip } from 'antd';
 import { RefreshCw } from 'lucide-react';
 import { fetchEpisodeIrDetailApi, type EpisodeIrDetail } from '@/modules/create/drama/workflow/api/episodeApi';
 import { renderVisualPrompt } from '@/modules/create/drama/workflow/utils/workflowUtils';
@@ -29,6 +29,15 @@ interface IrDetailDialogProps {
   currentEpisodeNumber?: number;
   /** 与提示词 [图片N] 编号对应的参考图列表(下标 N-1 = 图片N),按提交口径现算传入 */
   referenceImages?: string[];
+  /**
+   * 「首帧进 IR」开关当前值（2026-11-23）：默认关（缺省=基础态，行为与改动前一致）。
+   * 打开后本次「重新 IR 优化」会把首帧图并入 IR 的参考图输入，IR 转写时看得见首帧。
+   */
+  includeFirstFrame?: boolean;
+  /** 开关变化回调（父级写回片段级 episode.irIncludeFirstFrame，随后的单片段生成按同一口径） */
+  onIncludeFirstFrameChange?: (checked: boolean) => void;
+  /** 开关不可用时的原因（无首帧图 / 模型不支持 IR 等）：显示为灰色 + tooltip 说明，不静默吞掉 */
+  firstFrameDisabledReason?: string;
 }
 
 /** 提取提示词中出现的图片编号(按首次出现顺序去重),用于对照展示参考图。
@@ -80,6 +89,9 @@ export const IrDetailDialog: React.FC<IrDetailDialogProps> = ({
   scenes = [],
   currentEpisodeNumber,
   referenceImages = [],
+  includeFirstFrame = false,
+  onIncludeFirstFrameChange,
+  firstFrameDisabledReason,
 }) => {
   const [detail, setDetail] = useState<EpisodeIrDetail | null | undefined>(undefined);
   const [detailLoadFailed, setDetailLoadFailed] = useState(false);
@@ -167,6 +179,52 @@ export const IrDetailDialog: React.FC<IrDetailDialogProps> = ({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, activeEntryId, activeTask?.status]);
+
+  /**
+   * 「重新 IR 优化」按钮 + 其**前面**的「首帧进 IR」开关（2026-11-23）。
+   * 两处入口（无记录空态 / 有详情态）共用同一份渲染，避免两处口径漂移。
+   * 开关默认关：勾选后本次 IR 的参考图输入并入首帧图，IR 转写提示词时看得见首帧。
+   */
+  const renderReoptimizeControls = () => {
+    if (!onReoptimize) return null;
+    const checkbox = onIncludeFirstFrameChange ? (
+      <Tooltip
+        title={
+          firstFrameDisabledReason ||
+          '把首帧图并入 IR 的参考图输入：IR 转写提示词时看得见首帧。仅手动优化与单片段生成生效，批量生成不支持'
+        }
+      >
+        {/* disabled 的 Checkbox 不派发鼠标事件，外层包 span 才能弹出 tooltip 说明禁用原因 */}
+        <span>
+          <Checkbox
+            checked={!!includeFirstFrame}
+            disabled={!!firstFrameDisabledReason}
+            onChange={(e) => onIncludeFirstFrameChange(e.target.checked)}
+          >
+            <span className="text-xs">首帧进 IR</span>
+          </Checkbox>
+        </span>
+      </Tooltip>
+    ) : null;
+    const button = (
+      <Button
+        type="primary"
+        size="small"
+        icon={<RefreshCw size={14} />}
+        loading={reprocessing}
+        onClick={handleReoptimize}
+        className="bg-accent-primary border-0"
+      >
+        重新 IR 优化
+      </Button>
+    );
+    return (
+      <div className="flex items-center gap-3">
+        {checkbox}
+        {button}
+      </div>
+    );
+  };
 
   /** 「重新 IR 优化」:先等受理结果,再订阅同一历史条目的真实状态 */
   const handleReoptimize = async () => {
@@ -263,16 +321,7 @@ export const IrDetailDialog: React.FC<IrDetailDialogProps> = ({
             <ReadonlyPromptBlock text="该片段暂无 IR 优化记录" />
             {onReoptimize && (
               <div className="flex justify-end">
-                <Button
-                  type="primary"
-                  size="small"
-                  icon={<RefreshCw size={14} />}
-                  loading={reprocessing}
-                  onClick={handleReoptimize}
-                  className="bg-accent-primary border-0"
-                >
-                  重新 IR 优化
-                </Button>
+                {renderReoptimizeControls()}
               </div>
             )}
           </div>
@@ -295,18 +344,7 @@ export const IrDetailDialog: React.FC<IrDetailDialogProps> = ({
               <span className="text-xs text-text-muted">
                 IR 优化后提示词{reprocessing ? '(重新优化中…)' : ''}
               </span>
-              {onReoptimize && (
-                <Button
-                  type="primary"
-                  size="small"
-                  icon={<RefreshCw size={14} />}
-                  loading={reprocessing}
-                  onClick={handleReoptimize}
-                  className="bg-accent-primary border-0"
-                >
-                  重新 IR 优化
-                </Button>
-              )}
+              {renderReoptimizeControls()}
             </div>
             <Input.TextArea
               value={detail.processedPrompt || ''}
@@ -319,6 +357,12 @@ export const IrDetailDialog: React.FC<IrDetailDialogProps> = ({
             {(() => {
               const indices = extractImageIndices(detail.processedPrompt || '');
               if (indices.length === 0) return null;
+              // 图集优先用后端落库的**权威图集**(IR 实际输入的 URL 序列 = 产物里 <Picture N>
+              // 的真实指向);后端未返回时才退回前端现算(现算会因「首帧进 IR」开关或资产变动错位)
+              const imageList =
+                Array.isArray(detail.referenceImageUrls) && detail.referenceImageUrls.length > 0
+                  ? detail.referenceImageUrls
+                  : referenceImages;
               return (
                 <div className="mt-2 rounded-lg border border-amber-500/50 bg-amber-500/5 p-2">
                   <div className="text-xs font-medium text-amber-600 mb-2">
@@ -326,7 +370,7 @@ export const IrDetailDialog: React.FC<IrDetailDialogProps> = ({
                   </div>
                   <div className="flex flex-wrap gap-2">
                     {indices.map((n) => {
-                      const url = referenceImages[n - 1];
+                      const url = imageList[n - 1];
                       // asset:// 为厂商资产库引用(仅 volcengine 合规模型出现,H3 不会命中),img 无法加载,降级占位
                       const displayable = !!url && !url.startsWith('asset://');
                       return (

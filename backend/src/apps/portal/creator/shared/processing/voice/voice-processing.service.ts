@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
 
 export interface VoiceDesignResult {
   success: boolean;
@@ -23,14 +24,18 @@ export interface VoiceDesignRequest {
  */
 @Injectable()
 export class VoiceProcessingService {
-  private readonly apiKey: string;
   private readonly baseUrl = 'https://openspeech.bytedance.com/api/v3';
 
-  constructor() {
-    // 优先使用专门的 TTS API Key，回退到通用火山引擎 Key（与 TTSProcessingService 保持一致）
-    this.apiKey = (
-      process.env.VOLCENGINE_TTS_API_KEY ||
-      process.env.VOLCENGINE_API_KEY ||
+  /**
+   * API Key(SaaS 模式感知,getter 每次现取):
+   * 优先专门的 TTS Key、回退通用火山引擎 Key(优先级与原实现一致);
+   * 有会员上下文时用该会员自备的 Key(严格自备),无上下文回退 process.env。
+   * 服务是单例,禁止构造函数缓存(并发请求会串凭据)。
+   */
+  private get apiKey(): string {
+    return (
+      getMemberEnvValue('VOLCENGINE_TTS_API_KEY') ||
+      getMemberEnvValue('VOLCENGINE_API_KEY') ||
       ''
     ).trim();
   }

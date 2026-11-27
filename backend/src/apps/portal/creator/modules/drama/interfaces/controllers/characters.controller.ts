@@ -33,6 +33,7 @@ import {
 } from '../../application/dto/character.dto';
 import { CharactersService } from '../../application/services/characters.service';
 import { ImageProcessingService } from '@/shared/processing/image/image-processing.service';
+import { imageResolutionLongSide } from '@/shared/processing/image/image-resolution';
 import { ModelMetadataService } from '@/shared/ai/application/model-metadata.service';
 import { ModelConfigService } from '@/shared/providers/model-config.service';
 import { CostPolicy } from '@/shared/billing/cost-policy';
@@ -97,9 +98,11 @@ export class CharactersController {
         '';
       const preview = this.imageProcessingService.buildPreview(modelId, {
         prompt: body.avatarPrompt || '',
-        width: body.width || 2048,
-        height: body.height || 2048,
+        // 预览必须与真实提交同口径：档位一致 ⇒ 尺寸一致、厂商预览 body 一致
+        width: body.width || imageResolutionLongSide(body.resolution) || 2048,
+        height: body.height || imageResolutionLongSide(body.resolution) || 2048,
         numImages: 1,
+        resolution: body.resolution,
       });
       return {
         success: true,
@@ -151,6 +154,10 @@ export class CharactersController {
           globalPrompt: body.globalPrompt,
           // 画风提示词：异步队列载荷必须显式透传（出队重建 body 时不会自动带上）
           styleHint: body.styleHint,
+          // 画风素材子分类系统提示词（头像段）：同样必须显式透传，否则异步出图缺着重点约束
+          styleSystemPrompt: body.styleSystemPrompt,
+          // 交付分辨率档位：同样必须显式透传，否则出队后 4K 档丢失、回落默认档
+          resolution: body.resolution,
           width: body.width,
           height: body.height,
         },
@@ -283,8 +290,12 @@ export class CharactersController {
           globalPrompt: body.globalPrompt,
           // 画风提示词：异步队列载荷必须显式透传（出队重建 body 时不会自动带上）
           styleHint: body.styleHint,
+          // 画风素材子分类系统提示词（形象照多视图段）
+          styleSystemPrompt: body.styleSystemPrompt,
           imagePrompt: body.imagePrompt,
           aspectRatio: body.aspectRatio,
+          // 交付分辨率档位：异步队列载荷必须显式透传（出队重建 body 时不会自动带上）
+          resolution: body.resolution,
         },
         { jobId: randomUUID() },
       );
@@ -418,8 +429,12 @@ export class CharactersController {
           // ⚠️ 画风锚必须随任务入队透传（2026-11-21 复审 M2）：
           //   漏一处 ⇒ 异步路径的出图仍回落写实模板 ⇒ 动漫项目重生成出真人。
           styleHint: body.styleHint,
+          // 画风素材子分类系统提示词（形象照多视图段）：与 styleHint 同理必须随任务入队
+          styleSystemPrompt: body.styleSystemPrompt,
           imagePrompt: body.imagePrompt,
           aspectRatio: body.aspectRatio,
+          // 交付分辨率档位：异步队列载荷必须显式透传（出队重建 body 时不会自动带上）
+          resolution: body.resolution,
         },
         { jobId: randomUUID() },
       );
@@ -626,6 +641,8 @@ export class CharactersController {
         height: spec.height,
         numImages: body.count || 1,
         referenceImages: spec.referenceImages,
+        // 交付档位：与真实提交同口径（否则预览显示 2K、实际提交 4K）
+        resolution: spec.resolution,
         parameters: {
           steps: 30,
           cfgScale: 7.5,
@@ -684,6 +701,10 @@ export class CharactersController {
           globalPrompt: body.globalPrompt,
           // 画风提示词：异步队列载荷必须显式透传（出队重建 body 时不会自动带上）
           styleHint: body.styleHint,
+          // 画风素材子分类系统提示词（形象照多视图段）
+          styleSystemPrompt: body.styleSystemPrompt,
+          // 交付分辨率档位：同样必须显式透传，否则出队后 4K 档丢失、回落默认档
+          resolution: body.resolution,
         },
         { jobId: randomUUID() },
       );

@@ -11,6 +11,7 @@ import { getCurrentProjectAspectRatio, saveWorkflowStateToLocal, filterCharacter
 import { buildUrl } from '@/shared/config/api';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { supportsFirstFrameVideo, supportsLastFrameVideo } from '@/shared/utils/videoModelCapability';
+import { userStorage } from '@/shared/utils/userScopedStorage';
 import { updateLlmTask } from '@/shared/api/taskHistoryApi';
 import { useLoadingStore } from '@/shared/stores/useLoadingStore';
 import { shouldPreview, triggerPreview, useWorkflowStore } from './workflowStore';
@@ -191,8 +192,9 @@ const isEpisodeOwnedByRunningQueue = (episodeId: string): boolean => {
   // 持久化队列视角（与 batchVideoQueue.ts 的 isEpisodeInRunningBatchQueue 同口径：
   // 只认「尚未处理」的条目——已完成的条目不再由队列管）
   try {
+    // 登录隔离：读取当前用户前缀下的批量队列（与 batchVideoQueue.storageKey 同口径）
     const raw = localStorage.getItem(
-      `shotlib:batch-video-queue:${useWorkflowStore.getState().currentProjectId}:${useWorkflowStore.getState().currentEpisodeNumber ?? 1}`,
+      `${userStorage.getUserPrefix()}shotlib:batch-video-queue:${useWorkflowStore.getState().currentProjectId}:${useWorkflowStore.getState().currentEpisodeNumber ?? 1}`,
     );
     const pq = raw ? JSON.parse(raw) : null;
     if (
@@ -401,6 +403,12 @@ export function prepareVideoSubmitDeps(
   get: () => any,
   episodeId: string,
   assetIdMap?: Map<string, string>,
+  /**
+   * IR 输入开关（2026-11-23「首帧进 IR」）：`includeFirstFrameInIr` 打开时，
+   * 衍生片段的首帧图（上一片段视频尾帧）并入参考图数组 → 进 IR 输入，IR 转写时看得见首帧。
+   * 缺省=关（基础态契约），批量 IR 预热与批量生成视频一律不传本参数。
+   */
+  irOptions?: { includeFirstFrameInIr?: boolean },
 ): VideoSubmitDeps | null {
   const { episodes, characters, scenes } = get();
   const episodeIndex = episodes.findIndex((e: any) => e.id === episodeId);
@@ -488,7 +496,7 @@ export function prepareVideoSubmitDeps(
     const derivativePrevVideoUrl = isDerivativeVideoRefMode(episode)
       ? (getPrevVisibleEpisode(get().episodes, episodeId)?.generatedVideoUrl || '')
       : '';
-    return buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, finalAssetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl, get().currentEpisodeNumber ?? 1, getVisualStyleHints(get));
+    return buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, finalAssetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl, get().currentEpisodeNumber ?? 1, getVisualStyleHints(get), false, undefined, irOptions);
   };
 
   return {
@@ -540,6 +548,12 @@ export function prewarmH3IrItems(
   items: Array<{ episodeId: string; title: string }>,
   projectId: string,
   tag: string,
+  /**
+   * IR 输入开关（2026-11-23「首帧进 IR」）：打开时预热入参带首帧图 → 与同口径的真实提交
+   * 字节级一致，提交时命中缓存零重复计费。
+   * ⚠️ 批量预热**不支持**本开关（批量场景首帧是运行时产物，预热时还不存在，带上必失配→IR 双跑）。
+   */
+  irOptions?: { includeFirstFrameInIr?: boolean },
 ) {
   const get = useWorkflowStore.getState;
   const h3PrewarmItems = items.filter((it) => {
@@ -559,7 +573,7 @@ export function prewarmH3IrItems(
   // ── 阶段一:构造每个片段的预热入参(纯本地,不发请求) ──
   const plans: Array<{ it: { episodeId: string; title: string }; body: any }> = [];
   for (const it of h3PrewarmItems) {
-    const deps = prepareVideoSubmitDeps(get, it.episodeId);
+    const deps = prepareVideoSubmitDeps(get, it.episodeId, undefined, irOptions);
     if (!deps) {
       console.warn(`[episode.video] ${tag}预热跳过 ${it.episodeId}: deps 构造失败(不占预热登记位)`);
       continue;
@@ -977,7 +991,8 @@ async function createEpisodeVideoAssetRows(
 }
 
 export interface EpisodeVideoSliceActions {
-  generateEpisodeVideo: (episodeId: string, assetIdMap?: Map<string, string>) => Promise<void>;
+  /** disableIrFirstFrame=true 时强制走基础态 IR（批量生成视频用：批量不支持「首帧进 IR」） */
+  generateEpisodeVideo: (episodeId: string, assetIdMap?: Map<string, string>, opts?: { disableIrFirstFrame?: boolean }) => Promise<void>;
   /** 取消片段的视频生成（二次确认后调用）：未提交移出批量队列，已提交停止轮询并清除任务状态 */
   cancelEpisodeVideo: (episodeId: string) => void;
   getEpisodeVideoPreviewData: (episodeId: string) => { endpoint: string; body: any } | null;
@@ -1404,7 +1419,14 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         const derivativePrevVideoUrl = isDerivativeVideoRefMode(episode)
           ? (getPrevVisibleEpisode(episodes, episodeId)?.generatedVideoUrl || '')
           : '';
-        const refData = buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, assetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl, get().currentEpisodeNumber ?? 1, getVisualStyleHints(get));
+        const refData = buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, assetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl, get().currentEpisodeNumber ?? 1, getVisualStyleHints(get), false, undefined,
+          // 「首帧进 IR」：与**真实提交路径**同一口径(片段级 episode.irIncludeFirstFrame,
+          // 见 EpisodeShotListSection 传给 submitFn 的 irOptions)。
+          // 漏传时预览走的是「H3 后置拼接」基础态契约(尾帧不进 referenceImageUrls、
+          // body 带 derivativeFirstFrames、提示词无「首帧严格参考[图1]」引导语),
+          // 而真实提交走「尾帧置顶图1」契约 → 用户在预览弹窗核对的请求体与实际发出的
+          // 在参考图数量/顺序、提示词、字段三处都不同(2026-11-23 复审发现)
+          episode.irIncludeFirstFrame === true ? { includeFirstFrameInIr: true } : undefined);
         if (refData.referenceImages.length === 0 && refData.referenceAudios.length === 0 && refData.referenceVideos.length === 0) {
           previewRequestData = { endpoint: `/api/creator/episode/${episodeId}/video`, body: { videoPrompt: refData.processedPrompt, model: episode.model, ratio: getCurrentProjectAspectRatio(), duration: refData.totalDuration, resolution: resolveEffectiveVideoResolution(episode.videoResolution, videoModels.find((m: any) => m.id === episode.model)) } };
         } else {
@@ -1422,7 +1444,16 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
       return previewRequestData;
     },
 
-    generateEpisodeVideo: async (episodeId: string, assetIdMap?: Map<string, string>) => {
+    generateEpisodeVideo: async (
+      episodeId: string,
+      assetIdMap?: Map<string, string>,
+      /**
+       * 「首帧进 IR」开关覆盖（2026-11-23）：`disableIrFirstFrame` = 强制走基础态。
+       * 批量生成视频传 true —— 用户要求「批量 IR 与批量生成视频不支持首帧进 IR」，
+       * 批量场景首帧是运行时产物（上一片段视频尾帧），预热时还不存在，带上必失配 → IR 双跑计费。
+       */
+      opts?: { disableIrFirstFrame?: boolean },
+    ) => {
       const { episodes } = get();
       const episode = episodes.find((e) => e.id === episodeId);
       console.log(`[generateEpisodeVideo] ENTRY episodeId=${episodeId}, found=${!!episode}, mode=${episode?.videoGenerationMode}, model=${episode?.model}, shots=${episode?.shots?.length ?? 0}, assetIdMapSize=${assetIdMap?.size ?? 0}`);
@@ -1431,9 +1462,24 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         return;
       }
 
+      // 「首帧进 IR」：片段级开关 episode.irIncludeFirstFrame（IR 详情弹窗 checkbox，默认关）。
+      // 打开后本片段的手动 IR / 单片段生成视频 / 单片段预热都带首帧图 → 入参字节级一致，
+      // 手动 IR 的产物能被随后的视频提交命中复用（否则提交按基础态重算 → 快照失配 → 手动 IR 白跑）。
+      const includeFirstFrameInIr = !opts?.disableIrFirstFrame && episode.irIncludeFirstFrame === true;
+      if (episode.irIncludeFirstFrame === true && opts?.disableIrFirstFrame) {
+        console.log(
+          `[generateEpisodeVideo] 批量路径: 强制基础态 IR(片段已开「首帧进IR」,批量不支持该开关) episode=${episodeId.slice(0, 8)}`,
+        );
+      }
+
       // 提交上下文(模型回退/合规映射/参考请求构造)抽为共享助手 prepareVideoSubmitDeps:
       // generateEpisodeVideo 与 H3 批量预热走同一份实现,保证预热参数与真实提交一致
-      const deps = prepareVideoSubmitDeps(get, episodeId, assetIdMap);
+      const deps = prepareVideoSubmitDeps(
+        get,
+        episodeId,
+        assetIdMap,
+        includeFirstFrameInIr ? { includeFirstFrameInIr: true } : undefined,
+      );
       if (!deps) {
         console.error('[generateEpisodeVideo] prepareVideoSubmitDeps 未找到片段, 返回');
         return;
@@ -1450,7 +1496,12 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
       // Chrome 节流影响(请求 await 由微任务驱动,轮询在 irEntry 模块独立 workerSleep 循环)。
       const projectIdForPrewarm = get().currentProjectId;
       if (projectIdForPrewarm) {
-        prewarmH3IrItems([{ episodeId, title: episode.title || '未命名片段' }], projectIdForPrewarm, '单片段');
+        prewarmH3IrItems(
+          [{ episodeId, title: episode.title || '未命名片段' }],
+          projectIdForPrewarm,
+          '单片段',
+          includeFirstFrameInIr ? { includeFirstFrameInIr: true } : undefined,
+        );
       } else {
         console.warn(`[generateEpisodeVideo] projectId 缺失,跳过 IR 预热(提交时 adapter 仍会兜底 IR) episode=${episodeId}`);
       }

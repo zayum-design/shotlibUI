@@ -1,6 +1,7 @@
 import { Processor, Process } from '@nestjs/bull';
 import { Logger } from '@nestjs/common';
 import type { Job } from 'bull';
+import { ProcessorsInMemberEnv } from '@/shared/member-env/processors-in-member-env.decorator';
 import { AIModelService } from '../application/ai-model.service';
 import { CharactersService } from '@/modules/drama/application/services/characters.service';
 import { EpisodesService } from '@/modules/drama/application/services/episodes.service';
@@ -11,6 +12,8 @@ import type { ImageProcessingRequest } from '@/shared/processing/dto/image-proce
 import { VideoProcessingService } from '@/shared/processing/video/video-processing.service';
 import { TextProcessingService } from '@/shared/processing/text/text-processing.service';
 import { MusicProcessingService } from '@/shared/processing/music/music-processing.service';
+import { CreatorLlmTaskService } from '@/shared/task-history/creator-llm-task.service';
+import { ModelConfigService } from '@/shared/providers/model-config.service';
 import {
   MusicGenerationTask,
   MusicGenerationStatus,
@@ -112,6 +115,13 @@ interface GenerateAvatarJobData {
   globalPrompt?: string;
   /** 画风提示词（纯风格词）：异步队列载荷必须显式透传，否则出队重建 body 时丢失 */
   styleHint?: string;
+  /**
+   * 画风素材子分类系统提示词（头像/形象照多视图/场景/道具 各自独立的一段）：
+   * 异步队列载荷必须显式透传，否则出队重建 body 时丢失 ⇒ 异步出图缺该素材的着重点约束。
+   */
+  styleSystemPrompt?: string;
+  /** 交付分辨率档位（1k/2k/4k）：异步队列载荷必须显式透传，否则出队重建 body 时丢失 */
+  resolution?: string;
   width?: number;
   height?: number;
   memberId?: number;
@@ -126,8 +136,15 @@ interface GenerateViewsJobData {
   globalPrompt?: string;
   /** 画风提示词（纯风格词）：异步队列载荷必须显式透传，否则出队重建 body 时丢失 */
   styleHint?: string;
+  /**
+   * 画风素材子分类系统提示词（头像/形象照多视图/场景/道具 各自独立的一段）：
+   * 异步队列载荷必须显式透传，否则出队重建 body 时丢失 ⇒ 异步出图缺该素材的着重点约束。
+   */
+  styleSystemPrompt?: string;
   imagePrompt?: string;
   aspectRatio?: string;
+  /** 交付分辨率档位（业务语义 2k/4k）：异步队列载荷必须显式透传，否则出队重建 body 时丢失 */
+  resolution?: string;
   memberId?: number;
   projectType?: string;
   projectId?: string;
@@ -143,6 +160,13 @@ interface GeneratePortraitJobData {
   globalPrompt?: string;
   /** 画风提示词（纯风格词）：异步队列载荷必须显式透传，否则出队重建 body 时丢失 */
   styleHint?: string;
+  /**
+   * 画风素材子分类系统提示词（头像/形象照多视图/场景/道具 各自独立的一段）：
+   * 异步队列载荷必须显式透传，否则出队重建 body 时丢失 ⇒ 异步出图缺该素材的着重点约束。
+   */
+  styleSystemPrompt?: string;
+  /** 交付分辨率档位（1k/2k/4k）：异步队列载荷必须显式透传，否则出队重建 body 时丢失 */
+  resolution?: string;
   memberId?: number;
   projectType?: string;
   projectId?: string;
@@ -155,9 +179,16 @@ interface RegenerateViewJobData {
   globalPrompt?: string;
   /** 画风锚（step1 画风）：渲染方式判定 + 提示词置尾都依赖它（2026-11-21 复审 M2） */
   styleHint?: string;
+  /**
+   * 画风素材子分类系统提示词（形象照多视图段）：
+   * 异步队列载荷必须显式透传，否则出队重建 body 时丢失。
+   */
+  styleSystemPrompt?: string;
   /** 用户描述（槽位 prompt）：重生成链此前完全没传 ⇒ 出图只剩模板+globalPrompt */
   imagePrompt?: string;
   aspectRatio?: string;
+  /** 交付分辨率档位（业务语义 2k/4k） */
+  resolution?: string;
   memberId?: number;
   projectType?: string;
   projectId?: string;
@@ -353,6 +384,10 @@ interface GenerateMusicJobData {
   model?: string;
   instrumental?: boolean;
   duration?: number;
+  /// 随机种子：同一提示词换 seed = 换一版音乐。
+  /// ⚠️ 必须一路透传到厂商适配器 —— 漏掉时 worker 用随机种子,
+  /// 「换 seed 重试换一版」在队列路径(Redis 开启)下完全失效(2026-11-23 复审发现)
+  seed?: number;
   lyrics?: string;
   customMode?: boolean;
   title?: string;
@@ -367,8 +402,15 @@ interface GenerateMusicJobData {
   bpm?: number;
   keyscale?: string;
   language?: string;
+  /// 目标音乐模型 id（提示词体检按模型族分派）
+  targetModel?: string;
   /// Suno 真实任务 ID（submit 后由 processor 写入，供前端轮询进度时使用）
   sunoTaskId?: string;
+  /// 远端任务 ID（ComfyUI prompt_id / Suno taskId）——processor 提交后写入，
+  /// 供前端 /api/creator/queue/job/:id 轮询时读取并显示在历史任务条目上
+  remoteTaskId?: string;
+  /// 远端任务 ID 的来源：comfyui = ComfyUI prompt_id；suno = Suno taskId
+  remoteTaskKind?: string;
 }
 
 interface GenerateLyricsJobData {
@@ -409,6 +451,11 @@ export const VIDEO_SUBMIT_HARD_TIMEOUT_MS = 600_000;
  */
 export const VIDEO_SUBMIT_GRACE_MS = 120_000;
 
+// 会员配置上下文(SaaS 模式,2026-11-26):全部 @Process handler 按 job.data.memberId
+// 重建会员覆盖表上下文,handler 内经 getMemberEnvValue() 读到该会员自备的
+// Key/OSS/ComfyUI/IR 配置(严格自备);非 SaaS / 无 memberId 的 job 直通零开销。
+// 必须加在类上(类定义时包装方法并复制 bull 元数据,运行时包装来不及)。
+@ProcessorsInMemberEnv()
 @Processor('creator-ai-generation')
 export class AiJobProcessor {
   private readonly logger = new Logger(AiJobProcessor.name);
@@ -424,7 +471,42 @@ export class AiJobProcessor {
     private readonly musicProcessingService: MusicProcessingService,
     private readonly costPolicy: CostPolicy,
     private readonly concurrencyGuard: VariantConcurrencyGuard,
+    private readonly creatorLlmTaskService: CreatorLlmTaskService,
+    private readonly modelConfigService: ModelConfigService,
   ) {}
+
+  /**
+   * 把音乐任务的终态回写到任务历史行
+   *
+   * 为什么必须回写（2026-11-21）：产物此前只存在 Bull job 的返回值里，
+   * Bull job 被清理（removeOnComplete / Redis 抖动）后前端轮询 /queue/job/:id
+   * 拿到 404 → 音乐弹窗永远停在 loading、刷新后任务判"中断"。
+   * 任务行是可靠数据源：worker 完成即回写，前端 404 兜底 / 刷新恢复都能取到产物。
+   *
+   * 关联键：前端提交后已把队列 jobId 回写进 request_data（attachJobId）。
+   * 回写失败不抛（不影响主流程），前端侧的 PUT 更新是幂等兜底。
+   */
+  private async syncMusicTaskRow(
+    jobId: string,
+    payload: {
+      responseData?: Record<string, unknown>;
+      resourceUrls?: string[];
+      durationMs?: number;
+      errorMessage?: string;
+      remoteTaskId?: string;
+    },
+  ): Promise<void> {
+    try {
+      const ok = await this.creatorLlmTaskService.completeByJobId(jobId, payload);
+      if (ok) {
+        this.logger.log(`[Job ${jobId}] 音乐任务行已回写终态(${payload.errorMessage ? 'failed' : 'completed'})`);
+      }
+    } catch (e: any) {
+      this.logger.warn(
+        `[Job ${jobId}] 音乐任务行回写失败(忽略): ${e?.message || e}`,
+      );
+    }
+  }
 
   /**
    * 任务失败时尝试返还积分
@@ -704,6 +786,8 @@ export class AiJobProcessor {
       model,
       globalPrompt,
       styleHint,
+      styleSystemPrompt,
+      resolution,
       width,
       height,
       memberId,
@@ -722,6 +806,8 @@ export class AiJobProcessor {
           model,
           globalPrompt,
           styleHint,
+          styleSystemPrompt,
+          resolution,
           width,
           height,
         },
@@ -749,8 +835,10 @@ export class AiJobProcessor {
       referenceAvatarUrl,
       globalPrompt,
       styleHint,
+      styleSystemPrompt,
       imagePrompt,
       aspectRatio,
+      resolution,
       memberId,
       projectId,
     } = job.data;
@@ -766,8 +854,10 @@ export class AiJobProcessor {
           referenceAvatarUrl,
           globalPrompt,
           styleHint,
+          styleSystemPrompt,
           imagePrompt,
           aspectRatio,
+          resolution,
         },
         memberId,
         projectId,
@@ -796,6 +886,8 @@ export class AiJobProcessor {
       aspectRatio,
       globalPrompt,
       styleHint,
+      styleSystemPrompt,
+      resolution,
       memberId,
       projectId,
     } = job.data;
@@ -814,6 +906,8 @@ export class AiJobProcessor {
           aspectRatio,
           globalPrompt,
           styleHint,
+          styleSystemPrompt,
+          resolution,
         },
         memberId,
         projectId,
@@ -904,8 +998,10 @@ export class AiJobProcessor {
       model,
       globalPrompt,
       styleHint,
+      styleSystemPrompt,
       imagePrompt,
       aspectRatio,
+      resolution,
       memberId,
       projectId,
     } = job.data;
@@ -923,8 +1019,10 @@ export class AiJobProcessor {
           // ⚠️ 出队重建 body 时必须带上 styleHint/imagePrompt（2026-11-21 复审 M2）：
           //   漏掉 ⇒ 异步路径判定回落写实模板 + 用户描述丢失。
           styleHint,
+          styleSystemPrompt,
           imagePrompt,
           aspectRatio,
+          resolution,
         },
         memberId,
         projectId,
@@ -1943,6 +2041,8 @@ export class AiJobProcessor {
       model,
       instrumental,
       duration,
+      // seed 必须透传:漏掉则队列路径用随机种子 → 换 seed 重试失效
+      seed,
       lyrics,
       customMode,
       title,
@@ -1958,6 +2058,7 @@ export class AiJobProcessor {
       bpm,
       keyscale,
       language,
+      targetModel,
     } = job.data;
     const release = await this.concurrencyGuard.acquire(
       model || 'V4_5',
@@ -1983,6 +2084,7 @@ export class AiJobProcessor {
         model: model as any,
         instrumental,
         duration,
+        seed: seed as any,
         lyrics,
         customMode,
         title,
@@ -1996,16 +2098,40 @@ export class AiJobProcessor {
         bpm: bpm as any,
         keyscale: keyscale as any,
         language: language as any,
+        targetModel: targetModel as any,
       });
+
+      // ★远端任务 ID（ComfyUI prompt_id / Suno taskId）写进 Bull job data：
+      //   前端轮询 /api/creator/queue/job/:id 时能读到 → 历史任务条目显示「任务」chip，
+      //   与视频任务同款（拿到远端 ID 才算"已提交执行"，否则一直显示"提交中…"）。
+      //   ComfyUI 音乐是单队列串行（前面有视频任务时可能排队十几分钟），
+      //   早点把 prompt_id 亮出来，用户才能看出"已进队列、在等"。
+      if (result.id) {
+        // 远端 ID 的来源判定：查模型变体所属厂商（ComfyUI 变体 id 里没有 "comfyui" 字样，
+        // 如 ace-step-1.5-xl-sft / minimax-music3-t2m，靠字符串匹配会误判成 suno）
+        const provider = this.modelConfigService.findProviderByVariantId(
+          String(targetModel || model || ''),
+        );
+        const remoteKind = /comfyui/i.test(String(provider || ''))
+          ? 'comfyui'
+          : 'suno';
+        // Bull 0.x 的 job.update 要求完整对象，用展开合并
+        await job.update({
+          ...job.data,
+          sunoTaskId: result.id,
+          remoteTaskId: result.id,
+          remoteTaskKind: remoteKind,
+        });
+        this.logger.log(
+          `[Job ${job.id}] 音乐远端任务ID已绑定 remoteTaskId=${result.id} kind=${remoteKind}`,
+        );
+      }
 
       // Suno 采用 CLIENT_SIDE 轮询模式：submit 只返回 taskId，需要轮询等待实际完成
       if ((!result.result || result.result.length === 0) && result.id) {
         this.logger.log(
-          `[Job ${job.id}] 音乐已提交 Suno，taskId=${result.id}，开始轮询等待完成...`,
+          `[Job ${job.id}] 音乐已提交远端，taskId=${result.id}，开始轮询等待完成...`,
         );
-        // 把 Suno taskId 存到 Bull job data，供前端 /api/creator/ai/queue/job/:id 查询
-        // Bull 0.x 的 job.update 要求完整对象，用 Object.assign 合并
-        await job.update({ ...job.data, sunoTaskId: result.id });
         // 初始进度：已提交 Suno 但还没拉到状态
         await job.progress(10);
 
@@ -2027,6 +2153,19 @@ export class AiJobProcessor {
             job.data.memberId,
             job.data.projectId,
           );
+        // 回写任务历史行（Bull job 被清理后前端仍能取到产物）
+        await this.syncMusicTaskRow(String(job.id), {
+          remoteTaskId: result.id,
+          responseData: {
+            id: completedTask.id || result.id,
+            result: persistedResult,
+            status: 'completed',
+          },
+          resourceUrls: (persistedResult as any[])
+            .map((a) => a?.audioUrl)
+            .filter(Boolean),
+          durationMs,
+        });
         return {
           success: true,
           data: { ...completedTask, result: persistedResult },
@@ -2046,6 +2185,19 @@ export class AiJobProcessor {
           job.data.memberId,
           job.data.projectId,
         );
+      // 回写任务历史行（Bull job 被清理后前端仍能取到产物）
+      await this.syncMusicTaskRow(String(job.id), {
+        remoteTaskId: result.id,
+        responseData: {
+          id: result.id,
+          result: persistedResult,
+          status: 'completed',
+        },
+        resourceUrls: (persistedResult as any[])
+          .map((a) => a?.audioUrl)
+          .filter(Boolean),
+        durationMs,
+      });
       return {
         success: true,
         data: { ...result, result: persistedResult },
@@ -2056,6 +2208,32 @@ export class AiJobProcessor {
       this.logger.error(
         `[Job ${job.id}] generate-music failed: ${error.message}`,
       );
+      // ★只在**最后一次尝试**才回写失败终态（2026-11-23 修复）：
+      //   Bull 全局 defaultJobOptions.attempts=3 → 本次失败后还会自动重试，
+      //   每次尝试都写 'failed' 会让「重试成功」的任务行永远停在 failed，
+      //   与真实产物矛盾（前端也会显示成失败）。
+      //
+      //   Bull 语义（bull/lib/job.js）：
+      //   - attemptsMade 只在 moveToFailed → _saveAttempt() 里自增，
+      //     而 moveToFailed 是**处理函数抛错之后**才被 queue 调用的；
+      //     所以在 catch 里读到的 attemptsMade 仍是**本次失败前**的值。
+      //   - 第 k 次尝试（k 从 1 起）时 attemptsMade === k - 1；
+      //     末次尝试 ⟺ attemptsMade === (opts.attempts ?? 1) - 1。
+      const maxAttempts = Number(job.opts?.attempts) || 1;
+      const isLastAttempt = job.attemptsMade >= maxAttempts - 1;
+      if (isLastAttempt) {
+        // 末次尝试：回写任务历史行的失败终态（Bull job 被清理后前端仍能知道失败原因，
+        // 不再无限轮询）
+        await this.syncMusicTaskRow(String(job.id), {
+          errorMessage: error.message || '音乐生成失败',
+        });
+      } else {
+        // 非末次尝试：保留任务行原状态（running/polling），等 Bull 重试成功后回写产物
+        this.logger.warn(
+          `[Job ${job.id}] generate-music 第 ${job.attemptsMade + 1}/${maxAttempts} 次尝试失败,` +
+            '保留任务行状态等待 Bull 自动重试（不在本次写失败终态）',
+        );
+      }
       throw error;
     } finally {
       release();
@@ -2071,7 +2249,10 @@ export class AiJobProcessor {
     jobId: string,
     taskId: string,
   ): Promise<MusicGenerationTask> {
-    const maxAttempts = 200; // 最多轮询 200 次（10 分钟，每 3 秒一次）
+    // ComfyUI 是**单队列串行**（一次只执行一个 prompt）：音乐任务要排在其它任务之后，
+    // 前面若是视频任务（十几分钟）就会把我们挤到队尾 → 轮询上限必须覆盖"排队 + 生成"，
+    // 否则我方先判超时、而 ComfyUI 侧其实还在正常排队。
+    const maxAttempts = 800; // 最多轮询 800 次（40 分钟，每 3 秒一次）
     const interval = 3000;
     // 查询用**同一个音乐模型变体**(Suno / ComfyUI 等厂商的查询协议不同,由变体路由)
     const queryModelId = job.data.model || 'suno';

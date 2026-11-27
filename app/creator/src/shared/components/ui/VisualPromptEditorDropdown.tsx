@@ -82,23 +82,32 @@ export const VisualPromptEditorDropdown: React.FC<VisualPromptEditorDropdownProp
       );
     }
     return assets.map((asset, i) => {
-      const displayName = refAssetDisplayName(referenceAssets || [], asset);
+      // 编号标签(图片2/视频1…):**匿名参考图的编号**,不是资产身份
+      const indexLabel = refAssetDisplayName(referenceAssets || [], asset);
+      const realName = (asset.name || '').trim();
+      // 标签名的口径:
+      // - 道具(isProp)→ 写**道具名**(「结婚证」):模型要认出画面里是什么东西;
+      //   且装配层按**名字**兜底匹配道具(propNameToProp)——道具图重新生成后 url 就变了,
+      //   标签里写「图片2」永远匹配不上 ⇒ 该道具被当成普通附件,从主体清单里消失。
+      // - 上传附件 → 写**编号**(「图片2」):附件是匿名参考图,模型按编号引用即可;
+      //   文件名进提示词既噪声又可能带进不该出现的内容(如「张三.jpg」)。
+      const tagName = asset.isProp && realName ? realName : indexLabel;
       return (
         <div
           key={`${asset.assetId}-${i}`}
           onMouseDown={(e) => {
             e.preventDefault();
             e.stopPropagation();
-            insertTag('asset', displayName, asset.type === 'image' ? asset.assetId : '', asset.assetId, undefined, asset.type);
+            insertTag('asset', tagName, asset.type === 'image' ? asset.assetId : '', asset.assetId, undefined, asset.type);
           }}
           onClick={(e) => {
             e.stopPropagation();
-            insertTag('asset', displayName, asset.type === 'image' ? asset.assetId : '', asset.assetId, undefined, asset.type);
+            insertTag('asset', tagName, asset.type === 'image' ? asset.assetId : '', asset.assetId, undefined, asset.type);
           }}
           className="flex items-center gap-3 px-3 py-2 hover:bg-bg-tertiary cursor-pointer"
         >
           {asset.type === 'image' ? (
-            <img src={asset.assetId} alt={displayName} className="w-10 h-6 rounded object-cover" />
+            <img src={asset.assetId} alt={tagName} className="w-10 h-6 rounded object-cover" />
           ) : (
             <div className="w-10 h-6 rounded bg-amber-500/20 flex items-center justify-center">
               {asset.type === 'video' ? (
@@ -108,8 +117,11 @@ export const VisualPromptEditorDropdown: React.FC<VisualPromptEditorDropdownProp
               )}
             </div>
           )}
-          <span className="text-sm text-text-primary flex-1 truncate">{displayName}</span>
-          <span className="text-[10px] text-text-muted truncate max-w-[100px]">{asset.name || ''}</span>
+          <span className="text-sm text-text-primary flex-1 truncate">{tagName}</span>
+          {/* 副标题:道具显示编号标签,附件显示原始文件名(便于辨认是哪张) */}
+          <span className="text-[10px] text-text-muted truncate max-w-[100px]">
+            {asset.isProp && realName ? indexLabel : asset.isProp ? '' : realName}
+          </span>
         </div>
       );
     });

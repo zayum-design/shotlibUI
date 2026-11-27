@@ -382,6 +382,66 @@ export function buildViewUrl(baseUrl: string, file: ComfyOutputFile): string {
  * 前端把参考视频(上一片段)归档成历史,占位出现 2 个视频(实测根因)。
  * 图片链路缺省不过滤(保持原行为)。
  */
+/**
+ * 释放 ComfyUI 已缓存的模型 + 回收内存（POST /free）
+ *
+ * 为什么必须有这一步（2026-11-23 图片 4K 两段式）：
+ *   自建服务器只有**一个** ComfyUI 实例（生成 8800 / 超分 8899 只在本机分端口，
+ *   平台侧走公网只能打到生成实例）。同一时刻 H3 生成权重（12.5GB）与
+ *   RelayVSR 超分权重（9.4GB bf16）不能同驻 ⇒ 官方对接文档明确要求
+ *   「把超分做成生成之后的独立一步，两步之间插一次 /free 就干净了」。
+ *
+ * 失败不致命：/free 只是回收，失败时下一段仍可尝试（只是显存更紧）。
+ */
+export async function freeComfyModels(
+  fetcher: Fetcher,
+  baseUrl: string,
+): Promise<boolean> {
+  try {
+    const resp = await fetcher(joinComfyUrl(baseUrl, '/free'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ unload_models: true, free_memory: true }),
+      timeout: 30000,
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 从 history 收集产物文件（含 filename/subfolder/type）
+ *
+ * 与 collectOutputUrls 分开：URL 给人看，文件名给机器用——
+ * 4K 两段式的第二段要用 **LoadImageOutput** 读回第一段落在 output 目录的图，
+ * 它需要的是「相对 output 根的路径」（subfolder/filename），不是 URL。
+ */
+export function collectOutputFiles(
+  entry: ComfyHistoryEntry,
+  onlyTypes?: string[],
+): ComfyOutputFile[] {
+  const files: ComfyOutputFile[] = [];
+  for (const outputs of Object.values(entry.outputs || {})) {
+    const items = [...(outputs.images || []), ...(outputs.gifs || [])];
+    for (const f of items) {
+      if (!f || typeof f !== 'object') continue;
+      if (onlyTypes && !onlyTypes.includes(f.type || 'output')) continue;
+      files.push(f);
+    }
+  }
+  return files;
+}
+
+/**
+ * 产物文件 → LoadImageOutput 可用的相对路径（subfolder/filename）
+ * subfolder 为空时返回纯文件名。
+ */
+export function toOutputRelativePath(file: ComfyOutputFile): string {
+  const sub = (file.subfolder || '').replace(/^[\\/]+|[\\/]+$/g, '');
+  return sub ? `${sub}/${file.filename}` : file.filename;
+}
+
 export function collectOutputUrls(
   baseUrl: string,
   entry: ComfyHistoryEntry,

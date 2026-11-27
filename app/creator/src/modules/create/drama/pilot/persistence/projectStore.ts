@@ -17,6 +17,7 @@ import { getModelsApi } from '@/modules/create/drama/pilot/api/modelApi'
 import { getAgentTypesApi } from '@/modules/create/drama/pilot/api/scriptApi'
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore'
 import { registerModelTimeouts } from '@/shared/utils/modelTimeout'
+import { userStorage } from '@/shared/utils/userScopedStorage'
 import type { EpisodeOutline } from '@/modules/create/drama/workflow/utils/episodeOutline'
 
 /** 画风预设（agent-types.json）模块级缓存：预设在会话内不变，避免每次载项目重复拉取 */
@@ -72,11 +73,26 @@ async function refreshStyleHintsFromPreset(pdata: Record<string, any>): Promise<
   }
 }
 
-/** 本地持久化 key（按项目隔离，pilot 自管理，与 creator 的 localStorage 无耦合） */
+/**
+ * 本地持久化 key 裸名（按项目隔离，pilot 自管理，与 creator 的 localStorage 无耦合）。
+ * 登录隔离（2026-11-26）：**不再裸读写 localStorage**——一律经下面三个辅助函数走
+ * userStorage（自动注入当前用户前缀 sl_u{uid}_），否则同浏览器换账号后
+ * 「当前 pilot 项目」指针串号：新用户打开 pilot 会自动连上一个用户的最近项目。
+ */
 const LS_PROJECT = 'pilot_current_project'
 
-/** 供 App.tsx 刷新恢复会话读取（只读 key，不导出解析逻辑） */
-export const PILOT_LS_PROJECT_KEY = LS_PROJECT
+/** 读当前用户的 pilot 会话指针（刷新恢复用；未登录回落 guest 前缀） */
+export function readPilotSession(): string | null {
+  return userStorage.getItem(LS_PROJECT)
+}
+/** 写当前用户的 pilot 会话指针 */
+export function writePilotSession(value: string): void {
+  userStorage.setItem(LS_PROJECT, value)
+}
+/** 删当前用户的 pilot 会话指针 */
+export function removePilotSession(): void {
+  userStorage.removeItem(LS_PROJECT)
+}
 
 export type CreationMode = 'drama' | 'story' | 'mood'
 
@@ -105,6 +121,18 @@ interface PilotState {
   subStyleHint: string
   artStyle: string
   artStylePromptHint: string
+  /**
+   * 画风按**素材子分类**派生的系统提示词（4 组互不干扰的独立提示词）。
+   *
+   * 键为子分类 id：avatar（头像）/ portrait（形象照多视图）/ scene（场景）/ prop（道具）。
+   * 与 artStylePromptHint 的分工：后者是画风**通用**风格词（单画风语义，参与后端
+   * 渲染方式判定，语义不可变）；本字段承载各子分类的着重点与硬约束，不参与判定。
+   *
+   * ⚠️ 内存态，**不入库**（PROJECT_DATA_FIELDS 白名单不含它）：项目数据是整列全量替换，
+   * 白名单与保存/导入导出任一处不一致就会把字段清空；派生值可随时按
+   * agentType+artStyle 重新拉取，落库反而引入"漏一处就静默清空"的风险。
+   */
+  artStyleSystemPrompts: Record<string, string>
   skills: string[]
   textModel: string
   imageModel: string
@@ -180,6 +208,11 @@ interface PilotState {
   resetSession: () => void
   createProject: (name: string) => Promise<void>
   setOption: <K extends keyof PilotState>(key: K, value: PilotState[K]) => void
+  /**
+   * 拉取画风素材子分类系统提示词（头像/形象照多视图/场景/道具 4 组）。
+   * 派生逻辑单源在后端（pilot 与 creator 共用同一端点）。
+   */
+  refreshArtStyleSystemPrompts: () => Promise<void>
   setScriptResult: (script: string, summary: string) => void
   setParseResult: (r: { characters: Character[]; scenes: Scene[]; props: Prop[]; era: Era | null; relationshipNetwork: unknown; episodeOutlines?: EpisodeOutline[] }) => void
   setEpisodes: (episodes: Episode[]) => void
@@ -288,6 +321,7 @@ export const usePilotStore = create<PilotState>((set, get) => ({
   subStyleHint: '',
   artStyle: '',
   artStylePromptHint: '',
+  artStyleSystemPrompts: {},
   skills: ['character', 'scene', 'dialogue', 'plot'],
   textModel: '',
   imageModel: '',
@@ -358,7 +392,7 @@ export const usePilotStore = create<PilotState>((set, get) => ({
 
   /** 首页「新增项目」：清空工作态并进入向导步骤0（项目创建在向导内完成） */
   openNewProject: () => {
-    localStorage.removeItem(LS_PROJECT)
+    removePilotSession()
     set({
       sessionOpen: true, episodeSelectOpen: false, episodeRows: [],
       projectId: null, projectName: '', episodeIdMap: {}, currentEpisodeNumber: 1, episodeDataVersion: null,
@@ -418,7 +452,7 @@ export const usePilotStore = create<PilotState>((set, get) => ({
     })
     // 4) 模型注册表（图片 URL 还原推迟到 selectEpisode：按集过滤后再解析本集资产）
     await get().ensureModelsLoaded()
-    localStorage.setItem(LS_PROJECT, JSON.stringify({ projectId, projectName: name, episodeIdMap }))
+    writePilotSession(JSON.stringify({ projectId, projectName: name, episodeIdMap }))
     const countImgs = (list: { imageUrls?: string[]; fullBodyImages?: unknown[]; avatarImages?: unknown[] }[]) =>
       list.filter((x) => (x.imageUrls?.length ?? x.fullBodyImages?.length ?? x.avatarImages?.length ?? 0) > 0).length
     console.log('[pilot] 项目基载完成, 进入分集选择页, 分集数:', episodeRows.length,
@@ -469,7 +503,7 @@ export const usePilotStore = create<PilotState>((set, get) => ({
     // 4) 断点推断：回到该集第一个未完成步骤
     const { maxReached, next } = deriveProgress(get())
     set({ currentStep: next, maxReachedStep: maxReached })
-    localStorage.setItem(LS_PROJECT, JSON.stringify({
+    writePilotSession(JSON.stringify({
       projectId: s.projectId, projectName: s.projectName, episodeIdMap: s.episodeIdMap, currentEpisodeNumber: episodeNumber,
     }))
     console.log('[pilot] 分集加载完成, 集:', episodeNumber, '断点: step', next,
@@ -546,7 +580,7 @@ export const usePilotStore = create<PilotState>((set, get) => ({
 
   /** 返回项目列表首页：清空全部工作态 */
   resetSession: () => {
-    localStorage.removeItem(LS_PROJECT)
+    removePilotSession()
     set({
       sessionOpen: false, episodeSelectOpen: false, episodeRows: [],
       projectId: null, projectName: '', episodeIdMap: {}, currentEpisodeNumber: 1, episodeDataVersion: null,
@@ -571,11 +605,39 @@ export const usePilotStore = create<PilotState>((set, get) => ({
     if (!episodeId) throw new Error('分集创建未返回 episodeId')
     const episodeIdMap = { 1: episodeId }
     set({ sessionOpen: true, episodeSelectOpen: false, episodeRows: [epRes.data], projectId: id, projectName: name, episodeIdMap })
-    localStorage.setItem(LS_PROJECT, JSON.stringify({ projectId: id, projectName: name, episodeIdMap }))
+    writePilotSession(JSON.stringify({ projectId: id, projectName: name, episodeIdMap }))
     console.log('[pilot] 项目创建完成, episodeIdMap:', episodeIdMap)
   },
 
   setOption: (key, value) => set({ [key]: value } as Partial<PilotState>),
+
+  /**
+   * 拉取画风素材子分类系统提示词（4 组互不干扰的独立提示词）。
+   *
+   * 派生逻辑单源在后端（GET /api/creator/script/art-style-hints）——
+   * pilot 与 creator 共用同一端点，避免两端各写一份拼装规则而漂移。
+   * 失败/未选画风 ⇒ 落空对象，各链路退化为旧行为（不传该段，提示词逐字节不变）。
+   */
+  refreshArtStyleSystemPrompts: async () => {
+    const { agentType, artStyle } = get()
+    if (!agentType || !artStyle) {
+      set({ artStyleSystemPrompts: {} })
+      return
+    }
+    try {
+      const { getArtStyleHintsApi } = await import('../api/scriptApi')
+      const res = await getArtStyleHintsApi(agentType, artStyle)
+      const hints = (res?.success && res.data) || {}
+      set({ artStyleSystemPrompts: hints })
+      console.log(
+        `[pilot] 画风素材子分类系统提示词已更新: agentType=${agentType} artStyle=${artStyle} → ` +
+          Object.entries(hints).map(([k, v]) => `${k}=${(v as string).length}字`).join(' '),
+      )
+    } catch (e) {
+      console.warn('[pilot] 画风素材子分类系统提示词拉取失败，退化为旧行为:', e)
+      set({ artStyleSystemPrompts: {} })
+    }
+  },
 
   setScriptResult: (script, summary) => set({ script, summary }),
 

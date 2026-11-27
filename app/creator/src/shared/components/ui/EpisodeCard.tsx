@@ -199,15 +199,22 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
     () => (props || []).flatMap((p) => p.imageAssetIds || []).filter(Boolean) as string[],
     [props],
   );
-  const { getUrl: getPropAssetUrl } = useResolvedImageUrls(propAssetIds);
+  const { getUrl: getPropAssetUrl, resolvedMap: propAssetResolvedMap } = useResolvedImageUrls(propAssetIds);
   const propAssets = useMemo(
     () => (props || [])
       .map((p) => {
         const url = (p.imageAssetIds?.[0] ? getPropAssetUrl(p.imageAssetIds[0]) : undefined) || p.imageUrls?.[0] || '';
-        return url ? { type: 'image' as const, assetId: url, name: p.name } : null;
+        // isProp: 道具是**有名有姓的主体** → 提示词标签里写道具名;
+        // 上传的附件是匿名参考图 → 标签里写编号(图片2),文件名不进模型提示词
+        return url ? { type: 'image' as const, assetId: url, name: p.name, isProp: true } : null;
       })
-      .filter((a): a is { type: 'image'; assetId: string; name: string } => !!a),
-    [props, getPropAssetUrl],
+      .filter((a): a is { type: 'image'; assetId: string; name: string; isProp: true } => !!a),
+    // ⚠️ resolvedMap 必须进依赖：资产 URL 是**异步解析**的，
+    //    getPropAssetUrl 的引用恒定 ⇒ 只靠它当依赖，解析完成后 memo 不重算，
+    //    只存了 imageAssetIds 的道具会被过滤掉（! 下拉里看不到，
+    //    VisualPromptEditor「按 url 找回道具真名」的自愈也找不到）。
+    //    与 SceneCard 的 resolvedImageSlots 同一口径。
+    [props, getPropAssetUrl, propAssetResolvedMap],
   );
 
   const shots = episode.shots || [];

@@ -11,7 +11,7 @@ import { fetchAssetBuffer } from '@/shared/upload/asset-fetch.util';
 import {
   CloudStorageService,
   CloudProvider,
-} from '@/modules/workspace/cloud-storage.service';
+} from '@/modules/workspace/application/services/cloud-storage.service';
 
 /**
  * 异步执行 ffmpeg。

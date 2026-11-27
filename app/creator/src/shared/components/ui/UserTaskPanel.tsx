@@ -9,11 +9,7 @@ import {
   CheckCircle,
   CheckCircle2,
   AlertCircle,
-  FileText,
-  Image as ImageIcon,
-  Video,
   ListTodo,
-  Music,
   Download,
   RefreshCw,
   Square,
@@ -243,7 +239,7 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
   // Bull job 状态（轮询写入 metadata.jobState）：waiting/delayed=等处理器(排队)，
   // active=handler 执行中。结合是否已拿到远端 taskId 区分三段状态 —— fixes-20261021-04
   const jobState = task.metadata?.jobState as string | undefined;
-  const hasRemoteTaskId = Boolean(task.metadata?.videoTaskId);
+  const hasRemoteTaskId = Boolean(task.metadata?.remoteTaskId || task.metadata?.videoTaskId);
   const isBullWaiting = jobState === 'waiting' || jobState === 'delayed';
   const isPreSubmit = jobState === 'active' && !hasRemoteTaskId;
   const queueLabel: string | null = isQueued && q?.position
@@ -383,7 +379,8 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
   };
 
   /** 远程任务 ID：已提交模型执行的任务展示（ComfyUI prompt_id / 厂商 taskId） */
-  const remoteTaskId = task.metadata?.videoTaskId as string | undefined;
+  const remoteTaskId = (task.metadata?.remoteTaskId ||
+    task.metadata?.videoTaskId) as string | undefined;
   /** Bull 队列任务 ID（后端异步任务；视频任务拿到远端 taskId 前的队列标识） */
   const bullJobId = (task.metadata?.videoJobId || task.metadata?.jobId) as string | undefined;
 
@@ -604,8 +601,8 @@ const TaskCard: React.FC<TaskCardProps> = ({ task }) => {
                 )}
               </div>
 
-              {/* 时间 + 轮询次数/耗时 */}
-              <div className="flex items-center gap-3 text-xs text-text-muted">
+              {/* 时间 + 轮询次数/耗时（一项一行，避免队列 ID 等挤成一行） */}
+              <div className="flex flex-col items-start gap-1 text-xs text-text-muted">
                 <span className="flex items-center gap-1">
                   <Calendar size={11} />
                   {formatDate(task.createdAt)}
@@ -903,12 +900,12 @@ export const UserTaskPanel: React.FC = () => {
     return { total, text, image, video, audio };
   }, [tasks]);
 
-  const filterButtons: { key: MediaFilter; label: string; icon: React.ReactNode; count: number }[] = [
-    { key: 'all', label: '全部', icon: <ListTodo size={14} />, count: counts.total },
-    { key: 'text', label: '文本', icon: <FileText size={14} />, count: counts.text },
-    { key: 'image', label: '图片', icon: <ImageIcon size={14} />, count: counts.image },
-    { key: 'video', label: '视频', icon: <Video size={14} />, count: counts.video },
-    { key: 'audio', label: '音频', icon: <Music size={14} />, count: counts.audio },
+  const filterButtons: { key: MediaFilter; label: string; count: number }[] = [
+    { key: 'all', label: '全部', count: counts.total },
+    { key: 'text', label: '文本', count: counts.text },
+    { key: 'image', label: '图片', count: counts.image },
+    { key: 'video', label: '视频', count: counts.video },
+    { key: 'audio', label: '音频', count: counts.audio },
   ];
 
   return (
@@ -965,18 +962,17 @@ export const UserTaskPanel: React.FC = () => {
       <div className="h-full flex flex-col">
         {/* 筛选栏 */}
         <div className="mb-4 p-3 bg-bg-secondary rounded-lg border border-border">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 overflow-x-auto whitespace-nowrap pb-1">
             {filterButtons.map((btn) => (
               <button
                 key={btn.key}
                 onClick={() => setFilter(btn.key)}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all whitespace-nowrap flex-shrink-0 ${
                   filter === btn.key
                     ? 'bg-accent-primary text-white'
                     : 'bg-bg-tertiary text-text-muted hover:text-text-primary hover:bg-bg-tertiary/80'
                 }`}
               >
-                {btn.icon}
                 {btn.label}
                 <span className={`ml-0.5 min-w-[16px] h-4 px-1 rounded-full text-[10px] flex items-center justify-center ${
                   filter === btn.key ? 'bg-white/20 text-white' : 'bg-bg-secondary text-text-muted'

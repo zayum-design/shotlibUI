@@ -6,6 +6,7 @@ import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import { InstantCreatePage } from '@/modules/create/drama/instant/pages/InstantCreatePage';
 import { MobileDramaPage } from '@/modules/create/drama/mobile/pages/MobileDramaPage';
 import PilotPage from '@/modules/create/drama/pilot/PilotPage';
+import { AgentAuthorizePage } from '@/shared/components/AgentAuthorizePage';
 import App from './App';
 import { GlobalFloatingButtons } from '@/shared/components/ui/GlobalFloatingButtons';
 import { GlobalLoading } from '@/shared/components/ui/GlobalLoading';
@@ -41,6 +42,10 @@ const AppRouter = () => {
 
         {/* pilot 全流程创作向导（creator 内模块，与 mobile 并列；二维码直达 /pilot/:projectId?t=） */}
         <Route path="/pilot/:projectId?" element={<PilotPage key="pilot" />} />
+
+        {/* agent 链接授权确认页：AI 助手不接触密码——它发起请求并给出链接，用户在此登录并同意后，
+            助手取得与网页登录同口径的登录信息（/agent-auth?auth=<authId>） */}
+        <Route path="/agent-auth" element={<AgentAuthorizePage key="agent-auth" />} />
 
         {/* 404 页面 */}
         <Route path="*" element={<div key="404">页面不存在</div>} />

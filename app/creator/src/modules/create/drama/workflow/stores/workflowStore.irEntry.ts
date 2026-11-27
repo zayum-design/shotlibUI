@@ -202,8 +202,74 @@ const IR_STATUS_BATCH_LIMIT = 50;
 export const isIrEntryAccepted = (episodeId: string): boolean =>
   irPollingReady.has(episodeId);
 
+/**
+ * IR 服务并发数(2026-11-23 用户指令:「ENV 中增加 ir 服务的并发数,默认 5 个,其他的进入队列」)
+ *
+ * 背景:批量生成视频会先「批量 IR 预热」,此前是 `Promise.allSettled` 把几十个片段的
+ * IR **一次性全部提交**(preprocess 秒回 → 上面的请求级槽位形同虚设):
+ * - 请求风暴:几十个 POST 同时打到后端;
+ * - 面板噪音:几十条 IR 条目同时「运行中」;
+ * - 后端虽有闸门,但此前**只约束 official 后端**,skill(本地文本大模型)/openh3(本地 GPU
+ *   sidecar)两条路径完全无限流 → 本地模型/GPU 被一次性打爆(排队/OOM/超时全灭)。
+ *
+ * 现在双层限流:
+ * - **前端(本层)**:批量预热按「在途 IR 任务数」排队,超出的在浏览器端等待,
+ *   前面的任务结算后再提交 → 不再一次性全提交;
+ * - **后端(硬上限)**:MINIMAXH3_IR_CONCURRENCY(默认 5,全部后端生效),超出的在服务端 FIFO 队列。
+ *
+ * ⚠️ 后端是硬上限,前端这层只是提前排队;两者应保持一致(不一致时以服务端为准)。
+ * 手动「重新 IR 优化」**不占**本槽位(用户手动优先,后端硬闸门兜底并发)。
+ */
+const IR_SERVICE_CONCURRENCY = (() => {
+  const raw = (import.meta.env.VITE_IR_CONCURRENCY ?? '').toString().trim();
+  const n = parseInt(raw, 10);
+  return Number.isFinite(n) && n >= 1 ? Math.min(n, 20) : 5;
+})();
+/** 在途 IR 任务数(已提交且未结算的批量预热任务) */
+let irTaskInflight = 0;
+/** 等待「在途任务槽位」的队列(先进先出) */
+const irTaskWaiters: Array<() => void> = [];
+/** 占用了「在途任务槽位」的条目 id(释放按 entryId 幂等) */
+const irTaskSlotEntries = new Set<string>();
+
+/** 等待一个「在途 IR 任务」槽位(在途数 < 上限才放行) */
+const acquireIrTaskSlot = () =>
+  new Promise<void>((resolve) => {
+    if (irTaskInflight < IR_SERVICE_CONCURRENCY) {
+      irTaskInflight++;
+      resolve();
+      return;
+    }
+    irTaskWaiters.push(() => {
+      irTaskInflight++;
+      resolve();
+    });
+  });
+
+/** 释放一个「在途 IR 任务」槽位并唤醒下一个等待者 */
+const releaseIrTaskSlot = () => {
+  irTaskInflight = Math.max(0, irTaskInflight - 1);
+  const next = irTaskWaiters.shift();
+  if (next) next();
+};
+
+/** 释放指定条目的任务槽位(幂等:未占位则无操作) */
+const releaseIrTaskSlotForEntry = (entryId: string | undefined | null) => {
+  if (!entryId || !irTaskSlotEntries.has(entryId)) return;
+  irTaskSlotEntries.delete(entryId);
+  releaseIrTaskSlot();
+};
+
 /** 结算所有在途 IR 条目：查后端 status 端点，终态落任务条目，在途计 pollCount + 重试进度 */
 const settleIrEntries = async () => {
+  // 2026-11-23 任务槽位兜底回收:条目被删除/已被别的出口结算 → 槽位无人归还,
+  // 不回收会永久占位 → 批量 IR 预热排队卡死(该片段再也预热不到)。
+  for (const entryId of [...irTaskSlotEntries]) {
+    const t = useTaskQueueStore.getState().tasks.find((x) => x.id === entryId);
+    if (!t || !['pending', 'running', 'polling'].includes(t.status)) {
+      releaseIrTaskSlotForEntry(entryId);
+    }
+  }
   // 条目被清空/删除或已由别的出口结算时同步清映射,否则 worker 会永久空轮询
   for (const [epId, entryId] of irEntryByEpisode) {
     const t = useTaskQueueStore.getState().tasks.find((x) => x.id === entryId);
@@ -254,6 +320,7 @@ const settleIrEntries = async () => {
         useTaskQueueStore.getState().failTask(entryId, st.error, Date.now() - startedAt);
         console.warn(`[irEntry] IR任务失败 ${t0?.name}: ${st.error}`);
         if (shouldNotifyIrEntry(entryId)) message.error(`IR 优化失败：${st.error}`);
+        releaseIrTaskSlotForEntry(entryId);
         irEntryByEpisode.delete(epId);
         irPollingReady.delete(epId);
         irIdleStatusCount.delete(epId);
@@ -263,6 +330,7 @@ const settleIrEntries = async () => {
         useTaskQueueStore.getState().completeTask(entryId, { ir: 'completed' }, Date.now() - startedAt);
         console.log(`[irEntry] IR任务完成 ${t0?.name} episode=${epId.slice(0, 8)}`);
         if (shouldNotifyIrEntry(entryId)) message.success('IR 优化完成，结果已落库');
+        releaseIrTaskSlotForEntry(entryId);
         irEntryByEpisode.delete(epId);
         irPollingReady.delete(epId);
         irIdleStatusCount.delete(epId);
@@ -276,6 +344,7 @@ const settleIrEntries = async () => {
           useTaskQueueStore.getState().failTask(entryId, reason, Date.now() - startedAt);
           console.warn(`[irEntry] IR执行状态丢失 ${t0?.name} episode=${epId.slice(0, 8)}`);
           if (shouldNotifyIrEntry(entryId)) message.error(reason);
+          releaseIrTaskSlotForEntry(entryId);
           irEntryByEpisode.delete(epId);
           irPollingReady.delete(epId);
           irIdleStatusCount.delete(epId);
@@ -479,6 +548,7 @@ const releaseIrSlot = () => {
   if (next) next();
 };
 
+
 /**
  * 带并发槽位 + 退避重试的 IR 优化提交(阻塞直到拿到响应或重试耗尽)。
  * MiniMax 云端单任务耗 20~95s,并发上限低;退避重试覆盖 429/5xx/网络瞬断。
@@ -555,6 +625,17 @@ export const launchIrEntry = async (
   }
   const tq = useTaskQueueStore.getState();
   let entryId = reuseEntryId;
+  // 批量预热的「在途 IR 任务」限流(2026-11-23):批量生成视频会一次预热几十个片段,
+  // 此前是 Promise.allSettled 一次性全部提交 → 请求风暴 + 面板几十条同时「运行中」。
+  // 现在超出的在浏览器端排队,前面的任务结算后再提交。
+  // 手动「重新 IR 优化」不占本槽位(用户手动优先;后端硬闸门兜底并发)。
+  const isPrewarm = options?.source === 'prewarm';
+  if (isPrewarm) {
+    await acquireIrTaskSlot();
+    console.log(
+      `[irEntry] IR任务槽位就绪(并发上限=${IR_SERVICE_CONCURRENCY},在途=${irTaskInflight}) ${title}`,
+    );
+  }
   if (!entryId) {
     entryId = tq.addTask({
       type: 'minimaxh3-ir',
@@ -590,6 +671,8 @@ export const launchIrEntry = async (
   irPollingReady.delete(episodeId);
   irIdleStatusCount.delete(episodeId);
   irEntryByEpisode.set(episodeId, entryId);
+  // 记账:本条目占用了「在途 IR 任务」槽位 → 结算(成功/失败/条目消失)时归还(幂等)
+  if (isPrewarm) irTaskSlotEntries.add(entryId);
   ensureIrPoller();
   // 登记时机(2026-11-06 独立复核后收敛):**条目建好之后、真正发请求之前**,
   // 单一出口登记(调用方不再各自预登记)。理由:
@@ -607,6 +690,8 @@ export const launchIrEntry = async (
     // 排队/退避期间条目可能被删除并由同片段新任务替换:旧提交晚返回只记录,不得碰新映射
     if (irEntryByEpisode.get(episodeId) !== entryId) {
       console.log(`[irEntry] 忽略旧一轮 IR 提交晚返回 episode=${episodeId.slice(0, 8)} entry=${entryId} status=${result.status || '(无)'}`);
+      // 旧条目已被替换 → 不会再有结算路径归还槽位 → 当场归还(否则槽位泄漏,批量预热排队卡死)
+      releaseIrTaskSlotForEntry(entryId);
       return null;
     }
     if (!result.ok) {
@@ -620,6 +705,7 @@ export const launchIrEntry = async (
       irPollingReady.delete(episodeId);
       console.warn(`[irEntry] IR优化提交失败 ${title}: ${reason}`);
       if (shouldNotifyIrEntry(entryId)) message.error(`IR 优化提交失败：${reason}`);
+      releaseIrTaskSlotForEntry(entryId);
       return null;
     }
     if (result.status === 'processing') {
@@ -647,6 +733,7 @@ export const launchIrEntry = async (
       irPollingReady.delete(episodeId);
       // 缓存命中 = 该入参已有可用产物,登记为 done(下次预热同签名直接跳过)
       markIrSettled(episodeId, 'done');
+      releaseIrTaskSlotForEntry(entryId);
       if (shouldNotifyIrEntry(entryId)) message.success('已有可用 IR 优化结果，无需重复优化');
     } else if (result.status === 'skipped') {
       // skipped=未执行,不是用户取消也不是执行失败;保留 cancelled 历史与原因,不再无声删记录
@@ -657,6 +744,7 @@ export const launchIrEntry = async (
       // 登记置 failed:本次根本没跑成 IR,不能让登记停在 'submitted'——
       // 否则下一轮预热会按"签名一致"跳过,该片段既无预热也无 IR 痕迹(IR 静默失效)
       markIrSettled(episodeId, 'failed');
+      releaseIrTaskSlotForEntry(entryId);
       console.warn(`[irEntry] IR优化跳过 ${title}: ${reason}`);
       if (shouldNotifyIrEntry(entryId)) message.warning(reason);
     } else {
@@ -666,6 +754,7 @@ export const launchIrEntry = async (
       useTaskQueueStore.getState().failTask(entryId, reason, 0);
       irEntryByEpisode.delete(episodeId);
       irPollingReady.delete(episodeId);
+      releaseIrTaskSlotForEntry(entryId);
       if (shouldNotifyIrEntry(entryId)) message.error(reason);
       return null;
     }

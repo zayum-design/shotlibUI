@@ -117,7 +117,7 @@ describe('buildOpenH3DirectMessages(多模态消息组装)', () => {
       'The target video is bright and high-saturation.',
       '[Shot 1] He Yiguan (S1) says <d>[Chinese] 跟。</d>',
       'overall_soundscape:',
-      'Room tone.',
+      'Room tone continues throughout the video, with the distant hum of the air conditioner and faint traffic noise.',
       'non_diegetic_music:',
       'N/A',
     ].join('\n');
@@ -156,7 +156,7 @@ describe('validateOpenH3DirectOutput(输出校验)', () => {
     'detailed_description:',
     '[Shot 1] <Subject 1> says <d>[Chinese] 最后一张，红桃K。</d> and <d>[Chinese] 梭哈，敢跟吗？</d>',
     'overall_soundscape:',
-    'Room tone.',
+    'Room tone continues throughout the video, with the distant hum of the air conditioner and faint traffic noise.',
     'non_diegetic_music:',
     'N/A',
   ].join('\n');

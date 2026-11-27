@@ -27,9 +27,13 @@
   (如 `an unseen professional male announcer`),不得保留"年龄未知"字样,
   不得写 `The unseen male emcee, ... (S7)` 之后又补任何外貌/年龄信息。
 
-## 规则 3:每个画外音 `<d>` 块三重锚定
+## 规则 3:每个「外部画外音」`<d>` 块三重锚定
 
-每个画外音 `<d>` 块必须同时满足以下三点,缺一不可:
+> 适用范围:司仪/广播/电话/门外喊这类「只闻其声、不见其人」的**外部(剧情内)画外音**。
+> **不含内心独白/心音/非剧情旁白**——那是角色自己的思想(non-diegetic narration),走规则 7,
+> 不需要本规则的三重锚定(无需 off-screen 句式、无需全员闭嘴声明、无需环境声源)。
+
+每个外部画外音 `<d>` 块必须同时满足以下三点,缺一不可:
 
 1. 说话人短语使用官方固定句式 `says in an off-screen voiceover`
    (或 `announces / intones / declares in an off-screen voiceover` 等动词变体),
@@ -77,8 +81,13 @@
 - 画外音空间声源必须按实际通道写:门外/门缝用 `from outside the door`,
   电话/听筒用 `through the phone/receiver`,广播/扩音器用 `through the loudspeakers`,
   旁白/内心独白用 `non-diegetic narration`;**禁止把所有画外音都硬写成扩音器**。
+- 内心独白/心音(角色自己的思想)用 `non-diegetic narration` / `inner voice` / `internal monologue`
+  标注,**不要分配独立 (Sx)**、不要写 off-screen/unseen 声源、不要写全员闭嘴声明、
+  也不要写进 `overall_soundscape`——它是非剧情声(non-diegetic),不在环境音里。
 - `non_diegetic_music: N/A` 时,`overall_soundscape` 不得再写任何非剧情配乐;
   收音机、电视、电话、现场乐队等剧情内音乐不属于该冲突。
+  (2026-11-21 补充:本条只禁**配乐**,不禁**环境音**——`overall_soundscape`
+  仍必须写出具体的环境音与动作音,不得写成空段或仅 `Room tone.` 这类占位底噪。)
 
 ## 自检清单(输出前逐项确认)
 

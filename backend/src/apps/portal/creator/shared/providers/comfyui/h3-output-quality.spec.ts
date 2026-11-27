@@ -1,4 +1,7 @@
-import { inspectH3OutputQuality } from './h3-output-quality';
+import {
+  inspectH3OutputQuality,
+  normalizeAndCheckH3Audio,
+} from './h3-output-quality';
 import { extractGroundedSpeech, extractOpenH3Dialogue, type OpenH3DialogueLine } from './openh3/openh3-client';
 
 const CASINO_SOURCE = [
@@ -77,9 +80,10 @@ const makeText = (opts: {
   'detailed_description:',
   opts.detailed,
   'overall_soundscape:',
-  opts.soundscape || 'Room tone.',
+  // 用 ?? 而非 ||:空串是合法测试输入(环境音段为空要能被表达),|| 会回退到默认值
+  opts.soundscape ?? 'Room tone continues throughout, with the distant hum of traffic and footsteps echoing on the pavement.',
   'non_diegetic_music:',
-  opts.music || 'N/A',
+  opts.music ?? 'N/A',
 ].join('\n');
 
 const voiceLine = (text = '人不到，宅子契和账底一块儿送侯府！'): OpenH3DialogueLine => ({
@@ -172,6 +176,33 @@ describe('h3-output-quality 音频协议', () => {
     });
     const result = inspectH3OutputQuality({ mode: 'REF2V', text, dialogue, pictureCount: 1 });
     expect(result.invalid).toBeNull();
+  });
+
+  it('内心独白/非剧情旁白用 non-diegetic narration / inner voice 声源标记时通过(无需 Sx/全员闭嘴/环境声源路由)', () => {
+    // 2026-11-23 stable 片段实测:模型对「心音旁白/内心独白」写
+    // 「Mu Sheng's inner thoughts are voiced as a non-diegetic narration」/「inner voice」,
+    // 无 (Sx)、无全员闭嘴声明、soundscape 也不含该声音(非剧情声不属环境音)。
+    // 旧门只认 off-screen/unseen 声源,把正确稿子连续拒收(已自动重试2次仍失败)。
+    const dialogue: OpenH3DialogueLine[] = [
+      { text: '三月为期，只剩这一夜了。', language: 'Chinese', voiceover: { source: 'narration', cue: '心音旁白' } },
+    ];
+    for (const marker of [
+      "Mu Sheng's inner thoughts are voiced as a non-diegetic narration",
+      'Mu Sheng says to himself in an inner voice',
+    ]) {
+      const text = makeText({
+        detailed:
+          `[Shot 1] ${marker}: ` +
+          '<d>[Chinese] 三月为期，只剩这一夜了。</d> ' +
+          'His voice is soft, like a whisper, with a descending tail end and a breathy quality.',
+        soundscape:
+          'The soft crackling of the oil lamp and the rustling of the old book pages, with his light breathing.',
+      });
+      const result = inspectH3OutputQuality({ mode: 'REF2V', text, dialogue, pictureCount: 1 });
+      expect(result.invalid).toBeNull();
+      expect(result.metrics.voiceoverCount).toBe(1);
+      expect(result.metrics.voiceoverInvalidCount).toBe(0);
+    }
   });
 
   it('裸语言标签与残缺 <d> 都拒绝', () => {
@@ -273,6 +304,265 @@ describe('h3-output-quality 音频协议', () => {
 
     const crossClause = makeText({ ...base, soundscape: 'No dialogue; soft background music plays.' });
     expect(inspectH3OutputQuality({ mode: 'REF2V', text: crossClause, dialogue: [], pictureCount: 1 }).invalid).toContain('配乐语义冲突');
+  });
+});
+
+/**
+ * 音频业务口径回归(2026-11-21)
+ *
+ * 现场:IR 优化后「背景音乐与环境音都被去掉了」——
+ * 根因三条(全部已修):
+ * ① REF2V 必填字段漏检音频两段(overall_soundscape / non_diegetic_music),
+ *    音频段缺失不被拦 → 缺段的稿子直接落库出片(无声);
+ * ② 环境音段写成「Room tone.」这类无信息量占位 → 等于没有环境音,同样出片无声;
+ * ③ `section(text,'non_diegetic_music')` 不传 nextName → 取到文末,把模型追加的
+ *    尾声并进该段 → `music.trim()==='N/A'` 判定失效,配乐语义冲突门走错分支。
+ *
+ * 业务口径:禁 BGM(平台后期统一配轨),但**环境音必须有**。
+ */
+describe('h3-output-quality 音频业务口径(2026-11-21)', () => {
+  const base = { detailed: '[Shot 1] A figure stands in the doorway.' };
+
+  it('环境音段缺失 → 拒收(REF2V 六段缺一即废)', () => {
+    const noSs = [
+      'subject_definitions:',
+      '<Subject 1> is the figure.',
+      'summary:',
+      '[reference generation] A scene.',
+      'retention_analysis:',
+      '<Subject 1>: fully_preserved.',
+      'detailed_description:',
+      '[Shot 1] A figure stands in the doorway.',
+      'non_diegetic_music:',
+      'N/A',
+    ].join('\n');
+    const result = inspectH3OutputQuality({ mode: 'REF2V', text: noSs, dialogue: [], pictureCount: 1 });
+    expect(result.invalid).toContain('overall_soundscape');
+  });
+
+  it('环境音段为空或 N/A → 拒收(等于没有环境音)', () => {
+    for (const ss of ['', 'N/A']) {
+      const text = makeText({ ...base, soundscape: ss });
+      const result = inspectH3OutputQuality({ mode: 'REF2V', text, dialogue: [], pictureCount: 1 });
+      expect(result.invalid).toContain('缺少实质环境音');
+    }
+  });
+
+  it('环境音段仅是无信息量占位底噪 → 拒收', () => {
+    for (const ss of ['Room tone.', 'Quiet ambience.', 'Ambient sound.']) {
+      const text = makeText({ ...base, soundscape: ss });
+      const result = inspectH3OutputQuality({ mode: 'REF2V', text, dialogue: [], pictureCount: 1 });
+      expect(result.invalid).toContain('缺少实质环境音');
+    }
+  });
+
+  it('环境音段含具体声源 → 放行(含 room tone 也放行,不误杀)', () => {
+    const concrete = [
+      'The creaking of the old wooden door and the rustle of a cloak fill the room, with faint wind outside.',
+      'Room tone continues throughout, with the distant hum of traffic and footsteps on the pavement.',
+      'The fire crackles in the brazier while cloth rustles and breathing fills the silence.',
+    ];
+    for (const ss of concrete) {
+      const text = makeText({ ...base, soundscape: ss });
+      expect(inspectH3OutputQuality({ mode: 'REF2V', text, dialogue: [], pictureCount: 1 }).invalid).toBeNull();
+    }
+  });
+
+  it('画外音路由进环境音段也算实质声源(不误杀画外音稿)', () => {
+    const ss = "张爱国's furious male roar booms from outside the front door while the room stays hushed.";
+    const text = makeText({ ...base, soundscape: ss });
+    expect(inspectH3OutputQuality({ mode: 'REF2V', text, dialogue: [], pictureCount: 1 }).invalid).toBeNull();
+  });
+
+  it('配乐段之后的尾声不再污染 N/A 判定(段边界修复)', () => {
+    // 模型在 non_diegetic_music 之后追加尾声废话:旧口径把尾声并进该段 →
+    // `music.trim()==='N/A'` 失效 → 配乐语义冲突门走错分支
+    const withEpilogue = makeText({
+      ...base,
+      soundscape: 'No background music is present, only the creak of the old door and the wind outside.',
+    }).replace(
+      'non_diegetic_music:\nN/A',
+      'non_diegetic_music:\nN/A\n\nThe target video maintains a consistent visual style throughout.',
+    );
+    const result = inspectH3OutputQuality({ mode: 'REF2V', text: withEpilogue, dialogue: [], pictureCount: 1 });
+    // 正确放行:音乐段是 N/A + 环境音明确写了「无背景音乐」→ 不冲突
+    expect(result.invalid).toBeNull();
+    expect(result.metrics.musicContradictionCount).toBe(0);
+  });
+
+  it('环境音缺失不遮蔽更致命的错误(台词错位优先报出)', () => {
+    const text = makeText({
+      ...base,
+      soundscape: 'Room tone.',
+      detailed: '[Shot 1] A figure speaks <d>[Chinese] 完全不同的台词。</d>',
+    });
+    const result = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text,
+      dialogue: [{ text: '锁定台词。', language: 'Chinese' }],
+      pictureCount: 1,
+    });
+    // 台词未逐字出现比环境音缺失更致命 → 优先报台词错
+    expect(result.invalid).toContain('锁定台词未逐字');
+  });
+});
+
+/**
+ * 2026-11-22 复审补齐的回归用例(LOW-2)
+ *
+ * 覆盖复审抓出的四类缺陷:
+ * ① 配乐段写实配乐 → 归一为 N/A(禁 BGM 业务铁律)
+ * ② 尾声与 N/A **无空行**紧邻 → 段边界仍要判对(不能误拒正确稿、不能漏放违规稿)
+ * ③ 否定式环境音("no footsteps, no wind, only silence") → 必须拒(否则出片仍无声)
+ * ④ 词表漏词形态(hiss/grunt/rattling/screech/traffic/voiceover) → 必须放行
+ */
+describe('h3-output-quality 音频口径回归(2026-11-22 复审补齐)', () => {
+  const mk = (soundscape: string, music: string) =>
+    [
+      'subject_definitions:',
+      '<Subject 1> is the visible person.',
+      'summary:',
+      '[reference generation] A test scene.',
+      'retention_analysis:',
+      '<Subject 1>: fully_preserved.',
+      'detailed_description:',
+      '[Shot 1] A figure stands in the doorway.',
+      'overall_soundscape:',
+      soundscape,
+      'non_diegetic_music:',
+      music,
+    ].join('\n');
+
+  it('① 配乐段写实配乐 → 归一为 N/A(禁 BGM 业务铁律,不是靠提示词自觉)', () => {
+    const src = mk(
+      'The creaking of the old wooden door and faint wind outside fill the room.',
+      'A dark, minimalist thriller score plays underneath, using sustained low strings.',
+    );
+    const out = normalizeAndCheckH3Audio(src);
+    expect(out.invalid).toBeNull();
+    expect(out.musicNormalized).toBe(true);
+    expect(out.text).toContain('non_diegetic_music:\nN/A');
+    // 归一后不得残留任何配乐词
+    expect(/score|soundtrack|strings|piano|cello/i.test(
+      out.text.slice(out.text.indexOf('non_diegetic_music:')),
+    )).toBe(false);
+  });
+
+  it('①b 配乐段为空 → 归一为 N/A(用户报的那一形态)', () => {
+    const out = normalizeAndCheckH3Audio(
+      mk('The creaking of the old wooden door and faint wind outside fill the room.', '  \n'),
+    );
+    expect(out.musicNormalized).toBe(true);
+    expect(out.text).toContain('non_diegetic_music:\nN/A');
+  });
+
+  it('② 尾声与 N/A 无空行紧邻 → 归一后仍判对(正确稿放行 / 违规稿被归一)', () => {
+    const epilogue = 'The video maintains a consistent visual style throughout.';
+    const out = normalizeAndCheckH3Audio(
+      mk(
+        'No background music is present, only the creak of the old door and wind outside.',
+        `N/A\n${epilogue}`,
+      ),
+    );
+    // 归一后 music 段恰为 N/A → 与 soundscape 的「无背景音乐」不冲突 → 放行
+    expect(out.invalid).toBeNull();
+    expect(out.text).toContain('non_diegetic_music:\nN/A');
+    // 正确稿在归一后不应被判「配乐语义冲突」
+    const inspected = inspectH3OutputQuality({
+      mode: 'REF2V',
+      text: out.text,
+      dialogue: [],
+      pictureCount: 1,
+    });
+    expect(inspected.invalid).toBeNull();
+    expect(inspected.metrics.musicContradictionCount).toBe(0);
+  });
+
+  it('③ 否定式环境音(明确写了没有环境音)→ 必须拒', () => {
+    for (const ss of [
+      'The room is quiet; no footsteps, no wind, no voices, only silence.',
+      'An empty hall; no crowd, no murmur, no echo.',
+    ]) {
+      const out = normalizeAndCheckH3Audio(mk(ss, 'N/A'));
+      expect(out.invalid).toContain('缺少实质环境音');
+    }
+  });
+
+  it('③b 否定式只剔除被否定的那个声源,同句其它声源仍算数(防误拒真实产物)', () => {
+    // 真实 official 产物形态:整句含 "devoid of any background music",
+    // 但前半句有大量具体声源 —— 不能因否定词把整句丢掉
+    const ss =
+      'The soundscape features the ambient whistling of the night wind, rustling leaves, ' +
+      'rapid footsteps on stone, the crisp snap and flutter of paper, and the rustling of ' +
+      'heavy cloth, devoid of any background music.';
+    const out = normalizeAndCheckH3Audio(mk(ss, 'N/A'));
+    expect(out.invalid).toBeNull();
+  });
+
+  it('④ 词表漏词形态(hiss/grunt/rattling/screech/traffic/voiceover)→ 必须放行', () => {
+    const real = [
+      'Warm indoor room tone continues under faint outdoor noon ambience. Soft paper shifts ' +
+        "as her finger leaves the confession document, and Han Dapao's short nasal grunt cuts " +
+        'through the quiet. Clothing and slight body movement create subtle fabric sounds.',
+      'A quiet, warm indoor room tone continues beneath the scene, with the soft short "哧" ' +
+        'hiss of the oil bottle nozzle in Shot 1 and the faint sound of the bottle being shaken.',
+      'The sharp rattling of wooden dice and a crisp whistling fill the air.',
+      'A sharp screech of a wooden chair dragging across the floor.',
+      'The scene features naturalistic interior ambience, including the muffled sound of ' +
+        'street traffic through the window and the distinct, slightly persistent vibration ' +
+        'of the phone on the glass coffee table.',
+      'A tense and quiet atmosphere with subtle room tone and the prominent, slow, imposing ' +
+        'voiceover of the older man.',
+    ];
+    for (const ss of real) {
+      const out = normalizeAndCheckH3Audio(mk(ss, 'N/A'));
+      expect(out.invalid).toBeNull();
+    }
+  });
+
+  it('④c 否定词必须带词边界:含 no/not 的普通词不能触发否定剔除', () => {
+    // 回归:否定式正则若缺 \b,"Casi**no** ambience with **clinking** chips" 里的 "no"
+    // 会被当成否定词,把后面的 clinking 一起剔掉 → 误拒一条合格产物。
+    const real = [
+      'Casino ambience with clinking chips.',
+      'Another rustle of dry leaves crosses the courtyard.',
+      'The motion of the curtain cannot be seen, but the rustle is audible.',
+      'The notion of silence is broken by the clink of coins.',
+    ];
+    for (const ss of real) {
+      const out = normalizeAndCheckH3Audio(mk(ss, 'N/A'));
+      expect(out.invalid).toBeNull();
+    }
+  });
+
+  it('④b 纯场景描述(无任何声源)→ 必须拒', () => {
+    for (const ss of [
+      'A cinematic scene featuring a human figure.',
+      'A crystal vase on a table.',
+      'The camera pans across a tapestry.',
+    ]) {
+      const out = normalizeAndCheckH3Audio(mk(ss, 'N/A'));
+      expect(out.invalid).toContain('缺少实质环境音');
+    }
+  });
+
+  it('装饰型段头也能取到段(与自愈器口径一致,防误拒 + 防报错误导)', () => {
+    const decorated = [
+      'subject_definitions:',
+      '<Subject 1> is the visible person.',
+      'summary:',
+      '[reference generation] A test scene.',
+      'retention_analysis:',
+      '<Subject 1>: fully_preserved.',
+      'detailed_description:',
+      '[Shot 1] A figure stands in the doorway.',
+      '### **overall_soundscape:**',
+      'The creaking of the old wooden door and faint wind outside fill the room.',
+      '### **non_diegetic_music:**',
+      'N/A',
+    ].join('\n');
+    const out = normalizeAndCheckH3Audio(decorated);
+    expect(out.invalid).toBeNull();
   });
 });
 
@@ -553,7 +843,7 @@ describe('h3-output-quality 牌面事实闸门(2026-11-04)', () => {
       `[Shot 1] ${shot1}`,
       `[Shot 4] ${shot4}`,
       'overall_soundscape:',
-      'Casino ambience.',
+      'Casino ambience continues throughout the video, with chips clinking and the murmur of the crowd.',
       'non_diegetic_music:',
       'N/A',
     ].join('\n');
@@ -649,7 +939,7 @@ describe('h3-output-quality 宽口径别名报数(2026-11-04,只报数不拒收)
       'detailed_description:',
       '[Shot 1] He Yiguan (S1) stands at the table and says <d>[Chinese] 最后一张，红桃K。</d>',
       'overall_soundscape:',
-      'Casino ambience.',
+      'Casino ambience continues throughout the video, with the clink of chips and the murmur of the crowd.',
       'non_diegetic_music:',
       'N/A',
     ].join('\n');
@@ -849,7 +1139,7 @@ describe('h3-output-quality 源文可溯口播的形态覆盖(2026-11-13 复核�
       'detailed_description:',
       detailed,
       'overall_soundscape:',
-      'Room tone.',
+      'Room tone continues throughout, with the faint creak of the old wooden door and fabric rustling.',
       'non_diegetic_music:',
       'N/A',
     ].join('\n');
@@ -920,7 +1210,10 @@ describe('h3-output-quality 源文可溯口播的形态覆盖(2026-11-13 复核�
  * ② 质量门:只认一个固定英文短语与固定 (Sx) 编号规则,模型写的等价写法全被判缺项。
  */
 describe('h3-output-quality 画外音误杀回归(2026-11-14 stable)', () => {
-  const makeVoiceText = (detailed: string, soundscape = 'Room tone.') =>
+  const makeVoiceText = (
+    detailed: string,
+    soundscape = 'Quiet room tone continues throughout, with the soft hum of a fluorescent light.',
+  ) =>
     [
       'subject_definitions:',
       '<Subject 1> is Li Aiai, the young pregnant woman.',

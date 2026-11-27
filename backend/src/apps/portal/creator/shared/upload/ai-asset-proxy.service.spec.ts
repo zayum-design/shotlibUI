@@ -1,6 +1,6 @@
 import { AiAssetProxyService } from './ai-asset-proxy.service';
 import { AppConfigService } from '@/shared/config/config.service';
-import { CloudStorageService } from '../../modules/workspace/cloud-storage.service';
+import { CloudStorageService } from '../../modules/workspace/application/services/cloud-storage.service';
 import { ImageAssetService } from './image-asset.service';
 import { Repository } from 'typeorm';
 import { AiAssetNameAllocationEntity } from './ai-asset-name-allocation.entity';
@@ -10,6 +10,25 @@ import { fetchAssetBuffer } from './asset-fetch.util';
 jest.mock('./asset-fetch.util', () => ({
   fetchAssetBuffer: jest.fn(async () => Buffer.from('FAKE_IMAGE')),
 }));
+
+// 厂商对象存储分支走 safeFetch（内含「DNS 解析后拦截私网/环回/链路本地」），
+// ⇒ 单测里 mock DNS：① 不依赖真实网络（离线 CI 不会解析失败误报）；
+//    ② 可构造「厂商域名解析到内网地址」的 SSRF 场景做回归。
+// 工厂里不直接引用外部变量（jest.mock 工厂不允许），统一走 globalThis 取实现。
+(globalThis as any).__shotlibDnsLookup = async () => [
+  { address: '203.0.113.10', family: 4 },
+];
+jest.mock('dns', () => {
+  const actual = jest.requireActual('dns');
+  return {
+    ...actual,
+    promises: {
+      ...actual.promises,
+      lookup: (hostname: string, options?: any) =>
+        (globalThis as any).__shotlibDnsLookup(hostname, options),
+    },
+  };
+});
 
 describe('AiAssetProxyService', () => {
   let service: AiAssetProxyService;
@@ -416,6 +435,131 @@ describe('AiAssetProxyService', () => {
       );
       expect(results).toHaveLength(1);
       expect(results[0].error).toContain('非本平台资产地址');
+    });
+
+    describe('厂商对象存储白名单（火山引擎 TOS）', () => {
+      const TOS_URL =
+        'https://ark-acg-cn-beijing.tos-cn-beijing.volces.com/doubao-seedream-5-0-pro/abc/Image/2105309091/xyz.jpeg' +
+        '?X-Tos-Algorithm=TOS4-HMAC-SHA256&X-Tos-Credential=AKLT%2F20261119%2Fcn-beijing%2Ftos%2Frequest' +
+        '&X-Tos-Date=20261119T150235Z&X-Tos-Expires=86400&X-Tos-Signature=deadbeef&X-Tos-SignedHeaders=host';
+
+      // DNS 解析结果默认给公网地址；用例里可临时改成内网地址构造 SSRF 场景
+      const resetDnsLookup = () => {
+        (globalThis as any).__shotlibDnsLookup = async () => [
+          { address: '203.0.113.10', family: 4 },
+        ];
+      };
+      afterEach(resetDnsLookup);
+
+      it('火山引擎 TOS 签名地址应放行（厂商私有路径，非 /uploads/）', () => {
+        const svc = buildService();
+        expect((svc as any).isVendorObjectStoreUrl(TOS_URL)).toBe(true);
+      });
+
+      it('后缀伪装域名应拒绝（不能借 .volces.com 结尾绕过）', () => {
+        const svc = buildService();
+        expect(
+          (svc as any).isVendorObjectStoreUrl(
+            'https://ark-acg-cn-beijing.tos-cn-beijing.volces.com.evil.com/doubao/abc.jpeg',
+          ),
+        ).toBe(false);
+      });
+
+      it('缺少 bucket 段的裸 TOS 域名应拒绝', () => {
+        const svc = buildService();
+        expect(
+          (svc as any).isVendorObjectStoreUrl(
+            'https://tos-cn-beijing.volces.com/doubao/abc.jpeg',
+          ),
+        ).toBe(false);
+      });
+
+      it('非 TOS 的外站地址应拒绝', () => {
+        const svc = buildService();
+        expect((svc as any).isVendorObjectStoreUrl('https://evil.example.com/a.jpeg')).toBe(false);
+        expect((svc as any).isVendorObjectStoreUrl('https://cdn.example.com/tos-cn-beijing.volces.com/a.jpeg')).toBe(false);
+      });
+
+      it('transferAssets 对 TOS 地址应下载并转存（不再跳过）', async () => {
+        const svc = buildService();
+        // TOS 属非平台分支 → 走安全封装 safeFetch 下载；单测 mock 掉网络
+        const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue({
+          ok: true,
+          headers: { get: () => 'image/jpeg' },
+          arrayBuffer: async () => Buffer.from('FAKE_IMAGE'),
+        } as any);
+        const uploadSpy = jest
+          .spyOn(svc as any, 'uploadBufferToStorage')
+          .mockResolvedValue(`${CUSTOM_DOMAIN}/uploads/ai-assets/1/drama/new/image/a.jpg`);
+        const createSpy = jest
+          .spyOn((svc as any).imageAssetService, 'createFromUrl')
+          .mockResolvedValue({ id: 'asset-tos' } as any);
+
+        const results = await svc.transferAssets(
+          [{ url: TOS_URL, assetType: 'character_image' }],
+          { userId: 1, projectId: 'new-project' },
+        );
+
+        expect(fetchSpy).toHaveBeenCalledWith(
+          TOS_URL,
+          expect.objectContaining({ headers: expect.objectContaining({ 'User-Agent': expect.any(String) }) }),
+        );
+        expect(uploadSpy).toHaveBeenCalledTimes(1);
+        expect(createSpy).toHaveBeenCalledTimes(1);
+        expect(results).toHaveLength(1);
+        expect(results[0].error).toBeUndefined();
+        expect(results[0].assetId).toBe('asset-tos');
+        expect(results[0].url).toBe(`${CUSTOM_DOMAIN}/uploads/ai-assets/1/drama/new/image/a.jpg`);
+        fetchSpy.mockRestore();
+      });
+
+      it('厂商对象存储下载必须走安全封装：禁重定向 + 带超时信号（2026-11-23 安全修复）', async () => {
+        const svc = buildService();
+        const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue({
+          ok: true,
+          headers: { get: () => 'image/jpeg' },
+          arrayBuffer: async () => Buffer.from('FAKE_IMAGE'),
+        } as any);
+        jest
+          .spyOn(svc as any, 'uploadBufferToStorage')
+          .mockResolvedValue(`${CUSTOM_DOMAIN}/uploads/ai-assets/1/drama/new/image/a.jpg`);
+        jest
+          .spyOn((svc as any).imageAssetService, 'createFromUrl')
+          .mockResolvedValue({ id: 'asset-tos' } as any);
+
+        await svc.transferAssets(
+          [{ url: TOS_URL, assetType: 'character_image' }],
+          { userId: 1, projectId: 'new-project' },
+        );
+
+        // redirect:'error' ⇒ 厂商 bucket 不能用 302 拐到内网元数据地址
+        expect(fetchSpy).toHaveBeenCalledWith(
+          TOS_URL,
+          expect.objectContaining({ redirect: 'error' }),
+        );
+        // 超时信号（AbortController）⇒ 挂死连接不会拖住导入链路
+        expect(fetchSpy.mock.calls[0][1]).toHaveProperty('signal');
+        fetchSpy.mockRestore();
+      });
+
+      it('厂商域名解析到内网地址时应被拦截（SSRF 防护，不得抓取内网元数据）', async () => {
+        const svc = buildService();
+        // 模拟「厂商域名被解析到 169.254.169.254（云元数据地址）」
+        (globalThis as any).__shotlibDnsLookup = async () => [
+          { address: '169.254.169.254', family: 4 },
+        ];
+        const fetchSpy = jest.spyOn(global, 'fetch');
+
+        const results = await svc.transferAssets(
+          [{ url: TOS_URL, assetType: 'character_image' }],
+          { userId: 1, projectId: 'new-project' },
+        );
+
+        // 私网地址 ⇒ 直接拒绝，绝不发起请求
+        expect(fetchSpy).not.toHaveBeenCalled();
+        expect(results[0].error).toContain('禁止访问内网/保留地址');
+        fetchSpy.mockRestore();
+      });
     });
 
     describe('重新生成覆盖链（M15 类别校验 / M17 回写失败）', () => {

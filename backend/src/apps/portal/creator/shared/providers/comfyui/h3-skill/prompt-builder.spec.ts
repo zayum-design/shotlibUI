@@ -77,6 +77,47 @@ describe('h3-skill 系统提示词装配', () => {
         'REF2V',
         'subject_definitions: a\nsummary: b\nretention_analysis: c\ndetailed_description: d',
       ),
-    ).toBeNull();
+    ).toContain('overall_soundscape');
+  });
+
+  it('REF2V 必填六段(含音频两段)——缺任一段即判无效(2026-11-21 补齐)', () => {
+    // 官方 REF2V 指南要求六段:subject_definitions / summary / retention_analysis /
+    // detailed_description / overall_soundscape / non_diegetic_music。
+    // 旧口径 REF2V 只查前 4 段(音频两段漏检),T2V/FL2V 却查了 —— 口径不对称,
+    // 导致 REF2V(生产主力)的音频段缺失不会被拦。
+    const full =
+      'subject_definitions: a\nsummary: b\nretention_analysis: c\n' +
+      'detailed_description: d\noverall_soundscape: e\nnon_diegetic_music: N/A';
+    expect(validateH3SkillOutput('REF2V', full)).toBeNull();
+
+    // 缺环境音段 → 拒
+    expect(
+      validateH3SkillOutput(
+        'REF2V',
+        'subject_definitions: a\nsummary: b\nretention_analysis: c\ndetailed_description: d\nnon_diegetic_music: N/A',
+      ),
+    ).toContain('overall_soundscape');
+
+    // 缺配乐段 → 拒
+    expect(
+      validateH3SkillOutput(
+        'REF2V',
+        'subject_definitions: a\nsummary: b\nretention_analysis: c\ndetailed_description: d\noverall_soundscape: e',
+      ),
+    ).toContain('non_diegetic_music');
+  });
+
+  it('模板硬性规则:音频业务口径已写入(环境音必须有 + 禁 BGM)', () => {
+    const prompt = buildH3SkillSystemPrompt('REF2V', 8, '16:9', '');
+    expect(prompt).toContain('overall_soundscape');
+    // 断言必须锁定**本项目口径的特征文本**,不能只断言 "non_diegetic_music...N/A"
+    // (2026-11-22 复审 LOW-1:旧断言匹配到的是官方原文那条「无配乐写 N/A」,
+    //  把本项目的音频口径整段删掉它照样通过 —— 无鉴别力)
+    expect(prompt).toContain('一律写 `N/A`');
+    expect(prompt).toContain('不得写成空段');
+    expect(prompt).toContain('后期统一配轨');
+    // 规则 5/6 合并后,不得再出现「有配乐就写 1~3 句配乐描述」这种许可式表述
+    expect(prompt).not.toMatch(/1~3 句只描述配器/);
+    expect(prompt).toMatch(/优先于上文官方指南中该段的写法与全部范例/);
   });
 });

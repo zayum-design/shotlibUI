@@ -36,8 +36,16 @@ export function useResolvedImageUrl(
  */
 export function useResolvedImageUrls(
   assetIds: (string | undefined)[],
-): { getUrl: (assetId?: string) => string } {
-  const { resolve, getUrl } = useWorkflowImageResolver();
+): {
+  getUrl: (assetId?: string) => string;
+  /**
+   * 资产解析结果映射：**引用会随解析完成而变化**。
+   * 调用方把它放进 useMemo 依赖，资产解析完成时即可重算
+   * （getUrl 的引用恒定，单靠它当依赖会导致解析完成后 memo 不刷新）。
+   */
+  resolvedMap: Record<string, unknown>;
+} {
+  const { resolve, getUrl, resolvedMap } = useWorkflowImageResolver();
 
   const validIds = useMemo(
     () => assetIds.filter((id): id is string => !!id),
@@ -51,5 +59,5 @@ export function useResolvedImageUrls(
     }
   }, [validIds, resolve]);
 
-  return { getUrl };
+  return { getUrl, resolvedMap };
 }

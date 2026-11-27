@@ -27,7 +27,12 @@
     "size_custom": true,
     "max_resolution": "2048x2048",
     "reference_image_max_count": 4,
-    "multi_image_per_request": true
+    "multi_image_per_request": true,
+    "resolutions": [
+     "1k",
+     "2k"
+    ],
+    "resolution_note": "本渠道 OpenAI 兼容 size 上限 2048 ⇒ 业务层要 4K 档时按 2K 出(厂商层降级)"
    },
    "priceType": "per_image",
    "price": 0.22,
@@ -58,7 +63,12 @@
     "size_custom": true,
     "max_resolution": "2048x2048",
     "reference_image_max_count": 4,
-    "multi_image_per_request": true
+    "multi_image_per_request": true,
+    "resolutions": [
+     "1k",
+     "2k"
+    ],
+    "resolution_note": "本渠道 OpenAI 兼容 size 上限 2048 ⇒ 业务层要 4K 档时按 2K 出(厂商层降级)"
    },
    "priceType": "per_image",
    "price": 0.22,
@@ -89,7 +99,12 @@
     "size_custom": true,
     "max_resolution": "2048x2048",
     "reference_image_max_count": 4,
-    "multi_image_per_request": true
+    "multi_image_per_request": true,
+    "resolutions": [
+     "1k",
+     "2k"
+    ],
+    "resolution_note": "本渠道 OpenAI 兼容 size 上限 2048 ⇒ 业务层要 4K 档时按 2K 出(厂商层降级)"
    },
    "priceType": "per_image",
    "price": 0.22,
@@ -105,7 +120,7 @@
    "type": "image",
    "baseUrl": "https://api.apiyi.com/v1/chat/completions",
    "apiDocUrl": "https://docs.apiyi.com/api-capabilities/nano-banana-dev-guide",
-   "description": "Google Nano Banana 2(官方名 gemini-3.1-flash-image-preview,Gemini 原生 :generateContent 端点,generationConfig.imageConfig.aspectRatio 控制比例)。按次计费 $0.055/次,约¥0.40;响应 inlineData base64 由后端转存 OSS",
+   "description": "Google Nano Banana 2(官方名 gemini-3.1-flash-image-preview,Gemini 原生 :generateContent 端点,generationConfig.imageConfig.aspectRatio 控制比例、generationConfig.imageConfig.imageSize 控制档位 1K/2K/4K)。按次计费 $0.055/次,约¥0.40;响应 inlineData base64 由后端转存 OSS",
    "enabled": true,
    "async": false,
    "supports": {
@@ -120,9 +135,15 @@
     "seed": false,
     "size_preset": false,
     "size_custom": true,
-    "max_resolution": "2048x2048",
+    "max_resolution": "4096x4096",
     "reference_image_max_count": 4,
-    "multi_image_per_request": true
+    "multi_image_per_request": true,
+    "resolutions": [
+     "1k",
+     "2k",
+     "4k"
+    ],
+    "resolution_note": "本通道是 Gemini 原生 :generateContent(不走 OpenAI 兼容 size);档位经 generationConfig.imageConfig.imageSize 传递(厂商文档:1K/2K/4K,大写 K 必须,未传则厂商默认 1K);max_resolution 按平台 4K 档口径(长边 4096)声明,厂商 16:9 的 4K 画布为 5504x3072"
    },
    "priceType": "per_image",
    "price": 0.4,
@@ -138,7 +159,7 @@
    "type": "image",
    "baseUrl": "https://api.apiyi.com/v1/chat/completions",
    "apiDocUrl": "https://docs.apiyi.com/api-capabilities/nano-banana-dev-guide",
-   "description": "Google Nano Banana Pro(官方名 gemini-3-pro-image-preview,Gemini 原生 :generateContent 端点,generationConfig.imageConfig.aspectRatio 控制比例)。按次计费 $0.09/次,约¥0.65;响应 inlineData base64 由后端转存 OSS",
+   "description": "Google Nano Banana Pro(官方名 gemini-3-pro-image-preview,Gemini 原生 :generateContent 端点,generationConfig.imageConfig.aspectRatio 控制比例、generationConfig.imageConfig.imageSize 控制档位 1K/2K/4K)。按次计费 $0.09/次,约¥0.65;响应 inlineData base64 由后端转存 OSS",
    "enabled": true,
    "async": false,
    "supports": {
@@ -153,9 +174,15 @@
     "seed": false,
     "size_preset": false,
     "size_custom": true,
-    "max_resolution": "2048x2048",
+    "max_resolution": "4096x4096",
     "reference_image_max_count": 4,
-    "multi_image_per_request": true
+    "multi_image_per_request": true,
+    "resolutions": [
+     "1k",
+     "2k",
+     "4k"
+    ],
+    "resolution_note": "本通道是 Gemini 原生 :generateContent(不走 OpenAI 兼容 size);档位经 generationConfig.imageConfig.imageSize 传递(厂商文档:1K/2K/4K,大写 K 必须,未传则厂商默认 1K);max_resolution 按平台 4K 档口径(长边 4096)声明,厂商 16:9 的 4K 画布为 5504x3072"
    },
    "priceType": "per_image",
    "price": 0.65,

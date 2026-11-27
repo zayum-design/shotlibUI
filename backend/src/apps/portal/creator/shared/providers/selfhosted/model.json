@@ -1,0 +1,52 @@
+{
+  "id": "selfhosted",
+  "name": "自建文本模型",
+  "description": "自建 OpenAI 兼容推理服务器上的开源文本模型（Qwen3.8-27B-Uncensored / Qwen3.8-27B-F16 / XVERSE-Ent）。服务地址、端口与 API Token 均通过环境变量 SELFHOSTED_BASE_URL / SELFHOSTED_API_KEY 配置，代码与配置文件不硬编码。",
+  "config": {
+    "apiKeyEnv": "SELFHOSTED_API_KEY",
+    "baseUrlEnv": "SELFHOSTED_BASE_URL",
+    "apiPath": "/chat/completions"
+  },
+  "variants": [
+    {
+      "id": "qwen3.8-27b-uncensored",
+      "name": "[自建] Qwen3.8 27B Uncensored",
+      "type": "text",
+      "baseUrl": "",
+      "description": "自建服务器上的 Qwen3.8 27B Uncensored 混合推理模型（深度思考，思考为英文裸文本混在 content 开头，OpenAI 兼容协议）",
+      "enabled": true,
+      "reasoning": true,
+      "thinkingDefault": true,
+      "priceType": "free",
+      "fallback": false,
+      "maxOutputTokens": 32768,
+      "rpm": 60
+    },
+    {
+      "id": "qwen3.8-27b-f16",
+      "name": "[自建] Qwen3.8 27B F16",
+      "type": "text",
+      "baseUrl": "",
+      "description": "自建服务器上的 Qwen3.8 27B F16 全精度混合推理模型（深度思考，思考为英文裸文本，OpenAI 兼容协议）",
+      "enabled": true,
+      "reasoning": true,
+      "thinkingDefault": true,
+      "priceType": "free",
+      "fallback": false,
+      "maxOutputTokens": 32768,
+      "rpm": 60
+    },
+    {
+      "id": "xverse-ent",
+      "name": "[自建] XVERSE Ent",
+      "type": "text",
+      "baseUrl": "",
+      "description": "自建服务器上的 XVERSE Ent 文本模型，OpenAI 兼容协议（POST /v1/chat/completions）",
+      "enabled": true,
+      "priceType": "free",
+      "fallback": false,
+      "maxOutputTokens": 32768,
+      "rpm": 60
+    }
+  ]
+}

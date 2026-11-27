@@ -10,7 +10,7 @@
  */
 import { Lightbulb, Film, Layers, Clapperboard, Combine } from 'lucide-react';
 import { WorkflowPage } from '@/modules/create/drama/workflow/pages/WorkflowPage';
-import { CreativeIdeaInput } from '../workflow/components/steps/CreativeIdeaInput';
+import { CreativeIdeaInput } from '../components/steps/CreativeIdeaInput';
 
 /** 创意工作流步骤条：仅 step1 与 drama 不同（创意输入），step2-5 复用 drama 定义 */
 const creativeSteps = [

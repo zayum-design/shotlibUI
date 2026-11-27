@@ -33,6 +33,24 @@ export interface WorkflowInjectParams {
   /** 图生图去噪强度 */
   denoise?: number;
   /**
+   * RelayVSR 超分的目标宽度(像素)
+   *
+   * 0 = 不指定(宽×倍率);非 0 = Lanczos 归一到该宽度(高度按原比例取偶数)。
+   * 4K 交付档用非 0 值:横屏归一到 3840 宽、竖屏归一到 2176 宽,
+   * 这样 4:3/1:1 等画幅也能真正交付 4K 宽度(靠倍率只对 16:9/9:16 成立)。
+   */
+  upscaleWidth?: number;
+  /**
+   * RTX VSR 4K 交付目标宽/高(像素)
+   *
+   * 走 RTX VSR 节点的 "target dimensions" 子模式(绝对尺寸,INT step=8),
+   * 精确命中 4K 交付尺寸,不受倍率精度限制。
+   */
+  rtxWidth?: number;
+  rtxHeight?: number;
+  /** 超分后归一化的目标高度（图片链路 ImageScale 需要宽高两个参数） */
+  upscaleHeight?: number;
+  /**
    * 已上传到 ComfyUI /upload/image 的文件名,按键名对应模板占位符:
    * { IMAGE_1: 'xxx.png' } 替换 __IMAGE_1__
    */
@@ -63,7 +81,8 @@ export interface WorkflowInjectParams {
   cfgScale?: number;
   /** 音乐工作流:主采样 CFG */
   samplerCfg?: number;
-  /** 音乐工作流:主采样步数(复用通用 steps) */
+  /** MiniMax Music 3:结构化音乐描述(caption) */
+  caption?: string;
 }
 
 /** 占位符 token → 注入值 */
@@ -116,6 +135,12 @@ export function injectWorkflow(
   // 数值类 token 做字符串→数字转换;提示词/图片名保持字符串
   const numericTokens = new Set([
     'WIDTH', 'HEIGHT', 'SEED', 'STEPS', 'LENGTH', 'DENOISE',
+    // RelayVSR 超分目标宽度(INT;塞字符串会让 ComfyUI 的 INT 校验失败)
+    'UPSCALE_WIDTH',
+    // RTX VSR 4K 目标宽高(INT, step=8)
+    'RTX_WIDTH', 'RTX_HEIGHT',
+    // 图片链路超分归一目标高度(INT)
+    'UPSCALE_HEIGHT',
     // 音乐工作流:时长/BPM/采样参数是数值(字符串塞进 FLOAT/INT 会让 ComfyUI 校验失败)
     'DURATION', 'BPM', 'TEMPERATURE', 'MIN_P', 'CFG_SCALE', 'SAMPLER_CFG',
   ]);
@@ -126,8 +151,13 @@ export function injectWorkflow(
   if (params.height !== undefined) tokenValues.HEIGHT = params.height;
   if (params.seed !== undefined) tokenValues.SEED = params.seed;
   if (params.steps !== undefined) tokenValues.STEPS = params.steps;
+  if (params.caption !== undefined) tokenValues.CAPTION = params.caption;
   if (params.length !== undefined) tokenValues.LENGTH = params.length;
   if (params.denoise !== undefined) tokenValues.DENOISE = params.denoise;
+  if (params.upscaleWidth !== undefined) tokenValues.UPSCALE_WIDTH = params.upscaleWidth;
+  if (params.rtxWidth !== undefined) tokenValues.RTX_WIDTH = params.rtxWidth;
+  if (params.rtxHeight !== undefined) tokenValues.RTX_HEIGHT = params.rtxHeight;
+  if (params.upscaleHeight !== undefined) tokenValues.UPSCALE_HEIGHT = params.upscaleHeight;
   for (const [key, filename] of Object.entries(params.images || {})) {
     tokenValues[key] = filename;
   }

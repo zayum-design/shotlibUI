@@ -14,6 +14,7 @@
 import { Injectable } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
+import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
 import { BaseAdapter } from '@/shared/ai/domain/adapters/base.adapter';
 import { UnifiedModelRequest } from '@/shared/ai/domain/types/unified-request.type';
 import { UnifiedModelResponse } from '@/shared/ai/domain/types/unified-response.type';
@@ -37,12 +38,18 @@ import {
   submitPrompt,
   summarizeNodeErrors,
 } from './comfyui-api';
-import { getComfyBaseUrl, numberParam, resolveVariantWorkflow } from './comfyui-shared';
+import { getComfyBaseUrl, numberParam, seedParam, resolveVariantWorkflow } from './comfyui-shared';
 
 /** ACE-Step 最短时长(秒):模型侧 duration 与 latent seconds 必须一致且为正 */
 const MIN_DURATION_SEC = 10;
 /** ACE-Step 最长时长(秒) */
 const MAX_DURATION_SEC = 360;
+/** 官方工作流默认速度(BPM)——变体未声明且请求未传时的兜底 */
+const ACE_STEP_DEFAULT_BPM = 120;
+/** 官方工作流默认调性 */
+const ACE_STEP_DEFAULT_KEYSCALE = 'E minor';
+/** 官方工作流默认歌词语言 */
+const ACE_STEP_DEFAULT_LANGUAGE = 'en';
 
 @Injectable()
 export class ComfyUIMusicAdapter extends BaseAdapter {
@@ -66,9 +73,18 @@ export class ComfyUIMusicAdapter extends BaseAdapter {
     const configPath = path.resolve(__dirname, 'model.json');
     if (fs.existsSync(configPath)) {
       const modelConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+      // ⚠️ 必须与 minimax 适配器的过滤条件**对称**（2026-11-23 复审修复）：
+      //   minimax-music3-t2m 也是 type=music，若不排除就会同时进入本适配器的
+      //   config.variants ⇒ 一旦 minimax 适配器加载失败（注册是 catch 后跳过的），
+      //   路由表里 minimax 变体仍指向本适配器 ⇒ 它会 resolve 到 minimax 工作流模板
+      //   并注入 tags/duration/seed ⇒ injectWorkflow 抛「缺少参数 CAPTION」，
+      //   用户看到的是一句与「模型没部署」毫无关系的报错。
       this.config.variants =
         modelConfig.variants?.filter(
-          (v: any) => v.enabled !== false && v.type === 'music',
+          (v: any) =>
+            v.enabled !== false &&
+            v.type === 'music' &&
+            v.music_model !== 'minimax',
         ) || [];
       const firstVariant = this.config.variants?.[0];
       this.config.apiDocUrl =
@@ -77,7 +93,8 @@ export class ComfyUIMusicAdapter extends BaseAdapter {
   }
 
   async healthCheck(): Promise<HealthStatus> {
-    if (!process.env.COMFYUI_BASE_URL?.trim()) return HealthStatus.UNHEALTHY;
+    // SaaS 模式感知:定时检查无会员上下文读 env 口径;请求/任务内读会员自备地址
+    if (!getMemberEnvValue('COMFYUI_BASE_URL').trim()) return HealthStatus.UNHEALTHY;
     try {
       const resp = await this.fetcher()(
         joinComfyUrl(getComfyBaseUrl(), '/system_stats'),
@@ -110,7 +127,7 @@ export class ComfyUIMusicAdapter extends BaseAdapter {
       prompt: request.input.text,
       duration: numberParam(request, 'duration', defaultDuration),
       bpm: numberParam(request, 'bpm', 120),
-      seed: numberParam(request, 'seed', randomSeed()),
+      seed: seedParam(request, randomSeed()),
     };
   }
 
@@ -140,30 +157,13 @@ export class ComfyUIMusicAdapter extends BaseAdapter {
       throw new ModelException('缺少音乐提示词', 'NO_PROMPT', 400, false);
     }
     const params = (request.parameters || {}) as Record<string, unknown>;
-    const lyrics = typeof params.lyrics === 'string' ? params.lyrics : '';
     const defaultDuration = Number(variant?.duration?.default) || 60;
     const duration = Math.min(
       MAX_DURATION_SEC,
       Math.max(MIN_DURATION_SEC, Math.round(numberParam(request, 'duration', defaultDuration))),
     );
-    // 采样参数：变体声明优先，请求 parameters 可覆盖
-    // （音色刺耳多半来自 cfg 过高 / min_p=0 让模型采到毛刺 / 调性与 tags 冲突）
-    const cfgScale = clampNum(paramNum(request, 'cfgScale'), variant?.cfg_scale, 2.0, 0.5, 8);
-    const temperature = clampNum(paramNum(request, 'temperature'), variant?.temperature, 0.75, 0.3, 1.2);
-    const minP = clampNum(paramNum(request, 'minP'), variant?.min_p, 0.05, 0, 0.5);
-    const samplerCfg = clampNum(paramNum(request, 'samplerCfg'), variant?.sampler_cfg, 4, 1, 15);
-    const steps = Math.round(clampNum(paramNum(request, 'steps'), variant?.steps, 50, 20, 100));
-    // 调性：优先用「提示词生成时模型给出的调性建议」(与 tags 同源)，否则用变体默认
-    const keyscale = String(paramStr(request, 'keyscale') || variant?.keyscale || 'C minor');
-    const language = String(paramStr(request, 'language') || variant?.language || 'en');
-    // BPM：优先用提示词给出的建议值（与情绪/节奏匹配），否则用变体默认
-    const bpm = Math.min(
-      300,
-      Math.max(10, Math.round(numberParam(request, 'bpm', Number(variant?.bpm) || 90))),
-    );
-    const seed = numberParam(request, 'seed', randomSeed());
-    // filename_prefix 走 ASCII 安全前缀：ComfyUI 落盘路径对非 ASCII 更敏感，
-    // 且中文标题被过滤后会变成一堆下划线（"_"/"__"），无法辨识。
+    const seed = seedParam(request, randomSeed());
+    // filename_prefix 走 ASCII 安全前缀
     const titleSlug =
       typeof params.title === 'string'
         ? params.title
@@ -174,30 +174,35 @@ export class ComfyUIMusicAdapter extends BaseAdapter {
         : '';
     const filenamePrefix = `shotlib_music${titleSlug ? `_${titleSlug}` : ''}`;
 
-    // 输出格式:变体声明优先(默认 mp3——浏览器/移动端通吃);
-    // dynamic combo 的主值用**普通字符串**(实测 {key:...,inputs:...} 会被展平导致参数丢失),
-    // 子参数(仅 mp3/opus 需要)用**独立输入键** `format.quality`。
-    const audioFormat = String(variant?.audio_format || 'mp3');
-    const audioQuality =
-      typeof variant?.audio_quality === 'string' ? variant.audio_quality : '';
+    // ★调性/速度/语言：**模型输入**（不是必须恒定的字段）⇒ 按实际值注入
+    //   （2026-11-23 复审修复：改后这三项被静默丢弃，接口 200 无提示——
+    //    用户选「C minor」出来的还是 E minor，界面展示与实际音频对不上。）
+    //   取值优先级：请求参数 > 变体声明（model.json）> 官方工作流默认值。
+    const bpm = numberParam(
+      request,
+      'bpm',
+      Number(variant?.bpm) || ACE_STEP_DEFAULT_BPM,
+    );
+    const keyscale =
+      (typeof params.keyscale === 'string' && params.keyscale.trim()) ||
+      (typeof variant?.keyscale === 'string' && variant.keyscale.trim()) ||
+      ACE_STEP_DEFAULT_KEYSCALE;
+    const language =
+      (typeof params.language === 'string' && params.language.trim()) ||
+      (typeof variant?.language === 'string' && variant.language.trim()) ||
+      ACE_STEP_DEFAULT_LANGUAGE;
 
+    // ★严格照抄官方工作流：模板 = 官方 JSON（cfg=7 / steps=140 / temperature=0.85 /
+    //   min_p=0 / format=flac 全部写死官方值），只注入**必须变**的字段：
+    //   tags / duration / seed / filename_prefix / bpm / keyscale / language。
     const workflow = injectWorkflow(template, {
       tags,
-      lyrics,
       duration,
-      bpm,
       seed,
       filenamePrefix,
-      format: audioFormat,
-      // flac 无 quality 参数 → 传空串时由注入引擎删掉 `format.quality` 键
-      formatQuality: audioQuality,
+      bpm,
       keyscale,
       language,
-      temperature,
-      minP,
-      cfgScale,
-      samplerCfg,
-      steps,
     });
 
     // ★ 提交前**接线自检**(等价于服务器上的 validate_prompt.py)
@@ -206,9 +211,9 @@ export class ComfyUIMusicAdapter extends BaseAdapter {
     this.assertWorkflowWiring(workflow);
 
     this.logger.log(
-      `[ComfyUI 音乐] 提交 variant=${request.modelId} duration=${duration}s bpm=${bpm} key=${keyscale} ` +
-        `steps=${steps} cfg=${samplerCfg} cfgScale=${cfgScale} temp=${temperature} minP=${minP} ` +
-        `format=${audioFormat}${audioQuality ? '/' + audioQuality : ''} tagsLen=${tags.length}`,
+      `[ComfyUI 音乐] 提交 variant=${request.modelId} duration=${duration}s seed=${seed} ` +
+        `bpm=${bpm} keyscale=${keyscale} language=${language} ` +
+        `（节点参数严格照抄官方工作流） tagsLen=${tags.length}`,
     );
 
     const resp = await submitPrompt(fetcher, baseUrl, workflow);
@@ -229,7 +234,7 @@ export class ComfyUIMusicAdapter extends BaseAdapter {
       {
         taskId: resp.prompt_id,
         status: TaskStatus.PENDING,
-        extra: { prompt_id: resp.prompt_id, duration, bpm },
+        extra: { prompt_id: resp.prompt_id, duration, seed },
       },
       {
         modelId: request.modelId,
@@ -414,11 +419,12 @@ export class ComfyUIMusicAdapter extends BaseAdapter {
     for (const id of byClass('KSampler')) {
       const steps = Number(nodes[id]?.inputs?.steps);
       const cfg = Number(nodes[id]?.inputs?.cfg);
-      if (Number.isFinite(steps) && (steps < 20 || steps > 100)) {
-        errors.push(`节点${id}.steps=${steps} 超出推荐区间(50)`);
+      // 官方基线: steps=140（100~400 实测零改善，140 已够）/ cfg=7（3~10 合法；<3 关 CFG，>10 会糊）
+      if (Number.isFinite(steps) && (steps < 20 || steps > 200)) {
+        errors.push(`节点${id}.steps=${steps} 超出推荐区间(官方 140)`);
       }
-      if (Number.isFinite(cfg) && (cfg <= 1 || cfg > 15)) {
-        errors.push(`节点${id}.cfg=${cfg} 超出推荐区间(7;>15 会糊,≤1 等于关掉 CFG)`);
+      if (Number.isFinite(cfg) && (cfg < 3 || cfg > 10)) {
+        errors.push(`节点${id}.cfg=${cfg} 超出推荐区间(官方 7;3~10 合法,<3 等于关掉 CFG,>10 会糊)`);
       }
     }
 
@@ -438,33 +444,4 @@ export class ComfyUIMusicAdapter extends BaseAdapter {
     return (url, options) =>
       this.fetchWithTimeout(url, { ...options }) as Promise<Response>;
   }
-}
-
-/** 取请求参数里的数值（缺省 NaN） */
-function paramNum(request: UnifiedModelRequest, key: string): number {
-  const v = Number((request.parameters || {})[key]);
-  return Number.isFinite(v) ? v : NaN;
-}
-
-/** 取请求参数里的字符串（缺省空串） */
-function paramStr(request: UnifiedModelRequest, key: string): string {
-  const v = (request.parameters || {})[key];
-  return typeof v === 'string' ? v.trim() : '';
-}
-
-/** 采样参数取值：请求 > 变体声明 > 默认；并夹在合理区间内 */
-function clampNum(
-  requestValue: number,
-  variantValue: unknown,
-  fallback: number,
-  min: number,
-  max: number,
-): number {
-  const fromVariant = Number(variantValue);
-  const raw = Number.isFinite(requestValue)
-    ? requestValue
-    : Number.isFinite(fromVariant)
-      ? fromVariant
-      : fallback;
-  return Math.min(max, Math.max(min, raw));
 }

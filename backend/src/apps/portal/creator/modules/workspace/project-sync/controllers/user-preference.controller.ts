@@ -1,7 +1,7 @@
 import { Controller, Get, Put, Body } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { CurrentUser } from '@core/common/decorators/current-user.decorator';
-import { ProjectSyncService } from '../project-sync.service';
+import { ProjectSyncService } from '../services/project-sync.service';
 import { SaveUserPreferenceDto } from '../dto/project-sync.dto';
 
 @ApiTags('user-preferences')

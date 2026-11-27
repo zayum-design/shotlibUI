@@ -50,6 +50,11 @@ export interface ModelInfo {
   recommended?: boolean;
   /** 深度思考模型标记（后端 model.json variant.reasoning 下发）：剧本生成走流式并展示思考过程 */
   reasoning?: boolean;
+  /**
+   * 单次调用的「正文」输出预算（后端 model.json variant.maxOutputTokens 扣掉推理缓冲后下发）：
+   * 片段生成按此决定每批拍数，避免正文预算被思考吃穿或批次超出上限
+   */
+  outputTokenBudget?: number;
   /** 单次请求最小时长预算（后端 model.json variant.requestTimeoutMs 下发）：慢速模型据此放宽前端请求超时 */
   requestTimeoutMs?: number;
 }

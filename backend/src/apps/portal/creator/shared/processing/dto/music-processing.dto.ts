@@ -4,7 +4,9 @@ import {
   IsOptional,
   IsBoolean,
   IsNumber,
+  IsInt,
   IsEnum,
+  Matches,
   Min,
   Max,
 } from 'class-validator';
@@ -121,10 +123,30 @@ export class MusicGenerationRequest {
   @IsBoolean()
   instrumental?: boolean;
 
-  @ApiPropertyOptional({ description: '音乐时长（秒）', example: 30 })
+  @ApiPropertyOptional({ description: '音乐时长（秒）', example: 60 })
   @IsOptional()
   @IsNumber()
   duration?: number;
+
+  @ApiPropertyOptional({
+    description:
+      '随机种子：同一提示词换 seed = 换一版音乐（官方推荐的重试方式）。' +
+      '必须一路透传到队列 worker 与厂商适配器，否则换 seed 重试会静默失效（随机种子）',
+    example: 12345,
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  seed?: number;
+
+  @ApiPropertyOptional({
+    description:
+      '目标音乐模型 id（决定提示词体检规则：ACE-Step 系走 tags 体检；MiniMax Music 3 走结构化 caption，不做 tags 改写）',
+    example: 'minimax-music3-t2m',
+  })
+  @IsOptional()
+  @IsString()
+  targetModel?: string;
 
   @ApiPropertyOptional({
     description: '自定义歌词',
@@ -374,6 +396,24 @@ export class MusicPromptGenerateRequest {
   @IsOptional()
   @IsString()
   scriptExcerpt?: string;
+
+  @ApiPropertyOptional({
+    description:
+      '目标音乐模型 id（决定提示词格式：ACE-Step 系=一句话流 tags；MiniMax Music 3=结构化 caption）',
+    example: 'minimax-music3-t2m',
+  })
+  @IsOptional()
+  @IsString()
+  targetModel?: string;
+
+  @ApiPropertyOptional({
+    description:
+      '用户改写后的「生成请求文本」——前端顶部文本框展示的就是发给文本模型的 system prompt，' +
+      '用户改完再提交则直接用这份（覆盖后端模板渲染结果）',
+  })
+  @IsOptional()
+  @IsString()
+  customPrompt?: string;
 }
 
 /** 音乐生成提交请求（前台调用；内部走队列） */
@@ -425,11 +465,57 @@ export class MusicSubmitRequest {
 
   @ApiPropertyOptional({
     description:
-      '音乐时长（秒）。ACE-Step 的 LLM 音频码规划长度有限，时长越长尾部越容易退化成噪声，建议 30',
-    example: 30,
+      '音乐时长（秒）。ACE-Step 的 LLM 音频码规划长度有限，时长越长尾部越容易退化成噪声，建议 60',
+    example: 60,
   })
   @IsOptional()
   @IsNumber()
   duration?: number;
+
+  @ApiPropertyOptional({
+    description: '随机种子（同一提示词换 seed 可换一版音乐，官方推荐的重试方式）。必须是整数：ComfyUI 的 seed 是 INT 节点，小数/负数会在工作流校验阶段被拒',
+    example: 12345,
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  seed?: number;
+
+  @ApiPropertyOptional({
+    description:
+      '目标音乐模型 id（决定提示词体检规则：ACE-Step 系走 tags 体检；MiniMax Music 3 走结构化 caption，不做 tags 改写）',
+    example: 'minimax-music3-t2m',
+  })
+  @IsOptional()
+  @IsString()
+  targetModel?: string;
 }
 
+
+/**
+ * 按 ComfyUI promptId 反查音乐产物（队列任务记录丢失时的兜底）
+ *
+ * ⚠️ 必须用 DTO 类而不是内联对象类型：内联类型的 class-validator 元数据不生效，
+ * ValidationPipe（全局 forbidNonWhitelisted）不会校验 → promptId 会被原样拼进
+ * ComfyUI 的 /history/{taskId} URL（路径注入风险），且多余字段不被拒。
+ */
+export class RecoverMusicByPromptDto {
+  @ApiProperty({ description: 'ComfyUI prompt_id（uuid 形态）' })
+  @IsString()
+  @Matches(/^[A-Za-z0-9_-]+$/)
+  promptId!: string;
+
+  @ApiPropertyOptional({
+    description:
+      '音乐模型变体 id；缺失时后端按「音乐模型能力位」遍历候选变体反查（公共层不含厂商知识）',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(/^[A-Za-z0-9_.-]+$/)
+  modelId?: string;
+
+  @ApiPropertyOptional({ description: '项目 id（用于资产归属）' })
+  @IsOptional()
+  @IsString()
+  projectId?: string;
+}

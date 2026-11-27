@@ -18,6 +18,7 @@ export default function StepScenes() {
     scenes,
     era,
     artStylePromptHint,
+    artStyleSystemPrompts,
     imageModel,
     currentStep,
     setOption,
@@ -40,7 +41,12 @@ export default function StepScenes() {
   // 依赖必须含 imageUrls 长度：assetId-only 场景挂载时 imageUrls 为空，resolve 回填后
   // scene.id 不变，缺此依赖 phase 会永远卡在 'before' 导致图片不显示（道具直存 URL 才没踩到）
   useEffect(() => {
-    setPrompt(scene ? buildSceneFullPrompt(scene, artStylePromptHint) : '')
+    // 画风素材子分类系统提示词（场景段：符合年代的建筑/室内装饰/家具）
+    setPrompt(
+      scene
+        ? buildSceneFullPrompt(scene, artStylePromptHint, artStyleSystemPrompts?.scene || undefined)
+        : '',
+    )
     setPhase(scene?.imageUrls?.length ? 'generated' : 'before')
   }, [index, scene?.id, scene?.imageUrls?.length]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -94,6 +100,13 @@ export default function StepScenes() {
       patchScene({ imageUrls: data.images, imageAssetIds: data.assetIds ?? [] })
       setPhase('generated')
       console.log('[pilot-step-7] 场景生成成功:', sc.name, data.images.length, '张')
+      // 后端在补齐失败/限流时会「部分成功」返回（目标 N 张、实到 M 张），
+      // 响应结构与出满完全一样 ⇒ 必须显式比对，否则用户只看到 1 张却以为生成完了
+      const requested = data.metadata?.requestedCount as number | undefined
+      const actual = data.metadata?.actualCount as number | undefined
+      if (typeof requested === 'number' && typeof actual === 'number' && actual < requested) {
+        message.warning(`场景「${sc.name}」只生成了 ${actual}/${requested} 张候选图（其余视角补齐失败），可在下方单张重生成`)
+      }
     } catch (e) {
       console.error('[pilot-step-7] 场景生成失败:', e)
       message.error(e instanceof Error ? e.message : '生成失败')

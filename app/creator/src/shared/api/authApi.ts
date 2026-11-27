@@ -29,6 +29,20 @@ export interface LoginResult {
   member: Omit<MemberProfile, 'score'>;
 }
 
+/**
+ * agent 链接授权：确认页读到的授权请求信息（不含私钥）
+ * status：pending 待确认 / allowed 已同意 / denied 已拒绝
+ */
+export interface AgentAuthInfo {
+  /** 请求方自述（如 pilot-auto-run） */
+  label: string;
+  /** 人工核对码：与 AI 助手在对话里显示的一致才同意 */
+  userCode: string;
+  status: 'pending' | 'allowed' | 'denied';
+  createdAt: number;
+  expiresAt: number;
+}
+
 /** 统一响应结构（apiRequest 已解包后端 ResponseInterceptor 的双层包装） */
 export interface ApiResult<T> {
   success: boolean;
@@ -64,6 +78,27 @@ export const authApi = {
     return apiRequest<ApiResult<null>>('/api/auth/logout', { method: 'POST' });
   },
 
+  /**
+   * agent 链接授权：确认页读取授权请求信息（需登录态；不含私钥）。
+   * 后端：GET /api/auth/agent/:authId；不存在 / 已过期返回 404
+   */
+  agentAuthInfo(authId: string) {
+    return apiRequest<ApiResult<AgentAuthInfo>>(
+      `/api/auth/agent/${encodeURIComponent(authId)}`,
+    );
+  },
+
+  /**
+   * agent 链接授权：当前登录会员在确认页「同意 / 拒绝」。
+   * 同意后，发起请求的 AI 助手凭私钥取得与网页登录同口径的登录信息（账号 = 当前登录账号）
+   */
+  agentAuthDecide(authId: string, decision: 'allow' | 'deny') {
+    return apiRequest<ApiResult<{ status: AgentAuthInfo['status'] }>>(
+      `/api/auth/agent/${encodeURIComponent(authId)}/decide`,
+      { method: 'POST', body: { decision } },
+    );
+  },
+
   /** 修改当前会员自己的密码 */
   changePassword(oldPassword: string, newPassword: string) {
     return apiRequest<ApiResult<null>>('/api/auth/change-password', {
@@ -88,5 +123,23 @@ export const authApi = {
         body: { username, password },
       },
     );
+  },
+
+  /** 禁用/启用会员（超级管理员;禁用后该账号所有登录态立即失效） */
+  setMemberStatus(memberId: number, status: 'active' | 'disabled') {
+    return apiRequest<ApiResult<Omit<MemberProfile, 'score'>>>(
+      `/api/admin/members/${memberId}/status`,
+      {
+        method: 'PUT',
+        body: { status },
+      },
+    );
+  },
+
+  /** 删除会员及其名下全部项目与关联数据（超级管理员;不可恢复） */
+  deleteMember(memberId: number) {
+    return apiRequest<ApiResult<null>>(`/api/admin/members/${memberId}`, {
+      method: 'DELETE',
+    });
   },
 };

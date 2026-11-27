@@ -376,6 +376,63 @@ export class ModelConfigService {
     return undefined;
   }
 
+  /**
+   * 单变体的「正文」输出预算（token）：
+   *   variant.maxOutputTokens（provider model.json 声明的输出上限）
+   *   − 推理变体的 config.reasoningTokenBuffer（思考与正文共享输出额度的预留）
+   *
+   * 用途：前端片段生成按该预算决定每批节拍数（拍数 × 12k 必须落在正文预算内），
+   * 避免「思考 + 正文」撞上模型输出上限被截断。配置驱动（通用能力位），
+   * 未声明 maxOutputTokens 时返回 undefined，调用方回退默认批大小。
+   */
+  private computeOutputTokenBudget(
+    config: ModelConfig,
+    variant: VariantConfig,
+  ): number | undefined {
+    const maxOutputTokens = (variant as any).maxOutputTokens;
+    if (
+      typeof maxOutputTokens !== 'number' ||
+      !Number.isFinite(maxOutputTokens) ||
+      maxOutputTokens <= 0
+    ) {
+      return undefined;
+    }
+    const buffer =
+      (variant as any).reasoning === true
+        ? Number((config.config as any)?.reasoningTokenBuffer) || 0
+        : 0;
+    return Math.max(0, maxOutputTokens - buffer);
+  }
+
+  /** 获取单个模型变体的「正文」输出预算（未启用/未配置返回 undefined） */
+  getVariantOutputTokenBudget(variantId: string): number | undefined {
+    const configs = this.getAllModelConfigs();
+    for (const config of configs) {
+      const variant = config.variants?.find(
+        (v) => v.id === variantId && v.enabled,
+      );
+      if (!variant) continue;
+      return this.computeOutputTokenBudget(config, variant);
+    }
+    return undefined;
+  }
+
+  /**
+   * 一次性构建「变体 ID → 正文输出预算」映射：
+   * 模型列表接口一次扫描全部 model.json 再查表，避免每个变体都重复读盘。
+   */
+  getOutputTokenBudgetMap(): Map<string, number> {
+    const map = new Map<string, number>();
+    for (const config of this.getAllModelConfigs()) {
+      for (const variant of config.variants || []) {
+        if (!variant.enabled) continue;
+        const budget = this.computeOutputTokenBudget(config, variant);
+        if (budget !== undefined) map.set(variant.id, budget);
+      }
+    }
+    return map;
+  }
+
   /** 获取变体原始配置对象(含 workflow/supports 等全部字段),未找到返回 undefined */
   findVariant(variantId: string): VariantConfig | undefined {
     const configs = this.getAllModelConfigs();

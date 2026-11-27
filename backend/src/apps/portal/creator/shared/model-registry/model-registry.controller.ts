@@ -47,6 +47,9 @@ export class ModelRegistryController {
       }
     }
 
+    // 正文输出预算映射（一次扫描全部 model.json，避免每个变体重复读盘）
+    const outputTokenBudgetMap = this.modelConfigService.getOutputTokenBudgetMap();
+
     // 优先从新的 AI SDK ModelRouter 获取模型
     const sdkModels = this.modelRouter.getAvailableModels();
     if (sdkModels.length > 0) {
@@ -79,6 +82,8 @@ export class ModelRegistryController {
             ipm: (variant as any)?.ipm,
             recommended: (variant as any)?.recommended === true || undefined,
             reasoning: (variant as any)?.reasoning === true || undefined,
+            // 单次调用正文预算（maxOutputTokens − 推理缓冲）：前端片段生成据此决定每批拍数
+            outputTokenBudget: outputTokenBudgetMap.get(m.modelId),
             requestTimeoutMs: (variant as any)?.requestTimeoutMs,
             isVariant: !!variant,
           };
@@ -128,6 +133,7 @@ export class ModelRegistryController {
       ipm: variant.ipm,
       recommended: (variant as any).recommended === true || undefined,
       reasoning: (variant as any).reasoning === true || undefined,
+      outputTokenBudget: outputTokenBudgetMap.get(variant.id),
       requestTimeoutMs: (variant as any).requestTimeoutMs,
       provider: this.modelConfigService.findProviderByVariantId(variant.id),
     }));

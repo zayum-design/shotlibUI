@@ -1,0 +1,26 @@
+{
+  "name": "shotlib",
+  "owner": {
+    "name": "shotlibUI",
+    "url": "https://ui-web.shotlib.com"
+  },
+  "description": "shotlibUI 智能创作插件：pilot-auto-run 自动做剧 skill + 8 个专职 subagent",
+  "version": "1.0.0",
+  "plugins": [
+    {
+      "name": "pilot-auto-run",
+      "source": {
+        "source": "archive",
+        "url": "https://ui-web.shotlib.com/plugins/pilot-auto-run.zip"
+      },
+      "description": "按 pilot 14 步流程自动做剧（新建/续作），含剧本审阅、头像/场景/道具生成、视频片段并行生成等 8 个 subagent。安装后对 AI 工具说「按 pilot 流程做一部剧」即可。",
+      "version": "1.0.0",
+      "author": {
+        "name": "shotlibUI",
+        "url": "https://ui-web.shotlib.com"
+      },
+      "keywords": ["shotlib", "pilot", "drama", "video", "auto-run"],
+      "category": "workflow"
+    }
+  ]
+}

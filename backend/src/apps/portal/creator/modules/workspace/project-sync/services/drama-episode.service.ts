@@ -21,6 +21,12 @@ import { CreatorLlmTaskEntity } from '../../../../shared/task-history/entities/c
  * Drama 分集服务
  * 处理短剧分集管理、场景同步和项目资产管理
  */
+
+/** 正则特殊字符转义（道具名可能含括号等，与前端 assetUsageCount 同口径） */
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 @Injectable()
 export class DramaEpisodeService {
   constructor(
@@ -1551,6 +1557,116 @@ const shotDurationSum = (item.shots || []).reduce(
   }
 
   /**
+   * 统计项目下仍引用该场景/道具的片段数（删除前的权威引用检查）
+   *
+   * 口径与前端 `utils/assetUsageCount.ts` 对齐（少扫一处就会漏判 ⇒ 误删）：
+   * - 场景按 **id** 判定：主体清单 subjects 命中 + 提示词里的 `scene-id="<id>"` 标记
+   * - 道具按 **名字** 判定（道具图 URL 会变，名字才是稳定身份）：主体清单命中 +
+   *   提示词里的 `【道具:名字】` / `!<ref …>名字</ref>` 标记
+   * - 片段级文本（首尾帧提示词 / 简介 / videoPrompt）与分镜级文本（正文 + 两套参考图提示词）都要扫
+   */
+  private async findAssetUsage(
+    memberId: number,
+    projectId: string,
+    category: 'scene' | 'prop',
+    assetKey: string,
+  ): Promise<{ episodeCount: number } | null> {
+    // 道具的提示词标记里写的是**名字** ⇒ 先从资产行取名字
+    let assetName = '';
+    if (category === 'prop') {
+      const row = await this.assetRepo.findOne({
+        where: {
+          project_id: projectId,
+          member_id: memberId,
+          category: 'prop',
+          asset_key: assetKey,
+          deleted_at: IsNull(),
+        },
+      });
+      assetName = (row?.data as any)?.name || '';
+    }
+
+    // drama 分集数据 + 通用分集数据（两种模式都可能有片段引用）
+    const [dramaRows, genericRows] = await Promise.all([
+      this.dramaEpisodeDataRepo.find({
+        where: { project_id: projectId, member_id: memberId },
+      }),
+      this.episodeDataRepo.find({
+        where: { project_id: projectId, member_id: memberId },
+      }),
+    ]);
+
+    const sceneMarker = `scene-id="${assetKey}"`;
+    const propNameRe = assetName
+      ? new RegExp(
+          `(?:【道具[:：]\\s*${escapeRegExp(assetName)}\\s*】|!<ref[^>]*>\\s*${escapeRegExp(assetName)}\\s*</ref>)`,
+        )
+      : null;
+
+    let episodeCount = 0;
+    for (const row of [...dramaRows, ...genericRows]) {
+      const episodes = (row.data as any)?.episodes;
+      if (!Array.isArray(episodes)) continue;
+      for (const ep of episodes) {
+        if (
+          this.episodeReferencesAsset(ep, category, assetKey, assetName, sceneMarker, propNameRe)
+        ) {
+          episodeCount += 1;
+        }
+      }
+    }
+    return { episodeCount };
+  }
+
+  /** 单个片段是否引用了该场景/道具 */
+  private episodeReferencesAsset(
+    episode: any,
+    category: 'scene' | 'prop',
+    assetKey: string,
+    assetName: string,
+    sceneMarker: string,
+    propNameRe: RegExp | null,
+  ): boolean {
+    if (!episode || typeof episode !== 'object') return false;
+
+    // ① 主体清单命中（当主体用过 —— 清单是权威信号，即使提示词标记被改过也算引用）
+    const subjects = Array.isArray(episode.subjects) ? episode.subjects : [];
+    const inSubjects = subjects.some((s: any) => {
+      if (!s) return false;
+      if (category === 'scene') return s.kind === 'scene' && s.id === assetKey;
+      return s.kind === 'prop' && (s.id === assetKey || (!!assetName && s.name === assetName));
+    });
+    if (inSubjects) return true;
+
+    const matchText = (text: string): boolean => {
+      if (!text) return false;
+      if (category === 'scene') return text.includes(sceneMarker);
+      return propNameRe ? propNameRe.test(text) : false;
+    };
+
+    // ② 片段级文本（首尾帧提示词 / 简介 / videoPrompt）
+    const episodeTexts = [
+      episode.videoPrompt || '',
+      episode.firstFramePrompt || '',
+      episode.lastFramePrompt || '',
+      episode.description || '',
+    ];
+    if (episodeTexts.some(matchText)) return true;
+
+    // ③ 分镜级文本（正文 + 两套参考图提示词）
+    const shots = Array.isArray(episode.shots) ? episode.shots : [];
+    for (const shot of shots) {
+      const texts = [
+        shot?.prompt || '',
+        shot?.referencePrompt || '',
+        shot?.rawReferencePrompt || '',
+      ];
+      if (texts.some(matchText)) return true;
+    }
+    return false;
+  }
+
+  /**
    * 删除单条项目资产（按 category + asset_key + episode_number 定位）
    * 采用软删除：设置 deleted_at 时间戳，保留数据便于审计/恢复。
    */
@@ -1562,6 +1678,22 @@ const shotDurationSum = (item.shots || []).reduce(
     episode_number?: number,
   ): Promise<void> {
     await this.verifyProjectOwnership(memberId, projectId);
+
+    // ★引用检查（2026-11-23）：前端弹窗里的「被引用禁止删除」是 best-effort
+    //   （分集清单读不到时会静默漏判），直接调 DELETE 接口即可绕过前端，
+    //   删掉仍被片段引用的场景/道具 ⇒ 片段失去参考图（画面元素缺失）。
+    //   后端是权威来源，删除前必须自查引用。
+    if (category === 'scene' || category === 'prop') {
+      const usage = await this.findAssetUsage(memberId, projectId, category, asset_key);
+      if (usage && usage.episodeCount > 0) {
+        console.warn(
+          `[deleteProjectAsset] 拒绝删除：${category}=${asset_key} 仍被 ${usage.episodeCount} 个片段引用`,
+        );
+        throw new ConflictException(
+          `该${category === 'scene' ? '场景' : '道具'}正被 ${usage.episodeCount} 个片段引用，不能删除；请先删除引用它的片段。`,
+        );
+      }
+    }
 
     const where: any = {
       project_id: projectId,

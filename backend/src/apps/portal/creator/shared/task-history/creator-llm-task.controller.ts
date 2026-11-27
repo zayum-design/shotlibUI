@@ -38,6 +38,21 @@ export class CreatorLlmTaskController {
     return { success: true, data: task };
   }
 
+  /**
+   * 按 id 查单条任务
+   *
+   * 前端轮询兜底：队列 job 被清理导致 /queue/job/:id 返回 404 时，
+   * 改查本接口拿任务终态与产物（避免音乐弹窗卡在 loading）。
+   */
+  @Get(':id')
+  async findOne(
+    @CurrentUser('id') userId: number,
+    @Param('id', ParseIntPipe) taskId: number,
+  ) {
+    const task = await this.taskService.findOneById(userId, taskId);
+    return { success: true, data: task };
+  }
+
   @Get()
   async findAll(
     @CurrentUser('id') userId: number,

@@ -63,7 +63,6 @@ export class OmlxAdapter extends BaseAdapter {
     baseUrl: OMLX_DEFAULT_BASE_URL,
   };
 
-  private apiKey: string = '';
   /** Anthropic 端点路径（model.json config.apiPath 可覆盖） */
   private apiPath: string = OMLX_DEFAULT_API_PATH;
   /** 未显式传 max_tokens 时的默认输出预算 */
@@ -131,13 +130,10 @@ export class OmlxAdapter extends BaseAdapter {
       );
     }
 
-    this.apiKey = this.getApiKey();
-
-    if (!this.apiKey) {
+    if (this.disableIfNoEnvApiKey()) {
       this.logger.warn(
         '[OmlxAdapter] API密钥未配置（env OMLX_API_KEY），本地 oMLX 不可用',
       );
-      this.config.enabled = false;
     }
   }
 
@@ -228,7 +224,8 @@ export class OmlxAdapter extends BaseAdapter {
   }
 
   async healthCheck(): Promise<HealthStatus> {
-    if (!this.config.enabled || !this.apiKey) return HealthStatus.UNHEALTHY;
+    if (!this.config.enabled || !this.hasApiKeyForHealthCheck())
+      return HealthStatus.UNHEALTHY;
     try {
       // oMLX 的 /health 不需要鉴权，用于确认本机服务是否在跑
       const controller = new AbortController();

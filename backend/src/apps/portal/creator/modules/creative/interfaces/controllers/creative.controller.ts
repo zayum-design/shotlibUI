@@ -8,6 +8,7 @@ import {
   HttpException,
   HttpStatus,
   Res,
+  ForbiddenException,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import type { Response } from 'express';
@@ -361,7 +362,10 @@ export class CreativeController {
     summary: '查询创意生成任务状态',
     description: '查询异步创意生成任务的状态和结果',
   })
-  async getIdeaJobStatus(@Param('id') jobId: string) {
+  async getIdeaJobStatus(
+    @Param('id') jobId: string,
+    @CurrentUser('id') memberId: number,
+  ) {
     if (!this.aiQueue) {
       return {
         success: false,
@@ -372,6 +376,13 @@ export class CreativeController {
     const job = await this.aiQueue.getJob(jobId);
     if (!job) {
       return { success: false, message: '任务不存在' };
+    }
+
+    // 登录隔离：job.data 含提示词/创意结果等业务数据，仅属主可查
+    //（旧 job 无 memberId 字段时放行，与 queue-status.controller.assertJobOwnership 同口径）
+    const jobMemberId = (job.data as Record<string, any> | undefined)?.memberId;
+    if (jobMemberId !== undefined && Number(jobMemberId) !== Number(memberId)) {
+      throw new ForbiddenException('无权访问该任务');
     }
 
     const state = await job.getState();

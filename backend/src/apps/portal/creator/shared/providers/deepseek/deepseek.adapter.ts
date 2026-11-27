@@ -42,7 +42,6 @@ export class DeepSeekAdapter extends BaseAdapter {
     baseUrl: 'https://api.deepseek.com',
   };
 
-  private apiKey: string = '';
   private variantBaseUrlMap = new Map<string, string>();
   /** 推理模型集合（配置驱动：model.json variant.reasoning=true） */
   private reasoningModelSet = new Set<string>();
@@ -56,8 +55,6 @@ export class DeepSeekAdapter extends BaseAdapter {
   }
 
   protected async doInitialize(): Promise<void> {
-    this.apiKey = this.getApiKey();
-
     // 尝试多个可能的路径（编译输出、NestJS asset 输出、源码目录）
     const possiblePaths = [
       path.resolve(__dirname, 'model.json'),
@@ -146,14 +143,14 @@ export class DeepSeekAdapter extends BaseAdapter {
       );
     }
 
-    if (!this.apiKey) {
+    if (this.disableIfNoEnvApiKey()) {
       this.logger.warn('[DeepSeekAdapter] API密钥未配置');
-      this.config.enabled = false;
     }
   }
 
   async healthCheck(): Promise<HealthStatus> {
-    if (!this.config.enabled || !this.apiKey) return HealthStatus.UNHEALTHY;
+    if (!this.config.enabled || !this.hasApiKeyForHealthCheck())
+      return HealthStatus.UNHEALTHY;
     return HealthStatus.HEALTHY;
   }
 

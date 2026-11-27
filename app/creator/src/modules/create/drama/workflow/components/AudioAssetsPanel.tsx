@@ -6,10 +6,56 @@ import {
   Pause,
   Trash2,
   Clock,
+  Download,
 } from 'lucide-react';
 import { useWorkflowStore, persistWorkflowState } from '../stores/workflowStore';
 import { syncWorkflowToCloudApi } from '@/modules/create/drama/workflow/api/syncApi';
 import { message } from '../../../../../shared/utils/message';
+import {
+  fetchMusicBlob,
+  musicDownloadUrl,
+  musicFileExtension,
+  saveBlobAsFile,
+} from '../api/musicApi';
+
+/**
+ * 下载音频资产（文件名 = 曲名.ext）
+ *
+ * 音频在跨域资产域名上，`<a download>` 的文件名会被浏览器忽略 →
+ * 走后端代理（Content-Disposition 决定文件名）。
+ *
+ * ⚠️ 后端下载接口受 MemberJwtGuard 保护：`<a href>` 导航下载**不带 Authorization 头**
+ * → 只在 cookie 缺失/过期时回退读 member_token → 必然 401 且毫无提示。
+ * 因此改成「带 token fetch → blob → `<a download>` → 立刻 revoke」，失败明确报错。
+ */
+async function downloadAsset(asset: {
+  audioUrl?: string;
+  title?: string;
+}): Promise<void> {
+  if (!asset.audioUrl) return;
+  // 本地上传的 data: URL 没有服务端路径，既不显示下载按钮也不允许下载
+  if (asset.audioUrl.startsWith('data:')) {
+    message.error('本地上传的音频暂不支持下载');
+    return;
+  }
+  const ext = musicFileExtension(asset.audioUrl, 'mp3');
+  const filename = `${(asset.title || 'music').replace(/[\\/:*?"<>|]/g, '_')}.${ext}`;
+  const url = musicDownloadUrl(asset.audioUrl, filename);
+  if (!url) {
+    message.error(
+      '该音频不是本站已转存的资产（直连厂商地址），无法经站内下载，请直接打开原始链接保存',
+    );
+    return;
+  }
+  try {
+    const blob = await fetchMusicBlob(url);
+    saveBlobAsFile(blob, filename);
+    message.success(`已下载：${filename}`);
+  } catch (e: any) {
+    console.error('[AudioAssetsPanel] 下载音频失败:', e);
+    message.error(`下载失败：${e?.message || '未知错误'}`);
+  }
+}
 
 export const AudioAssetsPanel: React.FC = () => {
   const { audioAssets, addAudioAsset, removeAudioAsset } = useWorkflowStore();
@@ -214,6 +260,15 @@ export const AudioAssetsPanel: React.FC = () => {
                 >
                   {playingId === asset.id ? <Pause size={16} /> : <Play size={16} />}
                 </button>
+                {asset.audioUrl && !asset.audioUrl.startsWith('data:') && (
+                  <button
+                    onClick={() => void downloadAsset(asset)}
+                    title="下载（文件名=曲名）"
+                    className="p-1.5 rounded-lg text-text-muted hover:text-violet-400 hover:bg-violet-500/10 transition-colors"
+                  >
+                    <Download size={16} />
+                  </button>
+                )}
                 <button
                   onClick={() => removeAudioAsset(asset.id)}
                   className="p-1.5 rounded-lg text-text-muted hover:text-red-400 hover:bg-red-500/10 transition-colors"

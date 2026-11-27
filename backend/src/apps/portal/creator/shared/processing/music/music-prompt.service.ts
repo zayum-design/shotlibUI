@@ -48,6 +48,18 @@ export interface MusicPromptContext {
   plotBeats?: string;
   /** 本集剧本正文摘录 */
   scriptExcerpt?: string;
+  /**
+   * 目标音乐模型 id（如 ace-step-1.5-xl-sft / minimax-music3-t2m）
+   * 决定用哪套提示词模板：ACE-Step 走「一句话流 tags」，MiniMax 走「结构化 caption」。
+   */
+  targetModel?: string;
+  /**
+   * 用户改写后的「生成请求文本」
+   *
+   * 前端顶部文本框展示的就是发给文本模型的 system prompt；用户改完再提交，
+   * 直接用这份覆盖模板渲染结果（模板里 {{...}} 变量已渲染完毕，无需再渲染）。
+   */
+  customPrompt?: string;
 }
 
 /** 生成结果项（前端一个类型对应两个输入框：基调提示词 + 音乐提示词） */
@@ -69,6 +81,12 @@ export interface MusicPromptResult {
   music: MusicDirection;
   /** 逐类音乐提示词（顺序与类型目录一致） */
   prompts: MusicPromptItem[];
+  /**
+   * 本次**实际发给文本模型的请求文本**（system prompt）
+   *
+   * 前端顶部文本框据此展示；用户改写后回传 customPrompt 即可改写下一次生成。
+   */
+  requestText?: string;
 }
 
 /** 本剧音乐参数建议（调性/速度/语言） */
@@ -112,7 +130,7 @@ export class MusicPromptService {
    * - 前端指定的模型必须是**已启用的文本变体**，否则回退到默认文本模型
    *   （避免前端存了失效模型 id → 整条链路报「模型不存在」）
    */
-  private resolveTextModelId(modelId?: string): string {
+  resolveTextModelId(modelId?: string): string {
     const enabledTextIds = new Set(
       this.modelConfigService
         .getEnabledVariants()
@@ -143,13 +161,99 @@ export class MusicPromptService {
    * 构建音乐提示词生成的 system prompt
    * 同步接口与深度思考流式接口共用同一份模板渲染（保证两条链产出口径一致）
    */
+  /**
+   * 目标音乐模型族
+   * - 'minimax'：MiniMax Music 3 —— caption 是结构化元信息（5 维度标签）
+   * - 其它（默认）：ACE-Step 系 —— tags 是逗号分隔的一句话流
+   */
+  private isMinimaxTarget(targetModel?: string): boolean {
+    // ★按变体自己声明的提示词格式分流(公共层零厂商知识):
+    //   supports.prompt_format = 'caption' → 结构化元信息模板;
+    //   缺省 → 一句话流 tags 模板。
+    // 2026-11-23 复审:原实现按 `/minimax/i.test(targetModel)` 硬编码厂商名。
+    if (!targetModel) return false;
+    const supports = this.modelConfigService.getVariantSupports(targetModel) || {};
+    return supports.prompt_format === 'caption';
+  }
+
+  /**
+   * 用户提示词章节的标题
+   *
+   * 模板里「本剧创作设定」整段属于**用户/项目数据**（创作模式/剧本类型/时代/梗概…），
+   * 其余章节是**系统指令**（角色设定/硬规则/输出格式）——前端输入框只暴露用户段，
+   * 系统段不显示、也不可改（改规则会直接掉音质/掉格式）。
+   */
+  private static readonly USER_SECTION_TITLE = '## 本剧创作设定';
+
+  /**
+   * 把渲染后的请求文本拆成【系统段】+【用户段】
+   *
+   * 系统段里用 `__USER_PROMPT__` 占位用户段的位置 —— 生成时回填，
+   * **章节顺序完全不变**（不能把用户段拼到末尾，会改变模板语义）。
+   */
+  splitUserPrompt(rendered: string): { systemPart: string; userPart: string } {
+    const lines = rendered.split('\n');
+    const start = lines.findIndex(
+      (l) => l.trim() === MusicPromptService.USER_SECTION_TITLE,
+    );
+    if (start < 0) {
+      // 模板没有该章节（异常兜底）：整段都当用户段，系统段为空
+      return { systemPart: rendered, userPart: rendered };
+    }
+    let end = lines.findIndex((l, i) => i > start && /^##\s/.test(l));
+    if (end < 0) end = lines.length;
+    // 去掉章节尾部的 `---` 分隔线与空行（它们属于系统段，不进用户段）
+    let realEnd = end;
+    while (realEnd - 1 > start && lines[realEnd - 1].trim() === '') {
+      realEnd -= 1;
+    }
+    while (realEnd - 1 > start && lines[realEnd - 1].trim() === '---') {
+      realEnd -= 1;
+      while (realEnd - 1 > start && lines[realEnd - 1].trim() === '') {
+        realEnd -= 1;
+      }
+    }
+    const userPart = lines.slice(start + 1, realEnd).join('\n').trim();
+    const systemPart = [
+      ...lines.slice(0, start + 1),
+      '__USER_PROMPT__',
+      ...lines.slice(realEnd),
+    ].join('\n');
+    return { systemPart, userPart };
+  }
+
+  /**
+   * 渲染请求文本（完整）
+   *
+   * 注意：这里返回的是**完整** system prompt（系统段 + 用户段），
+   * 前端输入框展示的是其中的用户段（见 `splitUserPrompt`）。
+   */
   buildSystemPrompt(
+    modelId: string,
+    context: MusicPromptContext,
+  ): string {
+    const rendered = this.renderPromptText(modelId, context);
+    // 用户改写优先：用户段被编辑后，回填进系统段的占位符（章节顺序不变）
+    const { systemPart, userPart } = this.splitUserPrompt(rendered);
+    const custom = (context.customPrompt || '').trim();
+    // ⚠️ 必须用**函数形态**替换（2026-11-23 复审修复）：
+    //   字符串形态的第二个参数会解释 `$` 特殊模式——
+    //   `$&` = 匹配文本本身、`$'` = 匹配位置之后的整段、`` $` `` = 匹配位置之前的整段。
+    //   用户写 `cost $& per track` 会被回填成 `cost __USER_PROMPT__ per track`；
+    //   写 `it's $' special` 会把后半段系统指令塞进用户段，且无任何报错。
+    return systemPart.replace('__USER_PROMPT__', () => custom || userPart);
+  }
+
+  /** 渲染请求文本（未拆分、未回填用户改写） */
+  private renderPromptText(
     modelId: string,
     context: MusicPromptContext,
   ): string {
     const template = this.promptLoader.loadPromptTemplate(
       modelId,
-      'music/drama-music-prompts',
+      this.isMinimaxTarget(context.targetModel)
+        ? 'music/minimax-music-prompts'
+        : 'music/drama-music-prompts',
     );
     return this.promptLoader.renderTemplate(template, {
       creationMode: context.creationMode || '未选择',
@@ -169,6 +273,19 @@ export class MusicPromptService {
         context.scriptExcerpt || '（本集暂无剧本正文，请依据故事梗概推断）',
       types: this.renderTypeList(),
     });
+  }
+
+  /**
+   * 只取**用户提示词段**（前端输入框展示/编辑的内容）
+   *
+   * 系统段（角色设定/硬规则/输出格式）不返回、不暴露给用户；
+   * 用户改写过的 customPrompt 原样返回（前端输入框要显示自己改的内容）。
+   */
+  buildUserPromptPart(modelId: string, context: MusicPromptContext): string {
+    const rendered = this.renderPromptText(modelId, context);
+    const { userPart } = this.splitUserPrompt(rendered);
+    const custom = (context.customPrompt || '').trim();
+    return custom || userPart;
   }
 
   /**
@@ -192,12 +309,18 @@ export class MusicPromptService {
     const map = parsed.prompts;
     const bases = parsed.bases;
     const music = parsed.music;
+    const isMinimax = this.isMinimaxTarget(context?.targetModel);
     let prompts = MUSIC_PROMPT_TYPES.map((t) => ({
       id: t.id,
       name: t.name,
       usage: t.usage,
       basis: (bases.get(t.id) || '').trim(),
-      prompt: (map.get(t.id) || '').trim() || t.fallback,
+      // ★兜底按模型族分派（2026-11-23 修复）：
+      //   MiniMax Music 3 的 caption 必须是结构化五维元信息，
+      //   拿 ACE-Step 的一句话流 tags 兜底 → 提交时被五维校验拦死 → **整批配乐失败**。
+      prompt:
+        (map.get(t.id) || '').trim() ||
+        (isMinimax ? t.fallbackMiniMax : t.fallback),
     }));
     let styleAxis = parsed.styleAxis;
 
@@ -228,7 +351,7 @@ export class MusicPromptService {
     }
 
     // 2) 中国古代题材：兜底剔除西方乐器（模型不听话时的最后一道闸）
-    if (this.isAncientChina(context)) {
+    if (!isMinimax && this.isAncientChina(context)) {
       const hits = new Set<string>();
       prompts = prompts.map((p) => {
         const type = MUSIC_PROMPT_TYPES.find((t) => t.id === p.id);
@@ -252,6 +375,21 @@ export class MusicPromptService {
           `[MusicPromptService] 中国古代题材：已处理西方乐器/风格词 ${Array.from(hits).join(', ')}`,
         );
       }
+    }
+
+    if (isMinimax) {
+      // MiniMax Music 3：caption 必须是一整条结构化元信息
+      // （Global Metadata/Mood/Instruments/Vocals/Production），
+      // 前端会直接投喂 caption，不再做 basis+prompt 拼接。
+      prompts = prompts.map((p) => {
+        const basis = p.basis || '';
+        const caption = p.prompt || '';
+        if (!basis) return p;
+        if (!caption) return { ...p, prompt: basis.trim() };
+        // caption 里已含 Global Metadata 段（模型自己写全了）→ 不重复拼接
+        if (/global metadata/i.test(caption)) return { ...p, prompt: caption.trim() };
+        return { ...p, prompt: `${basis} ${caption}`.trim() };
+      });
     }
 
     return { styleAxis, music, prompts };
@@ -321,6 +459,11 @@ export class MusicPromptService {
       response.data.content || '',
       context,
     );
+    // 回传本次实际发给模型的**用户提示词段**（前端顶部输入框展示/同步这一段）
+    result.requestText = this.buildUserPromptPart(resolvedModelId, {
+      ...context,
+      customPrompt: context.customPrompt,
+    });
     this.logger.log(
       `[MusicPromptService] 完成: ${result.prompts.length} 类音乐提示词, 基调=${result.styleAxis.slice(0, 40)}…`,
     );
@@ -390,12 +533,16 @@ export class MusicPromptService {
       for (const item of list) {
         if (!item || typeof item !== 'object') continue;
         const id = typeof item.id === 'string' ? item.id.trim() : '';
-        const prompt =
+        // MiniMax Music 3 用 caption 字段；ACE-Step 用 prompt
+        const rawText =
           typeof item.prompt === 'string'
-            ? item.prompt.trim()
-            : typeof item.text === 'string'
-              ? item.text.trim()
-              : '';
+            ? item.prompt
+            : typeof item.caption === 'string'
+              ? item.caption
+              : typeof item.text === 'string'
+                ? item.text
+                : '';
+        const prompt = rawText.trim();
         const basis = typeof item.basis === 'string' ? item.basis.trim() : '';
         if (!id || !prompt) continue;
         if (!map.has(id)) {

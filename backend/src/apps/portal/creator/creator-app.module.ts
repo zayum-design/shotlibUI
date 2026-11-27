@@ -10,6 +10,7 @@ import { WorkspaceModule } from './modules/workspace/workspace.module';
 import { ProjectSyncModule } from '@/modules/workspace/project-sync/project-sync.module';
 import { UploadModule } from './shared/upload/upload.module';
 import { CreatorLlmTaskModule } from './shared/task-history/creator-llm-task.module';
+import { MemberEnvModule } from './shared/member-env/member-env.module';
 import { MobileModule } from './modules/mobile/mobile.module';
 import { OssMobileSessionIssuer } from './modules/mobile/application/services/oss-mobile-session-issuer';
 import type { MobileHostResolver } from './modules/mobile/application/services/mobile-host-resolver';
@@ -64,6 +65,8 @@ export class CreatorAppModule {
       ProjectSyncModule,
       UploadModule,
       CreatorLlmTaskModule,
+      // 会员个人配置(SaaS 模式):覆盖表存取 + HTTP 上下文拦截器(全局注册在 app.module)
+      MemberEnvModule,
       // 手机扫码免登票据(会话签发 OssMobileSessionIssuer:签发会员票据+种 member_token cookie;
       // 全站强制登录后手机端必须带登录态,否则 creator 接口全部 401;扫码主机解析局域网 IP)
       MobileModule.register({

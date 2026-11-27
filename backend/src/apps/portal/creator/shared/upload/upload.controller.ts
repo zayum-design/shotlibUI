@@ -32,6 +32,9 @@ export class UploadController {
   @Post('upload')
   @UseInterceptors(
     FileInterceptor('file', {
+      // multer 的 storage 策略在类定义时定死(框架限制),只能走 env 口径;
+      // SaaS 模式下会员自备 UPLOAD_MODE 与 env 不一致时,下游 upload.service
+      // 按 buffer/path 双分支自适应(功能不受影响,仅落盘介质不同)
       storage:
         process.env.UPLOAD_MODE === 'oss'
           ? memoryStorage()
@@ -118,7 +121,8 @@ export class UploadController {
     description:
       '把导入/分享数据中指向他人（或原项目）路径的附件复制到当前用户的目标项目路径下，' +
       '并创建 image_asset 行，返回 sourceUrl → 新 url/assetId 映射。' +
-      '安全约束：仅接受本平台自有域名/官方 bucket 域名下的 /uploads/ 静态资源地址（白名单），' +
+      '安全约束：仅接受本平台自有域名/官方 bucket 域名下的 /uploads/ 静态资源地址、' +
+      '管理员配置的 ComfyUI 服务器地址，以及厂商自托管对象存储(如火山引擎 TOS)的 HMAC 签名地址（白名单），' +
       '下载带 SSRF 防护，metadata 记录 imported_from 溯源，单次 ≤500 条；单条失败不影响其余',
   })
   @ApiResponse({

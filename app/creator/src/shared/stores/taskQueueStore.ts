@@ -56,12 +56,23 @@ function backendTaskToEntry(task: LlmTask): TaskEntry {  const createdAt = new D
       req.jobId ||
       req.videoJobId ||
       req.videoTaskId ||
+      req.remoteTaskId ||
       req.taskId
     );
     if (hasRecoverableId) {
-      status = 'failed';
-      error = '页面刷新，任务中断';
-      console.log(`[backendTaskToEntry] 后端行#${task.id} ${task.task_type} running→failed(带任务ID,可恢复续跑)`);
+      // 音乐任务：后端队列还在跑（ComfyUI 串行排队，可能等很久）→ 直接置 polling，
+      // 由 loadBackendTasks 合并后立即续轮询，不必等 recoverInterruptedTasks 的二次扫描。
+      if (task.task_type === 'music-generate' || task.task_type === 'music-prompt-generate') {
+        status = 'polling';
+        error = undefined;
+        console.log(
+          `[backendTaskToEntry] 后端行#${task.id} ${task.task_type} running→polling(带任务ID,合并后续轮询)`,
+        );
+      } else {
+        status = 'failed';
+        error = '页面刷新，任务中断';
+        console.log(`[backendTaskToEntry] 后端行#${task.id} ${task.task_type} running→failed(带任务ID,可恢复续跑)`);
+      }
     } else {
       status = 'cancelled';
       error = '页面刷新前中断（无任务ID，不可恢复）';
@@ -150,9 +161,11 @@ function loadPersistedTasks(): TaskEntry[] {
     // 不能按旧语义「pending 无执行上下文」误标失败——否则恢复时抽屉堆满"排队任务取消"假失败
     const batchEntryIds = new Set<string>();
     try {
+      // 登录隔离：只认当前用户前缀下的批量队列（与 batchVideoQueue.storageKey 同口径）
+      const scope = `${userStorage.getUserPrefix()}shotlib:batch-video-queue:`;
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
-        if (!key || !key.startsWith('shotlib:batch-video-queue:')) continue;
+        if (!key || !key.startsWith(scope)) continue;
         const q = JSON.parse(localStorage.getItem(key) || 'null');
         if (q?.v === 1 && q.status === 'running' && q.taskEntryIds) {
           for (const id of Object.values(q.taskEntryIds)) {
@@ -304,6 +317,23 @@ interface TaskQueueState {
   // Actions
   addTask: (task: Omit<TaskEntry, 'id' | 'createdAt' | 'updatedAt' | 'pollCount'>) => string;
   updateTask: (id: string, updates: Partial<Omit<TaskEntry, 'id' | 'createdAt'>>) => void;
+  /**
+   * 把队列 jobId 绑到任务条目，并**回写后端任务行的 request_data**
+   *
+   * 为什么必须回写后端行：页面刷新后任务条目来自后端 `llm_tasks` 历史，
+   * 只有后端行里带了 jobId，恢复逻辑才能凭它反查队列任务并**续轮询**，
+   * 否则任务会被判成「刷新即终止」。后端 update 对 request_data 做**合并**
+   * （见 creator-llm-task.service.ts 的 update），这里只写增量字段即可。
+   */
+  attachJobId: (taskId: string, jobId: string) => void;
+  /**
+   * 绑定**远端任务 ID**（ComfyUI prompt_id / Suno taskId）并回写后端任务行
+   *
+   * 与视频任务同款：远端 ID 拿到后，历史任务条目上显示「任务」chip（可复制），
+   * 用户能直观看到「已提交到 ComfyUI 队列 / 正在执行」。
+   * ComfyUI 音乐单队列串行，排队可能十几分钟，早点亮出 prompt_id 很重要。
+   */
+  attachRemoteTaskId: (taskId: string, remoteTaskId: string, kind?: string) => void;
   completeTask: (id: string, result?: unknown, durationMs?: number) => void;
   failTask: (id: string, error: string, durationMs?: number) => void;
   removeTask: (id: string) => void;
@@ -413,6 +443,28 @@ export const useTaskQueueStore = create<TaskQueueState>((set, get) => ({
                   : t
               ),
             }));
+            // 竞态兜底：绑定 jobId 时后端行可能还没建出来（backendId 未回填），
+            // 这里把当时已知的 jobId 补写进后端行 —— 否则刷新后任务无法恢复续轮询。
+            const pendingJobId = get().tasks.find((t) => t.id === id)?.metadata
+              ?.jobId as string | undefined;
+            if (pendingJobId) {
+              updateLlmTask(backendTask.id, {
+                request_data: { jobId: pendingJobId },
+              })
+                .then((res) => {
+                  // 返回 null = 没落库 ⇒ 打 warn 便于排障（别静默吞掉）
+                  if (!res) {
+                    console.warn(
+                      `[addTask] jobId 补写未生效(backendId=${backendTask.id},返回空)`,
+                    );
+                  }
+                })
+                .catch((e) => {
+                  console.warn(
+                    `[addTask] jobId 补写失败(backendId=${backendTask.id},忽略): ${e?.message}`,
+                  );
+                });
+            }
             // 建单返回前条目已结算的「终态补写」：POST /llm-tasks 是异步的，条目可能先于
             // 建单响应就到达终态（同步直返任务、IR cached/skipped 命中缓存等）。
             // 此时 metadata.backendId 尚未回填 → completeTask/failTask 取不到 backendId
@@ -491,6 +543,135 @@ export const useTaskQueueStore = create<TaskQueueState>((set, get) => ({
         console.log(`[updateTask] cancelled ${task?.name} 无 backendId(条目尚未落库),仅本地生效`);
       }
     }
+  },
+
+  attachJobId: (taskId: string, jobId: string) => {
+    const task = get().tasks.find((t) => t.id === taskId);
+    if (!task) return;
+    const backendId = task.metadata?.backendId as number | undefined;
+    set((state) => ({
+      tasks: state.tasks.map((t) =>
+        t.id === taskId
+          ? {
+              ...t,
+              metadata: { ...(t.metadata || {}), jobId: String(jobId) },
+              updatedAt: Date.now(),
+            }
+          : t,
+      ),
+    }));
+    if (!backendId) {
+      // 后端任务行还没建出来（addTask 落库 promise 未回填 backendId）：
+      // 稍后重试几次，避免 jobId 丢失导致刷新后任务不可恢复。
+      let tries = 0;
+      const retry = () => {
+        tries += 1;
+        const t = get().tasks.find((x) => x.id === taskId);
+        const bid = t?.metadata?.backendId as number | undefined;
+        if (bid) {
+          updateLlmTask(bid, { request_data: { jobId: String(jobId) } })
+            .then((res) => {
+              if (!res) {
+                console.warn(
+                  `[attachJobId] jobId 落库未生效(backendId=${bid},返回空)`,
+                );
+              }
+            })
+            .catch((e) => {
+              console.warn(
+                `[attachJobId] jobId 落库失败(backendId=${bid},忽略): ${e?.message}`,
+              );
+            });
+          return;
+        }
+        if (tries < 10) setTimeout(retry, 500);
+      };
+      setTimeout(retry, 500);
+      return;
+    }
+    // 回写后端行：后端 update 对 request_data 做**合并**，这里只写增量字段
+    updateLlmTask(backendId, {
+      request_data: { jobId: String(jobId) },
+    }).catch((e) => {
+      console.warn(
+        `[attachJobId] jobId 落库失败(backendId=${backendId},忽略): ${e?.message}`,
+      );
+    });
+  },
+
+  attachRemoteTaskId: (taskId: string, remoteTaskId: string, kind?: string) => {
+    const task = get().tasks.find((t) => t.id === taskId);
+    if (!task) return;
+    const backendId = task.metadata?.backendId as number | undefined;
+    const cur = task.metadata?.remoteTaskId as string | undefined;
+    // 已经是同一个远端 ID 且已回写过 → 不重复写库（轮询每 3~5s 一次，避免刷库）
+    if (cur === remoteTaskId && task.metadata?.remoteTaskPersisted) return;
+    set((state) => ({
+      tasks: state.tasks.map((t) =>
+        t.id === taskId
+          ? {
+              ...t,
+              metadata: {
+                ...(t.metadata || {}),
+                remoteTaskId,
+                ...(kind ? { remoteTaskKind: kind } : {}),
+              },
+              updatedAt: Date.now(),
+            }
+          : t,
+      ),
+    }));
+    const persist = (bid: number) => {
+      updateLlmTask(bid, {
+        request_data: {
+          remoteTaskId,
+          ...(kind ? { remoteTaskKind: kind } : {}),
+        },
+      })
+        .then((res) => {
+          // ⚠️ 只有**真的落库成功**才置 remoteTaskPersisted=true：
+          //    该标记是上面短路守卫的判据（同一个远端 ID 不再重复写库），
+          //    写库失败却置真 ⇒ 后续每次轮询都被跳过 ⇒ remoteTaskId 永远落不进后端行。
+          if (!res) {
+            console.warn(
+              `[attachRemoteTaskId] 远端任务ID落库未生效(backendId=${bid},返回空)`,
+            );
+            return;
+          }
+          set((state) => ({
+            tasks: state.tasks.map((t) =>
+              t.id === taskId
+                ? {
+                    ...t,
+                    metadata: { ...(t.metadata || {}), remoteTaskPersisted: true },
+                  }
+                : t,
+            ),
+          }));
+        })
+        .catch((e) => {
+          console.warn(
+            `[attachRemoteTaskId] 远端任务ID落库失败(backendId=${bid},忽略): ${e?.message}`,
+          );
+        });
+    };
+    if (backendId) {
+      persist(backendId);
+      return;
+    }
+    // 后端行还没建出来：稍后重试，避免刷新后丢失远端 ID
+    let tries = 0;
+    const retry = () => {
+      tries += 1;
+      const t = get().tasks.find((x) => x.id === taskId);
+      const bid = t?.metadata?.backendId as number | undefined;
+      if (bid) {
+        persist(bid);
+        return;
+      }
+      if (tries < 10) setTimeout(retry, 500);
+    };
+    setTimeout(retry, 500);
   },
 
   completeTask: (id, result, durationMs) => {
@@ -643,16 +824,33 @@ export const useTaskQueueStore = create<TaskQueueState>((set, get) => ({
       window.dispatchEvent(new CustomEvent('shotlib:clear-all-task-history'));
     } catch { /* 非浏览器环境忽略 */ }
 
-    // ② 清掉批量队列的持久化缓存
+    // ② 清掉批量队列的持久化缓存（登录隔离：只清当前用户前缀下的队列缓存）
     try {
+      const scope = `${userStorage.getUserPrefix()}shotlib:batch-video-queue:`;
       const stale: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
-        if (!key || !key.startsWith('shotlib:batch-video-queue:')) continue;
+        if (!key || !key.startsWith(scope)) continue;
         stale.push(key);
       }
       for (const key of stale) localStorage.removeItem(key);
       console.log(`[clearAll] 已清除批量队列持久化缓存 ${stale.length} 项`);
+      // 登录隔离迁移兜底（2026-11-26）：历史上批量队列用无前缀裸 key 存储
+      // （会跨用户复活他人队列），改造后新代码只读带 sl_u{uid}_ 前缀的 key，
+      // 旧裸 key 成为死数据——顺手清掉（无法区分归属，一律视为垃圾）。
+      const legacyStale: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!key || key.startsWith('sl_u')) continue; // 带前缀的活数据不动
+        // 旧裸 key 一律视为垃圾（归属不明，可能混着其他用户在本机的数据）
+        if (key.startsWith('shotlib:batch-video-queue:') || key === 'pilot_current_project') {
+          legacyStale.push(key);
+        }
+      }
+      for (const key of legacyStale) localStorage.removeItem(key);
+      if (legacyStale.length > 0) {
+        console.log(`[clearAll] 已清理旧版无前缀批量队列缓存 ${legacyStale.length} 项`);
+      }
     } catch { /* 缓存清理失败不影响主流程 */ }
 
     // ④ 后端历史行软删除
@@ -812,11 +1010,118 @@ async function recoverInterruptedTasks() {
           status: 'polling',
           error: undefined,
         });
+        // 音乐任务（ComfyUI 队列串行，可能还在跑/排队）：本页续轮询到终态，
+        // 不接管的话条目会一直停在"生成中"。
+        if (task.type === 'music-generate' || task.type === 'music-prompt-generate') {
+          void resumeMusicPolling(task.id, jobId);
+        }
       }
       // 其他状态（如不存在）保持 failed
     } catch {
       // 网络错误则保持 failed 状态，不做变更
     }
+  }
+}
+
+/**
+ * 按任务条目 id 查后端任务行（队列 job 失效时的兜底数据源）
+ *
+ * worker 完成/失败时会把终态回写进行（后端 completeByJobId），
+ * 前端 PUT 也会更新行 → 行是可靠终态来源。
+ */
+async function fetchLlmTaskRowFallback(
+  entryId: string,
+): Promise<{
+  status?: string;
+  responseData?: Record<string, unknown>;
+  errorMessage?: string;
+} | null> {
+  try {
+    const entry = useTaskQueueStore.getState().tasks.find((t) => t.id === entryId);
+    const backendId = entry?.metadata?.backendId as number | undefined;
+    // 队列记录已失效，但条目上有 ComfyUI prompt_id → 直接反查 ComfyUI 产物
+    // （ComfyUI 早已完成、只是队列记录被清理的情况）
+    const remoteTaskId = entry?.metadata?.remoteTaskId as string | undefined;
+    if (remoteTaskId) {
+      try {
+        const { recoverMusicByPromptApi } = await import(
+          '@/modules/create/drama/workflow/api/musicApi'
+        );
+        const res = await recoverMusicByPromptApi({
+          promptId: remoteTaskId,
+          // modelVariant 是 TaskEntry 的**顶层字段**（不是 metadata）——
+          // 取 metadata 会恒为 undefined → 后端按默认 ACE 适配器解析 MiniMax 产物 → 取不到音频
+          modelId: (entry?.modelVariant as string) || undefined,
+          projectId: (entry?.metadata?.projectId as string) || undefined,
+        });
+        // apiRequest 返回 { success, data } —— data 里才是 { result }
+        if (res?.success && Array.isArray(res?.data?.result)) {
+          const audios = res.data.result;
+          if (audios.length > 0) {
+            return {
+              status: 'completed',
+              responseData: { result: audios },
+            };
+          }
+        }
+      } catch {
+        // ComfyUI 不可达/无记录 → 继续走任务行兜底
+      }
+    }
+    if (!backendId) return null;
+    const { getLlmTaskApi } = await import('@/shared/api/taskHistoryApi');
+    const res = await getLlmTaskApi(backendId);
+    if (!res?.success || !res.data) return null;
+    const row = res.data as any;
+    return {
+      status: row.status,
+      responseData: row.response_data,
+      errorMessage: row.error_message || undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 音乐任务续轮询（页面刷新后接管仍在队列中的音乐生成任务）
+ *
+ * ComfyUI 单队列串行，音乐任务可能排队较久；刷新后凭后端行里的 jobId
+ * 反查队列任务并继续轮询到终态，避免条目永远停在"生成中"。
+ */
+async function resumeMusicPolling(taskId: string, jobId: string): Promise<void> {
+  try {
+    const { pollJobStatus } = await import(
+      '@/modules/create/drama/workflow/api/aiJobApi'
+    );
+    const res = await pollJobStatus<any>(jobId, {
+      interval: 5000,
+      // ComfyUI 队列串行，排队 + 生成可能很久
+      maxWaitTime: 45 * 60 * 1000,
+      // 传条目 id：轮询中拿到远端任务 ID（ComfyUI prompt_id）时写回条目 + 回写后端行
+      taskEntryId: taskId,
+    });
+    if (res.success) {
+      useTaskQueueStore.getState().completeTask(taskId, res.data);
+      return;
+    }
+    // 队列 job 已失效 → 查任务历史行兜底（worker 完成时会回写行）
+    const fallback = await fetchLlmTaskRowFallback(taskId);
+    if (fallback?.status === 'completed') {
+      useTaskQueueStore.getState().completeTask(taskId, fallback.responseData);
+      return;
+    }
+    if (fallback?.status === 'failed') {
+      useTaskQueueStore
+        .getState()
+        .failTask(taskId, fallback.errorMessage || '音乐生成失败');
+      return;
+    }
+    useTaskQueueStore
+      .getState()
+      .failTask(taskId, res.error || '音乐生成失败');
+  } catch (e: any) {
+    console.warn(`[resumeMusicPolling] 续轮询失败: ${e?.message || e}`);
   }
 }
 
@@ -1126,6 +1431,31 @@ export async function loadBackendTasks() {
         tasks: [...s.tasks, ...newEntries].sort((a, b) => b.createdAt - a.createdAt),
       }));
     }
+
+    // ★音乐任务续轮询：**遍历所有本地条目**，而不是只遍历 newEntries ——
+    //   刷新后 localStorage 里已有同 backendId 的条目 → 不进 newEntries →
+    //   若只扫 newEntries，这些「刷新前就在途」的条目没人接管 → 永久停在"生成中…"。
+    //   （症状：批量生成 9 条，刷新后前几条一直显示"生成中…"，已结算的正常。）
+    {
+      const all = useTaskQueueStore.getState().tasks;
+      for (const entry of all) {
+        if (
+          entry.type !== 'music-generate' &&
+          entry.type !== 'music-prompt-generate'
+        ) {
+          continue;
+        }
+        // 只接管**仍在途**的条目；已完成/失败的不重复轮询
+        // （否则每次打开页面都变成 3N 次写库，且 completed_at 被刷成 now ⇒ 列表排序跳动）
+        if (entry.status !== 'running' && entry.status !== 'polling') continue;
+        const jobId = entry.metadata?.jobId as string | undefined;
+        if (!jobId) continue;
+        console.log(
+          `[loadBackendTasks] 音乐任务续轮询 ${entry.name} status=${entry.status} jobId=${jobId.slice(0, 8)}…`,
+        );
+        void resumeMusicPolling(entry.id, jobId);
+      }
+    }
   } catch {
     // 后端加载失败不影响本地使用；重启窗口（空 502）等瞬态失败 5s 后重试一次，
     // 避免任务历史"无缘无故不载入"（防无限重试：仅一次）
@@ -1142,12 +1472,37 @@ export async function loadBackendTasks() {
   }
 }
 
-// store 初始化后延迟加载后端历史任务（仅在已登录时执行）
-setTimeout(() => {
-  if (useAuthStore.getState().isAuthenticated) {
-    void loadBackendTasks();
+// store 初始化后延迟加载后端历史任务
+//
+// ⚠️ 不能只在 800ms 时判一次 isAuthenticated：刷新后 auth init（/api/auth/me）可能还没回来，
+// 那一次判空就**永久跳过**后端历史加载 → 任务行留在"页面刷新，任务中断"的 failed 状态，
+// 刷新后既拿不到历史、也触发不了恢复续轮询（音乐任务看起来就是"刷新即终止"）。
+// 故改为：等待登录态就绪（最多 60s）再加载，且登录态变化时立即补一次。
+async function waitAuthThenLoadBackendTasks(): Promise<void> {
+  for (let i = 0; i < 60; i++) {
+    if (useAuthStore.getState().isAuthenticated) {
+      await loadBackendTasks();
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 1000));
   }
-}, 800);
+  console.warn('[loadBackendTasks] 等待登录态超时(60s)，跳过后端历史加载');
+}
+setTimeout(() => {
+  void waitAuthThenLoadBackendTasks();
+}, 300);
+
+// 登录态由未登录→已登录时立即补一次（不依赖上面的轮询时序）
+try {
+  useAuthStore.subscribe((state, prev) => {
+    if (state.isAuthenticated && !prev.isAuthenticated) {
+      void loadBackendTasks();
+      void recoverAllTasks();
+    }
+  });
+} catch {
+  // 老版本 zustand 无 subscribe 时忽略（上面的等待轮询已覆盖）
+}
 
 // 监听用户登录事件：登录成功后重新拉取后端历史任务（避免未登录时的 401 噪音）
 let prevAuthenticated = useAuthStore.getState().isAuthenticated;

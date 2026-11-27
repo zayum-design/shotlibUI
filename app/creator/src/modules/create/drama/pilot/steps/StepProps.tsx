@@ -19,6 +19,7 @@ export default function StepProps() {
     props: propList,
     era,
     artStylePromptHint,
+    artStyleSystemPrompts,
     imageModel,
     currentStep,
     setOption,
@@ -38,7 +39,12 @@ export default function StepProps() {
 
   // 切换道具或图片回填（hydrate 异步）时重置本地编辑态，依赖含 imageUrls 长度（同 StepScenes）
   useEffect(() => {
-    setPrompt(prop ? buildPropFullPrompt(prop, artStylePromptHint) : '')
+    // 画风素材子分类系统提示词（道具段：符合年代的产物）
+    setPrompt(
+      prop
+        ? buildPropFullPrompt(prop, artStylePromptHint, artStyleSystemPrompts?.prop || undefined)
+        : '',
+    )
     setPhase(prop?.imageUrls?.length ? 'generated' : 'before')
   }, [index, prop?.id, prop?.imageUrls?.length]) // eslint-disable-line react-hooks/exhaustive-deps
 

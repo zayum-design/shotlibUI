@@ -15,6 +15,11 @@
 import { Injectable, Logger } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
+import {
+  currentMemberId,
+  getMemberEnvValue,
+  isSaasMode,
+} from '@/shared/member-env/member-env.context';
 import { BaseAdapter } from '@/shared/ai/domain/adapters/base.adapter';
 import { UnifiedModelRequest } from '@/shared/ai/domain/types/unified-request.type';
 import { UnifiedModelResponse } from '@/shared/ai/domain/types/unified-response.type';
@@ -46,11 +51,23 @@ import {
   uploadImage,
 } from './comfyui-api';
 import {
+  describeSageBackend,
+  isSageAccelVariant,
+  probeSageBackend,
+  SageBackend,
+} from './comfyui-sage';
+import {
+  findVariant,
   getComfyBaseUrl,
   numberParam,
   readVariantCanvasShortEdge,
+  RESOLUTION_UPSCALE_4K,
+  resolveGenerationBaseResolution,
   resolveHdSize,
+  resolveRtxTargetSize,
   resolveSize,
+  resolutionLevel,
+  resolveUpscaleTargetWidth,
   resolveVariantWorkflow,
 } from './comfyui-shared';
 import { MinimaxH3IrService } from './minimaxh3-ir.service';
@@ -271,7 +288,8 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
   }
 
   async healthCheck(): Promise<HealthStatus> {
-    if (!process.env.COMFYUI_BASE_URL?.trim()) return HealthStatus.UNHEALTHY;
+    // SaaS 模式感知:定时检查无会员上下文读 env 口径;请求/任务内读会员自备地址
+    if (!getMemberEnvValue('COMFYUI_BASE_URL').trim()) return HealthStatus.UNHEALTHY;
     try {
       const resp = await this.fetcher()(
         joinComfyUrl(getComfyBaseUrl(), '/system_stats'),
@@ -280,6 +298,17 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
           timeout: 5000,
         },
       );
+      if (resp.ok) {
+        // 顺带探测 sage attention 后端(只读 /object_info,不占 ComfyUI 队列),
+        // 让「当前跑在哪个 attention 后端」在健康检查日志里可见。
+        // 探针未部署/异常一律降级为 unknown,不影响健康判定。
+        try {
+          const sage = await probeSageBackend(this.fetcher(), getComfyBaseUrl());
+          this.logger.log(`[sage加速] 健康检查: ${describeSageBackend(sage)}`);
+        } catch {
+          /* 探测失败不影响健康判定 */
+        }
+      }
       return resp.ok ? HealthStatus.HEALTHY : HealthStatus.UNHEALTHY;
     } catch {
       return HealthStatus.UNHEALTHY;
@@ -298,9 +327,13 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
   }
 
   transformRequest(request: UnifiedModelRequest): unknown {
-    // 与 submit() 同一画布事实源(高清版走原生画布,其余走标准阶梯)
-    const variant = (this.config.variants || []).find(
-      (v) => v.id === request.modelId,
+    // 与 submit() 同一画布事实源(高清版走原生画布,4k 超分档走 1080p 生成基线,其余走标准阶梯)
+    // 用 findVariant(带自愈):model.json 新增变体后进程未重启时也能取到,
+    // 否则变体缺失 → 不做档位回退 → 画布退化成 ASPECT_SIZE 兜底尺寸。
+    const variant = findVariant(
+      this.config.variants,
+      request.modelId,
+      'video',
     );
     const { width, height } = this.resolveVariantCanvas(
       variant,
@@ -328,11 +361,13 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
   /**
    * 变体画布解析(单一事实源)
    *
-   * 收两件事:
+   * 收三件事:
    * 1) 档位回退——变体 `supports.resolutions` 约束:请求档位在允许列表内则原样采用,
    *    不在列表内(如前端遗留的 1080p)才回退到列表中最接近的档位;
    * 2) 高清版画布——变体声明 `canvas.short_edge_by_resolution` 时走 H3 原生短边
-   *    (逐维不小于标准版画布,见 resolveHdSize),未声明的变体一律走标准阶梯。
+   *    (逐维不小于标准版画布,见 resolveHdSize),未声明的变体一律走标准阶梯;
+   * 3) 超分档生成基线——4k 档是「先按 1080p 档出低清、再由 RelayVSR 2x 放大到
+   *    3840×2176」的交付档,画布按**生成基线档**取(超分前的尺寸)。
    *
    * submit() 与 transformRequest() 共用本方法:同一变体在两处必须算出同一画布,
    * 否则同一请求在提交与预览两侧尺寸不一致(transformRequest 目前无调用方,
@@ -355,7 +390,9 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
       const requested = typeof p.resolution === 'string' ? p.resolution : '';
       if (requested && !allowed.includes(requested)) {
         // 回退到不高于请求档位的最大值;都比请求高则取最低档
-        const levelOf = (r: string) => parseInt(r, 10) || 0;
+        // 档位层级用 resolutionLevel(4k 记 2160),不能用 parseInt:
+        // parseInt('4k')=NaN→0,会让 4k 档被排到 480p 之下,回退选错档
+        const levelOf = (r: string) => resolutionLevel(r);
         const fallback =
           [...allowed].sort((a, b) => levelOf(a) - levelOf(b)).filter(
             (r) => levelOf(r) <= levelOf(requested),
@@ -375,15 +412,28 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
       ? (allowedResolutions as unknown[]).map(String)
       : [];
     const fallbackResolution = declaredResolutions[0];
+    // 4k 超分档:画布按生成基线档(1080p)取——超分之前的低清尺寸。
+    // 交付档位仍是 4k(用于选工作流/命名/前端展示),两者刻意分开。
+    const baseResolution = resolveGenerationBaseResolution(effectiveResolution);
+    const canvasRequest: UnifiedModelRequest =
+      baseResolution === effectiveResolution
+        ? sizeRequest
+        : {
+            ...sizeRequest,
+            parameters: {
+              ...(sizeRequest.parameters || {}),
+              resolution: baseResolution,
+            },
+          };
     const hdShortEdge = readVariantCanvasShortEdge(
       variant,
-      effectiveResolution,
+      baseResolution,
       fallbackResolution,
     );
     const { width, height } =
       hdShortEdge !== null
-        ? resolveHdSize(sizeRequest, hdShortEdge)
-        : resolveSize(sizeRequest);
+        ? resolveHdSize(canvasRequest, hdShortEdge)
+        : resolveSize(canvasRequest);
     return { width, height, hdShortEdge, effectiveResolution };
   }
 
@@ -412,9 +462,19 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     const logger = new Logger('ComfyUIVideoAdapter');
     const baseUrl = getComfyBaseUrl();
     const fetcher = this.fetcher();
+    // 先取变体元数据(不含工作流模板)算出生效档位:交付档位决定用哪份工作流
+    // (同一变体可按 workflow_by_resolution 声明「普通档走直出工作流 /
+    //  4k 档走「生成 + RelayVSR 超分」串联工作流」)。
+    // 档位必须**先**算出来(它依赖 supports.resolutions 的档位回退),故分两步。
+    const variantMeta = findVariant(this.config.variants, request.modelId, 'video');
+    const metaCanvas = this.resolveVariantCanvas(variantMeta, request);
     const { variant, template } = resolveVariantWorkflow(
       this.config.variants,
       request.modelId,
+      // ⚠️ type 必须一起传:findVariant 的 model.json 自愈(新增变体后未重启后端也能用)
+      // **依赖 type 才会重读 model.json**。漏掉 type → 自愈失效 → 新变体
+      // 报「未配置工作流模板(workflow=未设置)」400(2026-11-23 复审发现)
+      { type: 'video', resolution: metaCanvas.effectiveResolution },
     );
     let prompt = (request.input.text || '').trim();
     if (!prompt) {
@@ -436,16 +496,39 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     } else if (referenceVideoUrls.length > 0) {
       prompt = prompt.replace(/\[视频(\d+)\]/g, '<Video $1>');
     }
-    // 画布解析(档位回退 + 高清版原生画布):统一走 resolveVariantCanvas,
-    // 与 transformRequest() 同一事实源,避免同一变体两处算出不同尺寸
+    // 画布解析(档位回退 + 高清版原生画布 + 超分档生成基线):统一走 resolveVariantCanvas,
+    // 与 transformRequest() 同一事实源,避免同一变体两处算出不同尺寸。
+    // 复用上面已算好的结果(variant 与 variantMeta 同一对象时),避免重复计算与重复日志。
     const supports = variant.supports as Record<string, any> | undefined;
     const { width, height, hdShortEdge, effectiveResolution } =
-      this.resolveVariantCanvas(variant, request);
+      variant === variantMeta
+        ? metaCanvas
+        : this.resolveVariantCanvas(variant, request);
     const durationSec = numberParam(request, 'duration', 5);
     {
       const p = (request.parameters || {}) as Record<string, unknown>;
+      const isUpscale4k = effectiveResolution === RESOLUTION_UPSCALE_4K;
       logger.log(
-        `[提交诊断] ComfyUI submit 入口 variant=${request.modelId} ratio=${p.ratio || '(未传,将按 16:9)'} resolution=${p.resolution || '(未传)'} 生效档=${effectiveResolution || '(默认)'} 尺寸=${width}x${height} 画布=${hdShortEdge !== null ? `原生(短边${hdShortEdge})` : '标准阶梯'} 短边=${Math.min(width, height)} refImages=${(request.input.referenceImageUrls || []).length} refVideos=${(request.input.referenceVideoUrls || []).length} promptLen=${prompt.length}`,
+        `[提交诊断] ComfyUI submit 入口 variant=${request.modelId} ratio=${p.ratio || '(未传,将按 16:9)'} resolution=${p.resolution || '(未传)'} 生效档=${effectiveResolution || '(默认)'} 尺寸=${width}x${height} 画布=${hdShortEdge !== null ? `原生(短边${hdShortEdge})` : '标准阶梯'} 短边=${Math.min(width, height)} refImages=${(request.input.referenceImageUrls || []).length} refVideos=${(request.input.referenceVideoUrls || []).length} promptLen=${prompt.length}` +
+          (isUpscale4k
+            ? ` | 4K超分档:生成基线=${resolveGenerationBaseResolution(effectiveResolution)}(${width}x${height}) → RelayVSR x2 + Lanczos归一到 ${resolveUpscaleTargetWidth(width, height)} 宽交付`
+            : ''),
+      );
+    }
+
+    // sage 加速版变体:探测服务器当前 attention 后端并打标。
+    //
+    // 重要:sage 是 ComfyUI 的**进程级**开关(--use-sage-attention),H3 的注意力
+    // 在整块 DiT 内部 → 平台侧**无法按请求切换**。本变体的工作流与标准版
+    // 逐字节相同,加速完全来自服务器进程是否带 --use-sage-attention。
+    // 故此处只做**日志标注**,不改变任何生成行为:未启用时出片与标准版一致
+    // (不报错、不降级、不静默承诺加速)。
+    let sageBackend: SageBackend = 'unknown';
+    if (isSageAccelVariant(variant)) {
+      const sage = await probeSageBackend(fetcher, baseUrl);
+      sageBackend = sage.backend;
+      logger.log(
+        `[sage加速] variant=${request.modelId} ${describeSageBackend(sage)} | 详情: ${sage.detail}`,
       );
     }
 
@@ -496,6 +579,14 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
         this.minimaxH3Ir.note(
           `[IR接入] 优化完成 用时=${Date.now() - irStartedAt}ms 优化后promptLen=${prompt.length} 预览=${prompt.replace(/\s+/g, ' ').slice(0, 100)}`,
         );
+      } else if (this.minimaxH3Ir && isSaasMode() && currentMemberId() !== null) {
+        // SaaS 严格自备(2026-11-26):会员 IR 配置缺失(未选后端/缺凭证/缺地址)时
+        // 硬报错引导填写,不再静默跳过 IR 用原始提示词——静默降级会让会员误以为
+        // 生成了优化视频。管理员部署侧缺配置(无会员上下文)仍走原有静默跳过(零回归)。
+        const hint = this.minimaxH3Ir.getMissingConfigHint();
+        if (hint) {
+          throw new ModelException(hint, 'MEMBER_IR_NOT_CONFIGURED', 400, false);
+        }
       }
     }
 
@@ -670,6 +761,13 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     const hdEnvSteps =
       hdShortEdge !== null && templateUsesSteps ? h3HdStepsOverride() : null;
     const variantSteps = hdEnvSteps ?? declaredSteps;
+    // 超分路线判定(按模板里有没有超分节点,与既有 template['r2v'] 判定同款做法):
+    //   - 社区包 RelayVSR 路线:relayvsr_upscale(VIDEO 直连,自己落盘)
+    //   - RTX VSR 路线(4k 保真版):rtx_vsr(IMAGE 批,需拆帧→超分→重新封装)
+    // 两条路线的 4K 交付参数不同(归一宽度 vs 绝对宽高),故按路线分别注入。
+    const isRtxRoute = !!template['rtx_vsr'];
+    const rtxTarget = resolveRtxTargetSize(width, height);
+
     const params: WorkflowInjectParams = {
       prompt,
       width,
@@ -681,6 +779,17 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
         Number.isFinite(variantSteps) && variantSteps > 0
           ? variantSteps
           : numberParam(request, 'steps', 20),
+      // 4K 超分档:RelayVSR 归一到 4K 交付宽度(横 3840 / 竖 2176)。
+      // 用归一而非靠 x2 倍率:倍率法只在 16:9/9:16 恰好落在 4K 宽,
+      // 4:3 会得 2912 宽、1:1 得 2176 宽 —— 名为 4k 档却不是 4K 宽度。
+      upscaleWidth:
+        effectiveResolution === RESOLUTION_UPSCALE_4K && !isRtxRoute
+          ? resolveUpscaleTargetWidth(width, height)
+          : undefined,
+      // RTX VSR 路线(4k 保真版):该节点用「绝对尺寸」子模式直接给 4K 宽高,
+      // 精确命中交付尺寸(其 INT 参数 step=8,故宽高已由 resolveRtxTargetSize 对齐)。
+      rtxWidth: isRtxRoute && effectiveResolution === RESOLUTION_UPSCALE_4K ? rtxTarget.width : undefined,
+      rtxHeight: isRtxRoute && effectiveResolution === RESOLUTION_UPSCALE_4K ? rtxTarget.height : undefined,
     };
     if (hdShortEdge !== null) {
       logger.log(
@@ -716,6 +825,43 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     }
 
     const workflow = injectWorkflow(template, params);
+
+    // 4K 超分档的 chunk_len 可按变体调整(显存不足时的主要退路):
+    // 变体声明 upscale_chunk_len → 覆盖工作流里的默认值(默认 30)。
+    // 必须保持 **15 的倍数**(模型参考帧间隔 RELAY_KEYFRAME_INTERVAL=15),
+    // 非倍数会产生时间接缝。降到 15 可让分块显存减半。
+    const declaredChunkLen = Number(
+      (variant as Record<string, unknown>).upscale_chunk_len,
+    );
+    if (
+      Number.isFinite(declaredChunkLen) &&
+      declaredChunkLen > 0 &&
+      workflow['relayvsr_upscale']
+    ) {
+      const upNode = workflow['relayvsr_upscale'] as {
+        inputs: Record<string, unknown>;
+      };
+      upNode.inputs['chunk_len'] = declaredChunkLen;
+      logger.log(
+        `[ComfyUI] 4K 超分 chunk_len 由变体声明覆盖为 ${declaredChunkLen}(显存不足可降到 15)`,
+      );
+    }
+
+    // RTX VSR 路线:服务器必须装有官方包 ComfyUI_Nvidia_VFX_Nodes。
+    // 缺失时给可操作的提示(而不是让 ComfyUI 报 missing_node_type)。
+    if (isRtxRoute) {
+      const hasRtx = await hasClassNode(fetcher, baseUrl, 'RTXVideoSuperResolution');
+      if (!hasRtx) {
+        throw new ModelException(
+          'ComfyUI 服务器缺少 RTXVideoSuperResolution 节点(4K 保真版需要官方包 ' +
+            'Comfy-Org/ComfyUI_Nvidia_VFX_Nodes,依赖 nvidia-vfx),请改用「优化高清版」' +
+            '(社区包 RelayVSR 路线)或联系运维安装',
+          'COMFYUI_MISSING_NODE',
+          400,
+          false,
+        );
+      }
+    }
 
     // H3 采样加速节点参数覆盖:仅 accel 变体模板含 sparse/backend 两节点;
     // 标准版模板不含 → 本分支零改动,非目标路径零影响。
@@ -835,7 +981,13 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
         taskId: prompt_id,
         status: TaskStatus.RUNNING,
         // 队列序号供上层展示"排队中 #N"
-        extra: { queueNumber: number, length: params.length },
+        extra: {
+          queueNumber: number,
+          length: params.length,
+          // sage 变体:随任务回传当前 attention 后端(非 sage 变体为 unknown),
+          // 便于排障时确认「这条到底跑在哪个后端上」
+          sageBackend,
+        },
       },
       { modelId: request.modelId, processingTime: Date.now() - startedAt },
     );
@@ -906,6 +1058,27 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     if (entry.status?.status_str === 'error') {
       const message = extractHistoryError(entry);
       const oom = /out of memory/i.test(message);
+      // 4K 档 OOM 的针对性指引:显存不够时,三条退路按代价从低到高:
+      //   ①改用「4K保真(RTX VSR)」变体(不加载 RelayVSR 权重、无分块缓冲)
+      //   ②等队列空后 POST /free 卸载缓存模型再重试
+      //   ③降该变体的 upscale_chunk_len(30→15,分块显存减半;须保持 15 的倍数)
+      let oomHint = oom ? '(建议:降低分辨率或时长后重试)' : '';
+      if (oom) {
+        const oomVariant = findVariant(
+          this.config.variants,
+          modelId || '',
+          'video',
+        );
+        const supports4k = Array.isArray(oomVariant?.supports?.resolutions)
+          ? (oomVariant!.supports!.resolutions as unknown[]).map(String)
+          : [];
+        if (supports4k.includes(RESOLUTION_UPSCALE_4K)) {
+          oomHint =
+            '(4K 档显存不足:①改用「优化高清版 4K保真(RTX VSR)」变体,显存占用更低;' +
+            '②等队列空后 POST /free 卸载缓存模型再重试;' +
+            '③降该变体的 upscale_chunk_len 30→15)';
+        }
+      }
       return {
         success: false,
         // errorDetail: ComfyUI history 的完整执行事件流 JSON，供前端「查看详情」弹窗
@@ -925,7 +1098,7 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
         },
         error: {
           code: oom ? 'COMFYUI_OOM' : 'COMFYUI_EXEC_ERROR',
-          message: `[ComfyUI] 任务执行失败: ${message}${oom ? '(建议:降低分辨率或时长后重试)' : ''}`,
+          message: `[ComfyUI] 任务执行失败: ${message}${oomHint}`,
           // retryable 必须 false:error 是任务的「终态」而非「查询瞬态失败」——
           // PollingManager 对 retryable=true 的语义是「查询失败但不终止,继续轮询」,
           // 会把已被中断/失败的任务无限续轮询到 30 分钟超时,期间 Bull job 一直
@@ -975,29 +1148,64 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
 
   /**
    * 取消任务(前端「停止生成」/批量队列停止):
-   * 1. POST /interrupt 中断当前执行中的任务(ComfyUI 是全局中断,任务不在执行时为空操作)
-   * 2. DELETE /history/{taskId} 删除任务记录与队列条目——查询侧据此判定
-   *    「已取消或删除」,并释放串行队列槽位
-   * 任何一步失败都不抛出(取消是尽力而为,远端任务可能已经跑完)
+   * 1. POST /interrupt 带 {"prompt_id": taskId} —— **精准中断指定任务**。
+   *    ComfyUI 0.45.2 支持按 prompt_id 中断;**不带就是全局中断**,会把队列里
+   *    其它正在跑的任务一起打断(服务器放行了多个来源网段,存在并发客户端)。
+   *    精准中断不被接受时(老版本)才回退全局中断,保持旧行为不引入新退化。
+   * 2. POST /history 带 {"delete":[taskId]} 删除任务记录 —— 查询侧据此判定
+   *    「已取消或删除」,并释放串行队列槽位。
+   *
+   * ⚠️ 2026-11-23 实测修正:原先第 2 步用的是 `DELETE /history/{taskId}`,
+   *    而 ComfyUI 0.45.2 **没有这个端点**(实测 HTTP 405 Method Not Allowed)
+   *    → 删除这一步从未真正生效,历史记录一直残留(取消后仍能查到记录,
+   *    走的是「执行失败(interrupted)」分支而非「已取消」分支)。
+   *    正确做法是 `POST /history` + {"delete":[id]}(实测 HTTP 200)。
+   *    依据:comfyui-test/20261123-ComfyUI-API-使用说明.md 第 2 节端点表。
+   *
+   * 任何一步失败都不抛出(取消是尽力而为,远端任务可能已经跑完)。
    */
   async cancel(taskId: string): Promise<boolean> {
     const baseUrl = getComfyBaseUrl();
     const fetcher = this.fetcher();
+    // ① 精准中断
+    let preciseInterruptOk = false;
     try {
-      await fetcher(joinComfyUrl(baseUrl, '/interrupt'), {
+      const resp = await fetcher(joinComfyUrl(baseUrl, '/interrupt'), {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt_id: taskId }),
         timeout: 10000,
       });
+      preciseInterruptOk = resp.ok;
+      if (!resp.ok) {
+        this.logger.warn(
+          `[ComfyUI] /interrupt(prompt_id=${taskId}) 返回 HTTP ${resp.status},回退全局中断`,
+        );
+      }
     } catch (error: any) {
-      this.logger.warn(`[ComfyUI] /interrupt 失败(忽略,继续删除记录): ${error?.message}`);
-    }
-    try {
-      const resp = await fetcher(
-        joinComfyUrl(baseUrl, `/history/${encodeURIComponent(taskId)}`),
-        { method: 'DELETE', timeout: 10000 },
+      this.logger.warn(
+        `[ComfyUI] /interrupt(prompt_id) 失败(${error?.message}),回退全局中断`,
       );
-      // 404 = 任务已不在(可能已完成/已被删),同样视为取消达成
-      if (!resp.ok && resp.status !== 404) {
+    }
+    if (!preciseInterruptOk) {
+      try {
+        await fetcher(joinComfyUrl(baseUrl, '/interrupt'), {
+          method: 'POST',
+          timeout: 10000,
+        });
+      } catch (error: any) {
+        this.logger.warn(`[ComfyUI] 全局 /interrupt 失败(忽略): ${error?.message}`);
+      }
+    }
+    // ② 删除任务记录(POST /history;DELETE /history/{id} 在 0.45.2 上是 405)
+    try {
+      const resp = await fetcher(joinComfyUrl(baseUrl, '/history'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ delete: [taskId] }),
+        timeout: 10000,
+      });
+      if (!resp.ok) {
         this.logger.warn(`[ComfyUI] 删除 history ${taskId} 返回 HTTP ${resp.status}`);
       }
     } catch (error: any) {

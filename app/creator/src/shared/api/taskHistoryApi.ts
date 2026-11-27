@@ -82,6 +82,12 @@ export async function createLlmTask(dto: CreateLlmTaskDto): Promise<LlmTask | nu
 
 /**
  * 更新 LLM 任务记录
+ *
+ * ⚠️ 失败必须 **reject**（不能 resolve(null)）：
+ * 调用方要靠 promise 的成功/失败区分「已落库」与「没落库」——
+ * resolve(null) 会让「写库失败却仍被标记成已持久化」的 bug 出现
+ * （remoteTaskPersisted 置真后短路守卫会跳过后续每次轮询 ⇒ 远端任务 ID 永远落不进库）。
+ * 所有调用方都带 .catch，不会产生未处理 rejection。
  */
 export async function updateLlmTask(taskId: number, dto: UpdateLlmTaskDto): Promise<LlmTask | null> {
   try {
@@ -89,16 +95,37 @@ export async function updateLlmTask(taskId: number, dto: UpdateLlmTaskDto): Prom
       method: 'PUT',
       body: dto,
     });
-    return result.success ? result.data : null;
+    if (!result?.success) {
+      // 后端明确返回失败（HTTP 200 + success:false）：同样算「没落库」
+      throw new Error('更新任务记录失败（后端返回 success=false）');
+    }
+    return result.data ?? null;
   } catch (e) {
     console.error('[taskHistoryApi] update failed:', e);
-    return null;
+    throw e;
   }
 }
 
 /**
  * 查询当前用户的 LLM 任务列表
  */
+/**
+ * 按 id 查单条任务
+ *
+ * 轮询兜底用：队列 job（Bull）被清理后 /queue/job/:id 返回 404，
+ * 改查任务行拿终态与产物（否则音乐弹窗会一直停在 loading）。
+ */
+export async function getLlmTaskApi(taskId: number): Promise<LlmTaskSingleResult | null> {
+  try {
+    const resp = await apiRequest(`/api/creator/llm-tasks/${taskId}`, {
+      method: 'GET',
+    });
+    return resp as LlmTaskSingleResult;
+  } catch {
+    return null;
+  }
+}
+
 export async function queryLlmTasks(params: QueryLlmTaskParams = {}): Promise<LlmTaskListResult> {
   try {
     const query = new URLSearchParams();

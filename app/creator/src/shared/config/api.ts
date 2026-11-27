@@ -65,6 +65,8 @@ export const API_ENDPOINTS = {
   HOT_SCRIPTS: "/api/creator/script/hot",
   // 电影风格（智能体类型）
   AGENT_TYPES: "/api/creator/script/agent-types",
+  /** 画风按素材子分类的系统提示词（头像/形象照多视图/场景/道具 四段互不干扰） */
+  ART_STYLE_HINTS: "/api/creator/script/art-style-hints",
   // AI 技能
   SKILLS: "/api/creator/script/skills",
   // 剧本类型
@@ -124,6 +126,8 @@ export interface RequestConfig {
   headers?: Record<string, string>;
   body?: unknown;
   timeout?: number;
+  /** 敏感请求(如会员个人密钥设定):不把 body/response 写进 logStore,防密钥留在前端日志面板 */
+  redactLog?: boolean;
 }
 
 /**
@@ -159,15 +163,38 @@ export function getMemberTokenFromCookie(): string | null {
  */
 const TOKEN_STORAGE_KEY = "shotlib_member_token";
 
-/** 读取登录 token：cookie 优先，cookie 不可用时回退 localStorage */
+/**
+ * 读取登录 token：**cookie 优先**，localStorage 兜底
+ *
+ * ⚠️ 本段注释必须与实现保持一致（改实现前先改这里）：
+ *   实现是「先读 member_token cookie，读不到再读 localStorage」。
+ *
+ * 为什么是 cookie 优先（2026-11-23 复审修正）：
+ * - 后端 member-jwt.guard 的 extractToken 是「Authorization 头优先于 cookie」，
+ *   所以前端塞进请求头的 token 决定实际身份。
+ *   手机扫码免登路径：后端 tickets/redeem **只种 member_token cookie**，
+ *   前端全程不写 localStorage ⇒ localStorage 里若留着旧 token（同一台设备换账号/旧登录），
+ *   localStorage 优先 ⇒ 请求头带旧 token 覆盖新 cookie ⇒ 401 ⇒ 被强制登出，免登直接失效。
+ * - 「过期 cookie 盖住新 token ⇒ 全站 401」这个风险在当前实现里不会发生：
+ *   仓库里**没有**「刷新 token 后只写 localStorage」的流程 ——
+ *   setAuthToken 只在登录成功时调用（与后端种 cookie 的是同一个 JWT），
+ *   登出/登录失效时两处一起清 ⇒ 不会出现「cookie 是旧 token、localStorage 是新 token」的分叉；
+ *   反过来若改成 localStorage 优先，就会把「localStorage 旧 token」盖住「cookie 新 token」
+ *   （扫码免登 / 后端续期 cookie 的场景）→ 401 全站掉线。
+ * - 保留 localStorage 兜底：cookie 在明文 origin 等场景会存不住（后端误加 Secure），
+ *   只靠 cookie 会「登录成功又弹回登录页」。
+ *   ⚠️ 兜底只在**取不到 cookie**时生效（cookie 缺失，而不是 cookie 已过期）。
+ */
 export function getAuthToken(): string | null {
+  // cookie 优先：与后端种 cookie 的登录 / 扫码免登路径保持同一份身份
   const fromCookie = getMemberTokenFromCookie();
   if (fromCookie) return fromCookie;
   try {
-    return localStorage.getItem(TOKEN_STORAGE_KEY) || null;
+    return localStorage.getItem(TOKEN_STORAGE_KEY);
   } catch {
-    return null;
+    /* ignore */
   }
+  return null;
 }
 
 /** 写入/清除本地兜底 token */
@@ -228,7 +255,7 @@ export async function apiRequest<T>(
   url: string,
   config: RequestConfig = {},
 ): Promise<T> {
-  const { method = "GET", headers = {}, body, timeout = API_TIMEOUT } = config;
+  const { method = "GET", headers = {}, body, timeout = API_TIMEOUT, redactLog = false } = config;
 
   // 模型级超时预算：模型声明了更长的时长预算时按预算放宽（公共层不含厂商知识）
   const requestModelId = extractModelId(body);
@@ -266,7 +293,8 @@ export async function apiRequest<T>(
       model,
       url: targetUrl,
       method,
-      request: body,
+      // 敏感请求不记录 body(密钥不进前端日志面板)
+      request: redactLog ? undefined : body,
       message: `开始 ${method} 请求到 ${targetUrl}`,
     });
 
@@ -314,6 +342,17 @@ export async function apiRequest<T>(
         } catch { /* ignore */ }
       }
 
+      // 423 项目创作锁：Skill 正在独占编辑，派发全局事件让两端切只读并提示
+      if (response.status === 423) {
+        try {
+          window.dispatchEvent(
+            new CustomEvent('shotlib:project-edit-locked', {
+              detail: { message: errorMessage },
+            }),
+          );
+        } catch { /* ignore */ }
+      }
+
       // 503 维护模式:系统升级中,弹全屏升级遮罩(所有功能暂停),不作为普通错误抛出
       if (response.status === 503) {
         try {
@@ -355,9 +394,9 @@ export async function apiRequest<T>(
       model,
       url: targetUrl,
       method,
-      request: body,
-      response: responseData,
-      rawResponse,
+      request: redactLog ? undefined : body,
+      response: redactLog ? undefined : responseData,
+      rawResponse: redactLog ? undefined : rawResponse,
       message: `${method} 请求成功 (${duration}ms)`,
       duration,
     });
@@ -409,7 +448,7 @@ export async function apiRequest<T>(
         model,
         url: targetUrl,
         method,
-        request: body,
+        request: redactLog ? undefined : body,
         error: error instanceof Error ? error.message : error,
         message: `${method} 请求失败: ${error instanceof Error ? error.message : "未知错误"}`,
         duration,

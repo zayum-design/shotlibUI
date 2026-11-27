@@ -8,7 +8,7 @@ import { useAuthStore } from '@/shared/stores/authStore';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import type { PreviewRequestData } from '@/shared/hooks/usePreviewRequest';
 import { buildGenerateAvatarRequestBody, buildGenerateCharacterViewsRequestBody, buildGenerateCharacterPortraitRequestBody } from '../api/characterApi';
-import { buildGenerateSceneImageRequestBody, buildSceneFullPrompt } from '../api/sceneApi';
+import { buildGenerateSceneViewRequestBody, buildSceneFullPrompt, SCENE_VIEWS } from '../api/sceneApi';
 import { buildGeneratePropImageRequestBody, buildPropFullPrompt, PROP_NUM_IMAGES } from '../api/propApi';
 import { getCurrentProjectAspectRatio, filterEpisodeProps, withStyleGlobalPrompt } from '../utils/workflowUtils';
 import { resolvePurposeImageModel } from '../utils/imageModelSelection';
@@ -116,7 +116,7 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
 
         previews.push({
           endpoint: `/api/creator/character/${char.id}/avatar`,
-          body: buildGenerateAvatarRequestBody(avatarPromptWithStyle, avatarModel, filteredGlobalPrompt, true, true, 0, undefined, undefined, get().artStylePromptHint || undefined),
+          body: buildGenerateAvatarRequestBody(avatarPromptWithStyle, avatarModel, filteredGlobalPrompt, true, true, 0, undefined, undefined, get().artStylePromptHint || undefined, get().imageResolutionTier),
         });
         taskCount++;
       }
@@ -209,7 +209,7 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
           const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
           previews.push({
             endpoint: `/api/creator/character/${char.id}/views`,
-            body: buildGenerateCharacterViewsRequestBody(viewsModel, char.avatarImages?.[char.currentAvatarIndex || 0]?.imageUrl, filteredGlobalPrompt, char.imagePrompt || char.description || `生成角色全身照: ${char.name}`, '16:9', true, true, 0, get().artStylePromptHint || undefined),
+            body: buildGenerateCharacterViewsRequestBody(viewsModel, char.avatarImages?.[char.currentAvatarIndex || 0]?.imageUrl, filteredGlobalPrompt, char.imagePrompt || char.description || `生成角色全身照: ${char.name}`, '16:9', true, true, 0, get().artStylePromptHint || undefined, get().artStyleSystemPrompts?.portrait || undefined, get().imageResolutionTier),
           });
           taskCount++;
         }
@@ -235,7 +235,7 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
             const portrait = char.fullBodyImages![i];
             previews.push({
               endpoint: `/api/creator/character/${char.id}/portrait`,
-              body: buildGenerateCharacterPortraitRequestBody({ avatarUrl: char.avatarImages?.[char.currentAvatarIndex || 0]?.imageUrl || '', portraitPrompt: portrait.prompt || '', model: portraitModel, count: 1, globalPrompt: filteredGlobalPrompt, styleHint: get().artStylePromptHint || undefined, aspectRatio: '9:16', preview: true, async: true, episodeNumber: currentEpisodeNumber }),
+              body: buildGenerateCharacterPortraitRequestBody({ avatarUrl: char.avatarImages?.[char.currentAvatarIndex || 0]?.imageUrl || '', portraitPrompt: portrait.prompt || '', model: portraitModel, count: 1, globalPrompt: filteredGlobalPrompt, styleHint: get().artStylePromptHint || undefined, aspectRatio: '9:16', resolution: get().imageResolutionTier, preview: true, async: true, episodeNumber: currentEpisodeNumber }),
             });
           }
           taskCount += emptyPortraitIndices.length;
@@ -415,9 +415,26 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
       const previews: PreviewRequestData[] = [];
       let taskCount = 0;
 
+      // 有效视角列表（过滤非法下标 + 去重）：必须与真实提交
+      // generateSceneImages 的口径完全一致，否则预览/预检算的是另一个数量
+      const validViews = Array.from(
+        new Set((selectedViews ?? [0]).filter((v) => SCENE_VIEWS[v])),
+      );
+      // 全部视角非法（用户选的下标都不存在）→ 真实提交会 warning 后直接返回、
+      // 实际生成 0 张 ⇒ 这里必须同样拦下，不能按 1 张预检/预览
+      if (validViews.length === 0) {
+        message.warning('未选择有效的场景视角');
+        return;
+      }
+
       for (const scene of displayedScenes) {
         if (!scene.imageUrls?.length && !scene.isGenerating) {
-          const fullPrompt = buildSceneFullPrompt(scene, get().artStylePromptHint);
+          // 画风素材子分类系统提示词（场景段）
+          const fullPrompt = buildSceneFullPrompt(
+            scene,
+            get().artStylePromptHint,
+            get().artStyleSystemPrompts?.scene || undefined,
+          );
           const aspectRatio = get().sceneImageAspectRatio || getCurrentProjectAspectRatio();
           // 场景 = 文生图口径，预览与真实提交同模型
           const sceneModel = resolvePurposeImageModel(
@@ -426,23 +443,29 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
             model,
             scene.model,
           );
-          const sceneModelConfig = state.imageModels.find((mm) => mm.id === sceneModel);
-          const sceneMultiView = sceneModelConfig?.supports?.sequential_image_generation;
-          previews.push({
-            endpoint: '/api/creator/image-processing/generate',
-            body: buildGenerateSceneImageRequestBody(
-              fullPrompt,
-              sceneModel,
-              selectedViews?.length || 1,
-              // 场景图使用场景专用风格前缀（不含人物/剧情元素），不回退 globalPrompt
-              era?.sceneStylePrompt || undefined,
-              aspectRatio,
-              undefined,
-              sceneMultiView,
-              true,
-            ),
-          });
-          taskCount++;
+          // 真实提交是「逐视角各 1 次请求」⇒ 预览也必须逐视角各一条，
+          // 否则预览看到的请求数与真实产生/扣费的都对不上。
+          // 注：批量只处理「还没有图」的场景 ⇒ 既无参考图也无覆盖资产，
+          // 预览体与真实提交在这两处天然一致。
+          for (const view of validViews) {
+            previews.push({
+              endpoint: '/api/creator/image-processing/generate',
+              body: buildGenerateSceneViewRequestBody(
+                fullPrompt,
+                sceneModel,
+                view,
+                undefined,
+                // 场景图使用场景专用风格前缀（不含人物/剧情元素），不回退 globalPrompt
+                era?.sceneStylePrompt || undefined,
+                aspectRatio,
+                true, // preview
+                true, // async
+                undefined, // overwriteAssetId
+                get().imageResolutionTier, // 交付分辨率档位（与真实提交同口径）
+              ),
+            });
+            taskCount++;
+          }
         }
       }
 
@@ -452,11 +475,21 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
       }
 
       // 批量生成前检查总积分余额
-      const numImagesPerScene = selectedViews?.length || 1;
+      // 视角数与模型解析都必须与真实提交同口径：
+      //  - 视角数用 validViews.length（过滤非法下标 + 去重后），否则预检金额与实扣不一致
+      //  - 模型用 resolvePurposeImageModel（存量 scene.model 可能是图生图模型，
+      //    真实提交会回退到文生图首个可用模型，预检查不到该模型 ⇒ creditPrice 取 0 ⇒ 预检被跳过）
+      const numImagesPerScene = validViews.length;
       let totalPrice = 0;
       for (const scene of displayedScenes) {
         if (!scene.imageUrls?.length && !scene.isGenerating) {
-          const sceneModel = state.imageModels.find((m) => m.id === (model || scene.model));
+          const sceneModelId = resolvePurposeImageModel(
+            state.imageModels,
+            'scene',
+            model,
+            scene.model,
+          );
+          const sceneModel = state.imageModels.find((m) => m.id === sceneModelId);
           totalPrice += (sceneModel?.creditPrice || 0) * numImagesPerScene;
         }
       }
@@ -509,7 +542,12 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
       const pendingProps = props.filter((p) => !p.imageUrls?.length && !p.isGenerating);
 
       for (const prop of pendingProps) {
-        const fullPrompt = buildPropFullPrompt(prop, state.artStylePromptHint);
+        // 画风素材子分类系统提示词（道具段）
+        const fullPrompt = buildPropFullPrompt(
+          prop,
+          state.artStylePromptHint,
+          state.artStyleSystemPrompts?.prop || undefined,
+        );
         const aspectRatio = state.sceneImageAspectRatio || getCurrentProjectAspectRatio();
         // 道具 = 文生图口径，预览与真实提交同模型
         const propModelId = resolvePurposeImageModel(
@@ -529,6 +567,9 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
             state.era?.sceneStylePrompt || undefined,
             aspectRatio,
             true,
+            undefined,
+            undefined,
+            state.imageResolutionTier, // 交付分辨率档位（2k/4k）
           ),
         });
       }

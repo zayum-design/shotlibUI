@@ -673,11 +673,6 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
             {/* 批量操作 */}
             <div className="flex items-center justify-between mt-4 max-md:flex-col max-md:items-start max-md:gap-3">
               <div className="flex items-center gap-3 max-md:flex-wrap">
-                <span className="text-sm text-text-secondary">
-                  {generatedCount === totalCount
-                    ? '✓ 所有片段视频已生成完成'
-                    : `还有 ${totalCount - generatedCount} 个片段待生成视频`}
-                </span>
                 <div className="flex items-center gap-2">
                   <span className="text-xs text-text-muted">分辨率：</span>
                   <Radio.Group

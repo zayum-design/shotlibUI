@@ -20,10 +20,11 @@ import * as path from 'path';
 import type { Response } from 'express';
 import { createReadStream } from 'fs';
 import { CurrentUser } from '@core/common/decorators/current-user.decorator';
+import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
 import { ImageProcessingService } from '@/shared/processing/image/image-processing.service';
 import { VideoProcessingService } from '@/shared/processing/video/video-processing.service';
 import { ModelMetadataService } from '@/shared/ai/application/model-metadata.service';
-import { WorkspaceService } from '@/modules/workspace/workspace.service';
+import { WorkspaceService } from '@/modules/workspace/application/services/workspace.service';
 import { AiGenerationUtilsService } from '@/shared/application/services/ai-generation-utils.service';
 import { PresetService } from '@/shared/application/services/preset.service';
 import { AsyncTaskService } from '@/shared/application/services/async-task.service';
@@ -35,7 +36,15 @@ import { AsyncTaskService } from '@/shared/application/services/async-task.servi
 export abstract class AiGenerationBaseController {
   protected readonly accessKeyId: string;
   protected readonly accessKeySecret: string;
-  protected readonly nlsAppKey: string;
+
+  /**
+   * 阿里语音识别 Key(SaaS 模式感知,getter 每次现取):
+   * 有会员上下文时用该会员自备的 ALIYUN_NLS_APP_KEY(严格自备),无上下文回退 env。
+   * controller 是单例,禁止构造函数缓存(并发请求会串凭据)。
+   */
+  protected get nlsAppKey(): string {
+    return getMemberEnvValue('ALIYUN_NLS_APP_KEY');
+  }
 
   constructor(
     protected readonly imageProcessingService: ImageProcessingService,
@@ -51,7 +60,6 @@ export abstract class AiGenerationBaseController {
   ) {
     this.accessKeyId = process.env.ALIYUN_NLS_ACCESS_KEY_ID || '';
     this.accessKeySecret = process.env.ALIYUN_NLS_ACCESS_KEY_SECRET || '';
-    this.nlsAppKey = process.env.ALIYUN_NLS_APP_KEY || '';
   }
 
   /** 子类提供 PromptsService */

@@ -11,6 +11,10 @@ import type {
 import { generateShotPrompt } from '@/modules/create/drama/workflow/utils/workflowUtils';
 import { stripVideoPromptSuffix } from '@/modules/create/drama/workflow/stores/workflowStore.episode.utils';
 import { stripSubjectDetails } from '@/modules/create/drama/workflow/utils/subjectManifest';
+import {
+  completeEpisodeSubjects,
+  describeSubjectSync,
+} from '@/modules/create/drama/workflow/utils/subjectManifestSync';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { message } from '../../../utils/message';
 
@@ -127,11 +131,28 @@ export function useShotEditor({ episodeId, shots, updateEpisode, generateShotRef
       .map((s, i) => `【分镜${i + 1} | ${s.duration}s】${generateShotPrompt(s)}`)
       .join('\n\n');
 
-    updateEpisode(episodeId, { shots: updatedShots, videoPrompt });
+    // 主体清单补全:提示词里 @/#/! 引用到、但清单里没有的主体 → 自动补进清单
+    // (清单是参考图收集的权威名单:清单外的角色没有锁脸参考,清单外的道具退化成普通附件)
+    const subjectsUpdate = completeEpisodeSubjects(episodeId, { shots: updatedShots });
+
+    updateEpisode(episodeId, {
+      shots: updatedShots,
+      videoPrompt,
+      ...(subjectsUpdate ? { subjects: subjectsUpdate.specs } : {}),
+    });
     setIsAddingShot(false);
     setShotPrompt('');
     setShotReferenceAssets([]);
     message.success(editingShot ? '分镜已更新' : '分镜已添加');
+    if (subjectsUpdate) {
+      console.info(
+        '[useShotEditor] 主体清单已自动补全:',
+        subjectsUpdate.added,
+        'episodeId=',
+        episodeId,
+      );
+      message.info(describeSubjectSync(subjectsUpdate));
+    }
   }, [
     episodeId,
     shots,

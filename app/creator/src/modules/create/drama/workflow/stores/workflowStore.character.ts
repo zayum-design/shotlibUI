@@ -112,6 +112,10 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             character.avatarImages?.[character.currentAvatarIndex || 0]?.assetId,
             // 画风提示词（纯风格词）：后端拼进头像提示词，此前随 globalPrompt 被丢弃 → 出图与画风无关
             get().artStylePromptHint || undefined,
+            // 交付分辨率档位：厂商按能力声明出 4K，不支持的自动降级
+            get().imageResolutionTier,
+            // 画风素材子分类系统提示词（头像段：画风相关的头饰/耳饰/帽冠）
+            get().artStyleSystemPrompts?.avatar || undefined,
           );
 
           if (!response.success) {
@@ -252,7 +256,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           {
             endpoint: `/api/creator/character/${characterId}/avatar`,
             // 预览 body 复用 build（与 generateAvatarApi 真实提交一致，仅 preview=true）
-            body: buildGenerateAvatarRequestBody(avatarPromptWithStyle, effectiveModel, filteredGlobalPrompt, true, true, 0, referenceAvatarUrl, character.avatarImages?.[character.currentAvatarIndex || 0]?.assetId, get().artStylePromptHint || undefined),
+            body: buildGenerateAvatarRequestBody(avatarPromptWithStyle, effectiveModel, filteredGlobalPrompt, true, true, 0, referenceAvatarUrl, character.avatarImages?.[character.currentAvatarIndex || 0]?.assetId, get().artStylePromptHint || undefined, get().imageResolutionTier, get().artStyleSystemPrompts?.avatar || undefined),
           },
           doGenerate
         );
@@ -324,6 +328,10 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           undefined,
           // 画风提示词（纯风格词）：年龄变体头像同样需要，否则与主头像画风不一致
           get().artStylePromptHint || undefined,
+          // 交付分辨率档位（与主头像同档）
+          get().imageResolutionTier,
+          // 画风素材子分类系统提示词（头像段）：与主头像同一份，保证同一角色两种画风
+          get().artStyleSystemPrompts?.avatar || undefined,
         );
 
         if (!response.success) {
@@ -443,6 +451,10 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
 				0,
             // 画风提示词（纯风格词）：后端拼进三视图提示词，此前随 globalPrompt 被丢弃
             get().artStylePromptHint || undefined,
+            // 画风素材子分类系统提示词（形象照多视图段：年代服饰/鞋履/手上饰物）
+            get().artStyleSystemPrompts?.portrait || undefined,
+            // 交付分辨率档位（2k/4k）：多视图与头像/形象照同一档位
+            get().imageResolutionTier,
           );
 
           console.log(`[generateCharacterViews] API响应:`, response);
@@ -544,7 +556,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           {
             endpoint: `/api/creator/character/${characterId}/views`,
             // 预览 body 复用 build（与 generateCharacterViewsApi 真实提交一致，仅 preview=true）
-            body: buildGenerateCharacterViewsRequestBody(model || imageModel, referenceAvatarUrl, filteredGlobalPrompt, imagePrompt, '16:9', true, true, 0, get().artStylePromptHint || undefined),
+            body: buildGenerateCharacterViewsRequestBody(model || imageModel, referenceAvatarUrl, filteredGlobalPrompt, imagePrompt, '16:9', true, true, 0, get().artStylePromptHint || undefined, get().artStyleSystemPrompts?.portrait || undefined, get().imageResolutionTier),
           },
           doGenerate
         );
@@ -608,6 +620,10 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             get().artStylePromptHint || undefined,
             // 用户描述：漏传 ⇒ 重生成只剩模板+globalPrompt，角色外观全丢
             character.imagePrompt || character.description || undefined,
+            // 画风素材子分类系统提示词（形象照多视图段）
+            get().artStyleSystemPrompts?.portrait || undefined,
+            // 交付分辨率档位（2k/4k）：重生成全身照与首次生成同档
+            get().imageResolutionTier,
           );
 
           if (!response.success) {
@@ -707,7 +723,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             // 预览 body 复用 build（与 regenerateViewApi 真实提交一致，仅 preview=true）
             // ⚠️ styleHint/imagePrompt 必须与真实提交**完全一致**（2026-11-21 复审 M2），
             //   否则「预览显示的画风」≠「实际出图的画风」
-            body: buildRegenerateViewRequestBody(index, imageModel, filteredGlobalPrompt, aspectRatio, true, true, isMultiView ? 0 : currentEpisodeNumber, isMultiView ? character.multiViewImages?.[index]?.assetId : character.fullBodyImages?.[index]?.assetId, get().artStylePromptHint || undefined, character.imagePrompt || character.description || undefined),
+            body: buildRegenerateViewRequestBody(index, imageModel, filteredGlobalPrompt, aspectRatio, true, true, isMultiView ? 0 : currentEpisodeNumber, isMultiView ? character.multiViewImages?.[index]?.assetId : character.fullBodyImages?.[index]?.assetId, get().artStylePromptHint || undefined, character.imagePrompt || character.description || undefined, get().artStyleSystemPrompts?.portrait || undefined, get().imageResolutionTier),
           },
           doGenerate
         );
@@ -788,7 +804,11 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             globalPrompt: filteredGlobalPrompt,
             // 画风提示词（纯风格词）：后端拼进形象照提示词，此前随 globalPrompt 被丢弃
             styleHint: get().artStylePromptHint || undefined,
+            // 画风素材子分类系统提示词（形象照多视图段：年代服饰/鞋履/手上饰物）
+            styleSystemPrompt: get().artStyleSystemPrompts?.portrait || undefined,
             aspectRatio: '16:9',
+            // 交付分辨率档位：厂商按能力声明出 4K，不支持的自动降级
+            resolution: get().imageResolutionTier,
             async: true,
             // 形象照按当前分集隔离
             episodeNumber: currentEpisodeNumber,
@@ -855,7 +875,11 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
               count: 1,
               globalPrompt: filteredGlobalPrompt,
               styleHint: get().artStylePromptHint || undefined,
+              // 画风素材子分类系统提示词（形象照多视图段）：预览必须与真实提交完全一致
+              styleSystemPrompt: get().artStyleSystemPrompts?.portrait || undefined,
               aspectRatio: '16:9',
+              // 交付分辨率档位（与真实提交同口径）
+              resolution: get().imageResolutionTier,
               preview: true,
               async: true,
               episodeNumber: currentEpisodeNumber,

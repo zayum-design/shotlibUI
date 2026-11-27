@@ -190,16 +190,21 @@ function sceneHeaderKey(header: string): string {
 }
 
 /**
- * 按模型的输出预算决定每批几拍。
+ * 按模型的「正文输出预算」决定每批几拍。
  *
+ * - 入参是单次调用的**正文**预算（后端 /models 下发的 outputTokenBudget，
+ *   已扣掉推理模型的思考缓冲），不是 maxOutputTokens 原始值
  * - 拿不到预算（前端模型配置里没有该字段）⇒ 用默认 3 拍
- * - 预算越小 → 每批拍数越少（32k 模型每批 2 拍，384k 模型每批 6 拍）
- * - 留 40% 余量给 JSON 结构与不可预测的部分
+ * - 预算先按「MAX_BEATS_PER_BATCH 拍」的契约上限 clamp 再乘 0.6：
+ *   否则 384k 模型会算出 6 拍 = 72k 正文把预算吃满，思考一点余量都没有
+ * - 留 40% 余量给 JSON 结构、台词与不可预测的部分
  */
-export function pickBeatsPerBatch(maxOutputTokens?: number): number {
-  const raw = Number(maxOutputTokens);
+export function pickBeatsPerBatch(outputTokenBudget?: number): number {
+  const raw = Number(outputTokenBudget);
   if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_BEATS_PER_BATCH;
-  const budget = Math.floor(raw * 0.6);
+  // 契约上限：所有模型每批最多按 MAX_BEATS_PER_BATCH 拍计预算（与后端 EPISODE_GENERATION_MAX_TOKENS 同源）
+  const clamped = Math.min(raw, MAX_BEATS_PER_BATCH * TOKENS_PER_BEAT);
+  const budget = Math.floor(clamped * 0.6);
   const byBudget = Math.floor(budget / TOKENS_PER_BEAT);
   return Math.min(
     MAX_BEATS_PER_BATCH,

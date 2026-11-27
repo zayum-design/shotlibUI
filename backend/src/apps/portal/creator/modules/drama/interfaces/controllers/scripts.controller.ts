@@ -10,10 +10,12 @@ import {
   HttpException,
   HttpStatus,
   Res,
+  ForbiddenException,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { CurrentUser } from '@core/common/decorators/current-user.decorator';
+import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
 import { randomUUID } from 'crypto';
 import type { Queue } from 'bull';
 import { InjectQueue } from '@nestjs/bull';
@@ -29,9 +31,11 @@ import {
   GenerateVoicePromptsRequest,
   HotScriptsResponse,
   AgentTypesResponse,
+  ArtStyleHintsResponse,
   SkillsResponse,
 } from '../../application/dto/script.dto';
 import { AIModelService, SCRIPT_PARSE_MAX_TOKENS } from '@/shared/ai/application/ai-model.service';
+import { loadPresetJson } from '@/shared/common/preset-json-loader';
 import { ModelRouterService } from '@/shared/ai/application/model-router.service';
 import { sanitizeErrorMessage } from '@core/common/utils/sanitize-error.util';
 import {
@@ -75,51 +79,29 @@ export class ScriptsController {
 
   /**
    * 从内存缓存获取 agent-types（首次加载后缓存）
+   *
+   * 读取用共享的健壮加载器（dist 优先 / src 回退 / 复制窗口重试）：
+   * 开发期 nest watch 复制 assets 时会把 dist 里的 json **先清空再写入**，
+   * 复制窗口内读到 0 字节 → JSON.parse 抛错 → 旧实现回退到「只有 2 个电影风格」
+   * 的残缺数组 ⇒ **step1 的风格/子风格/画风选择器几乎全空，且因进程内缓存
+   * 不重启就一直坏着**（2026-11-23 用户实测）。
+   *
+   * 现在：读不到就返回**完整兜底**（11 个一级分类），而不是残缺的 2 项。
    */
   private getAgentTypesFromCache(): any[] {
     if (this.cachedAgentTypes) return this.cachedAgentTypes;
-    const distPath = path.join(
-      process.cwd(),
-      'dist',
-      'assets',
-      'presets',
-      'drama',
-      'workflow',
-      'agent-types.json',
+    const loaded = loadPresetJson<any[]>(
+      'assets/presets/drama/workflow/agent-types.json',
     );
-    const srcPath = path.join(
-      process.cwd(),
-      'src',
-      'assets',
-      'presets',
-      'drama',
-      'workflow',
-      'agent-types.json',
-    );
-    const assetsPath = fs.existsSync(distPath) ? distPath : srcPath;
-    try {
-      const fileContent = fs.readFileSync(assetsPath, 'utf-8');
-      this.cachedAgentTypes = JSON.parse(fileContent);
-    } catch (error) {
-      console.error('[API] 读取电影风格文件失败:', error);
-      this.cachedAgentTypes = [
-        {
-          id: 'realism',
-          name: '写实主义',
-          icon: '📷',
-          description: '贴近现实生活，真实细腻的叙事风格',
-          promptHint: '写实风格，真实感强，细腻描写日常生活细节',
-        },
-        {
-          id: 'romanticism',
-          name: '浪漫主义',
-          icon: '🌹',
-          description: '情感丰富，理想化的视觉风格',
-          promptHint: '浪漫主义风格，情感充沛，理想化的画面感',
-        },
-      ];
+    if (Array.isArray(loaded) && loaded.length) {
+      this.cachedAgentTypes = loaded;
+      return this.cachedAgentTypes;
     }
-    return this.cachedAgentTypes!;
+    console.error(
+      '[API] 读取电影风格文件失败（已用兜底数据），请检查 dist/assets/presets/drama/workflow/agent-types.json',
+    );
+    this.cachedAgentTypes = AGENT_TYPES_FALLBACK;
+    return this.cachedAgentTypes;
   }
 
   /**
@@ -334,7 +316,8 @@ export class ScriptsController {
       const modelId = body.model || this.getDefaultTextModelId();
       const baseUrl = this.modelMetadataService.getBaseUrl(modelId);
       const apiKeyEnv = this.modelMetadataService.getApiKeyEnv(modelId);
-      const apiKey = process.env[apiKeyEnv] || '';
+      // SaaS 模式感知:有会员上下文时展示该会员自备 Key 的脱敏结果,无上下文回退 env
+      const apiKey = getMemberEnvValue(apiKeyEnv);
 
       // 构建 system prompt（简化版，实际会更复杂）
       const styleHint = subStyleHint || body.agentType || 'realism';
@@ -784,7 +767,10 @@ export class ScriptsController {
     summary: '查询剧本生成任务状态',
     description: '查询异步剧本生成任务的状态和结果',
   })
-  async getScriptJobStatus(@Param('id') jobId: string) {
+  async getScriptJobStatus(
+    @Param('id') jobId: string,
+    @CurrentUser('id') memberId: number,
+  ) {
     if (!this.aiQueue) {
       return {
         success: false,
@@ -795,6 +781,13 @@ export class ScriptsController {
     const job = await this.aiQueue.getJob(jobId);
     if (!job) {
       return { success: false, message: '任务不存在' };
+    }
+
+    // 登录隔离：job.data 含 prompt/剧本等业务数据，仅属主可查
+    //（旧 job 无 memberId 字段时放行，与 queue-status.controller.assertJobOwnership 同口径）
+    const jobMemberId = (job.data as Record<string, any> | undefined)?.memberId;
+    if (jobMemberId !== undefined && Number(jobMemberId) !== Number(memberId)) {
+      throw new ForbiddenException('无权访问该任务');
     }
 
     const state = await job.getState();
@@ -837,7 +830,8 @@ export class ScriptsController {
       const modelId = body.model || this.getDefaultTextModelId();
       const baseUrl = this.modelMetadataService.getBaseUrl(modelId);
       const apiKeyEnv = this.modelMetadataService.getApiKeyEnv(modelId);
-      const apiKey = process.env[apiKeyEnv] || '';
+      // SaaS 模式感知:有会员上下文时展示该会员自备 Key 的脱敏结果,无上下文回退 env
+      const apiKey = getMemberEnvValue(apiKeyEnv);
 
       // 构建 system prompt —— **必须与真实生成同源**（2026-11-07）：
       // 此前这里手写了一段简版提示词，与真实解析所用的 SCRIPT_PARSING.md 模板
@@ -1859,10 +1853,54 @@ export class ScriptsController {
     console.log('[API] GET /api/creator/script/agent-types - 获取电影风格列表');
 
     const agentTypes = this.getAgentTypesFromCache();
+    // 画风素材子分类（头像/形象照多视图/场景/道具）及其独立系统提示词
+    const artStyleCategories = this.stylePreset.getArtStyleCategories();
 
     return {
       success: true,
-      data: { items: agentTypes },
+      data: { items: agentTypes, artStyleCategories },
+    };
+  }
+
+  /**
+   * 按素材子分类派生画风的系统提示词（4 组互不干扰的独立提示词）。
+   *
+   * 用途：画风只有一段通用风格词，丢给头像/形象照多视图/场景/道具四条链路时
+   * 四类图各丢一块。本端点按子分类各派一段系统提示词：
+   * - avatar   头像：画风相关的头饰、耳饰、帽冠
+   * - portrait 形象照多视图：符合年代的服饰、鞋履、手上的饰物
+   * - scene    场景：符合年代的建筑、室内装饰、家具
+   * - prop     道具：符合年代的产物
+   *
+   * 前端与 pilot-auto-run skill 共用此端点（派生逻辑单源在后端，避免两端各写一份漂移）。
+   */
+  @Get('art-style-hints')
+  @ApiOperation({
+    summary: '获取画风按素材子分类的系统提示词',
+    description:
+      '按 agentType + artStyle 派生 4 组互不干扰的画风系统提示词（avatar/portrait/scene/prop）',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '成功获取画风子分类系统提示词',
+    type: ArtStyleHintsResponse,
+  })
+  async getArtStyleHints(
+    @Query('agentType') agentType?: string,
+    @Query('artStyle') artStyle?: string,
+  ): Promise<ArtStyleHintsResponse> {
+    console.log(
+      `[API] GET /api/creator/script/art-style-hints - agentType: ${agentType || '(无)'}, artStyle: ${artStyle || '(无)'}`,
+    );
+
+    const hints = this.stylePreset.resolveArtStyleSystemPrompts(
+      agentType,
+      artStyle,
+    );
+
+    return {
+      success: true,
+      data: hints,
     };
   }
 
@@ -1925,3 +1963,25 @@ export class ScriptsController {
     };
   }
 }
+
+
+/**
+ * agent-types.json 读取失败时的兜底数据。
+ *
+ * ⚠️ 必须是**全部 11 个一级分类**（不能只给两项）：step1 的电影风格/子风格/画风
+ * 选择器都靠这份数据渲染，残缺数组会让用户看到「只剩两个风格」的诡异界面，
+ * 且因为进程内缓存，不重启后端就一直错着（2026-11-23 用户实测）。
+ */
+const AGENT_TYPES_FALLBACK: any[] = [
+  { id: 'realism', name: '写实主义', icon: '📷', description: '贴近现实生活，真实细腻的叙事风格', promptHint: '写实风格，真实感强，细腻描写日常生活细节', subStyles: [], artStyles: [] },
+  { id: 'naturalism', name: '自然主义', icon: '🌿', description: '人与自然的关系，强调环境对人的塑造', promptHint: '自然主义风格，注重环境描写，客观呈现现实', subStyles: [], artStyles: [] },
+  { id: 'romanticism', name: '浪漫主义', icon: '💕', description: '强调情感与想象，追求理想化的美感', promptHint: '浪漫主义风格，情感充沛，理想化的情感表达', subStyles: [], artStyles: [] },
+  { id: 'surrealism', name: '超现实主义', icon: '🌀', description: '超越现实的想象，梦境般的视觉呈现', promptHint: '超现实风格，梦境逻辑，象征隐喻，打破常规叙事', subStyles: [], artStyles: [] },
+  { id: 'noir', name: '黑色电影', icon: '🎭', description: '阴暗风格，道德模糊，犯罪与阴谋交织', promptHint: '黑色电影风格，阴暗光影，高对比度，道德灰暗地带，都市罪恶', subStyles: [], artStyles: [] },
+  { id: 'sci_fi', name: '科幻风格', icon: '🛸', description: '未来科技与科幻想象', promptHint: '科幻风格，未来科技质感，冷调光影与金属材质', subStyles: [], artStyles: [] },
+  { id: 'thriller', name: '惊悚悬疑', icon: '🔦', description: '紧张压迫的悬疑氛围', promptHint: '惊悚悬疑风格，低调照明与压迫构图、不安感', subStyles: [], artStyles: [] },
+  { id: 'comedy', name: '喜剧风格', icon: '😄', description: '轻松诙谐的喜剧表达', promptHint: '喜剧风格，明亮饱和的色彩，夸张而有趣', subStyles: [], artStyles: [] },
+  { id: 'historical', name: '历史风格', icon: '🏯', description: '历史年代与考据质感', promptHint: '历史风格，年代考据，服饰与建筑形制严谨', subStyles: [], artStyles: [] },
+  { id: 'anime', name: '动漫风格', icon: '✨', description: '动漫与二次元的视觉语言', promptHint: '动漫风格，明亮色彩，线条与色块的渲染语言', subStyles: [], artStyles: [] },
+  { id: 'anthropomorphic', name: '动物拟人', icon: '🦊', description: '动物角色的拟人化表达', promptHint: '动物拟人风格，拟人化造型与物种特征结合', subStyles: [], artStyles: [] },
+];

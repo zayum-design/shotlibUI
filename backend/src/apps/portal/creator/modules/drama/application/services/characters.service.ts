@@ -23,6 +23,14 @@ import {
   ImageProcessingRequest,
   ImageGenerationRequest,
 } from '@/shared/processing/dto/image-processing.dto';
+import {
+  DEFAULT_IMAGE_LONG_SIDE,
+  deriveImageDimensions,
+  imageResolutionLongSide,
+} from '@/shared/processing/image/image-resolution';
+
+/** 头像的固定画面比例（1:1）：头像链路的所有入口（单个 / 批量 / 年龄变体）统一 */
+export const AVATAR_ASPECT_RATIO = '1:1';
 
 function loadPrompts(): Record<string, string> {
   // 优先加载 workflow 目录下的提示词，不存在则回退到 instant 目录
@@ -377,11 +385,36 @@ export class CharactersService {
       .join('，');
   }
 
+  /**
+   * 画风片段（拼在**用户描述之后、硬约束尾注之前**，末位权重最高）。
+   *
+   * 返回**纯文本**（不带前导分隔符）——分隔符统一由 joinPromptParts 负责。
+   * 旧实现返回 `，${hint}（…）`，而 joinPromptParts 只剥尾部标点、不剥前导逗号，
+   * 于是每条角色图 prompt 的画风段前恒有一个多余的逗号（`，，风格片段`）。
+   * 本次在同一行插入子分类系统提示词段，顺手把这处分隔符瑕疵修掉（语义零变化）。
+   */
   private buildStyleHintFragment(styleHint?: string): string {
     const hint = sanitizeUserPrompt(styleHint, '画风提示词');
     return hint
-      ? `，${hint}（本句的渲染方式为准，与前文的渲染风格措辞冲突时以本句为准）`
+      ? `${hint}（本句的渲染方式为准，与前文的渲染风格措辞冲突时以本句为准）`
       : '';
+  }
+
+  /**
+   * 画风素材子分类系统提示词片段（拼在**用户描述之后、画风片段之前**）。
+   *
+   * 与 styleHint 分工：
+   * - styleHint = 画风**通用**风格词（单画风语义），参与 detectRenderKind 的
+   *   渲染方式判定，且是末位权威风格锚；
+   * - styleSystemPrompt = 画风在该**素材子分类**上的着重点与硬约束
+   *   （头像→头饰耳饰帽冠／形象照多视图→年代服饰鞋履手上饰物／
+   *   场景→年代建筑室内装饰家具／道具→年代产物），不参与渲染方式判定。
+   *
+   * 空串时返回空串，joinPromptParts 会过滤掉 ⇒ 提示词逐字节不变。
+   */
+  private buildStyleSystemFragment(styleSystemPrompt?: string): string {
+    const text = sanitizeUserPrompt(styleSystemPrompt, '画风子分类系统提示词');
+    return text || '';
   }
 
   /**
@@ -538,6 +571,11 @@ export class CharactersService {
     negativePrompt: string;
     referenceImages?: string[];
     aspectRatio?: string;
+    /** 按交付档位派生的宽高（给厂商层当尺寸信号） */
+    width: number;
+    height: number;
+    /** 交付分辨率档位（业务语义 2k/4k） */
+    resolution?: string;
   } {
     const modelId = body.model || this.getDefaultImageModelId();
     // 渲染风格判定一次算好:模板段选择与写实锚点剥离共用同一信号
@@ -570,6 +608,10 @@ export class CharactersService {
     // 组装顺序:模板 → 用户描述 → 参考图说明+无脸+构图硬约束尾注(末尾权重最高)
     // 动漫项目(2D/3D)剥离存量写实锚点(旧解析写死的"写实摄影质感"尾缀与动漫模板直接冲突)
     const styleFragment = this.buildStyleHintFragment(body.styleHint);
+    // 画风素材子分类系统提示词（头像/形象照多视图/场景/道具 各有独立的一段）
+    const styleSystemFragment = this.buildStyleSystemFragment(
+      body.styleSystemPrompt,
+    );
     // 有画风锚点时：剥离描述末尾的风格尾缀（它是上一次画风的产物，见 stripStyleTail）
     const rawImagePrompt = styleFragment
       ? this.stripStyleTail(sanitizeUserPrompt(body.imagePrompt, '全身照提示词'))
@@ -580,6 +622,7 @@ export class CharactersService {
     const prompt = `${this.joinPromptParts(
       basePrompt,
       userImagePrompt,
+      styleSystemFragment,
       styleFragment,
     )}${note}`;
     return {
@@ -589,7 +632,28 @@ export class CharactersService {
         'blurry, low quality, deformed, ugly, extra limbs, dislocated, cropped, partial body, close-up, portrait, different outfit, inconsistent character, airbrushed skin, plastic skin, over-beautified, over-sharpened',
       referenceImages,
       aspectRatio: body.aspectRatio,
+      // 尺寸信号：档位派生的宽高 + 档位本身。
+      // ⚠️ 不下发的话，厂商层拿不到任何尺寸信号：
+      //   - ComfyUI：没有显式宽高 ⇒ 走画幅基准表的 540p 档（960×544）
+      //     ⇒ 实测多视图只出 980px（选了 4K 也形同虚设）
+      //   - 火山等「按像素选档」的厂商：没有宽高 ⇒ 只能按默认 1:1 选档 ⇒ 比例也错
+      ...this.deriveTierSize(body.aspectRatio, body.resolution),
     };
+  }
+
+  /**
+   * 档位 → 宽高（业务层唯一的尺寸派生口径）
+   * 未传档位 ⇒ 历史口径（长边 2048）
+   */
+  private deriveTierSize(
+    aspectRatio?: string,
+    resolution?: string,
+  ): { width: number; height: number; resolution?: string } {
+    const ratio = aspectRatio || '16:9';
+    const longSide =
+      imageResolutionLongSide(resolution) ?? DEFAULT_IMAGE_LONG_SIDE;
+    const { width, height } = deriveImageDimensions(ratio, longSide);
+    return { width, height, resolution };
   }
 
   /** 重生成单张全身照/形象照规格 */
@@ -597,6 +661,11 @@ export class CharactersService {
     prompt: string;
     negativePrompt: string;
     aspectRatio?: string;
+    /** 按交付档位派生的宽高（给厂商层当尺寸信号） */
+    width: number;
+    height: number;
+    /** 交付分辨率档位（业务语义 2k/4k） */
+    resolution?: string;
   } {
     const modelId = body.model || this.getDefaultImageModelId();
     // 渲染风格判定一次算好:模板段选择与写实锚点剥离共用同一信号
@@ -621,6 +690,10 @@ export class CharactersService {
     //   重生成链路此前**完全没有**画风锚（既没进渲染方式判定，也没进提示词片段）
     //   ⇒ 同一角色的「首次生成」是三渲二、「重新生成」出写实真人（一个角色两种画风）。
     const styleFragment = this.buildStyleHintFragment(body.styleHint);
+    // 画风素材子分类系统提示词（头像/形象照多视图/场景/道具 各有独立的一段）
+    const styleSystemFragment = this.buildStyleSystemFragment(
+      body.styleSystemPrompt,
+    );
     const rawUserImagePrompt = sanitizeUserPrompt(
       body.imagePrompt,
       '重新生成提示词',
@@ -644,6 +717,7 @@ export class CharactersService {
       basePrompt,
       safeGlobalPrompt,
       safeUserImagePrompt,
+      styleSystemFragment,
       styleFragment,
     ) + note;
     return {
@@ -652,6 +726,8 @@ export class CharactersService {
         loadNegativePrompts().regenerateView ||
         'blurry, low quality, deformed, ugly, extra limbs, dislocated, cropped, partial body, close-up, portrait, airbrushed skin, plastic skin, over-beautified, over-sharpened',
       aspectRatio: body.aspectRatio,
+      // 尺寸信号：与首次生成（多视图）同口径，否则重生成全身照也落到 540p 基准
+      ...this.deriveTierSize(body.aspectRatio, body.resolution),
     };
   }
 
@@ -663,24 +739,18 @@ export class CharactersService {
     aspectRatio: string;
     width: number;
     height: number;
+    /** 交付分辨率档位（业务语义）：厂商按各自能力声明出图，不支持的自动降级 */
+    resolution?: string;
   } {
     const aspectRatio = body.aspectRatio || '3:4';
 
-    // 计算图片尺寸（最长边 2048）
-    const MAX_SIDE = 2048;
-    const parts = aspectRatio.split(':').map(Number);
-    let width = MAX_SIDE;
-    let height = MAX_SIDE;
-    if (parts.length === 2 && !parts.some(isNaN) && parts.every((v) => v > 0)) {
-      const [w, h] = parts;
-      if (w >= h) {
-        width = MAX_SIDE;
-        height = Math.round(MAX_SIDE * (h / w));
-      } else {
-        height = MAX_SIDE;
-        width = Math.round(MAX_SIDE * (w / h));
-      }
-    }
+    // 图片尺寸：长边按**交付档位**取（4K → 4096），短边按比例派生。
+    // 未传档位时保持历史口径（长边 2048），非目标路径零改动。
+    // 厂商侧仍以 aspectRatio 为准解析实际 size；width/height 是给「按像素选档」的
+    // 厂商（火山 seedream 等）用的兜底信号，不支持的厂商在自己的适配器里降级。
+    const MAX_SIDE =
+      imageResolutionLongSide(body.resolution) ?? DEFAULT_IMAGE_LONG_SIDE;
+    const { width, height } = deriveImageDimensions(aspectRatio, MAX_SIDE);
 
     // 加载短剧角色形象图系统提示词
     // 按厂商标准化:无负面词通道的厂商(ComfyUI/阿里云部分变体)先剔除模板内嵌负面词行
@@ -711,6 +781,10 @@ export class CharactersService {
       this.modelMetadataService.getReferenceNoteStyle(portraitModelId),
     );
     const styleFragment = this.buildStyleHintFragment(body.styleHint);
+    // 画风素材子分类系统提示词（头像/形象照多视图/场景/道具 各有独立的一段）
+    const styleSystemFragment = this.buildStyleSystemFragment(
+      body.styleSystemPrompt,
+    );
     const userPortraitPrompt = sanitizeUserPrompt(
       body.portraitPrompt,
       '形象图提示词',
@@ -729,6 +803,7 @@ export class CharactersService {
     const prompt = `${this.joinPromptParts(
       systemPrompt,
       safeUserPortraitPrompt,
+      styleSystemFragment,
       styleFragment,
     )}${note}`;
 
@@ -739,6 +814,7 @@ export class CharactersService {
       aspectRatio,
       width,
       height,
+      resolution: body.resolution,
     };
   }
 
@@ -794,6 +870,10 @@ export class CharactersService {
       // 画风片段（纯风格词）：此前画风随 globalPrompt 被丢弃，头像只拿到通用模板段，
       // 出的是"通用模板质感"而非所选画风（2026-11-14 用户实测）
       const styleFragment = this.buildStyleHintFragment(body.styleHint);
+      // 画风素材子分类系统提示词（头像段：画风相关的头饰、耳饰、帽冠）
+      const styleSystemFragment = this.buildStyleSystemFragment(
+        body.styleSystemPrompt,
+      );
       // 有画风锚点时：剥离描述末尾的风格尾缀（它是上一次画风的产物，见 stripStyleTail）
       const avatarPromptBase = styleFragment
         ? this.stripStyleTail(avatarPrompt)
@@ -809,11 +889,16 @@ export class CharactersService {
       const finalPrompt = `${this.joinPromptParts(
         systemPrompt,
         effectiveAvatarPrompt,
+        styleSystemFragment,
         styleFragment,
       )}${priorityNote}`;
       console.log(
         `[CharactersService] 头像生成提示词: 模板=${kind === 'anime3d_cel' ? 'AVATAR_3D_CEL' : kind === 'anime3d' ? 'AVATAR_3D' : kind === 'anime2d' ? 'AVATAR_ANIME' : kind === 'painting' ? 'AVATAR_PAINTING' : 'AVATAR'} 画风片段=${styleFragment ? `${styleFragment.length}字` : '无'} prompt=${finalPrompt}`,
       );
+
+      // 长边按交付档位取（未传档位 ⇒ 历史口径 2048）
+      const longSide =
+        imageResolutionLongSide(body.resolution) ?? DEFAULT_IMAGE_LONG_SIDE;
 
       for (let i = 0; i < 1; i++) {
         const request: ImageProcessingRequest = {
@@ -825,8 +910,16 @@ export class CharactersService {
             negativePrompt:
               loadNegativePrompts().avatar ||
               '模糊, 低质量, 变形, 丑陋, 侧面, 背影, 裁切, 遮挡, 暗光, 杂乱背景, 磨皮, 过度美颜, 塑料感皮肤, 过度锐化',
-            width: 2048,
-            height: 2048,
+            // 交付档位：厂商按各自 model.json 能力声明出图
+            // （支持 4K 的出 4K，不支持的自动降级到自身最高档）；
+            // 未传档位时按历史口径出 2048²（非目标路径零改动）
+            resolution: body.resolution,
+            // 头像恒为 1:1（正方形大头照）：显式声明比例。
+            // ⚠️ 不声明的话，厂商层在「清空宽高改走画幅基准表」的分支里会回落
+            //   默认 16:9 ⇒ 头像出成横图（批量 1:1 / 单个 16:9 的根因）。
+            aspectRatio: AVATAR_ASPECT_RATIO,
+            width: longSide,
+            height: longSide,
             numImages: 1,
             referenceImage: referenceAvatarUrl,
             parameters: {
@@ -900,6 +993,13 @@ export class CharactersService {
           prompt,
           negativePrompt: spec.negativePrompt,
           aspectRatio: spec.aspectRatio,
+          // 交付档位 + 按档位派生的宽高：⚠️ 必须一起下发，否则厂商层拿不到尺寸信号
+          //   - ComfyUI：没有显式宽高 ⇒ 走画幅基准表的 540p 档（960×544）
+          //     ⇒ 实测多视图只出 980px（4K 档形同虚设）
+          //   - 火山等「按像素选档」的厂商：没有宽高 ⇒ 只能按默认 1:1 选档 ⇒ 比例也错
+          resolution: spec.resolution,
+          width: spec.width,
+          height: spec.height,
           referenceImages: spec.referenceImages,
           numImages: 1,
           parameters: {
@@ -968,6 +1068,10 @@ export class CharactersService {
           prompt,
           negativePrompt: spec.negativePrompt,
           aspectRatio: spec.aspectRatio,
+          // 交付档位 + 按档位派生的宽高（与首次生成同口径，否则落到 540p 基准）
+          resolution: spec.resolution,
+          width: spec.width,
+          height: spec.height,
           numImages: 1,
           parameters: {
             steps: 30,
@@ -1084,6 +1188,9 @@ export class CharactersService {
           negativePrompt: spec.negativePrompt,
           // 比例语义透传（适配器优先用 aspectRatio，width/height 供旧厂商兼容）
           aspectRatio: spec.aspectRatio,
+          // 交付档位：厂商按各自 model.json 能力声明出图（支持 4K 的出 4K，
+          // 不支持的自动降级到自身最高档）
+          resolution: spec.resolution,
           width: spec.width,
           height: spec.height,
           referenceImages: spec.referenceImages,

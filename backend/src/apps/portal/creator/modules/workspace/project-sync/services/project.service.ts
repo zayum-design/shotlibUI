@@ -10,7 +10,6 @@ import { CreatorProjectEntity } from '../entities/creator-project.entity';
 import { CreatorProjectDataEntity } from '../entities/creator-project-data.entity';
 import { CreatorEpisodeEntity } from '../entities/creator-episode.entity';
 import { CreatorEpisodeDataEntity } from '../entities/creator-episode-data.entity';
-import { CreatorDramaEpisodeEntity } from '../entities/creator-drama-episode.entity';
 import { CreatorDramaEpisodeDataEntity } from '../entities/creator-drama-episode-data.entity';
 import { CreatorDramaAssetEntity } from '../entities/creator-drama-asset.entity';
 import { CreatorInstantProjectEntity } from '../entities/creator-instant-project.entity';
@@ -22,7 +21,7 @@ import {
   SaveProjectDataDto,
   GetProjectsQueryDto,
 } from '../dto/project-sync.dto';
-import { ProjectSyncCacheService } from '../project-sync.cache.service';
+import { ProjectSyncCacheService } from './project-sync.cache.service';
 import { EpisodeSyncHelperService } from './episode-sync-helper.service';
 import { InstantProjectService } from './instant-project.service';
 
@@ -41,8 +40,6 @@ export class ProjectService {
     private episodeRepo: Repository<CreatorEpisodeEntity>,
     @InjectRepository(CreatorEpisodeDataEntity)
     private episodeDataRepo: Repository<CreatorEpisodeDataEntity>,
-    @InjectRepository(CreatorDramaEpisodeEntity)
-    private dramaEpisodeRepo: Repository<CreatorDramaEpisodeEntity>,
     @InjectRepository(CreatorDramaEpisodeDataEntity)
     private dramaEpisodeDataRepo: Repository<CreatorDramaEpisodeDataEntity>,
     @InjectRepository(CreatorDramaAssetEntity)
@@ -104,8 +101,12 @@ export class ProjectService {
   /**
    * 批量统计项目资产数量（用于项目列表卡片展示）
    * 剧本模式：角色/场景来自 creator_drama_project_assets，片段来自
-   * creator_drama_episodes.scene_count 缓存，音频来自项目数据 data.audioAssets；
-   * 即时模式：角色/场景来自 creator_instant_assets。
+   * creator_drama_scenes 真实片段行数（数据库为唯一真相源，不信任
+   * creator_drama_episodes.scene_count 缓存列——该列曾被「先 update 再被
+   * 旧实体写回」的历史 bug 污染，缓存值与真实行数漂移），音频来自项目数据
+   * data.audioAssets；即时模式：角色/场景来自 creator_instant_assets。
+   * 项目归属查询带 withDeleted：回收站（软删）项目的资产行仍在库，
+   * 同样返回真实统计，卡片不再恒显「暂无资产」。
    */
   async getProjectsStats(
     memberId: number,
@@ -141,15 +142,17 @@ export class ProjectService {
     }
     if (ids.length === 0) return stats;
 
-    // 按项目表区分即时/剧本项目（仅统计本人项目）
+    // 按项目表区分即时/剧本项目（仅统计本人项目；withDeleted 让回收站软删项目同样出数）
     const [instantProjects, dramaProjects] = await Promise.all([
       this.instantProjectRepo.find({
         where: { id: In(ids), member_id: memberId },
         select: ['id'],
+        withDeleted: true,
       }),
       this.projectRepo.find({
         where: { id: In(ids), member_id: memberId },
-        select: ['id'],
+        select: ['id', 'category'],
+        withDeleted: true,
       }),
     ]);
     const instantIds = instantProjects.map((p) => p.id);
@@ -193,34 +196,48 @@ export class ProjectService {
         }
       }
 
-      // 剧本项目：片段数 = 各分集 scene_count 缓存之和
-      const segmentRows = await this.dramaEpisodeRepo
-        .createQueryBuilder('e')
-        .select('e.project_id', 'projectId')
-        .addSelect('COALESCE(SUM(e.scene_count), 0)', 'segmentCount')
-        .where('e.project_id IN (:...dramaIds)', { dramaIds })
-        .andWhere('e.member_id = :memberId', { memberId })
-        .groupBy('e.project_id')
+      // 剧本项目：片段数 = creator_drama_scenes 真实片段行数（按项目聚合）。
+      // 不再对分集 scene_count 缓存列求和：该列在历史版本中被「先 update 再被
+      // 内存旧实体 save 写回」的 bug 反复污染，与真实片段行数漂移
+      // （实测同一项目缓存 59 vs 真实 80、缓存 0 vs 真实 18），缓存不可信。
+      const segmentRows = await this.episodeRepo
+        .createQueryBuilder('s')
+        .select('s.project_id', 'projectId')
+        .addSelect('COUNT(*)', 'segmentCount')
+        .where('s.project_id IN (:...dramaIds)', { dramaIds })
+        .andWhere('s.member_id = :memberId', { memberId })
+        .groupBy('s.project_id')
         .getRawMany<{ projectId: string; segmentCount: string }>();
       for (const row of segmentRows) {
         const entry = stats[row.projectId];
         if (entry) entry.segmentCount = Number(row.segmentCount);
       }
 
-      // 剧本项目：音频数 = 项目数据 data.audioAssets 长度
-      const dataRows = await this.projectDataRepo.find({
-        where: {
-          project_id: In(dramaIds),
-          member_id: memberId,
-          category: 'drama',
-        },
-        select: ['project_id', 'data'],
-      });
-      for (const row of dataRows) {
-        const entry = stats[row.project_id];
-        const audioAssets = row.data?.audioAssets;
-        if (entry && Array.isArray(audioAssets)) {
-          entry.audioCount = audioAssets.length;
+      // 剧本项目：音频数 = 项目数据 data.audioAssets 长度。
+      // project_data.category 与项目主表 category 一致（创建/保存时同值写入），
+      // 不能写死 'drama'——creative 项目的 audioAssets 存在 category='creative'
+      // 的行里，写死会让创意视频项目音频统计恒为 0。按项目 category 分桶查询。
+      const dramaIdsByCategory = new Map<string, string[]>();
+      for (const p of dramaProjects) {
+        const list = dramaIdsByCategory.get(p.category) || [];
+        list.push(p.id);
+        dramaIdsByCategory.set(p.category, list);
+      }
+      for (const [projectCategory, categoryIds] of dramaIdsByCategory) {
+        const dataRows = await this.projectDataRepo.find({
+          where: {
+            project_id: In(categoryIds),
+            member_id: memberId,
+            category: projectCategory,
+          },
+          select: ['project_id', 'data'],
+        });
+        for (const row of dataRows) {
+          const entry = stats[row.project_id];
+          const audioAssets = row.data?.audioAssets;
+          if (entry && Array.isArray(audioAssets)) {
+            entry.audioCount = audioAssets.length;
+          }
         }
       }
     }
@@ -239,6 +256,14 @@ export class ProjectService {
     if (resolved.project.member_id !== memberId) {
       throw new ForbiddenException('无权操作此项目');
     }
+  }
+
+  /** 供创作锁等外部模块复用同一套项目归属校验口径 */
+  async assertProjectOwned(
+    memberId: number,
+    projectId: string,
+  ): Promise<void> {
+    await this.verifyProjectOwnership(memberId, projectId);
   }
 
   // ========== Projects CRUD ==========
@@ -482,6 +507,42 @@ export class ProjectService {
     await this.cacheService.invalidateProjectList(memberId);
     await this.cacheService.invalidateProjectData(projectId);
     await this.cacheService.invalidateSnapshotList(projectId);
+  }
+
+  /**
+   * 删除会员场景（2026-11-26）：硬删除该会员名下**全部**项目及关联数据（含回收站）。
+   *
+   * 供 AuthModule.deleteMember 调用（ProjectSyncModule 已 export Facade，无循环依赖）。
+   * 逐项目复用既有 purge 事务（drama 级联 8 表 / instant 级联 7 表），不重建清理逻辑。
+   * 不含账号维度数据（llm_tasks 无项目行 / 会员环境配置 / 偏好 / 账号行本身），
+   * 由调用方清理。失败即抛：已删除的项目保持已删，调用方可据此向超管报告进度。
+   */
+  async purgeAllMemberProjects(
+    memberId: number,
+  ): Promise<{ drama: number; instant: number }> {
+    // 含回收站（软删行也一并物理清除，不留孤儿）
+    const dramaProjects = await this.projectRepo.find({
+      where: { member_id: memberId },
+      withDeleted: true,
+      select: ['id'],
+    });
+    const instantProjects = await this.instantProjectRepo.find({
+      where: { member_id: memberId },
+      withDeleted: true,
+      select: ['id'],
+    });
+
+    for (const project of dramaProjects) {
+      await this.purgeDramaProject(project.id);
+      await this.cacheService.invalidateProjectList(memberId);
+      await this.cacheService.invalidateProjectData(project.id);
+      await this.cacheService.invalidateSnapshotList(project.id);
+    }
+    for (const project of instantProjects) {
+      await this.instantProjectService.purgeProject(memberId, project.id);
+    }
+
+    return { drama: dramaProjects.length, instant: instantProjects.length };
   }
 
   /**

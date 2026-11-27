@@ -53,6 +53,17 @@ export class ImageGenerationRequest {
   @IsOptional()
   aspectRatio?: string;
 
+  @ApiPropertyOptional({
+    description:
+      '交付分辨率档位（业务语义，如 1k/2k/4k）。厂商按各自 model.json 的能力声明' +
+      '（supports.max_resolution / supports.resolutions）出图：支持 4K 的出 4K，' +
+      '不支持的在厂商层自动降级到自身最高档。不传则走厂商默认档',
+    example: '4k',
+  })
+  @IsString()
+  @IsOptional()
+  resolution?: string;
+
   @ApiPropertyOptional({ description: '生成数量', example: 1 })
   @IsNumber()
   @IsOptional()

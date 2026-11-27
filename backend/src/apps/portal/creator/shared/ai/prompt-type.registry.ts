@@ -214,6 +214,9 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
   'drama/video-negatives': {
     description: '视频生成禁止项（追加到视频提示词末尾）',
   },
+  'drama/video-audio-directive': {
+    description: '视频音频业务口径（仅追加到 H3 Context-IR 出口，不进 IR 输入）',
+  },
 
   // ============ drama / instant ============
   'drama/scene-shots-generation': {
@@ -231,6 +234,19 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
   'music/lyrics-generation': {
     description: '音乐歌词生成',
     requiredVars: ['prompt', 'style', 'mood'],
+  },
+  'music/minimax-music-prompts': {
+    description:
+      'MiniMax Music 3 音乐提示词生成（结构化 caption：Global Metadata/Mood/Instruments/Vocals/Production）',
+    requiredVars: [
+      'creationMode',
+      'genre',
+      'agentType',
+      'subStyle',
+      'artStyle',
+      'summary',
+      'types',
+    ],
   },
   'music/drama-music-prompts': {
     description:

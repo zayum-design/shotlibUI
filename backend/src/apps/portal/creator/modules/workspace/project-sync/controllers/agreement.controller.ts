@@ -12,7 +12,7 @@ import {
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { CurrentUser } from '@core/common/decorators/current-user.decorator';
-import { ProjectSyncService } from '../project-sync.service';
+import { ProjectSyncService } from '../services/project-sync.service';
 
 @ApiTags('agreements')
 @ApiBearerAuth()

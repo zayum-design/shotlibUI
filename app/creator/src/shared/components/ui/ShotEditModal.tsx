@@ -5,7 +5,7 @@ import type { Character, Scene, Shot, ShotReferenceAsset, CameraMovement, ShotTy
 import { CAMERA_MOVEMENTS, SHOT_TYPES, CAMERA_ANGLES, LIGHTING_TYPES, MOOD_TYPES } from '../../types';
 import { generateShotPrompt, generateShotPromptPreview } from '@/modules/create/drama/workflow/utils/workflowUtils';
 import { ReferenceThumbnails } from '@/modules/create/generate/components/ReferenceThumbnails';
-import { removeRefTagByUrl } from '@/modules/create/generate/refTagUtils';
+import { removeRefTagByUrl } from '@/modules/create/generate/utils/refTagUtils';
 import { AvatarUploadDialog } from './AvatarUploadDialog';
 import { ImagePreview } from './ImagePreview';
 import { uploadFile } from '@/shared/utils/upload';

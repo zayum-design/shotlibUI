@@ -1,0 +1,56 @@
+{
+  "load_image": {
+    "class_type": "LoadImageOutput",
+    "inputs": {
+      "image": "__OUTPUT_IMAGE_1__"
+    }
+  },
+  "relayvsr_model": {
+    "class_type": "RelayVSRModelLoader",
+    "inputs": {
+      "bundle": "RelayVSR_X2",
+      "dtype": "bf16",
+      "offload": false,
+      "path": ""
+    }
+  },
+  "relayvsr_upscale": {
+    "class_type": "RelayVSRUpscale",
+    "inputs": {
+      "model": [
+        "relayvsr_model",
+        0
+      ],
+      "images": [
+        "load_image",
+        0
+      ],
+      "sr_ratio": 2,
+      "chunk_len": 16,
+      "seed": "__SEED__"
+    }
+  },
+  "scale": {
+    "class_type": "ImageScale",
+    "inputs": {
+      "image": [
+        "relayvsr_upscale",
+        0
+      ],
+      "upscale_method": "lanczos",
+      "width": "__UPSCALE_WIDTH__",
+      "height": "__UPSCALE_HEIGHT__",
+      "crop": "disabled"
+    }
+  },
+  "save": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "scale",
+        0
+      ],
+      "filename_prefix": "shotlib/upscaled_4k"
+    }
+  }
+}

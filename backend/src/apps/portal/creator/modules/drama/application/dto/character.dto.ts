@@ -60,6 +60,21 @@ export class GenerateAvatarRequest {
   styleHint?: string;
 
   @ApiProperty({
+    example: '头像子类的画风落地要求：画面只呈现头部与肩颈的正面特写，纯白或纯浅灰无缝背景…',
+    description:
+      '画风素材子分类系统提示词（由后端 GET /api/creator/script/art-style-hints 派生，' +
+      '头像/形象照多视图/场景/道具 四段互不干扰，各有各的着重点）。' +
+      '与 styleHint 分开传：styleHint 是画风通用风格词，且参与渲染方式判定' +
+      '（detectRenderKind），必须保持"单画风"语义；styleSystemPrompt 只承载' +
+      '该素材子分类的着重点与硬约束，不参与判定。' +
+      '不传时后端提示词逐字节不变（joinPromptParts 过滤空段）',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  styleSystemPrompt?: string;
+
+  @ApiProperty({
     example: '年轻女性，长发，穿着白色连衣裙，站在花园里',
     description: '全身照生成提示词',
     required: false,
@@ -87,6 +102,17 @@ export class GenerateAvatarRequest {
   @IsString()
   @IsOptional()
   aspectRatio?: string;
+
+  @ApiProperty({
+    example: '4k',
+    description:
+      '交付分辨率档位（业务语义 1k/2k/4k）。厂商按各自 model.json 的能力声明出图：' +
+      '支持 4K 的出 4K，不支持的自动降级到自身最高档。不传则走厂商默认档',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  resolution?: string;
 
   @ApiProperty({
     example: false,
@@ -228,6 +254,21 @@ export class GenerateViewsRequest {
   styleHint?: string;
 
   @ApiProperty({
+    example: '头像子类的画风落地要求：画面只呈现头部与肩颈的正面特写，纯白或纯浅灰无缝背景…',
+    description:
+      '画风素材子分类系统提示词（由后端 GET /api/creator/script/art-style-hints 派生，' +
+      '头像/形象照多视图/场景/道具 四段互不干扰，各有各的着重点）。' +
+      '与 styleHint 分开传：styleHint 是画风通用风格词，且参与渲染方式判定' +
+      '（detectRenderKind），必须保持"单画风"语义；styleSystemPrompt 只承载' +
+      '该素材子分类的着重点与硬约束，不参与判定。' +
+      '不传时后端提示词逐字节不变（joinPromptParts 过滤空段）',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  styleSystemPrompt?: string;
+
+  @ApiProperty({
     example: '年轻女性，长发，穿着白色连衣裙，站在花园里',
     description: '全身照生成提示词',
     required: false,
@@ -255,6 +296,10 @@ export class GenerateViewsRequest {
   @IsString()
   @IsOptional()
   aspectRatio?: string;
+  /** 交付分辨率档位（业务语义 2k/4k）：厂商按能力声明出图，不支持的自动降级 */
+  @IsString()
+  @IsOptional()
+  resolution?: string;
 
   @ApiProperty({
     example: false,
@@ -370,6 +415,21 @@ export class RegenerateViewRequest {
   @IsOptional()
   styleHint?: string;
 
+  @ApiProperty({
+    example: '形象照与多视图子类的画风落地要求：画面为纯白背景的人物全身设定图…',
+    description:
+      '画风素材子分类系统提示词（由后端 GET /api/creator/script/art-style-hints 派生，' +
+      '头像/形象照多视图/场景/道具 四段互不干扰，各有各的着重点）。' +
+      '与 styleHint 分开传：styleHint 是画风通用风格词，且参与渲染方式判定' +
+      '（detectRenderKind），必须保持"单画风"语义；styleSystemPrompt 只承载' +
+      '该素材子分类的着重点与硬约束，不参与判定。' +
+      '不传时后端提示词逐字节不变（joinPromptParts 过滤空段）',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  styleSystemPrompt?: string;
+
   @ApiProperty({ example: 2560, description: '图片宽度', required: false })
   @IsNumber()
   @IsOptional()
@@ -389,6 +449,10 @@ export class RegenerateViewRequest {
   @IsString()
   @IsOptional()
   aspectRatio?: string;
+  /** 交付分辨率档位（业务语义 2k/4k）：厂商按能力声明出图，不支持的自动降级 */
+  @IsString()
+  @IsOptional()
+  resolution?: string;
 
   @ApiProperty({
     example: false,
@@ -616,10 +680,36 @@ export class GenerateCharacterPortraitRequest {
   @IsOptional()
   styleHint?: string;
 
+  @ApiProperty({
+    example: '头像子类的画风落地要求：画面只呈现头部与肩颈的正面特写，纯白或纯浅灰无缝背景…',
+    description:
+      '画风素材子分类系统提示词（由后端 GET /api/creator/script/art-style-hints 派生，' +
+      '头像/形象照多视图/场景/道具 四段互不干扰，各有各的着重点）。' +
+      '与 styleHint 分开传：styleHint 是画风通用风格词，且参与渲染方式判定' +
+      '（detectRenderKind），必须保持"单画风"语义；styleSystemPrompt 只承载' +
+      '该素材子分类的着重点与硬约束，不参与判定。' +
+      '不传时后端提示词逐字节不变（joinPromptParts 过滤空段）',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  styleSystemPrompt?: string;
+
   @ApiProperty({ example: '3:4', description: '画面比例', required: false })
   @IsString()
   @IsOptional()
   aspectRatio?: string;
+
+  @ApiProperty({
+    example: '4k',
+    description:
+      '交付分辨率档位（业务语义 1k/2k/4k）。厂商按各自 model.json 的能力声明出图：' +
+      '支持 4K 的出 4K，不支持的自动降级到自身最高档。不传则走厂商默认档',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  resolution?: string;
 
   @ApiProperty({
     example: false,

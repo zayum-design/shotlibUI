@@ -6,7 +6,13 @@ import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { message } from '@/shared/utils/message';
 import type { Episode, ModelConfig } from '../../types';
-import { getVideoResolutionOptions } from '@/shared/utils/videoResolution';
+import {
+  getVideoResolutionOptions,
+  isKnownResolutionLevel,
+  resolutionDisplayLabel,
+  resolutionOptionLevel,
+  VIDEO_RESOLUTION_LEVELS,
+} from '@/shared/utils/videoResolution';
 import { parseVideoNamingFromUrl } from '@/modules/create/drama/workflow/stores/workflowStore.episode.video-naming';
 import { checkShotDialogueTiming, checkEpisodeDialogueCapacity, getEpisodeDialogueMaxChars } from '@/modules/create/drama/workflow/utils/dialogueTiming';
 
@@ -19,14 +25,26 @@ import { checkShotDialogueTiming, checkEpisodeDialogueCapacity, getEpisodeDialog
  * 是长边,按高度分档会把 480p 竖屏(高 864~960)错归到 720p/1080p。
  * 旧代码生成的 9:16 视频常是画幅表默认值 544×960,二维匹配下距 480×864 最近 → 480p,符合用户认知。
  */
-const RESOLUTION_LEVELS = [240, 480, 540, 720, 1080] as const;
+/**
+ * 档位层级集合 —— 必须与 `resolutionOptionLevel()` 的返回值域对齐
+ *
+ * 768 = H3 原生短边档(h3c 变体的 '768p'/'768P'，产物 1344×768)
+ * 1440 = MiniMax-H3 的 '2K' 档
+ * 2160 = 4K 交付档
+ * ⚠️ 新增层级时必须同步改 `shared/utils/videoResolution.ts` 的 resolutionOptionLevel，
+ * 否则该档位的 allowedLevels 会指向候选表里不存在的层级 → 候选池为空 → 徽标崩溃。
+ */
+const RESOLUTION_LEVELS = VIDEO_RESOLUTION_LEVELS;
 /** 与 backend comfyui-shared.ts 保持一致(厂商隔离:此处是 comfyui 厂商尺寸表的展示侧镜像) */
 const RESOLUTION_BASE: Record<number, readonly [number, number]> = {
   240: [416, 224],
   480: [832, 480],
   540: [960, 544],
   720: [1248, 704],
+  768: [1344, 768],
   1080: [1920, 1088],
+  1440: [2560, 1440],
+  2160: [3840, 2176],
 };
 const ASPECT_SIZES: readonly (readonly [number, number])[] = [
   [960, 544],   // 16:9
@@ -53,6 +71,25 @@ const H3_NATIVE_768: readonly (readonly [number, number])[] = [
   [1792, 768],
   [768, 1792],
 ];
+/**
+ * 4K 交付尺寸(ComfyUI 优化高清版的 4k 档:RelayVSR x2 后 Lanczos 归一到 4K 宽度)——
+ * 横屏归一到 3840 宽、竖屏归一到 2176 宽,非 16:9 画幅受像素量上限保护
+ * (防 4K 输出缓冲爆显存):
+ * 16:9 → 3840×2176、9:16 → 2176×3840、21:9 → 3840×1664、
+ * 4:3 → 3740×2794、3:4 → 2794×3740、1:1 → 3232×3232。
+ *
+ * 为什么必须单列(与 H3_NATIVE_768 同理):候选表里若没有真实产物尺寸,
+ * 4K 的 1:1 产物会被 ASPECT_SIZES 的「540 阶梯 ×4」候选(3328×3328)抢走
+ * → 徽标错标成 4K 之外的档位。
+ */
+const H3_NATIVE_1088_2X: readonly (readonly [number, number])[] = [
+  [3840, 2176],
+  [2176, 3840],
+  [3232, 3232],
+  [3740, 2794],
+  [2794, 3740],
+  [3840, 1664],
+];
 const snap32 = (n: number) => Math.max(32, Math.round(n / 32) * 32);
 
 /** 各档位全部候选尺寸(基准 + 横竖翻转 + 各画幅按 level/540 缩放),模块级构建一次 */
@@ -60,7 +97,12 @@ const RESOLUTION_CANDIDATES: readonly { level: number; w: number; h: number }[] 
   const list: { level: number; w: number; h: number }[] = [];
   for (const level of RESOLUTION_LEVELS) {
     const push = (w: number, h: number) => list.push({ level, w, h });
-    const [bw, bh] = RESOLUTION_BASE[level];
+    // ⚠️ 层级表与基准表必须同步:只往 VIDEO_RESOLUTION_LEVELS 加层级而漏加
+    // RESOLUTION_BASE 时,这里的解构会抛 TypeError —— 而本模块是**模块级**执行,
+    // 崩了就是整站白屏(不只这一张卡)。缺项就跳过该档。
+    const base = RESOLUTION_BASE[level];
+    if (!base) continue;
+    const [bw, bh] = base;
     push(bw, bh);
     push(bh, bw); // 竖屏翻转
     for (const [aw, ah] of ASPECT_SIZES) {
@@ -71,6 +113,10 @@ const RESOLUTION_CANDIDATES: readonly { level: number; w: number; h: number }[] 
     // H3 原生画布只在 720p 档出现(高清版的 720p 档 = 原生短边 768)
     if (level === 720) {
       for (const [w, h] of H3_NATIVE_768) push(w, h);
+    }
+    // 4K 档的真实交付尺寸(优化高清版 4k 档 = 原生短边 1088 画布 ×2)
+    if (level === 2160) {
+      for (const [w, h] of H3_NATIVE_1088_2X) push(w, h);
     }
   }
   return list;
@@ -87,15 +133,27 @@ function formatVideoResolutionLabel(width: number, height: number, allowedLevels
     (c) => (levels as readonly number[]).includes(c.level) && (portrait ? c.h > c.w : c.w >= c.h),
   );
   const candidates = pool.length > 0 ? pool : RESOLUTION_CANDIDATES.filter((c) => (levels as readonly number[]).includes(c.level));
-  let best = candidates[0];
+  // ⚠️ 底线兜底:levels 非空但候选表里一个都没有(档位未登记 / allowedLevels 指向了
+  // 候选表之外的层级)时,candidates 为空 → 下面 best.level 会抛 TypeError 把整张卡打白屏。
+  // 这里退化为「全量候选里最近邻」,再不行返回 '未知'。
+  const fallbackPool = candidates.length > 0
+    ? candidates
+    : RESOLUTION_CANDIDATES.filter((c) => (portrait ? c.h > c.w : c.w >= c.h));
+  const finalPool = fallbackPool.length > 0 ? fallbackPool : RESOLUTION_CANDIDATES;
+  if (!finalPool.length) return '未知';
+  let best = finalPool[0];
   let bestDist = Infinity;
-  for (const c of candidates) {
+  for (const c of finalPool) {
     const d = (c.w - width) ** 2 + (c.h - height) ** 2;
     if (d < bestDist) {
       bestDist = d;
       best = c;
     }
   }
+  // 4K(2160)/2K(1440)的通用写法是「4K」「2K」而不是「2160p」「1440p」
+  // —— 与分辨率下拉里的档位名保持同一套写法(下拉显示「2K」,徽标也显示「2K」)
+  if (best.level === 2160) return '4K';
+  if (best.level === 1440) return '2K';
   return `${best.level}p`;
 }
 
@@ -202,7 +260,9 @@ export const EpisodeCardVideoPanel: React.FC<EpisodeCardVideoPanelProps> = ({
   const storedVideoResolution = useMemo(() => {
     const item = allVideos[currentVideoIndex];
     if (!item) return undefined;
-    return item.resolution ?? parseVideoNamingFromUrl(item.url)?.resolution ?? episode.videoResolution ?? undefined;
+    const raw = item.resolution ?? parseVideoNamingFromUrl(item.url)?.resolution ?? episode.videoResolution ?? undefined;
+    // 展示口径统一（'4k' → '4K'），与下拉选项、像素反推的写法保持一致
+    return resolutionDisplayLabel(raw);
   }, [allVideos, currentVideoIndex, episode.videoResolution]);
 
   // <video> 元数据加载出的真实尺寸（与 URL 成对存放：切换视频时若新视频元数据
@@ -214,7 +274,12 @@ export const EpisodeCardVideoPanel: React.FC<EpisodeCardVideoPanelProps> = ({
   // 当前模型可选档位(如 ['480p','720p']):像素反推分辨率时只在可选档位内匹配,
   // 避免把旧代码产出的画幅表默认尺寸(544×960)标成用户从未选过的 540p
   const allowedResolutionLevels = useMemo(
-    () => resolutionOptions.map((o) => parseInt(o.value, 10)).filter((n) => Number.isFinite(n) && n > 0),
+    () =>
+      resolutionOptions
+        .map((o) => resolutionOptionLevel(o.value))
+        // 未在候选表层级集合里的档位(如图片链路的 '1k'/'2k')直接丢弃,
+        // 否则 allowedLevels 会指向不存在的层级 → 候选池为空 → 徽标函数崩溃
+        .filter((n) => Number.isFinite(n) && n > 0 && isKnownResolutionLevel(n)),
     [resolutionOptions],
   );
 

@@ -7,14 +7,17 @@ import {
   Body,
   Param,
   Query,
+  UseGuards,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { CurrentUser } from '@core/common/decorators/current-user.decorator';
-import { ProjectSyncService } from '../project-sync.service';
+import { ProjectEditLockGuard } from '../guards/project-edit-lock.guard';
+import { ProjectSyncService } from '../services/project-sync.service';
 
 @ApiTags('drama-episodes')
 @ApiBearerAuth()
 @Controller('api/creator')
+@UseGuards(ProjectEditLockGuard)
 export class DramaEpisodeController {
   constructor(private readonly projectSyncService: ProjectSyncService) {}
 

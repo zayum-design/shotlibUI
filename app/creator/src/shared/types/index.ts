@@ -66,6 +66,12 @@ export interface Scene {
   imageAssetIds?: string[]; // 场景图片资产ID数组（4个）
   resolvedImageUrls?: string[]; // 解析后的场景图片URL（运行时缓存，不持久化）
   imageUrls?: string[]; // 兼容旧数据：场景图片URLs
+  /**
+   * 哪些槽位是**多视角生成**产出的（槽位下标 = 视角下标：0 正面/1 左侧/2 右侧/3 背面）。
+   * 只有这里记录的槽位才显示视角标签 —— 上传/素材库追加的图片落在数组末尾，
+   * 与视角语义无关，若也按槽位下标标"左侧视角"就是误导。
+   */
+  imageViewSlots?: number[];
   isGenerating?: boolean;
   model: string;
   isNew?: boolean; // 相对于上一集是否为新增场景
@@ -223,6 +229,17 @@ export interface Episode {
   // - 'video' 参考视频：上一片段视频作为 reference_video（视频1）提交，视频延长接续
   // - 'first_frame' 首帧参考（默认）：不提交上一视频，改将已截取的上一视频尾帧作图1首帧参照（静态软锚点）
   derivativeRefMode?: 'video' | 'first_frame';
+  /**
+   * 「首帧进 IR」开关（2026-11-23）：IR 提示词优化详情弹窗里的 checkbox，默认关（缺省=基础态）。
+   *
+   * 打开后该片段的 IR 优化会把**首帧图**并入 IR 的参考图输入（衍生片段 = 上一片段视频尾帧，
+   * 作图1 并在提示词注入「首帧严格参考 [图1]」），IR 转写提示词时即可看见首帧并据此写衔接描述；
+   * 关闭时维持既有契约——首帧不进 IR，由 ComfyUI 适配器在 IR 返回后机械拼接引导语。
+   *
+   * 作用域：仅手动「重新 IR 优化」+ 单片段生成视频 + 单片段预热；
+   * **批量 IR 预热与批量生成视频不支持**（批量场景首帧是运行时产物，预热时还不存在，带上必失配 → IR 双跑计费）。
+   */
+  irIncludeFirstFrame?: boolean;
   // 衍生首帧的截帧来源视频 URL：上一视频重出后与新 URL 不一致 → 幂等检查判定失效并重截，
   // 防止拿旧视频尾帧锚定新视频画面（批量「包含已生成」前序重出场景）
   firstFrameSourceVideoUrl?: string;
@@ -300,6 +317,17 @@ export interface ShotReferenceAsset {
   assetId: string; // 附件 URL（!<ref> 标签、缩略图展示、按 URL 移除标签均依赖此字段）
   name?: string;
   assetKey?: string; // image_asset 行 UUID（合规检查结果持久化到该行 data；历史数据无此字段）
+  /**
+   * 是否是**道具伪资产**（2026-11-21）
+   *
+   * 道具与用户上传的附件在提示词里的身份规则不同：
+   * - 道具是**有名有姓的主体** → 标签里写道具名（模型要认出「结婚证」是什么）
+   * - 上传附件是**匿名的参考图** → 标签里写编号（图片2），模型按编号引用即可
+   *   （把文件名写进提示词会把「张三.jpg」这类内容带进模型上下文,既噪声又有合规风险）
+   *
+   * 仅前端使用（随分集 JSON 落库,后端无 DTO 校验该字段）。
+   */
+  isProp?: boolean;
 }
 
 // 分镜类型
@@ -496,6 +524,7 @@ export interface ModelConfig {
   recommended?: boolean; // 推荐模型（默认选中优先级：之前选中的 → 推荐的 → 列表第一个）
   reasoning?: boolean; // 深度思考模型（剧本生成走流式并展示思考过程）
   requestTimeoutMs?: number; // 单次请求最小时长预算（后端 model.json 变体级配置，慢速模型据此放宽前端超时）
+  outputTokenBudget?: number; // 单次调用的正文输出预算（后端 = maxOutputTokens - 推理缓冲）：片段生成据此决定每批拍数
 }
 
 // 无可用模型占位符
@@ -669,4 +698,18 @@ export interface MusicPromptProjectState {
   };
   /** 逐类提示词与已生成的音频 */
   items: MusicPromptItemRecord[];
+  /**
+   * 用户改写过的「用户提示词」（弹窗顶部文本框内容）
+   *
+   * 项目级持久化：刷新/切项目后恢复用户改写；
+   * 生成音乐提示词时作为 customPrompt 提交（不传则用后端模板渲染的默认内容）。
+   */
+  customPrompt?: string;
+  /**
+   * 归属项目 id
+   *
+   * 用于防串台：新建项目时若误沿用了上一个项目的本地残留，
+   * 弹窗恢复前校验项目 id，不匹配就不恢复。
+   */
+  projectId?: string;
 }

@@ -26,7 +26,8 @@
     "seed": true,
     "size_preset": false,
     "size_custom": true,
-    "max_resolution": "1024x1024"
+    "max_resolution": "1024x1024",
+    "resolutions": ["1k"]
    },
    "priceType": "free",
    "rpm": 30,
@@ -38,7 +39,18 @@
    "type": "image",
    "baseUrl": "",
    "workflow": "qwen-image-t2i",
-   "description": "自建服务器 Qwen-Image-2.1 GGUF 文生图,约 1~2 分钟/张",
+   "workflow_by_resolution": {
+    "4k": "comfyui-image-upscale-4k"
+   },
+   "canvas_by_resolution": {
+    "2k": {
+     "max_side": 2048
+    },
+    "4k": {
+     "max_side": 2048
+    }
+   },
+   "description": "自建服务器 Qwen-Image-2.1 GGUF 文生图,约 1~2 分钟/张。4K 档走**两段式**:第一段按 canvas_by_resolution 生成低清图(长边 2048),随后 /free 卸载生成权重,第二段用共享的 comfyui-image-upscale-4k 工作流(RelayVSR 2x + Lanczos 归一到长边 4096)。两段分开提交是因为 H3 生成权重与 RelayVSR 超分权重不能同驻显存(见 comfyui-test/relayvsr 官方对接文档)",
    "enabled": true,
    "async": false,
    "supports": {
@@ -48,7 +60,8 @@
     "seed": true,
     "size_preset": false,
     "size_custom": true,
-    "max_resolution": "2048x2048"
+    "max_resolution": "4096x4096",
+    "resolutions": ["1k", "2k", "4k"]
    },
    "priceType": "free",
    "rpm": 30,
@@ -60,7 +73,18 @@
    "type": "image",
    "baseUrl": "",
    "workflow": "qwen-image-edit",
-   "description": "以参考图为底按提示词编辑(上传图 → VAEEncode → denoise 0.85)",
+   "workflow_by_resolution": {
+    "4k": "comfyui-image-upscale-4k"
+   },
+   "canvas_by_resolution": {
+    "2k": {
+     "max_side": 2048
+    },
+    "4k": {
+     "max_side": 2048
+    }
+   },
+   "description": "以参考图为底按提示词编辑(上传图 → VAEEncode → denoise 0.85)。4K 档走**两段式**:第一段按 canvas_by_resolution 生成低清图(长边 2048),随后 /free 卸载生成权重,第二段用共享的 comfyui-image-upscale-4k 工作流(RelayVSR 2x + Lanczos 归一到长边 4096)。两段分开提交是因为 H3 生成权重与 RelayVSR 超分权重不能同驻显存",
    "enabled": true,
    "async": false,
    "supports": {
@@ -70,7 +94,8 @@
     "seed": true,
     "size_preset": false,
     "size_custom": true,
-    "max_resolution": "2048x2048"
+    "max_resolution": "4096x4096",
+    "resolutions": ["1k", "2k", "4k"]
    },
    "priceType": "free",
    "rpm": 30,
@@ -94,7 +119,8 @@
     "seed": true,
     "size_preset": false,
     "size_custom": true,
-    "max_resolution": "1024x1024"
+    "max_resolution": "1024x1024",
+    "resolutions": ["1k"]
    },
    "priceType": "free",
    "rpm": 30,
@@ -106,7 +132,18 @@
    "type": "image",
    "baseUrl": "",
    "workflow": "minimax-h3-image-t2i",
-   "description": "MiniMax-H3-Image(MiniMax H3 的图片分支,33.1B DiT,官方开源权重)。一个 checkpoint 同时覆盖文生图与以图编辑,蒸馏到 6 步采样、无 CFG(不传负向提示词,想避开的元素直接写进正向提示词)。画布按项目画幅派生、面积锁 4MP(官方按 ~4MP 面积调优,低于 4MP 效果差;官方可用范围 4~20MP)。服务器实测 4MP 冷启动约 15 分钟(大头是首次加载 12.55GB 权重),常驻后单张快很多。注意:本变体不接提示词扩写模型(提示词原样进模型,项目侧提示词本身已足够详细,也省掉 7.34GB 扩写模型的加载开销)",
+   "workflow_by_resolution": {
+    "4k": "comfyui-image-upscale-4k"
+   },
+   "canvas_by_resolution": {
+    "2k": {
+     "megapixels": 4
+    },
+    "4k": {
+     "megapixels": 4
+    }
+   },
+   "description": "MiniMax-H3-Image(MiniMax H3 的图片分支,33.1B DiT,官方开源权重)。一个 checkpoint 同时覆盖文生图与以图编辑,蒸馏到 6 步采样、无 CFG(不传负向提示词,想避开的元素直接写进正向提示词)。画布按项目画幅派生、面积锁 4MP(官方按 ~4MP 面积调优,低于 4MP 效果差;官方可用范围 4~20MP)。不声明 1k 档:1K 画布低于官方可用面积下限 4MP,不可交付。服务器实测 4MP 冷启动约 15 分钟(大头是首次加载 12.55GB 权重),常驻后单张快很多。注意:本变体不接提示词扩写模型(提示词原样进模型,项目侧提示词本身已足够详细,也省掉 7.34GB 扩写模型的加载开销)。4K 档走**两段式**:第一段按 4MP 生成低清图,随后 /free 卸载生成权重,第二段用共享的 comfyui-image-upscale-4k 工作流(RelayVSR 2x + Lanczos 归一到长边 4096)。两段分开提交是因为 H3 生成权重与 RelayVSR 超分权重不能同驻显存(H3 直出 4096 也会外推出训练分布,远景人脸糊)",
    "enabled": true,
    "async": false,
    "steps": 6,
@@ -118,7 +155,8 @@
     "seed": true,
     "size_preset": false,
     "size_custom": true,
-    "max_resolution": "2048x2048"
+    "max_resolution": "4096x4096",
+    "resolutions": ["2k", "4k"]
    },
    "priceType": "free",
    "rpm": 30,
@@ -130,7 +168,18 @@
    "type": "image",
    "baseUrl": "",
    "workflow": "minimax-h3-image-edit",
-   "description": "MiniMax-H3-Image 以图编辑(同一 checkpoint,不做 VAEEncode+denoise 那一套):参考图作为 <Picture 1> 送进条件节点,模型按提示词重绘该图,6 步采样、无 CFG。画布按项目画幅派生、面积锁 4MP。注意:官方模板是按参考图实际尺寸取画布,本变体按项目画幅取(扩图场景下项目画幅才是目标画布);参考图比例与项目画幅不一致时画面会被重构而非保真",
+   "workflow_by_resolution": {
+    "4k": "comfyui-image-upscale-4k"
+   },
+   "canvas_by_resolution": {
+    "2k": {
+     "megapixels": 4
+    },
+    "4k": {
+     "megapixels": 4
+    }
+   },
+   "description": "MiniMax-H3-Image 以图编辑(同一 checkpoint,不做 VAEEncode+denoise 那一套):参考图作为 <Picture 1> 送进条件节点,模型按提示词重绘该图,6 步采样、无 CFG。画布按项目画幅派生、面积锁 4MP。不声明 1k 档:1K 画布低于官方可用面积下限 4MP,不可交付。注意:官方模板是按参考图实际尺寸取画布,本变体按项目画幅取(扩图场景下项目画幅才是目标画布);参考图比例与项目画幅不一致时画面会被重构而非保真。4K 档走**两段式**:第一段按 4MP 生成低清图,随后 /free 卸载生成权重,第二段用共享的 comfyui-image-upscale-4k 工作流(RelayVSR 2x + Lanczos 归一到长边 4096)。两段分开提交是因为 H3 生成权重与 RelayVSR 超分权重不能同驻显存",
    "enabled": true,
    "async": false,
    "steps": 6,
@@ -142,7 +191,8 @@
     "seed": true,
     "size_preset": false,
     "size_custom": true,
-    "max_resolution": "2048x2048"
+    "max_resolution": "4096x4096",
+    "resolutions": ["2k", "4k"]
    },
    "priceType": "free",
    "rpm": 30,
@@ -482,6 +532,197 @@
    "concurrent_limit": 1
   },
   {
+   "id": "pika-h3-flex-r2v-sage",
+   "name": "[ShotLib]Pika H3 Flex 参考生视频 Sage加速版",
+   "type": "video",
+   "baseUrl": "",
+   "workflow": "pika-h3-flex-r2v",
+   "sage_accel": true,
+   "description": "SageAttention 加速版(标注型变体):工作流与标准版**逐字节相同**,加速来自 ComfyUI 进程级开关 --use-sage-attention(H3 的注意力在整块 DiT 内部,无法按请求切换,故本平台只能标注、不能代开)。需服务器已开启(sage-toggle.sh on,会重启 ComfyUI);未开启时出片与标准版完全一致(不报错、不降级)。已实测 sageattention 1.0.6 为纯 Triton 实现(零依赖、不需 nvcc),RTX 4090 实跑通过,余弦相似度 0.99991(逐像素与标准版有微小差异,属 int8 量化的固有误差,勿用于「同种子严格复现」场景)。加速比待生产空窗期 A/B:注意力部分实测 1.76x(L=16384),H3 整体预期 1.1~1.3x。⚠️ 画质风险(社区依据,务必知悉):H3 的 attention 在 sage 的 int8/FP8 内核下,超过一定 token 数会出现画面/音频噪声(ComfyUI #15263 / KJNodes #713 / Wan2GP #2178;日文社区实测阈值约 9 万 token、Blackwell 约 16 万),症状是后半段溶成褐色糊块、远景人脸糊成一片(特写因 LQ 信息足反而清晰)——遇到该症状请先关 sage 验证。本平台无法代开/关闭(进程级开关),未开启时出片与标准版完全一致",
+   "enabled": true,
+   "async": true,
+   "length_mode": "pika_flex",
+   "canvas": {
+    "short_edge_by_resolution": {
+     "720p": 768,
+     "1080p": 1088,
+     "480p": 480
+    }
+   },
+   "duration": {
+    "min": 5,
+    "max": 15,
+    "default": 5,
+    "allowAuto": false
+   },
+   "supports": {
+    "text_to_video": true,
+    "reference_image": true,
+    "reference_image_max_count": 9,
+    "reference_video": true,
+    "reference_video_max_count": 3,
+    "seed": true,
+    "size_preset": false,
+    "size_custom": true,
+    "max_resolution": "1920x1088",
+    "context_ir": true,
+    "resolutions": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "requires_compliance": false
+   },
+   "priceType": "free",
+   "concurrent_limit": 1
+  },
+  {
+   "id": "pika-h3-flex-r2v-4k",
+   "name": "[ShotLib]Pika H3 Flex 参考生视频 优化高清版(4K超分)",
+   "type": "video",
+   "baseUrl": "",
+   "workflow": "pika-h3-flex-r2v",
+   "workflow_by_resolution": {
+    "4k": "pika-h3-flex-r2v-4k"
+   },
+   "upscale_chunk_len": 30,
+   "description": "生成 + RelayVSR 视频超分两合一(Pika H3 Flex 底模):4k 档先按 1080p 档画布出低清(1920×1088),再由社区流式节点 RelayVSR x2 后用 Lanczos 归一到 4K 交付宽度(横屏 3840 / 竖屏 2176;4:3/1:1 等画幅受像素量上限保护,宽度略小于 3840 以免显存爆),音频逐比特保留、帧率与时序不变。超分参数按服务器实测最优取值:chunk_len 30(对齐模型参考帧间隔 15)/ chunk_overlap 4 / crf 16 / preset slow / 不分块。⚠️ 画质口径务必知悉:社区包 x2 属生成式超分,实测忠实度 0.77、细节保留 2.16 —— 约 23% 的细节是模型「编」出来的且每帧都不同,远景小脸可能糊/闪(特写不受影响);要绝对保真(细节不编造、远景脸不糊不闪)请改用「优化高清版 4K保真(RTX VSR)」变体。✅ 本链路用的是社区包(自带 torch SDPA),完全不受 sage 影响(原生 x4 节点会受 sage 污染 → 远景脸糊成一片)。720p/1080p 档与标准版同链路直出(不走超分,快)。注意:①4k 档显存需求大(4K 输出缓冲),OOM 时优先改用 RTX VSR 保真路线(不加载 RelayVSR 权重、无分块缓冲),或等队列空并 POST /free 后重试;②4k 档耗时约为标准版的 2~3 倍(生成 + 超分各一段);③服务器需装 Comfyui-Relay-VSR 社区包与 RelayVSR_X2 权重(bundle 名写死)",
+   "enabled": true,
+   "async": true,
+   "length_mode": "pika_flex",
+   "canvas": {
+    "short_edge_by_resolution": {
+     "720p": 768,
+     "1080p": 1088,
+     "480p": 480
+    }
+   },
+   "duration": {
+    "min": 5,
+    "max": 15,
+    "default": 5,
+    "allowAuto": false
+   },
+   "supports": {
+    "text_to_video": true,
+    "reference_image": true,
+    "reference_image_max_count": 9,
+    "reference_video": true,
+    "reference_video_max_count": 3,
+    "seed": true,
+    "size_preset": false,
+    "size_custom": true,
+    "max_resolution": "3840x2176",
+    "context_ir": true,
+    "resolutions": [
+     "720p",
+     "1080p",
+     "4k"
+    ],
+    "requires_compliance": false
+   },
+   "priceType": "free",
+   "concurrent_limit": 1,
+   "polling_timeout_ms": 28800000
+  },
+  {
+   "id": "pika-h3-flex-r2v-4k-sage",
+   "name": "[ShotLib]Pika H3 Flex 参考生视频 优化高清版 Sage加速(4K超分)",
+   "type": "video",
+   "baseUrl": "",
+   "workflow": "pika-h3-flex-r2v",
+   "workflow_by_resolution": {
+    "4k": "pika-h3-flex-r2v-4k"
+   },
+   "sage_accel": true,
+   "description": "4K 超分 + SageAttention 加速(标注型变体):4k 档先按 1080p 档画布出低清(1920×1088),再由社区流式节点 RelayVSR x2 后 Lanczos 归一到 4K 交付宽度(横屏 3840 / 竖屏 2176),音频逐比特保留、帧率与时序不变。加速来自 ComfyUI 进程级开关 --use-sage-attention(平台无法代开),需服务器已开启;未开启时出片与「优化高清版」完全一致。⚠️ 画质风险(社区依据):H3 的 attention 在 sage 的 int8/FP8 内核下,超过一定 token 数会出现画面/音频噪声(ComfyUI #15263 / KJNodes #713;日文社区实测阈值约 9 万 token),症状是后半段溶成褐色糊块、远景人脸糊成一片——遇到该症状请先关 sage 验证。✅ 超分段不受 sage 影响:本链路用的是社区包(自带 torch SDPA),原生 x4 节点才会被 sage 污染",
+   "enabled": true,
+   "async": true,
+   "length_mode": "pika_flex",
+   "canvas": {
+    "short_edge_by_resolution": {
+     "720p": 768,
+     "1080p": 1088,
+     "480p": 480
+    }
+   },
+   "duration": {
+    "min": 5,
+    "max": 15,
+    "default": 5,
+    "allowAuto": false
+   },
+   "supports": {
+    "text_to_video": true,
+    "reference_image": true,
+    "reference_image_max_count": 9,
+    "reference_video": true,
+    "reference_video_max_count": 3,
+    "seed": true,
+    "size_preset": false,
+    "size_custom": true,
+    "max_resolution": "3840x2176",
+    "context_ir": true,
+    "resolutions": [
+     "720p",
+     "1080p",
+     "4k"
+    ],
+    "requires_compliance": false
+   },
+   "priceType": "free",
+   "concurrent_limit": 1,
+   "polling_timeout_ms": 28800000
+  },
+  {
+   "id": "pika-h3-flex-r2v-4k-rt",
+   "name": "[ShotLib]Pika H3 Flex 参考生视频 优化高清版 4K保真(RTX VSR)",
+   "type": "video",
+   "baseUrl": "",
+   "workflow": "pika-h3-flex-r2v",
+   "workflow_by_resolution": {
+    "4k": "pika-h3-flex-r2v-4k-rt"
+   },
+   "description": "4K 交付 · RTX VSR 保真路线:生成段按 1080p 档画布出低清(1920×1088),再由 NVIDIA 官方 RTXVideoSuperResolution 节点(ComfyUI_Nvidia_VFX_Nodes)以「绝对尺寸」模式归一到 4K 交付尺寸(横 3840×2176 / 竖 2176×3840),音频逐比特保留、帧率与时序不变。与「优化高清版」(社区包 RelayVSR 路线)相反,本路线**只缩放、不生成新细节**:实测忠实度 0.98、细节保留 1.05、平坦区闪烁 0.0139(低于源片)→ 远景小脸**不会糊也不会闪**;代价是画面偏软(锐度最低,不追求「看起来更锐」)。取舍:远景小脸要稳(不糊不闪)选本路线;要锐度选社区包路线(但它会编造约 23% 的细节)。✅ 本路线不加载 RelayVSR 权重、无分块缓冲,显存/内存占用明显低于社区包路线(4K 档 OOM 时优先改用本路线);⚠️ 需服务器装官方包 ComfyUI_Nvidia_VFX_Nodes(节点缺失时后端会明确提示)。720p/1080p 档与标准版同链路直出(不走超分,快)",
+   "enabled": true,
+   "async": true,
+   "length_mode": "pika_flex",
+   "canvas": {
+    "short_edge_by_resolution": {
+     "720p": 768,
+     "1080p": 1088,
+     "480p": 480
+    }
+   },
+   "duration": {
+    "min": 5,
+    "max": 15,
+    "default": 5,
+    "allowAuto": false
+   },
+   "supports": {
+    "text_to_video": true,
+    "reference_image": true,
+    "reference_image_max_count": 9,
+    "reference_video": true,
+    "reference_video_max_count": 3,
+    "seed": true,
+    "size_preset": false,
+    "size_custom": true,
+    "max_resolution": "3840x2176",
+    "context_ir": true,
+    "resolutions": [
+     "720p",
+     "1080p",
+     "4k"
+    ],
+    "requires_compliance": false
+   },
+   "priceType": "free",
+   "concurrent_limit": 1,
+   "polling_timeout_ms": 28800000
+  },
+  {
    "id": "pika-h3-flex-fl2v",
    "name": "[ShotLib]Pika H3 Flex 首尾帧视频",
    "type": "video",
@@ -524,18 +765,61 @@
    "concurrent_limit": 1
   },
   {
+   "id": "pika-h3-flex-fl2v-sage",
+   "name": "[ShotLib]Pika H3 Flex 首尾帧视频 Sage加速版",
+   "type": "video",
+   "baseUrl": "",
+   "workflow": "pika-h3-flex-fl2v",
+   "sage_accel": true,
+   "description": "SageAttention 加速版(标注型变体):工作流与首尾帧标准版**逐字节相同**,加速来自 ComfyUI 进程级开关 --use-sage-attention(H3 的注意力在整块 DiT 内部,无法按请求切换,故本平台只能标注、不能代开)。需服务器已开启(sage-toggle.sh on,会重启 ComfyUI);未开启时出片与标准版完全一致(不报错、不降级)。已实测 sageattention 1.0.6 为纯 Triton 实现(零依赖、不需 nvcc),RTX 4090 实跑通过,余弦相似度 0.99991(逐像素与标准版有微小差异,属 int8 量化的固有误差,勿用于「同种子严格复现」场景)。加速比待生产空窗期 A/B:注意力部分实测 1.76x(L=16384),H3 整体预期 1.1~1.3x。⚠️ 画质风险(社区依据,务必知悉):H3 的 attention 在 sage 的 int8/FP8 内核下,超过一定 token 数会出现画面/音频噪声(ComfyUI #15263 / KJNodes #713 / Wan2GP #2178;日文社区实测阈值约 9 万 token、Blackwell 约 16 万),症状是后半段溶成褐色糊块、远景人脸糊成一片(特写因 LQ 信息足反而清晰)——遇到该症状请先关 sage 验证。本平台无法代开/关闭(进程级开关),未开启时出片与标准版完全一致",
+   "enabled": true,
+   "async": true,
+   "length_mode": "pika_flex",
+   "canvas": {
+    "short_edge_by_resolution": {
+     "720p": 768,
+     "1080p": 1088,
+     "480p": 480
+    }
+   },
+   "duration": {
+    "min": 5,
+    "max": 15,
+    "default": 5,
+    "allowAuto": false
+   },
+   "supports": {
+    "text_to_video": true,
+    "first_last_frame": true,
+    "reference_image": false,
+    "seed": true,
+    "size_preset": false,
+    "size_custom": true,
+    "max_resolution": "1920x1088",
+    "context_ir": true,
+    "resolutions": [
+     "480p",
+     "720p",
+     "1080p"
+    ],
+    "requires_compliance": false
+   },
+   "priceType": "free",
+   "concurrent_limit": 1
+  },
+  {
    "id": "ace-step-1.5-xl-sft",
    "name": "[ShotLib] ACE-Step 1.5 XL-SFT 音乐生成",
    "type": "music",
    "baseUrl": "",
    "workflow": "ace-step-1.5-xl-sft",
-   "description": "自建 ComfyUI 本地音乐模型(ACE-Step 1.5 XL-SFT,4B DiT):纯器乐影视配乐,约 60~120 秒/首。服务器需部署 diffusion_models/acestep_v1.5_xl_sft_bf16.safetensors 与 ace_1.5_vae.safetensors",
+   "description": "自建 ComfyUI 本地音乐模型(ACE-Step 1.5 XL-SFT,4B DiT)。官方基线: cfg=7 / steps=140 / temperature=0.85 / min_p=0（写死在官方工作流里，不接受覆盖）；bpm / keyscale / language 是模型输入，按请求值注入（未传时用下方声明的默认值 bpm=120 / keyscale=E minor / language=en）；时长 60s 起（60s 内音符会挤在一起显拖）。⚠️ 服务端需打 comfy/text_encoders/ace15.py 音质补丁，否则刺耳+尾音拖长",
    "enabled": true,
    "async": true,
    "duration": {
-    "min": 10,
+    "min": 30,
     "max": 240,
-    "default": 30,
+    "default": 60,
     "allowAuto": false
    },
    "supports": {
@@ -543,21 +827,43 @@
     "lyrics": true,
     "seed": true,
     "duration": true,
-    "bpm": true
+    "bpm": true,
+    "tags_guard": true
    },
    "priceType": "free",
    "concurrent_limit": 1,
    "recommended": true,
-   "audio_format": "mp3",
-   "audio_quality": "320k",
-   "sampler_cfg": 3.5,
-   "cfg_scale": 2.0,
-   "temperature": 0.65,
-   "min_p": 0.08,
-   "steps": 50,
-   "bpm": 90,
-   "keyscale": "C minor",
+   "audio_format": "flac",
+   "bpm": 120,
+   "keyscale": "E minor",
    "language": "en"
+  },
+  {
+   "id": "minimax-music3-t2m",
+   "name": "[ShotLib] MiniMax Music 3 音乐生成",
+   "type": "music",
+   "baseUrl": "",
+   "workflow": "minimax-music3-t2m",
+   "music_model": "minimax",
+   "description": "自建 ComfyUI 本地音乐模型(MiniMax Music 3,开放权重):结构化 caption 输入(流派/BPM/调性/情绪/配器/人声/制作),最长 5 分钟完整歌曲。服务器需部署 minimax_music3_dit_fp16 / minimax_music3_text_encoder_pruned_int8_convrot / minimax_music3_dav 三个模型",
+   "enabled": true,
+   "async": true,
+   "duration": {
+    "min": 10,
+    "max": 360,
+    "default": 60,
+    "allowAuto": false
+   },
+   "supports": {
+    "instrumental": true,
+    "lyrics": true,
+    "seed": true,
+    "duration": true,
+    "prompt_format": "caption"
+   },
+   "priceType": "free",
+   "concurrent_limit": 1,
+   "recommended": false
   }
  ]
 }

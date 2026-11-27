@@ -47,12 +47,15 @@ export default function StepEpisodes() {
       // 事件分桶（事件密度防火墙：防提前表演未来情节）
       const episodeOutline = buildEpisodeOutlineText(episodeOutlines, currentEpisodeNumber)
       // 分批（按剧本节拍切；场头部与形象照描述处理见 workflow/utils/episodeBatching）
-      const beatsPerBatch = pickBeatsPerBatch()
+      // 每批拍数按模型真实「正文预算」算（后端 /models 下发 outputTokenBudget，与 PC 同源）
+      const textModelBudget = models.text.find((m) => m.id === textModel)?.outputTokenBudget
+      const beatsPerBatch = pickBeatsPerBatch(textModelBudget)
       const batches = splitScriptByBeats(script, beatsPerBatch)
       console.log(
         '[pilot-step-11] 分批生成:',
         batches.length, '批 × ≤' + beatsPerBatch, '拍',
         '节拍', batches[0]?.from, '-', batches[batches.length - 1]?.to,
+        '| 模型', textModel, '正文预算', textModelBudget ?? '未知(按默认3拍)',
         '| 角色', filteredCharacters.length, '场景', filteredScenes.length, '道具', filteredProps.length,
       )
 

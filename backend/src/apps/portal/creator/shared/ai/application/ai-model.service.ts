@@ -70,6 +70,19 @@ import {
  */
 export const SCRIPT_PARSE_MAX_TOKENS = 20000;
 
+/**
+ * 片段生成的正文输出预算（token）契约上限（2026-11-25）。
+ *
+ * = 前端分批的最大批规模（MAX_BEATS_PER_BATCH=6 拍 × TOKENS_PER_BEAT=12000），
+ * 与 `app/creator/.../episodeBatching.ts` 同源。此前这里是 32000：3 拍正文
+ * 期望就要 36000，正文本体就已超预算，思考再叠加 ⇒ finish_reason=length 高发。
+ *
+ * 本值只是「正文期望」的请求上限；各适配器仍按 model.json 的
+ * `variant.maxOutputTokens` 二次封顶、为推理变体追加 `config.reasoningTokenBuffer`，
+ * 因此 32k/65k 的小上限模型会自动退化为其真实上限，不会越界。
+ */
+export const EPISODE_GENERATION_MAX_TOKENS = 72000;
+
 
 /**
  * 从片段文本(description + 分镜提示词)提取首个【场景:名称】标记的场景名,
@@ -1226,8 +1239,10 @@ export class AIModelService {
     try {
       const isVolcEngineModel =
         modelId.includes('volcengine') || modelId.includes('doubao');
-      // maxTokens 32000：与 generateEpisodes 对齐。推理模型的 reasoning 与 content 共享该额度，
-      // 「增加片段」类要求需输出完整新片段 JSON（含分镜/首尾帧），16000 会被 reasoning 耗尽导致 content 为空
+      // maxTokens 32000：本路径只做「片段提示词修改」（不重生成整集），与整集生成的
+      // EPISODE_GENERATION_MAX_TOKENS(72k) 预算相互独立。推理模型的 reasoning 与 content
+      // 共享该额度，「增加片段」类要求需输出完整新片段 JSON（含分镜/首尾帧），
+      // 16000 会被 reasoning 耗尽导致 content 为空
       const parameters: Record<string, any> = {
         temperature: 0.5,
         maxTokens: 32000,
@@ -1236,7 +1251,7 @@ export class AIModelService {
       if (!isVolcEngineModel) {
         parameters.responseFormat = { type: 'json_object' };
       }
-      // timeout 600s：与 generateEpisodes 一致，32000 maxTokens 非流式生成远超 adapter 默认 180s
+      // timeout 600s：32000 maxTokens 非流式生成远超 adapter 默认 180s
       const response = await this.modelSDK.process({
         modelId,
         taskType: 'text',
@@ -1417,11 +1432,12 @@ export class AIModelService {
       const systemPrompt = this.buildEpisodeGenerationPrompt(modelId, options);
 
       // 构建请求参数
-      // maxTokens 提升至 32000：长剧本（8-15 个片段节拍）的完整分镜 JSON（每 shot 含 prompt/referencePrompt/首尾帧/首尾帧视频提示词）
-      // 估算需 24000-40000 token，12000 会截断后半段 episode 与台词。各 adapter 会按模型实际上限自动兜底（如 deepseek 384K）。
+      // 正文预算 = EPISODE_GENERATION_MAX_TOKENS（72k，= 6 拍 × 12k）。
+      // 旧值 32000 低于「3 拍 ≈ 36k 正文」的期望值，正文本体就会撞上限；
+      // 各 adapter 仍会按模型 maxOutputTokens 封顶并追加推理缓冲，小上限模型自动退化。
       const parameters: Record<string, any> = {
         temperature: 0.7,
-        maxTokens: 32000,
+        maxTokens: EPISODE_GENERATION_MAX_TOKENS,
       };
 
       const isVolcEngineModel =
@@ -1435,8 +1451,12 @@ export class AIModelService {
       }
 
       // 使用统一SDK
-      // timeout 600s：maxTokens=32000 的非流式长文生成（deepseek 约 40-60 tok/s）远超 adapter 默认 180s，
-      // 不加大超时会导致主模型必超时、12 个 fallback 串行空转（生产事故：任务跑 15 分钟全失败，前端 5 分钟已报"轮询超时"）
+      // timeout 2400s（40min，单次）：32k 输出 @ 实测 17 t/s ≈ 33 分钟，30min 会误杀；
+      // Bull 全局 attempts=3 ⇒ 最坏 120min，前端队列轮询放宽到 130min 兜住；
+      // 真停滞仍由适配器空闲/总超时兜底。
+      console.log(
+        `[AIModelService] 片段生成: model=${modelId} maxTokens=${parameters.maxTokens} timeout=2400000ms`,
+      );
       const response = await this.modelSDK.process({
         modelId,
         taskType: 'text',
@@ -1452,7 +1472,7 @@ export class AIModelService {
         },
         systemPrompt,
         parameters,
-        options: { timeout: 600000 },
+        options: { timeout: 2400000 },
       });
 
       if (!response.success) {

@@ -71,6 +71,30 @@ export async function getAgentTypesApi(): Promise<ApiResponse<{ items: AgentType
 }
 
 /**
+ * GET /api/creator/script/art-style-hints
+ *
+ * 按素材子分类派生画风的系统提示词（4 组互不干扰的独立提示词）：
+ * - avatar   头像：画风相关的头饰、耳饰、帽冠
+ * - portrait 形象照多视图：符合年代的服饰、鞋履、手上的饰物
+ * - scene    场景：符合年代的建筑、室内装饰、家具
+ * - prop     道具：符合年代的产物
+ *
+ * 派生逻辑单源在后端（pilot 与 creator 共用此端点，避免两端各写一份拼装规则而漂移）。
+ */
+export async function getArtStyleHintsApi(
+  agentType: string,
+  artStyle: string,
+): Promise<ApiResponse<Record<string, string>>> {
+  console.log(
+    `[pilot-api] GET /api/creator/script/art-style-hints - agentType: ${agentType}, artStyle: ${artStyle}`,
+  );
+  return apiRequest<Record<string, string>>(
+    buildUrl('/api/creator/script/art-style-hints', { agentType, artStyle }),
+    { method: 'GET' },
+  );
+}
+
+/**
  * GET /api/creator/script/skills
  * 获取 AI 技能列表（默认 ['character','scene','dialogue','plot']）
  */

@@ -155,6 +155,10 @@ export const PROMPT_INVALIDATE_FIELDS = [
   // 前置提示词(2026-11-11):用户改完前置提示词必须让 H3 IR 缓存失效,
   // 否则 IR 仍用旧产物 → 用户的修改不生效(且前缀里的图号已重排,会与旧产物错位)
   'subjectPrefix',
+  // 「首帧进 IR」开关(2026-11-23):开关改变 IR 的**参考图输入**(首帧图并入/移出),
+  // 产物与新输入失配 → 必须作废并让按钮显示「未优化」;否则用户以为已优化、
+  // 生成时才静默重跑一次 IR(¥5-7/片段)。
+  'irIncludeFirstFrame',
 ];
 
 export interface EpisodeSliceActions {
@@ -198,7 +202,8 @@ export interface EpisodeSliceActions {
   deriveEpisodeFromVideo: (episodeId: string) => Promise<{ newEpisodeId: string } | null>;
   // 衍生片段生成前置：截上一片段视频尾帧注入当前片段分镜1首帧参照（幂等），失败返回 false 中止生成
   prepareDerivativeFirstFrame: (episodeId: string) => Promise<boolean>;
-  generateEpisodeVideo: (episodeId: string, assetIdMap?: Map<string, string>) => Promise<void>;
+  /** disableIrFirstFrame=true 时强制走基础态 IR（批量生成视频用：批量不支持「首帧进 IR」） */
+  generateEpisodeVideo: (episodeId: string, assetIdMap?: Map<string, string>, opts?: { disableIrFirstFrame?: boolean }) => Promise<void>;
   getEpisodeVideoPreviewData: (episodeId: string) => { endpoint: string; body: any } | null;
   pollVideoTaskStatus: (episodeId: string, taskId: string, taskQueueTaskId?: string) => Promise<void>;
   /** 按既有 videoTaskId 恢复轮询（重试优先路径，不重新提交）；false=恢复被拒不可回退提交 */
@@ -272,20 +277,30 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
           // ===== 分批生成（2026-11-15）=====
           // 恢复"第 1-4 集"节奏后，一集会有 30-45 个 15 秒片段 ⇒ 整集一次生成 =
           // 15 万-23 万 tokens（32k 模型必炸）+ 单次调用逼近 300 秒静默断流线。
-          // ⇒ 按剧本节拍切批 → 逐批调用 → 合并（后端零改动，批次只在前端切）。
-          const beatsPerBatch = pickBeatsPerBatch();
+          // ⇒ 按剧本节拍切批 → 逐批调用 → 合并（切批在前端；后端只提供正文预算与上限兜底）。
+          // 按模型真实正文预算决定每批拍数：outputTokenBudget 由后端 /models 下发
+          // （= variant.maxOutputTokens - 推理缓冲；未配置则为 undefined → 默认 3 拍）
+          const textModelConfig = (get().textModels || []).find((m) => m.id === textModel);
+          const textModelBudget = textModelConfig?.outputTokenBudget;
+          const beatsPerBatch = pickBeatsPerBatch(textModelBudget);
           const batches = splitScriptByBeats(script, beatsPerBatch);
           console.log(
             `[generateEpisodes] 分批生成: ${batches.length} 批 × ≤${beatsPerBatch} 拍` +
-            `（节拍 ${batches[0]?.from}-${batches[batches.length - 1]?.to}）`,
+            `（节拍 ${batches[0]?.from}-${batches[batches.length - 1]?.to}）` +
+            ` 模型=${textModel} 正文预算=${textModelBudget ?? '未知(按默认3拍)'}`,
           );
 
           /** 生成一批（流式 or 队列），返回该批的 episodes 数组 */
-          const generateOneBatch = async (batchText: string, batchIndex: number, prevBatchEnding: string): Promise<any[]> => {
+          const generateOneBatch = async (batchText: string, batchIndex: number, prevBatchEnding: string, batchLabel: string): Promise<any[]> => {
             let data: any;
 
             if (useDeepThinking) {
-              loading.show({ title: '深度思考生成片段...', description: '思考过程将逐行显示...' });
+              // 批次标题必须合并进深度思考标题：show() 会整体覆盖 title 并清空思考行，
+              // 若沿用外层统一 show，批次进度会被这里再次覆盖 ⇒ 开思考后看不到「第 N/M 批」
+              loading.show({
+                title: `深度思考生成片段...${batchLabel}`,
+                description: '思考过程将逐行显示...',
+              });
               const thinking = createThinkingSink(loading.appendThinkingLine);
               const streamResult: { episodes?: any[]; truncated?: boolean } = {};
               let streamError: string | null = null;
@@ -352,9 +367,9 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
 
                   taskEntryId: taskId,
                   interval: 3000,
-                  // 60 分钟：与图片任务统一上限（后端单模型超时已提升至 600s，32000 token
-                  // 长文生成约需 5-10 分钟；排队场景留足余量）
-                  maxWaitTime: 60 * 60 * 1000,
+                  // 130 分钟：后端单次生成超时 40min × Bull 全局 attempts=3 = 最坏 120min，
+                  // 再留 10min 余量，避免「后端还在重试、前端先报轮询超时」。
+                  maxWaitTime: 130 * 60 * 1000,
                   // 模型 ID：慢速模型按后端声明的 requestTimeoutMs 预算放宽轮询上限
                   model: textModel,
                   onPoll: (attempt) => {
@@ -407,13 +422,18 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
           let prevBatchEnding = '';
           for (let bi = 0; bi < batches.length; bi++) {
             const batch = batches[bi];
-            if (batches.length > 1) {
+            // 批次标签：深度思考分支会拼进自己的标题（见 generateOneBatch），
+            // 非思考分支直接用作 loading 标题——两条路径都能看到批次进度
+            const batchLabel = batches.length > 1
+              ? `（第 ${bi + 1}/${batches.length} 批 · 节拍 ${batch.from}-${batch.to}）`
+              : '';
+            if (batches.length > 1 && !useDeepThinking) {
               loading.show({
-                title: `正在生成片段...（第 ${bi + 1}/${batches.length} 批 · 节拍 ${batch.from}-${batch.to}）`,
+                title: `正在生成片段...${batchLabel}`,
                 description: 'AI 正在将剧本分解为片段',
               });
             }
-            const eps = await generateOneBatch(batch.text, bi, prevBatchEnding);
+            const eps = await generateOneBatch(batch.text, bi, prevBatchEnding, batchLabel);
             batchResults.push(eps);
             const lastEp = eps[eps.length - 1];
             prevBatchEnding = (lastEp?.lastFramePrompt || lastEp?.description || '') as string;
@@ -604,16 +624,36 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
         const ep = get().episodes.find((e) => e.id === id);
         const model = get().videoModels.find((m) => m.id === ep?.model);
         if (model?.supports?.context_ir === true) {
+          // 「首帧进 IR」开关(2026-11-23 复审修复):开关打开时衍生首帧图**进了 IR 输入**
+          //   (referenceImageUrls),于是下面「首/尾帧字段变化不重置 IR 缓存」两条豁免的前提
+          //   (帧不进 IR 输入)不再成立:
+          //   尾帧重截(上一片段视频重出 → capture-last-frame 重截)会改变 IR 输入图集,
+          //   但提示词快照逐字不变(提示词里只有「首帧严格参考 [图1]」,不含图片 URL)
+          //   → 后端缓存(判据=prompt_snapshot 逐字一致)会误判命中,复用按**旧首帧**写的
+          //     产物 → 视频首帧是新的、提示词描述的是旧的 → 承接失效(正是本需求要修的东西)。
+          //   故:开关打开时首帧字段变化必须重置 IR;末帧字段(r2v 下仍不进 IR 输入)维持豁免。
+          //   判定口径与装配层 isDerivativeFirstFrameMode 完全一致(只有该模式的片段才会并入首帧图)。
+          const irIncludesFirstFrame =
+            (ep as any).irIncludeFirstFrame === true &&
+            ep?.isDerivative === true &&
+            ((ep as any).derivativeRefMode ?? 'first_frame') === 'first_frame';
+          const FIRST_FRAME_FIELDS = [
+            'firstFrameImageUrl',
+            'firstFrameImageAssetId',
+            'firstFrameSourceVideoUrl',
+          ];
           // fixes-20261023-1/20261024-1 衍生尾帧与 IR 解耦:衍生片段(first_frame 模式,H3 新契约)
           // 的尾帧走 derivativeFirstFrames 字段,根本不进 IR 输入(IR 只吃片段基础态),重截尾帧
           // (前序重出/勾「包含已生成」重跑)不该作废 IR 缓存——否则 IR 复用收益残缺,每个衍生
           // 片段仍重复 IR 重复付费。
-          // 放行条件:衍生 first_frame 模式 + H3 模型 + 变更仅命中衍生尾帧三字段。
+          // 放行条件:衍生 first_frame 模式 + H3 模型 + 变更仅命中衍生尾帧三字段
+          //          + **「首帧进 IR」未打开**(打开时尾帧确实进 IR 输入,必须重置)。
           // 依赖前置:衍生场景资产(尾帧截图)入库即 isCompliant=true,追加场景只在本体送审
           // 完毕后才添加(见 CLAUDE.md 合规机制),否则放行会让未审尾帧被循环提交。
           // fl2v(首尾帧模式,IR 输入含 firstFrameUrl)与其他模型不在此列,照旧 reset;
           // videoPrompt/shots 等其他字段变化照旧 reset(IR 提示词快照含这些字段)。
           const isDerivativeFirstFrameH3 =
+            !irIncludesFirstFrame &&
             ep?.isDerivative === true &&
             (ep as any).derivativeRefMode !== 'video' &&
             model?.supports?.context_ir === true;
@@ -634,6 +674,8 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
           // 会写 firstFrameImageUrl/AssetId,若照旧 reset,该片段白跑一遍 IR(stable
           // 2026-10-30 13:07 实测:输入零变化,IR 纯重复 1 分钟)。fl2v 模型(输入含首末帧)
           // 与 videoPrompt/shots 等提示词字段变化不在此列,照旧 reset。
+          // ⚠️ 「首帧进 IR」打开时首帧字段**进了** IR 输入 → 首帧字段不再适用本豁免
+          //   (末帧字段在 r2v 下仍不进 IR 输入,豁免照旧)。
           const R2V_FRAME_ONLY_FIELDS = [
             'firstFrameImageUrl',
             'firstFrameImageAssetId',
@@ -655,7 +697,8 @@ export function createEpisodeSlice(set: SetFn, get: GetFn): EpisodeSliceActions 
               (f) =>
                 !(f in updates) ||
                 JSON.stringify((updates as any)[f]) === JSON.stringify((prevEpisode as any)[f]) ||
-                R2V_FRAME_ONLY_FIELDS.includes(f),
+                (R2V_FRAME_ONLY_FIELDS.includes(f) &&
+                  !(irIncludesFirstFrame && FIRST_FRAME_FIELDS.includes(f))),
             );
           if (derivativeTailFieldsOnly) {
             console.log(`[updateEpisode] 衍生尾帧字段变化(已IR剥离,不重置IR缓存) episode=${id} 变更字段=${PROMPT_INVALIDATE_FIELDS.filter((f) => f in updates)}`);

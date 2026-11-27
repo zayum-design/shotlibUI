@@ -70,12 +70,26 @@ curl -s localhost:8420/v1/briefs -H 'content-type: application/json' \
 
 ```bash
 MINIMAXH3_IR_BACKEND=openh3
+# ⚠️ URL 只填到端口(不要带 /v1/ir-write、也不要带 ?token=):
+#    代码会自行拼接 /v1/ir-write、/v1/assets、/v1/briefs。
+#    写成 http://host:port/v1/ir-write?token=xxx 会被拼成 ?token=xxx/v1/ir-write → 401。
 MINIMAXH3_IR_OPENH3_URL=http://<5090内网IP>:8420
+# 托管/网关版 IR 服务要求鉴权时填(2026-11-24),以 Authorization: Bearer 透传;
+# 自建 sidecar 无鉴权留空。token 绝不能塞进上面 URL 的 query。
+# MINIMAXH3_IR_OPENH3_TOKEN=ir-AM-xxxxxxxx
+# IR 服务并发数(2026-11-23):批量生成视频会先批量预热 IR,超过此并发数的进入队列
+# (进程内 FIFO)。默认 5;全部 IR 后端生效(official/skill/openh3)。
+MINIMAXH3_IR_CONCURRENCY=5
 ```
 
-重启后端,启动横幅应出现 `IR后端=openh3`;生成片段时日志链:
+重启后端,启动横幅应出现 `IR后端=openh3` 与 `IR服务并发闸门=5`;生成片段时日志链:
 `[IR提交](openh3) → [IR完成](openh3)`;表行 `ir_backend='openh3'`。
 切回 official/skill 时 openh3 旧行自动失效重跑(现成机制)。
+
+> ⚠️ **批量预热必须限并发**(2026-11-23 修复):此前并发闸门只约束 official 后端,
+> skill/openh3 **完全无限流** —— 批量生成视频时几十个片段的 IR 一次性全部提交给本地模型/GPU,
+> 会把 sidecar 打爆(排队/OOM/超时全灭)。现在 `MINIMAXH3_IR_CONCURRENCY` 对全部后端生效。
+> 前端另有 `VITE_IR_CONCURRENCY`(同值)做「在途任务」排队,避免请求风暴;后端是硬上限。
 
 ## 四、常见故障
 

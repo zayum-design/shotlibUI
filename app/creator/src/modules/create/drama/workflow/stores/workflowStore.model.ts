@@ -66,6 +66,7 @@ export function createModelSlice(set: SetFn, get: GetFn): ModelSliceActions {
               recommended: m.recommended,
               reasoning: m.reasoning,
               requestTimeoutMs: m.requestTimeoutMs,
+              outputTokenBudget: m.outputTokenBudget,
             }));
 
           // 如果某个类型没有启用的模型，使用占位符模型

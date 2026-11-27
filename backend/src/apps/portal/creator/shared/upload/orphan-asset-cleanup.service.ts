@@ -8,7 +8,7 @@ import { AppConfigService } from '@/shared/config/config.service';
 import {
   CloudStorageService,
   CloudProvider,
-} from '../../modules/workspace/cloud-storage.service';
+} from '../../modules/workspace/application/services/cloud-storage.service';
 import { AiAssetProxyService } from './ai-asset-proxy.service';
 import { ImageAssetService } from './image-asset.service';
 import { CreatorDramaAssetEntity } from '../../modules/workspace/project-sync/entities/creator-drama-asset.entity';

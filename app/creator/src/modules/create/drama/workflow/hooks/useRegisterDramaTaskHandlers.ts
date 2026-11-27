@@ -76,7 +76,12 @@ export function useRegisterDramaTaskHandlers() {
         message.warning('该任务缺少片段信息，无法重试');
         return;
       }
-      await useWorkflowStore.getState().retryIrTask(episodeId);
+      // 「首帧进 IR」开关（片段级，2026-11-23）：重试必须与视频提交同口径，
+      // 否则用基础态入参重跑 → 与随后的提交入参失配 → 提交时再跑一遍 IR（重复计费）
+      const ep = useWorkflowStore.getState().episodes.find((e) => e.id === episodeId);
+      await useWorkflowStore
+        .getState()
+        .retryIrTask(episodeId, { includeFirstFrameInIr: ep?.irIncludeFirstFrame === true });
     });
 
     // 2.5) 失败图片任务「重试」：优先凭 Bull jobId 取回/续等并写回 workflowStore

@@ -3,13 +3,14 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { randomUUID } from 'crypto';
+import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
 import { SunoAdapter } from '@/shared/providers/suno/suno.adapter';
 import { ModelConfigService } from '@/shared/providers/model-config.service';
 import { ModelSDKService } from '@/shared/ai/application/model-sdk.service';
 import {
   CloudStorageService,
   CloudProvider,
-} from '@/modules/workspace/cloud-storage.service';
+} from '@/modules/workspace/application/services/cloud-storage.service';
 import { AppConfigService } from '@/shared/config/config.service';
 import {
   MusicGenerationRequest,
@@ -19,6 +20,7 @@ import {
 } from '@/shared/processing/dto/music-processing.dto';
 import { PollingMode } from '@/shared/ai/domain/types/task-status.enum';
 import { AudioQualityError, detectWhiteNoise, normalizeAudioLoudness, trimAudioTail } from './audio-quality';
+import { auditAndFixTags } from './music-tags-guard';
 
 @Injectable()
 export class MusicProcessingService {
@@ -131,8 +133,8 @@ export class MusicProcessingService {
     try {
       fs.mkdirSync(workDir, { recursive: true });
 
-      const uploadMode =
-        this.appConfigService.get<string>('upload.mode') || 'local';
+      // SaaS 模式感知:会员自备 UPLOAD_MODE(严格自备,未填 → 本地磁盘);无上下文回退 env
+      const uploadMode = getMemberEnvValue('UPLOAD_MODE') || 'local';
       const rawProvider =
         this.appConfigService.get<string>('upload.ossProvider') || 'aliyun';
       const provider: CloudProvider =
@@ -179,12 +181,12 @@ export class MusicProcessingService {
       }
 
       // 响度归一化：ACE-Step 输出电平不稳（实测 -17dB ~ -55dB），
-      // 电平过低时底噪被放大 → 听感"刺耳的沙沙声"。统一到 -18 LUFS。
+      // 电平过低时底噪被放大 → 听感"刺耳的沙沙声"。统一到 -14 LUFS(EBU R128)。
       const normalizedPath = path.join(workDir, `audio_norm.${audioExt}`);
       const normalized = await normalizeAudioLoudness(localAudioPath, normalizedPath);
       if (normalized) {
         localAudioPath = normalizedPath;
-        this.logger.log(`[persistMusicAsset] 已做响度归一化(-18 LUFS): ${normalizedPath}`);
+        this.logger.log(`[persistMusicAsset] 已做响度归一化(-14 LUFS): ${normalizedPath}`);
       }
 
       const files: Array<{ localPath: string; key: string }> = [
@@ -325,11 +327,61 @@ export class MusicProcessingService {
     // modelId = 选中的音乐模型**变体 id**(如 V6 / ace-step-1.5-xl-sft):
     // 由 ModelRouter 按变体路由到对应厂商适配器(公共层不感知厂商差异)。
     const modelId = request.model || 'suno';
+
+    // ★tags 体检与修复（官方提示词规范的客户端侧兜底）：
+    //   分段标签/长音词/刺耳音色/数字参数/编曲层次一律处理，末尾补发音与质感句。
+    //
+    //   **是否体检由变体自己声明**（各厂商在自家 model.json 里声明
+    //   `supports.tags_guard`）——公共层只读声明值,不含任何厂商知识。
+    //   2026-11-23 复审发现:原实现按「非 minimax」一刀切 → **Suno 等其它音乐
+    //   模型的提示词被套上 ACE-Step 专属规则**(削调性名/编曲词/速度数字,还强追加
+    //   ACE-Step 的「发音质感」句)→ 对 Suno 是输出回归,且违反「公共层不得承载
+    //   单厂商规则」的厂商隔离铁律。
+    //   MiniMax Music 3 的 caption 是结构化元信息（5 维度标签），同样不能套 ACE-Step 规则。
+    // ★提示词格式与是否体检,**都由变体自己声明**(公共层零厂商知识):
+    //   supports.prompt_format = 'caption' → 结构化元信息(MiniMax Music 3:
+    //     5 维度标签),需做维度防呆、**不能**套 tags 体检;
+    //   缺省(未声明) → 一句话流 tags(ACE-Step 系),按 supports.tags_guard 决定是否体检。
+    // 2026-11-23 复审:原实现按 `/minimax/i.test(targetModel)` 硬编码厂商名,
+    //   既违反厂商隔离铁律,又在 targetModel 漏传时让 MiniMax 的 caption 防呆静默失效。
+    const variantSupports = this.modelConfigService.getVariantSupports(modelId) || {};
+    const isCaptionFormat = variantSupports.prompt_format === 'caption';
+    const needTagsGuard = variantSupports.tags_guard === true;
+
+    // ★MiniMax caption 格式防呆（2026-11-21）：
+    //   MiniMax Music 3 的 caption 必须写成结构化元信息
+    //   （Global Metadata / Mood / Instruments / Vocals / Production）。
+    //   若拿 ACE-Step 的「一句话流 tags」喂给它（常见原因：先用 ACE-Step 生成提示词、
+    //   再切到 MiniMax 生成音乐，提示词没重新生成），模型会**丢掉乐器维度**
+    //   → 输出只剩人声念白，且语义整体跑偏（实测用户反馈）。
+    //   这种提示词无法自动转换（tags 里本来就没有乐器信息），只能明确报错让其重新生成。
+    if (isCaptionFormat) {
+      const caption = String(request.prompt || '').trim();
+      const required = ['Global Metadata', 'Mood', 'Instruments', 'Vocals', 'Production'];
+      const missing = required.filter((dim) => !caption.includes(`${dim}:`));
+      if (missing.length > 0) {
+        throw new Error(
+          `提示词格式与 MiniMax Music 3 不匹配（缺少维度：${missing.join('、')}）。` +
+            'MiniMax 需要结构化 caption（Global Metadata/Mood/Instruments/Vocals/Production），' +
+            '请在音乐配乐弹窗里用 MiniMax 模型重新生成音乐提示词后再生成。',
+        );
+      }
+    }
+
+    const audit = needTagsGuard
+      ? auditAndFixTags(request.prompt)
+      : { tags: request.prompt, issues: [] as string[], fixed: false };
+    if (audit.fixed) {
+      this.logger.warn(
+        `[MusicProcessingService] tags 体检修复(${audit.issues.length} 项): ${audit.issues.join('；')}`,
+      );
+    }
+
     const response = await this.modelSDK.submit({
       modelId,
       taskType: 'music',
       operation: 'generate',
-      input: { text: request.prompt },
+      input: { text: audit.tags },
       parameters: {
         ...request,
         model: request.model || 'suno-v4',

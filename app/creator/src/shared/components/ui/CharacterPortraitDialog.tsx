@@ -176,7 +176,7 @@ export const CharacterPortraitDialog: React.FC<CharacterPortraitDialogProps> = (
       destroyOnHidden
       mask={{ closable: !isGeneratingPortrait && !isConfirming }}
       keyboard={!isGeneratingPortrait && !isConfirming}
-      okButtonProps={{ disabled: (!generatedPortraitUrl && uploadPreviewUrls.length === 0) || !portraitName.trim(), loading: isConfirming }}
+      okButtonProps={{ disabled: (!generatedPortraitUrl && uploadPreviewUrls.length === 0) || (uploadPreviewUrls.length === 0 && !portraitName.trim()), loading: isConfirming }}
       confirmLoading={isConfirming || isGeneratingPortrait}
     >
       <div className="mt-2 flex gap-4">

@@ -9,7 +9,14 @@ import {
   HttpException,
   HttpStatus,
   Res,
+  NotFoundException,
 } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import type { Repository } from 'typeorm';
+import { Roles } from '@core/common/decorators/roles.decorator';
+import { CreatorDramaEpisodeEntity } from '@/modules/workspace/project-sync/entities/creator-drama-episode.entity';
+import { CreatorEpisodeDataEntity } from '@/modules/workspace/project-sync/entities/creator-episode-data.entity';
+import { CreatorInstantProjectEntity } from '@/modules/workspace/project-sync/entities/creator-instant-project.entity';
 import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { CurrentUser } from '@core/common/decorators/current-user.decorator';
@@ -17,7 +24,10 @@ import { randomUUID } from 'crypto';
 import type { Queue } from 'bull';
 import { InjectQueue } from '@nestjs/bull';
 import { ModelRouterService } from '@/shared/ai/application/model-router.service';
-import { AIModelService } from '@/shared/ai/application/ai-model.service';
+import {
+  AIModelService,
+  EPISODE_GENERATION_MAX_TOKENS,
+} from '@/shared/ai/application/ai-model.service';
 import { sanitizeErrorMessage } from '@core/common/utils/sanitize-error.util';
 import {
   GenerateEpisodeRequest,
@@ -53,6 +63,9 @@ import type { IrImportRow } from '@/shared/providers/comfyui/minimaxh3-ir.servic
 import { PromptLoaderService } from '@/shared/ai/application/services/prompt-loader.service';
 import { StylePresetService } from '@/shared/application/services/style-preset.service';
 
+/** uuid 字面量：片段 id / 项目 id 恒为 uuid，不是 uuid 的直接判为不属于当前会员，不必查库 */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 @Controller('api/creator/episode')
 @ApiTags('episodes')
 export class EpisodesController {
@@ -72,10 +85,105 @@ export class EpisodesController {
     private readonly videoComposeService: VideoComposeService,
     private readonly promptLoader: PromptLoaderService,
     private readonly stylePreset: StylePresetService,
+    @InjectRepository(CreatorDramaEpisodeEntity)
+    private readonly dramaEpisodeRepo: Repository<CreatorDramaEpisodeEntity>,
     @Optional()
     @InjectQueue('creator-ai-generation')
     private readonly aiQueue?: Queue,
   ) {}
+
+  /**
+   * 登录隔离：当前会员名下、且出现在入参里的 drama 片段 id 集合。
+   *
+   * ⚠️ 片段 id 存在哪（2026-11-26 修复——此前查错表，本人请求也全部 404）：
+   * 本 controller 路径里的 `:id` 是**前端片段 id**（分集数据的 `episodes[i].id`，也是 IR 表的 episode_id），
+   * 它只存在于 `creator_drama_scene_data.data->>'id'`：
+   *   - `creator_drama_episodes` 是**分集**表（project_id + episode_number 唯一），不是片段；
+   *   - `creator_drama_scenes.id` / `creator_drama_scene_data.episode_id` 是另一个由库生成的行 id，
+   *     与前端片段 id 无关。
+   * 非 uuid 的 id 不必查库（片段 id 恒为 uuid），直接视为不属于当前会员。
+   *
+   * 性能：data 列是 json（不是 jsonb），`->>` 要逐行解析，无法走表达式索引；只按 member_id 索引收敛。
+   * 单会员行数很多时一次约几十毫秒（dev 实测 1565 行 ≈ 63ms），与入参 id 个数无关。
+   */
+  private async findOwnedDramaEpisodeIds(
+    episodeIds: Array<string | undefined | null>,
+    memberId: number,
+  ): Promise<Set<string>> {
+    const uuids = Array.from(
+      new Set(
+        episodeIds.filter(
+          (v): v is string => typeof v === 'string' && !!v && UUID_RE.test(v),
+        ),
+      ),
+    );
+    if (uuids.length === 0) return new Set();
+    // 不新增构造参数（既有 spec 按位置传参构造本 controller）：
+    // 该实体已在 project-sync / upload 模块注册，经已有仓储的 manager 取仓库即可。
+    const rows = await this.dramaEpisodeRepo.manager
+      .getRepository(CreatorEpisodeDataEntity)
+      .createQueryBuilder('sd')
+      .select("sd.data->>'id'", 'eid')
+      .where('sd.member_id = :memberId', { memberId })
+      .andWhere("sd.data->>'id' IN (:...uuids)", { uuids })
+      .getRawMany<{ eid: string | null }>();
+    return new Set(rows.map((r) => r.eid).filter((v): v is string => !!v));
+  }
+
+  /**
+   * 登录隔离：IR 系列接口的 `:id` 必须是当前登录会员的 drama 片段。
+   * 非本人的一律按「不存在」返回（404），不区分「无权」与「不存在」，避免通过响应差异枚举他人 id。
+   */
+  private async assertEpisodeOwned(
+    episodeId: string | undefined | null,
+    memberId: number,
+  ): Promise<void> {
+    if (!episodeId) return; // 可选路径：无 id 的调用交由后续逻辑自行报错
+    const owned = await this.findOwnedDramaEpisodeIds([episodeId], memberId);
+    if (!owned.has(episodeId)) throw new NotFoundException('分集不存在');
+  }
+
+  /**
+   * 登录隔离：批量校验片段归属（一次查询）。
+   * 任一 id 不属于当前会员 → 整批 404（与单条口径一致）。
+   * id 列表中的空值先过滤；重复 id 去重后逐个比对命中。
+   */
+  private async assertEpisodesOwned(
+    episodeIds: Array<string | undefined | null>,
+    memberId: number,
+  ): Promise<void> {
+    const ids = Array.from(
+      new Set(episodeIds.filter((v): v is string => typeof v === 'string' && !!v)),
+    );
+    if (ids.length === 0) return;
+    const owned = await this.findOwnedDramaEpisodeIds(ids, memberId);
+    // 同一个片段 id 可能对应多行（实测存量里有 1 例），所以不能拿「行数 == id 数」判命中
+    if (ids.some((id) => !owned.has(id))) {
+      throw new NotFoundException('分集不存在');
+    }
+  }
+
+  /**
+   * 登录隔离：视频任务查询 / 取消接口的 `:id`。
+   * 它与 IR 系列不同——调用方有两种，必须都认，否则本人请求也会 404：
+   *   - drama（creator PC / pilot）：传**片段 id**；
+   *   - instant（即时创作）：把**项目 id**当 `:id` 传
+   *     （instant/hooks/useInstantVideoGeneration.ts、useInstantTaskRecovery.ts）。
+   * 先查项目表（主键索引，远快于片段表的 JSON 逐行解析），再查片段表。
+   */
+  private async assertVideoTaskContextOwned(
+    id: string | undefined | null,
+    memberId: number,
+  ): Promise<void> {
+    if (!id || !UUID_RE.test(id)) throw new NotFoundException('分集不存在');
+    const manager = this.dramaEpisodeRepo.manager;
+    const instantProject = await manager
+      .getRepository(CreatorInstantProjectEntity)
+      .findOne({ where: { id, member_id: memberId }, select: ['id'] });
+    if (instantProject) return;
+    const owned = await this.findOwnedDramaEpisodeIds([id], memberId);
+    if (!owned.has(id)) throw new NotFoundException('分集不存在');
+  }
 
   // 委托给 utilsService 的快捷方法
   private maskApiKey(value: string): string {
@@ -242,6 +350,20 @@ export class EpisodesController {
     );
   }
 
+  /**
+   * 片段生成的正文 token 预算：EPISODE_GENERATION_MAX_TOKENS（6 拍 × 12k）
+   * 再按该模型的正文预算收紧（maxOutputTokens − 推理缓冲），
+   * 避免给 32k/65k 小上限模型下发越界预算触发适配器 capping。
+   * 预览与真实请求共用本方法，保证两边预算一致。
+   */
+  private resolveEpisodeContentMaxTokens(modelId: string): number {
+    const modelBudget =
+      this.modelConfigService.getVariantOutputTokenBudget(modelId);
+    return modelBudget && modelBudget > 0
+      ? Math.min(EPISODE_GENERATION_MAX_TOKENS, modelBudget)
+      : EPISODE_GENERATION_MAX_TOKENS;
+  }
+
   @Post('generate')
   @ApiOperation({
     summary: '生成片段',
@@ -328,13 +450,13 @@ export class EpisodesController {
             .replace('{{scenes}}', scenesText);
       }
 
-      // 构建片段生成的预览请求
+      // 构建片段生成的预览请求（预算与真实生成同源：模型正文预算内取 EPISODE_GENERATION_MAX_TOKENS）
       const preview = this.textProcessingService.buildPreview(modelId, {
         input: `剧本：\n${body.script}`,
         systemPrompt,
         parameters: {
           temperature: 0.7,
-          maxTokens: 32000,
+          maxTokens: this.resolveEpisodeContentMaxTokens(modelId),
         },
       });
 
@@ -702,6 +824,14 @@ export class EpisodesController {
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
     const emit = (ev: unknown) => res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    // 端点级总时长闸（跨自动续传尝试）：前端 SSE 超时 125min（episodeApi.ts 7500000ms），
+    // 而 streamProcessWithResume 每次尝试都会重新计时，最坏会远超前端
+    // ⇒ 会出现「前端先超时、后端仍继续烧 GPU」。
+    // 按实测 17-22 t/s：100k 输出需要 76-98min，故总闸放宽到 120min，
+    // 保证后端先于前端（125min）收尾；单次尝试同样 120min，由总闸兜住。
+    const STREAM_TOTAL_TIMEOUT_MS = 120 * 60 * 1000;
+    let totalTimeoutHit = false;
+    let totalTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       const modelId = body.model || this.getDefaultTextModelId();
       // 仅深度思考模型允许走流式（配置源判定）
@@ -760,7 +890,23 @@ export class EpisodesController {
       const abortController = new AbortController();
       res.on('close', () => abortController.abort());
 
+      totalTimer = setTimeout(() => {
+        totalTimeoutHit = true;
+        console.warn(
+          `[episode/generate-stream] 总时长达到 ${STREAM_TOTAL_TIMEOUT_MS}ms，主动中止 model=${modelId}`,
+        );
+        abortController.abort();
+      }, STREAM_TOTAL_TIMEOUT_MS);
+
       let content = '';
+      // 正文预算 = min(EPISODE_GENERATION_MAX_TOKENS, 模型正文预算)（旧值 32000 低于
+      // 3 拍正文期望 36k，正文本体就会撞上限）。适配器仍会追加推理缓冲并按模型
+      // maxOutputTokens 兜底；前端已按 outputTokenBudget 把每批拍数收敛到该预算内。
+      const contentMaxTokens = this.resolveEpisodeContentMaxTokens(modelId);
+      console.log(
+        `[episode/generate-stream] 预算决策: model=${modelId} 正文maxTokens=${contentMaxTokens}` +
+        `（上限 ${EPISODE_GENERATION_MAX_TOKENS}，已按模型正文预算收紧） batch=${body.batchIndex ?? 0}`,
+      );
       // 断点续传：优先带自动续传的流式入口（首试与原 streamProcess 逐字节一致，
       // 中断时自动携带已产出尾部重试），适配器未实现时回退原语；下方守卫不变。
       const stream = (adapter.streamProcessWithResume ?? adapter.streamProcess).bind(adapter);
@@ -770,9 +916,10 @@ export class EpisodesController {
         operation: 'generate',
         input: { text: userText },
         systemPrompt,
-        parameters: { temperature: 0.7, maxTokens: 32000 },
-        // 总上限 40min：kimi-k3 大继承提示词深度思考实测可超 20min（正文+思考合计 4.8 万 token 输出预算）
-        options: { timeout: 2400000, abortSignal: abortController.signal },
+        parameters: { temperature: 0.7, maxTokens: contentMaxTokens },
+        // 单次尝试 120min：自建 27B 实测 17-22 t/s，100k 输出需 76-98min；
+        // 端点级 120min 总闸会后到先止（STREAM_TOTAL_TIMEOUT_MS），不会无限挂死
+        options: { timeout: 7200000, abortSignal: abortController.signal },
       })) {
         if (chunk.type === 'reasoning') {
           emit({ type: 'reasoning', delta: chunk.delta });
@@ -823,11 +970,19 @@ export class EpisodesController {
         });
       }
     } catch (error: any) {
-      emit({
-        type: 'error',
-        message: sanitizeErrorMessage(error?.message || '生成片段失败'),
-      });
+      if (totalTimeoutHit && !res.destroyed) {
+        emit({
+          type: 'error',
+          message: `生成超时（超过 ${STREAM_TOTAL_TIMEOUT_MS / 60000} 分钟总预算），已中止；请缩小生成范围、减少单批节拍或切换更快模型`,
+        });
+      } else {
+        emit({
+          type: 'error',
+          message: sanitizeErrorMessage(error?.message || '生成片段失败'),
+        });
+      }
     } finally {
+      clearTimeout(totalTimer);
       res.write('data: [DONE]\n\n');
       res.end();
     }
@@ -1558,6 +1713,7 @@ export class EpisodesController {
     description: 'processing=在途 / irProcessed=已完成入表 / error=最近失败原因',
   })
   async getMinimaxH3IrStatus(
+    @CurrentUser('id') memberId: number,
     @Query('episodeIds') episodeIds?: string,
   ): Promise<any> {
     const ids = (episodeIds || '')
@@ -1565,14 +1721,18 @@ export class EpisodesController {
       .map((s) => s.trim())
       .filter(Boolean)
       .slice(0, 50);
+    // 登录隔离：仅本人分集的 IR 状态可见
+    await this.assertEpisodesOwned(ids, memberId);
     const statuses = await this.minimaxH3Ir.statusForEpisodes(ids);
     return { success: true, data: statuses };
   }
 
   @Get('minimaxh3-ir/logs')
+  @Roles('super_admin')
   @ApiOperation({
-    summary: 'IR 日志镜像(前端 console 实时观察后端 IR 链路)',
-    description: '增量返回 afterSeq 之后的服务端 IR 日志(环形缓冲 600 条)',
+    summary: 'IR 日志镜像(前端 console 实时观察后端 IR 链路,仅超管)',
+    description: '增量返回 afterSeq 之后的服务端 IR 日志(环形缓冲 600 条)。' +
+      '登录隔离:全局环形缓冲含全部会员的提示词内容,仅超级管理员可读',
   })
   async getMinimaxH3IrLogs(
     @Query('afterSeq') afterSeq?: string,
@@ -1589,9 +1749,12 @@ export class EpisodesController {
       'body.reprocess=true 时(任务历史「重新IR优化」):重置后立即后台重新优化并落库;幂等',
   })
   async resetMinimaxH3Ir(
+    @CurrentUser('id') memberId: number,
     @Param('id') id: string,
     @Body() body?: { reprocess?: boolean; model?: string },
   ): Promise<any> {
+    // 登录隔离：仅本人分集可重置/触发重优化（重优化消耗 GPU）
+    await this.assertEpisodeOwned(id, memberId);
     const reprocess = body?.reprocess === true;
     console.log(
       `[API] POST /api/creator/episode/${id}/minimaxh3-ir-reset reprocess=${reprocess}`,
@@ -1610,7 +1773,12 @@ export class EpisodesController {
     description:
       '返回 minimaxh3_prompt_cache 行:原始提示词快照/IR 优化后提示词/状态/后端/时长画幅',
   })
-  async getMinimaxH3IrDetail(@Param('id') id: string): Promise<any> {
+  async getMinimaxH3IrDetail(
+    @CurrentUser('id') memberId: number,
+    @Param('id') id: string,
+  ): Promise<any> {
+    // 登录隔离：IR 详情含原始提示词快照，仅本人分集可见
+    await this.assertEpisodeOwned(id, memberId);
     const detail = await this.minimaxH3Ir.getIrDetail(id);
     return { success: true, data: detail };
   }
@@ -1624,11 +1792,14 @@ export class EpisodesController {
       '用 POST+body 而非 GET query:片段多时 query string 会超 nginx 请求行上限(8k)→ 414',
   })
   async exportMinimaxH3Ir(
+    @CurrentUser('id') memberId: number,
     @Body() body: { episodeIds?: string[] },
   ): Promise<any> {
     const ids = Array.isArray(body?.episodeIds)
       ? body.episodeIds.filter(Boolean).slice(0, 2000)
       : [];
+    // 登录隔离：导出内容含 IR 提示词与参考图 URL，仅本人分集可导出
+    await this.assertEpisodesOwned(ids, memberId);
     const rows = await this.minimaxH3Ir.exportRowsByEpisodeIds(ids);
     return { success: true, data: rows };
   }
@@ -1642,6 +1813,7 @@ export class EpisodesController {
       '数据不足时优雅降级(保留产物供查看,下次生成自动重跑)',
   })
   async importMinimaxH3Ir(
+    @CurrentUser('id') memberId: number,
     @Body() body: { rows?: IrImportRow[] },
   ): Promise<any> {
     // rows 非数组 → 400(而不是让 service 内部 TypeError → 500)
@@ -1649,6 +1821,8 @@ export class EpisodesController {
       throw new HttpException('rows 必须是数组', HttpStatus.BAD_REQUEST);
     }
     const rows = body?.rows || [];
+    // 登录隔离：导入写入 IR 行（后续生成直接命中缓存），仅允许写入本人分集
+    await this.assertEpisodesOwned(rows.map((r) => r?.episodeId), memberId);
     console.log(
       `[API] POST /api/creator/episode/minimaxh3-ir/import rows=${rows.length}`,
     );
@@ -1668,9 +1842,15 @@ export class EpisodesController {
     summary: '批量查询片段 H3 Context-IR 缓存有效性(不触发优化)',
   })
   async checkMinimaxH3IrCache(
+    @CurrentUser('id') memberId: number,
     @Body() body: MinimaxH3IrCacheCheckRequest,
   ): Promise<any> {
     const items = Array.isArray(body?.items) ? body.items.slice(0, 200) : [];
+    // 登录隔离：仅本人分集可查 IR 缓存签名
+    await this.assertEpisodesOwned(
+      items.map((it) => (it as any)?.episodeId),
+      memberId,
+    );
     const results = await this.minimaxH3Ir.checkIrCacheBatch(
       items.map((it) => ({
         episodeId: it.episodeId,
@@ -1693,12 +1873,15 @@ export class EpisodesController {
       '批量生成前置:并行预热提示词优化,不扣积分、不建任务记录、不查防重;失败无害(提交视频时兜底)',
   })
   async preprocessMinimaxH3Ir(
+    @CurrentUser('id') memberId: number,
     @Param('id') id: string,
     @Body() body: MinimaxH3IrPreprocessRequest,
   ): Promise<any> {
     if (!body.videoPrompt?.trim()) {
       throw new HttpException('缺少提示词', HttpStatus.BAD_REQUEST);
     }
+    // 登录隔离：预热触发 IR 优化（消耗 GPU），仅本人分集可触发
+    await this.assertEpisodeOwned(id, memberId);
     const modelId = body.model || this.getDefaultVideoModelId();
     console.log(
       `[API] POST /api/creator/episode/${id}/minimaxh3-ir-preprocess model=${modelId} duration=${body.duration} ratio=${body.ratio || '(未传)'} promptLen=${body.videoPrompt.length} reprocess=${body.reprocess === true}`,
@@ -1739,10 +1922,13 @@ export class EpisodesController {
       '尽力而为地取消远端任务（ComfyUI: /interrupt + 删除 history），失败不阻塞',
   })
   async cancelVideoTask(
+    @CurrentUser('id') memberId: number,
     @Param('id') id: string,
     @Param('taskId') taskId: string,
     @Query('modelId') modelId?: string,
   ): Promise<any> {
+    // 登录隔离：仅本人分集的视频任务可取消（与 queryVideoTaskStatus 对齐）
+    await this.assertVideoTaskContextOwned(id, memberId);
     return this.episodesService.cancelVideoTask(taskId, modelId);
   }
 
@@ -1767,6 +1953,8 @@ export class EpisodesController {
     @Query('resolution') resolution?: string,
     @Query('referenceMode') referenceMode?: string,
   ): Promise<any> {
+    // 登录隔离：仅本人分集可查询视频任务状态（产物含本站 OSS 视频 URL）
+    await this.assertVideoTaskContextOwned(id, memberId);
     return this.episodesService.queryVideoTaskStatus(
       id,
       taskId,

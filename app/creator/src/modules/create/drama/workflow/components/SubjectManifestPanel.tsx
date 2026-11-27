@@ -58,7 +58,11 @@ function promptIrRefreshIfNeeded(episodeId: string, doneText: string, detail: st
     cancelText: '先不重跑',
     onOk: async () => {
       try {
-        const taskId = await useWorkflowStore.getState().retryIrTask(episodeId);
+        // 「首帧进 IR」开关（片段级）：必须与视频提交同口径，
+        // 否则本次重跑用的是基础态入参 → 与随后的提交入参失配 → 提交时再跑一遍 IR（重复计费）
+        const taskId = await useWorkflowStore.getState().retryIrTask(episodeId, {
+          includeFirstFrameInIr: ep?.irIncludeFirstFrame === true,
+        });
         message.success(
           taskId
             ? '已提交 IR 重新优化（进度见任务面板）'
@@ -291,6 +295,10 @@ export const SubjectManifestPanel: React.FC<SubjectManifestPanelProps> = ({
         [state.subStyleHint || undefined, state.artStylePromptHint || undefined],
         // 预览用途：抑制装配诊断日志
         true,
+        undefined,
+        // 「首帧进 IR」打开时首帧图占参考图1位 → 主体清单里的图号必须与提交/IR 输入同口径，
+        // 否则面板显示的 [图N] 与实际提交错位（用户照面板改提示词会绑错图）
+        episode.irIncludeFirstFrame === true ? { includeFirstFrameInIr: true } : undefined,
       );
       return {
         subjects: (refData.subjects || []) as SubjectEntry[],

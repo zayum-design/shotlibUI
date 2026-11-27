@@ -29,7 +29,7 @@ import {
   APPEARANCE_BY_GENDER_AGE,
   OCCUPATION_BY_GENDER_AGE,
   PRESET_CHARACTER_NAMES,
-} from './data';
+} from '../data/data';
 
 export interface NewCharacter {
   id: string;

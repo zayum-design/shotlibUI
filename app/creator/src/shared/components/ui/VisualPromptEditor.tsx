@@ -14,14 +14,24 @@ const refAssetIconSvg = (assetType: string): string =>
     ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M3 7.5h4"/><path d="M3 12h18"/><path d="M3 16.5h4"/><path d="M17 3v18"/><path d="M17 7.5h4"/><path d="M17 16.5h4"/></svg>'
     : '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>';
 
+/** HTML 属性转义（url / 名字里可能有 & " < >） */
+const escapeAttr = (s: string): string =>
+  (s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+
 /** 构建参考附件 pill 的 HTML（data-asset-tag 标记，contenteditable=false）
  * 文字用 amber-600 而非 amber-400：浅色主题（白底）下 amber-400 对比度过低看不清 */
 const buildRefAssetPillHtml = (url: string, assetType: string, name: string): string => {
+  const safeUrl = escapeAttr(url);
+  const safeName = escapeAttr(name);
   const inner =
     assetType === 'image' && url
-      ? `<img src="${url}" class="w-5 h-5 rounded object-cover border border-amber-500/50" onerror="this.style.display='none'">`
+      ? `<img src="${safeUrl}" class="w-5 h-5 rounded object-cover border border-amber-500/50" onerror="this.style.display='none'">`
       : `<div class="w-5 h-5 rounded bg-amber-500/30 flex items-center justify-center">${refAssetIconSvg(assetType)}</div>`;
-  return `<span contenteditable="false" data-asset-tag="true" data-url="${url}" data-asset-type="${assetType}" data-name="${name}" data-image="${assetType === 'image' ? url : ''}" class="inline-flex items-center gap-1 px-2 py-0.5 mx-0.5 bg-amber-500/15 border border-amber-500/50 rounded-full text-amber-600 text-sm select-none">${inner} <span class="font-medium">${name}</span></span>`;
+  return `<span contenteditable="false" data-asset-tag="true" data-url="${safeUrl}" data-asset-type="${assetType}" data-name="${safeName}" data-image="${assetType === 'image' ? safeUrl : ''}" class="inline-flex items-center gap-1 px-2 py-0.5 mx-0.5 bg-amber-500/15 border border-amber-500/50 rounded-full text-amber-600 text-sm select-none">${inner} <span class="font-medium">${safeName}</span></span>`;
 };
 
 interface VisualPromptEditorProps {
@@ -172,6 +182,29 @@ export const VisualPromptEditor: React.FC<VisualPromptEditorProps> = ({
       (a.name || '').toLowerCase().includes(kw)
     );
   });
+
+  /**
+   * 道具标签名的**自愈**（2026-11-21）
+   *
+   * 历史数据里,用 ! 下拉插入的道具标签名是编号标签(「图片2」)——不是资产身份。
+   * 后果:① 装配层按名字兜底匹配道具永远匹配不上 ⇒ 道具退化成普通附件;
+   *      ② 提示词正文里出现「图片2」而不是道具名。
+   *
+   * 这里按 **url** 找回道具的真名用于**展示**;由于 pill 的 data-name 就是展示名,
+   * 用户一保存,标签名即被改写成道具名(自愈落库)。
+   *
+   * ⚠️ 只对**道具**生效:上传附件保持编号标签(附件是匿名参考图,文件名不该进提示词)。
+   */
+  const resolveAssetRealName = useCallback(
+    (url: string, fallback: string): string => {
+      if (!/^(图片|视频|音频)\d+$/.test(fallback)) return fallback;
+      const hit = (referenceAssets || []).find((a) => a.assetId === url);
+      if (!hit?.isProp) return fallback;
+      const real = (hit.name || '').trim();
+      return real || fallback;
+    },
+    [referenceAssets],
+  );
 
   // 构建用于 editor 内部显示的 HTML
   const buildDisplayHtml = useCallback(function buildDisplayHtmlImpl(val: string): string {
@@ -439,6 +472,8 @@ export const VisualPromptEditor: React.FC<VisualPromptEditorProps> = ({
         const nameMatch = tagContent.match(/!<ref(?:\s+[^>]*)?>([\s\S]*?)<\/ref>/);
         name = nameMatch ? nameMatch[1].trim() : '';
         if (!isValidName(name)) name = '';
+        // 编号标签(「图片2」)→ 按 url 找回真名(道具名/文件名);保存时随 pill 一起落库(自愈)
+        if (name) name = resolveAssetRealName(entityId, name);
         imageUrl = assetType === 'image' ? entityId : '';
       } else if (tagContent.startsWith('【场景:')) {
         // 关键修复：后端 prompt 模板输出【场景:名称】中文方括号标记
@@ -515,7 +550,7 @@ export const VisualPromptEditor: React.FC<VisualPromptEditorProps> = ({
     }
 
     return html;
-  }, [characters, scenes, sceneImageWidth]);
+  }, [characters, scenes, sceneImageWidth, resolveAssetRealName]);
 
   // 同步编辑器内容（仅外部变化时）
   const syncEditor = useCallback(() => {

@@ -32,7 +32,7 @@ import { PublishVideoDialog } from './modals/PublishVideoDialog';
 import { InstantSceneReviewButton } from './InstantSceneReviewButton';
 import { message } from '../../../../../shared/utils/message';
 import { ReferenceThumbnails } from '@/modules/create/generate/components/ReferenceThumbnails';
-import { removeRefTagByUrl } from '@/modules/create/generate/refTagUtils';
+import { removeRefTagByUrl } from '@/modules/create/generate/utils/refTagUtils';
 import { uploadFile } from '@/shared/utils/upload';
 import type { ShotReferenceAsset } from '@/shared/types/index';
 import type { UserMaterialItem } from '@/shared/api/userMaterialApi';

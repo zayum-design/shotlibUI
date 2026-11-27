@@ -7,8 +7,15 @@ import { ModelConfigService } from '../model-config.service';
 import { ModelSDKService } from '@/shared/ai/application/model-sdk.service';
 import { VideoProcessingService } from '@/shared/processing/video/video-processing.service';
 import { loadWorkflowTemplate } from './comfyui-shared';
+import {
+  getMemberEnvValue,
+  hasMemberEnvContext,
+} from '@/shared/member-env/member-env.context';
 import { ModelException } from '@/shared/ai/domain/exceptions/model.exception';
-import { inspectH3OutputQuality } from './h3-output-quality';
+import {
+  inspectH3OutputQuality,
+  normalizeAndCheckH3Audio,
+} from './h3-output-quality';
 import {
   buildH3SkillSystemPrompt,
   validateH3SkillOutput,
@@ -57,7 +64,7 @@ import {
  * - 命中(已优化且快照/时长/画幅/参考媒体签名一致、后端一致、模型**同族**) → 直接复用,
  *   不占用 ComfyUI 工作流与 GPU 排队(2026-11-07 起模型维度按「IR 输入族」判,不再按精确变体 id:
  *   同族变体 IR 输入逐字节相同,换变体不再重跑一次付费 IR)
- * - 未命中 → 按 IR_BACKEND 路由到对应后端优化 → 写表;片段提示词修改(reset 端点或快照
+ * - 未命中 → 按 resolveIrBackend() 路由到对应后端优化 → 写表;片段提示词修改(reset 端点或快照
  *   不一致)→ 重新优化
  *
  * 双后端(2026-10-26,env MINIMAXH3_IR_BACKEND 切换,默认 official):
@@ -111,6 +118,16 @@ const OPENH3_REFERENCE_IMAGE_UNAVAILABLE = 'OPENH3_REFERENCE_IMAGE_UNAVAILABLE';
  * 重试必然同样失败(上游 400 decoder prompt longer than max_model_len),必须提前失败。
  */
 const OPENH3_CONTEXT_BUDGET_EXCEEDED = 'OPENH3_CONTEXT_BUDGET_EXCEEDED';
+/**
+ * 音频口径校验失败(2026-11-23 复审):IR 产出里出现占位稿(如
+ * "Quiet, hollow ambient room tone" 这类描述性占位而非真实音效描述)。
+ * **这是确定性拒绝**:同一份输入重发必然同样被拒,而 official 通道每次重试都会
+ * **重新向 MiniMax 云端 POST 一次 Context-IR 任务(计费)** → 旧实现因
+ * isIrRetryable 对未识别消息默认返回 true 而把这类错误当可重试 → 白烧 N 次
+ * 云端调用后整条 IR 仍失败(文档统计:三库里 18 条 official 占位稿正好命中)。
+ * ⇒ 标记为不可重试(unrecoverable),与 OPENH3_DIRECT_OUTPUT_VALIDATION_FAILED 同款口径。
+ */
+const IR_AUDIO_PROTOCOL_INVALID = 'IR_AUDIO_PROTOCOL_INVALID';
 
 /** 原始入参(adapter 的 request 字段或预热端点 body,均未经反AI后缀/标签转换) */
 export interface MinimaxH3IrRawInput {
@@ -290,15 +307,27 @@ const IR_RETRY_DELAY_BASE_MS = (() => {
   const n = parseInt((process.env.MINIMAXH3_IR_RETRY_DELAY_MS || '').trim(), 10);
   return Number.isFinite(n) && n >= 0 ? n : 5000;
 })();
-// IR 云端并发上限(2026-10-25 429 治理):MiniMax 对「在途任务数」有账户级硬上限
-// (实测 31 个任务同时在途时报 rate_limit_error task concurrency (1045),≤10 从未触发)。
-// 提交 POST 与轮询查询都计入任务并发,因此信号量必须覆盖「提交+轮询」整个生命周期;
-// 超出的调用排队等待(进程内 FIFO),完成一个放行一个。预热(preprocess/warmUp)与提交
-// 兜底(adapter resolveForSubmit)以及重启续查(tryResumePending)全部经此闸门。
-// 可用 MINIMAXH3_IR_CLOUD_CONCURRENCY 覆盖(1~10)。
-const IR_CLOUD_CONCURRENCY = (() => {
-  const n = parseInt((process.env.MINIMAXH3_IR_CLOUD_CONCURRENCY || '').trim(), 10);
-  return Number.isFinite(n) && n >= 1 ? Math.min(n, 10) : 4;
+// IR 服务并发上限(2026-11-23 用户指令:「ENV 中增加 ir 服务的并发数,默认 5 个,其他的进入队列」)。
+//
+// 背景:原闸门(MINIMAXH3_IR_CLOUD_CONCURRENCY,默认 4)**只约束 official(MiniMax 云端)后端**——
+//   skill(本地文本大模型)/openh3(本地 GPU sidecar)两条路径完全无限流,
+//   批量生成视频时几十个片段的 IR 优化**一次性全部提交**给本地模型/GPU → 打爆(排队/OOM/超时全灭)。
+//   这正是用户反馈的「批量先 IR 优化但没设定并发,全部一次提交」。
+//
+// 现在:闸门覆盖**全部** IR 后端(official/skill/openh3),并发数由 ENV 统一配置:
+//   - MINIMAXH3_IR_CONCURRENCY:IR 服务的并发数(默认 5,范围 1~20),**全部后端生效**;
+//   - MINIMAXH3_IR_CLOUD_CONCURRENCY:旧变量(仅 official 语义),仍设置时**优先于**新变量
+//     (既有部署行为不变,避免升级即改并发)。
+// 超出的调用在**进程内 FIFO 队列**等待,完成一个放行一个(与原 429 治理闸门同一机制)。
+//
+// official 后端的额外约束(保留):MiniMax 对「在途任务数」有账户级硬上限
+// (实测 31 个任务同时在途时报 rate_limit_error task concurrency (1045),≤10 从未触发),
+// 提交 POST 与轮询查询都计入任务并发 → 该后端的信号量必须覆盖「提交+轮询」整个生命周期。
+const IR_SERVICE_CONCURRENCY = (() => {
+  const legacy = parseInt((process.env.MINIMAXH3_IR_CLOUD_CONCURRENCY || '').trim(), 10);
+  if (Number.isFinite(legacy) && legacy >= 1) return Math.min(legacy, 20);
+  const n = parseInt((process.env.MINIMAXH3_IR_CONCURRENCY || '').trim(), 10);
+  return Number.isFinite(n) && n >= 1 ? Math.min(n, 20) : 5;
 })();
 /**
  * IR 后端选择(2026-10-26 双后端;2026-10-28 加第三后端 openh3):
@@ -310,39 +339,75 @@ const IR_CLOUD_CONCURRENCY = (() => {
  * - openh3:调自有 GPU 机上的 OpenH3-IR sidecar(见 openh3/openh3-client.ts),
  *   VL 模型真读参考图 + 编译校验,替代按素材计费的官方云端 IR(实测 ¥5-7/条)。
  * IR 任务流程(预热/专用表/单飞/重试/中止/状态查询)各后端完全一致,
- * 仅在 callContextIrApiLoop 内按本常量路由。云端并发闸门/task_id 续查仅 official 使用。
+ * 仅在 callContextIrApiLoop 内按本函数路由。云端并发闸门/task_id 续查仅 official 使用。
+ *
+ * SaaS 模式感知(2026-11-26):每次调用现取——有会员上下文时用该会员自备的
+ * MINIMAXH3_IR_BACKEND(严格自备,**未选返回 ''=该会员 IR 不可用**);
+ * 无上下文(定时器/非 SaaS)回退 env,env 也未配置时保持默认 official(现状口径)。
+ * 为什么从顶层 const 改为函数:const 在 import 时求值一次,进程内所有会员共享
+ * 同一后端;函数化后每个请求/任务按自己的上下文路由。
  */
-const IR_BACKEND_ENV = (process.env.MINIMAXH3_IR_BACKEND || '')
-  .trim()
-  .toLowerCase();
-const IR_BACKEND: 'official' | 'skill' | 'openh3' =
-  IR_BACKEND_ENV === 'skill'
-    ? 'skill'
-    : IR_BACKEND_ENV === 'openh3'
-      ? 'openh3'
-      : 'official';
-/** skill 后端改写用文本模型 id(env 配置,无默认值——skill 模式必填,缺失时 isH3IrModel 返回 false) */
-const IR_SKILL_MODEL = (process.env.MINIMAXH3_IR_SKILL_MODEL || '').trim();
+const resolveIrBackend = (): 'official' | 'skill' | 'openh3' | '' => {
+  const raw = getMemberEnvValue('MINIMAXH3_IR_BACKEND').trim().toLowerCase();
+  if (raw === 'skill') return 'skill';
+  if (raw === 'openh3') return 'openh3';
+  if (raw === 'official') return 'official';
+  return hasMemberEnvContext() ? '' : 'official';
+};
 /**
- * openh3 写作管线模式(env MINIMAXH3_IR_OPENH3_MODE:briefs|direct,默认 briefs)——
+ * skill 后端改写用文本模型 id(每次现取;skill 模式必填,缺失时 isH3IrModel 返回 false)
+ */
+const resolveIrSkillModel = (): string =>
+  getMemberEnvValue('MINIMAXH3_IR_SKILL_MODEL').trim();
+/**
+ * openh3 写作管线模式(briefs|direct,默认 briefs)——
  * briefs=h3ir 官方编译(compose+fix,实测修正轮退化击穿率 3/4);
  * direct=自研 sidecar 薄代理直喂 h3-skill 提示词(2026-10-29,提示词完全自控无修正轮)。
  */
-const IR_OPENH3_MODE: 'briefs' | 'direct' =
-  (process.env.MINIMAXH3_IR_OPENH3_MODE || '').trim() === 'direct'
+const resolveIrOpenH3Mode = (): 'briefs' | 'direct' =>
+  getMemberEnvValue('MINIMAXH3_IR_OPENH3_MODE').trim() === 'direct'
     ? 'direct'
     : 'briefs';
-/** openh3 后端 sidecar 地址(env 配置,无默认值——openh3 模式必填,缺失时 isH3IrModel 返回 false) */
-const IR_OPENH3_URL = (process.env.MINIMAXH3_IR_OPENH3_URL || '').trim();
 /**
- * openh3 写作投入档位(env MINIMAXH3_IR_OPENH3_EFFORT:fast/standard/max,默认 max)——
- * IR 质量优先(2026-10-28 用户定向"最佳方案"):max 给 h3ir 更多写作与修正轮次,
- * 慢约一档但 degraded 概率最低;吞吐敏感可 env 降 standard
+ * openh3 后端 sidecar 地址(openh3 模式必填,缺失时 isH3IrModel 返回 false)
+ *
+ * 2026-11-24:只填到端口(如 `http://1.2.3.4:8080`),**不要带 `/v1/ir-write` 或 `?token=`**
+ * —— `/v1/ir-write` 由 postOpenH3DirectWrite 自行拼接,写进去会被拼坏导致 401。
  */
-const IR_OPENH3_EFFORT: 'fast' | 'standard' | 'max' = (() => {
-  const v = (process.env.MINIMAXH3_IR_OPENH3_EFFORT || '').trim().toLowerCase();
+const resolveIrOpenH3Url = (): string =>
+  getMemberEnvValue('MINIMAXH3_IR_OPENH3_URL').trim();
+/**
+ * openh3 后端鉴权 token(可选;2026-11-24)
+ *
+ * 托管/网关版 IR 服务要求鉴权:token 以 `Authorization: Bearer <token>` 透传;
+ * 自建 sidecar(ir-sidecar.py/ir-cap-relay.py)无鉴权,留空即可(不带 Authorization 头)。
+ * token 必须走这个专门的环境变量,不能塞进地址的 query(会被路径拼接污染)。
+ */
+const resolveIrOpenH3Token = (): string =>
+  getMemberEnvValue('MINIMAXH3_IR_OPENH3_TOKEN').trim();
+/**
+ * openh3 写作投入档位(fast/standard/max,默认 max)——
+ * IR 质量优先(2026-10-28 用户定向"最佳方案"):max 给 h3ir 更多写作与修正轮次,
+ * 慢约一档但 degraded 概率最低;吞吐敏感可降 standard
+ */
+const resolveIrOpenH3Effort = (): 'fast' | 'standard' | 'max' => {
+  const v = getMemberEnvValue('MINIMAXH3_IR_OPENH3_EFFORT').trim().toLowerCase();
   return v === 'fast' || v === 'standard' ? v : 'max';
-})();
+};
+/**
+ * 影响产物口径的 IR 配置画像(2026-11-26,SaaS 会员自备后端后必须入缓存签名):
+ * 同一片段在不同 IR 后端/模式/改写模型下产物不同,旧口径「只按提示词+参考图签名」
+ * 会让 A 会员 official 后端的缓存被 B 会员 openh3 复用 → 产物口径串用。
+ * token 不入签(不影响产物,只影响鉴权)。
+ */
+const resolveIrBackendProfile = (): string =>
+  [
+    resolveIrBackend(),
+    resolveIrSkillModel(),
+    resolveIrOpenH3Url(),
+    resolveIrOpenH3Mode(),
+    resolveIrOpenH3Effort(),
+  ].join('|');
 // Context-IR 支持的画幅(与适配器 H3_RATIOS 一致);空串=adaptive
 const H3_RATIOS = ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'];
 // Context-IR 参考图上限(实测超 9 张报 400: invalid params, reference 场景参考图最多 9 张 (2013));
@@ -425,8 +490,13 @@ let inlineUnsupported = false;
  * 本次改的是 direct 的**消息内容**(不在 inputs.prompt 里),imagesSig 不变 → 必须靠
  * 版本号强制失效,否则命中的旧 direct 错乱稿会被直接复用(命中缓存不重新校验)。
  */
-const IR_INPUT_SCHEMA_VERSION = 'v4';
-const IR_DIRECT_SCHEMA_VERSION = 'v6-direct';
+/**
+ * v5(2026-11-26):签名混入 IR 配置画像(resolveIrBackendProfile)——SaaS 模式下
+ * 会员各自备 IR 后端/模式/改写模型,不同配置产物口径不同,必须入签隔离缓存。
+ * 旧缓存(v4/v6-direct)按口径升级规则整体懒失效、重算一次。
+ */
+const IR_INPUT_SCHEMA_VERSION = 'v5';
+const IR_DIRECT_SCHEMA_VERSION = 'v7-direct';
 
 /**
  * 组装 IR 输入(单一来源):与 comfyui-video.adapter.ts submit() 的
@@ -488,7 +558,12 @@ export function assembleMinimaxH3IrInputs(opts: {
   const imagesSig = createHash('sha1')
     .update(
       // 首行为口径版本号(direct 使用独立版本,official/skill 不受影响;旧 direct 坏稿懒重算)
-      `${IR_BACKEND === 'openh3' && IR_OPENH3_MODE === 'direct' ? IR_DIRECT_SCHEMA_VERSION : IR_INPUT_SCHEMA_VERSION}\n` +
+      `${resolveIrBackend() === 'openh3' && resolveIrOpenH3Mode() === 'direct' ? IR_DIRECT_SCHEMA_VERSION : IR_INPUT_SCHEMA_VERSION}\n` +
+      // 第二行为 IR 配置画像(2026-11-26 SaaS 会员自备后端):后端/改写模型/sidecar/
+      // 模式/档位都会改变产物口径,必须入签,否则不同会员的缓存互相串用。
+      // token 不入签(只影响鉴权,不影响产物)。版本号已随之 bump(v5/v7-direct),
+      // 旧缓存行整体失效、按新口径懒重算一次。
+      `${resolveIrBackendProfile()}\n` +
       imageUrls
         .map((url, i) => `${url}${imageRoles[i] || ''}`)
         .join('\n'),
@@ -611,30 +686,48 @@ export class MinimaxH3IrService {
     this.emit('log', message);
   }
 
-  // ===== IR 云端并发信号量(2026-10-25 429 治理) =====
-  /** 当前在途任务数(提交 POST 到轮询结束的完整生命周期) */
-  private irCloudInflight = 0;
+  // ===== IR 服务并发信号量(2026-10-25 429 治理 → 2026-11-23 覆盖全部后端) =====
+  /** 当前在途 IR 任务数(official=提交 POST 到轮询结束的完整生命周期;skill/openh3=整次改写调用) */
+  private irServiceInflight = 0;
   /** 等待槽位的唤醒队列(FIFO,先到先得——预热与提交兜底共享同一闸门) */
-  private readonly irCloudWaiters: Array<() => void> = [];
+  private irServiceWaiters: Array<() => void> = [];
 
-  /** 申请一个云端在途槽位(阻塞直到有空位;唤醒后由调用方补中止检查) */
-  private acquireIrCloudSlot(): Promise<void> {
-    if (this.irCloudInflight < IR_CLOUD_CONCURRENCY) {
-      this.irCloudInflight++;
-      return Promise.resolve();
+  /**
+   * 惰性兜底:实例可能是 `Object.create(Service.prototype)` 构造(本仓 10 个 IR 单测都这么造,
+   * 走不到构造器 → 类字段初始值未执行)→ 闸门计数/队列为 undefined 会直接抛
+   * "Cannot read properties of undefined"。生产路径走构造器,这里只是让闸门对任意构造方式都安全。
+   */
+  private ensureIrServiceGateState(): void {
+    if (typeof this.irServiceInflight !== 'number' || !Number.isFinite(this.irServiceInflight)) {
+      this.irServiceInflight = 0;
+    }
+    if (!Array.isArray(this.irServiceWaiters)) this.irServiceWaiters = [];
+  }
+
+  /**
+   * 申请一个 IR 在途槽位:
+   * - 有空位 → **同步取位并返回 undefined**(调用方无需 await,热路径不引入额外微任务);
+   * - 已满   → 返回 Promise,排队等待(唤醒后由调用方补中止检查)。
+   */
+  private acquireIrServiceSlot(): Promise<void> | undefined {
+    this.ensureIrServiceGateState();
+    if (this.irServiceInflight < IR_SERVICE_CONCURRENCY) {
+      this.irServiceInflight++;
+      return undefined;
     }
     return new Promise<void>((resolve) => {
-      this.irCloudWaiters.push(() => {
-        this.irCloudInflight++;
+      this.irServiceWaiters.push(() => {
+        this.irServiceInflight++;
         resolve();
       });
     });
   }
 
   /** 释放槽位并唤醒下一个等待者 */
-  private releaseIrCloudSlot(): void {
-    this.irCloudInflight--;
-    const next = this.irCloudWaiters.shift();
+  private releaseIrServiceSlot(): void {
+    this.ensureIrServiceGateState();
+    this.irServiceInflight = Math.max(0, this.irServiceInflight - 1);
+    const next = this.irServiceWaiters.shift();
     if (next) next();
   }
 
@@ -723,15 +816,15 @@ export class MinimaxH3IrService {
         ` | fixes-20261021-1 基线: IR写死强制启用(MINIMAXH3_IR_ENABLED env 开关已移除)/失败自动重试3次(429/5xx/任务failed可重试,4xx直败,退避5s起)/重试进度attempts字段/全链路强日志+控制台镜像+一键清空&单片段中止(运行中任务尽力取消联动)/参考图>9截断/片段IR状态查询`,
     );
     const backendPrereq =
-      IR_BACKEND === 'official'
+      resolveIrBackend() === 'official'
         ? 'MINIMAX_API_KEY + comfyui provider + supports.context_ir'
-        : IR_BACKEND === 'openh3'
-          ? `MINIMAXH3_IR_OPENH3_URL=${IR_OPENH3_URL || '(未配置!)'} + comfyui provider + supports.context_ir,不依赖MINIMAX_API_KEY`
-          : `MINIMAXH3_IR_SKILL_MODEL=${IR_SKILL_MODEL}(已注册text模型) + comfyui provider + supports.context_ir,不依赖MINIMAX_API_KEY`;
+        : resolveIrBackend() === 'openh3'
+          ? `MINIMAXH3_IR_OPENH3_URL=${resolveIrOpenH3Url() || '(未配置!)'} + comfyui provider + supports.context_ir,不依赖MINIMAX_API_KEY`
+          : `MINIMAXH3_IR_SKILL_MODEL=${resolveIrSkillModel()}(已注册text模型) + comfyui provider + supports.context_ir,不依赖MINIMAX_API_KEY`;
     this.logger.log(
-      `[MinimaxH3IrService] 当前状态: ✅强制启用(判定三要素: ${backendPrereq};官方 minimaxi 渠道不受影响,始终自带 IR) | IR后端=${IR_BACKEND}${process.env.MINIMAXH3_IR_BACKEND ? '(env覆盖)' : '(默认)'}${IR_BACKEND === 'skill' ? ` 改写模型=${IR_SKILL_MODEL || '(未配置!)'}` : IR_BACKEND === 'openh3' ? ` sidecar=${IR_OPENH3_URL || '(未配置!)'} mode=${IR_OPENH3_MODE}${process.env.MINIMAXH3_IR_OPENH3_MODE ? '(env)' : ''}` : ''} | 云端并发闸门=${IR_CLOUD_CONCURRENCY}${process.env.MINIMAXH3_IR_CLOUD_CONCURRENCY ? '(env覆盖)' : '(默认)'}(2026-10-25 429治理:31任务在途触发MiniMax账户并发上限,超闸门排队;仅约束official后端)`,
+      `[MinimaxH3IrService] 当前状态: ✅强制启用(判定三要素: ${backendPrereq};官方 minimaxi 渠道不受影响,始终自带 IR) | IR后端=${resolveIrBackend()}${process.env.MINIMAXH3_IR_BACKEND ? '(env覆盖)' : '(默认)'}${resolveIrBackend() === 'skill' ? ` 改写模型=${resolveIrSkillModel() || '(未配置!)'}` : resolveIrBackend() === 'openh3' ? ` sidecar=${resolveIrOpenH3Url() || '(未配置!)'} mode=${resolveIrOpenH3Mode()}${process.env.MINIMAXH3_IR_OPENH3_MODE ? '(env)' : ''}` : ''} | IR服务并发闸门=${IR_SERVICE_CONCURRENCY}${process.env.MINIMAXH3_IR_CLOUD_CONCURRENCY ? '(env覆盖:旧变量MINIMAXH3_IR_CLOUD_CONCURRENCY)' : process.env.MINIMAXH3_IR_CONCURRENCY ? '(env覆盖)' : '(默认5)'}(2026-11-23:全部后端生效,超闸门在进程内FIFO排队;official 另受MiniMax账户级在途上限约束)`,
     );
-    if (IR_BACKEND === 'skill' && !IR_SKILL_MODEL) {
+    if (resolveIrBackend() === 'skill' && !resolveIrSkillModel()) {
       this.logger.warn(
         '[MinimaxH3IrService] MINIMAXH3_IR_BACKEND=skill 但未配置 MINIMAXH3_IR_SKILL_MODEL,H3 片段将跳过 IR 用原始提示词直出',
       );
@@ -776,22 +869,22 @@ export class MinimaxH3IrService {
         `[MinimaxH3IrService] IR 输入族口径自检失败(不影响主流程): ${(e as Error)?.message || e}`,
       );
     }
-    if (IR_BACKEND === 'openh3') {
-      if (!IR_OPENH3_URL) {
+    if (resolveIrBackend() === 'openh3') {
+      if (!resolveIrOpenH3Url()) {
         this.logger.warn(
           '[MinimaxH3IrService] MINIMAXH3_IR_BACKEND=openh3 但未配置 MINIMAXH3_IR_OPENH3_URL,H3 片段将跳过 IR 用原始提示词直出',
         );
       } else {
         // 启动探测(不阻塞,不作为启用门槛):sidecar 可能晚于本后端拉起,
         // 不可达仅记 warn——真正提交时按可重试错误进既有重试循环
-        void fetchOpenH3Capabilities(IR_OPENH3_URL, 10_000).then((caps) => {
+        void fetchOpenH3Capabilities(resolveIrOpenH3Url(), 10_000).then((caps) => {
           if (caps) {
             this.logger.log(
-              `[MinimaxH3IrService] openh3 sidecar 探测成功 url=${IR_OPENH3_URL} capabilities=${JSON.stringify(caps).slice(0, 300)}`,
+              `[MinimaxH3IrService] openh3 sidecar 探测成功 url=${resolveIrOpenH3Url()} capabilities=${JSON.stringify(caps).slice(0, 300)}`,
             );
           } else {
             this.logger.warn(
-              `[MinimaxH3IrService] openh3 sidecar 探测失败 url=${IR_OPENH3_URL}(不可达或非200;请检查 5090 侧 h3ir serve,部署手册 providers/comfyui/openh3/README.md)`,
+              `[MinimaxH3IrService] openh3 sidecar 探测失败 url=${resolveIrOpenH3Url()}(不可达或非200;请检查 5090 侧 h3ir serve,部署手册 providers/comfyui/openh3/README.md)`,
             );
           }
         });
@@ -820,22 +913,56 @@ export class MinimaxH3IrService {
    * ComfyUI 的 minimax H3 必须 IR,开关只会制造 dev/prod 漂移型静默故障。
    */
   isH3IrModel(modelId: string): boolean {
-    if (IR_BACKEND === 'official') {
-      const keyConfigured = !!(process.env.MINIMAX_API_KEY || '').trim();
+    const backend = resolveIrBackend();
+    // SaaS 模式下会员未选 IR 后端 → IR 不可用(适配器侧报错引导填写)
+    if (!backend) return false;
+    if (backend === 'official') {
+      // SaaS 模式感知:有会员上下文时判该会员自备的 MINIMAX_API_KEY(严格自备)
+      const keyConfigured = !!getMemberEnvValue('MINIMAX_API_KEY').trim();
       if (!keyConfigured) return false;
-    } else if (IR_BACKEND === 'openh3') {
+    } else if (backend === 'openh3') {
       // openh3 后端:sidecar 地址必须已配置(不依赖 MINIMAX_API_KEY,同 skill 先例)
-      if (!IR_OPENH3_URL) return false;
+      if (!resolveIrOpenH3Url()) return false;
     } else {
       // skill 后端:改写模型必须已配置且在 model.json 注册(类型由 model.json 约束为 text)
-      if (!IR_SKILL_MODEL) return false;
-      if (!this.modelConfig.findVariant(IR_SKILL_MODEL)) return false;
+      if (!resolveIrSkillModel()) return false;
+      if (!this.modelConfig.findVariant(resolveIrSkillModel())) return false;
     }
     if (this.modelConfig.findProviderByVariantId(modelId) !== 'comfyui') {
       return false;
     }
     const supports = this.modelConfig.findVariant(modelId)?.supports;
     return supports?.context_ir === true;
+  }
+
+  /**
+   * IR 不可用时的具体缺项提示(SaaS 会员提交 H3 视频的硬报错文案用,2026-11-26)
+   *
+   * - 有会员上下文且缺配置 → 返回引导填写的人类可读文案
+   * - 无会员上下文(管理员部署侧缺配置/定时器)→ 返回 null,调用方走原有
+   *   「静默跳过 IR 用原始提示词」逻辑(不改变既有部署行为,零回归)
+   */
+  getMissingConfigHint(): string | null {
+    if (!hasMemberEnvContext()) return null;
+    const backend = resolveIrBackend();
+    if (!backend) {
+      return '尚未选择 H3 提示词优化(IR)后端,请在右上角「设定」的「ComfyUI 与 IR」分组中选择(MINIMAXH3_IR_BACKEND)';
+    }
+    if (backend === 'official' && !getMemberEnvValue('MINIMAX_API_KEY').trim()) {
+      return 'IR 后端为 official 但未配置 MiniMax API Key,请在右上角「设定」中填写(MINIMAX_API_KEY)';
+    }
+    if (backend === 'skill') {
+      const skillModel = resolveIrSkillModel();
+      if (!skillModel) {
+        return 'IR 后端为 skill 但未配置改写模型 ID,请在右上角「设定」中填写(MINIMAXH3_IR_SKILL_MODEL)';
+      }
+      // 改写模型填了但未注册:管理员侧问题(部署配置),不引导会员,返回 null 走原逻辑
+      if (!this.modelConfig.findVariant(skillModel)) return null;
+    }
+    if (backend === 'openh3' && !resolveIrOpenH3Url()) {
+      return 'IR 后端为 openh3 但未配置服务地址,请在右上角「设定」中填写(MINIMAXH3_IR_OPENH3_URL)';
+    }
+    return null;
   }
 
   /**
@@ -846,6 +973,38 @@ export class MinimaxH3IrService {
   async resolveForSubmit(raw: MinimaxH3IrRawInput): Promise<string> {
     const optimized = await this.resolveForSubmitCore(raw);
     return this.spliceSupplementaryBlocks(optimized, raw.videoPrompt);
+  }
+
+  /**
+   * 音频业务口径:归一 + 校验(2026-11-22 复审 HIGH-3/HIGH-4)
+   *
+   * 业务铁律(唯一事实源:前端 VIDEO_PROMPT_SUFFIX + EPISODE_GENERATION.md §符号规范):
+   * - **禁止模型生成背景音乐** —— 背景音乐由后期统一配轨,模型生成的配乐与整集混音冲突;
+   * - **环境音必须有** —— 情绪与氛围由环境音效与对白承载。
+   *
+   * - 归一:`non_diegetic_music` 段强制为 `N/A`。用归一而非拒收,是因为 official
+   *   后端(MiniMax 云端)按官方指南**必然**写配乐(实测 1852 条产物里 73 条写了
+   *   真实配乐,全部来自 official),若拒收该后端将完全不可用。
+   * - 校验:`overall_soundscape` 段必须有实质环境音(空段 / 「Room tone.」占位 / 否定式
+   *   「no footsteps, no wind, only silence」都判不合格)。
+   *
+   * **四条 IR 路径(skill / openh3-direct / openh3-brief / official)统一走这里** ——
+   * 此前只有 skill 与 direct 走完整质量门,brief 与 official 完全绕过
+   * (2026-11-22 复审 HIGH-4)。
+   */
+  private applyAudioProtocol(
+    text: string,
+    episodeId?: string,
+  ): { text: string; invalid: string | null } {
+    const audio = normalizeAndCheckH3Audio(text);
+    if (audio.musicNormalized) {
+      this.emit(
+        'log',
+        `[IR音频口径] episode=${episodeId || '(无)'} non_diegetic_music 已归一为 N/A` +
+          `(业务铁律:禁背景音乐,后期统一配轨)`,
+      );
+    }
+    return { text: audio.text, invalid: audio.invalid };
   }
 
   /**
@@ -866,6 +1025,9 @@ export class MinimaxH3IrService {
       result = `${result}\n\n${perfBlock}`;
     }
     result = this.videoProcessing.appendVideoPromptDirectives(result);
+    // 音频业务口径(2026-11-22 复审 MEDIUM-1):IR 改写把源提示词整体替换掉,源提示词里的
+    // 中文音频约束随之丢失 → 在出口补挂一份(独立资产,不进 IR 输入 → 缓存零失效)
+    result = this.videoProcessing.appendVideoAudioDirective(result);
     this.dbg(
       `[spliceSupplementaryBlocks] 补挂完成 表演质量块=${perfBlock ? '有' : '无(原始提示词无该块)'} ` +
         `最终长度=${result.length}(IR产物=${irOutput.length})`,
@@ -1005,7 +1167,7 @@ export class MinimaxH3IrService {
         row.pending_task_id &&
         // task_id 续查仅 official 后端有意义(skill 后端不落 pending_task_id;
         // 且切换到 skill 后旧 official 在途任务的结果不应被 skill 模式复用)
-        IR_BACKEND === 'official' &&
+        resolveIrBackend() === 'official' &&
         (row.ir_backend || 'official') === 'official'
       ) {
         const snapshotMatch =
@@ -1070,7 +1232,8 @@ export class MinimaxH3IrService {
   ): Promise<string | null> {
     // 续查视为新一轮 IR:清除上一轮遗留的单片段取消标记(与 POST 路径同语义)
     this.abortedEpisodes.delete(episodeId);
-    const key = (process.env.MINIMAX_API_KEY || '').trim();
+    // SaaS 模式感知:有会员上下文时用该会员自备的 MINIMAX_API_KEY(严格自备)
+    const key = getMemberEnvValue('MINIMAX_API_KEY').trim();
     const base = (process.env.MINIMAX_API_BASE || 'https://api.minimax.cn').replace(/\/+$/, '');
     try {
       const data = await this.httpJson(`${base}/v2/query/video_generation/${taskId}`, {
@@ -1081,12 +1244,23 @@ export class MinimaxH3IrService {
       if (task.status === 'succeeded') {
         const optimized = (task.content?.prompt || '').toString().trim();
         if (optimized) {
+          // 音频业务口径(2026-11-22 复审 HIGH-4:official 路径此前零校验)
+          const audio = this.applyAudioProtocol(optimized, episodeId);
+          if (audio.invalid) {
+            throw new ModelException(
+              `Context-IR 续查音频口径校验失败: ${audio.invalid}`,
+              IR_AUDIO_PROTOCOL_INVALID,
+              400,
+              false,
+              { unrecoverable: true },
+            );
+          }
           this.emit(
             'log',
-            `[IR续查] 命中 episode=${episodeId} task_id=${taskId} 直接复用(零重新提交) 优化后长度=${optimized.length}`,
+            `[IR续查] 命中 episode=${episodeId} task_id=${taskId} 直接复用(零重新提交) 优化后长度=${audio.text.length}`,
           );
-          this.dbg(`[IR续查] 复用提示词: ${this.preview(optimized)}`);
-          return optimized;
+          this.dbg(`[IR续查] 复用提示词: ${this.preview(audio.text)}`);
+          return audio.text;
         }
         this.emit('warn', `[IR续查] 失效 episode=${episodeId} 任务 succeeded 但 prompt 为空,回落重新提交`);
       } else if (task.status === 'failed' || task.status === 'cancelled') {
@@ -1098,11 +1272,12 @@ export class MinimaxH3IrService {
         );
         // 续查轮询同样计入 MiniMax 任务并发,经同一云端闸门(与 POST 路径同源,防绕过)
         const epochAtStart = MinimaxH3IrService.clearEpoch;
-        await this.acquireIrCloudSlot();
+        const pendingSlot = this.acquireIrServiceSlot();
+        if (pendingSlot) await pendingSlot;
         try {
           return await this.pollIrTask(taskId, episodeId, epochAtStart);
         } finally {
-          this.releaseIrCloudSlot();
+          this.releaseIrServiceSlot();
         }
       }
     } catch (e) {
@@ -1259,6 +1434,11 @@ export class MinimaxH3IrService {
   /**
    * 查询片段 IR 缓存行(任务历史「IR优化详情」弹窗):
    * 返回原始提示词快照 / IR 优化后提示词 / 状态 / 后端 / 时长画幅,供对比展示。
+   *
+   * `referenceImageUrls` = 该产物的**权威图集**(IR 实际输入的参考图 URL 序列,
+   * 即产物里 `<Picture N>` 的真实指向)。前端此前用「按当前状态现算」的图集做
+   * 图片N↔参考图对照,一旦产物生成后开关/资产变动就会整体错位一位
+   * (2026-11-23 复审:「首帧进 IR」开关切前切后编号不同)→ 改为以后端落库的图集为准。
    */
   async getIrDetail(episodeId: string): Promise<{
     originalPrompt: string | null;
@@ -1268,6 +1448,7 @@ export class MinimaxH3IrService {
     modelVariant: string;
     duration: number;
     ratio: string;
+    referenceImageUrls: string[];
     createdAt: string;
     updatedAt: string;
   } | null> {
@@ -1281,6 +1462,7 @@ export class MinimaxH3IrService {
       modelVariant: row.model_variant,
       duration: row.duration,
       ratio: row.ratio,
+      referenceImageUrls: parseRefImageUrls(row.reference_image_urls),
       createdAt: (row as any).created_at?.toISOString?.() || '',
       updatedAt: (row as any).updated_at?.toISOString?.() || '',
     };
@@ -1520,7 +1702,7 @@ export class MinimaxH3IrService {
     let imported = 0;
     let degraded = 0;
     for (const r of list) {
-      const backendOk = (r.irBackend || 'official') === IR_BACKEND;
+      const backendOk = (r.irBackend || 'official') === resolveIrBackend();
       let promptSnapshot = '';
       let imagesSig = '';
       let urls: string[] = [];
@@ -1574,7 +1756,7 @@ export class MinimaxH3IrService {
       const row = {
         episode_id: r.episodeId,
         model_variant: r.modelVariant || '',
-        ir_backend: r.irBackend || IR_BACKEND,
+        ir_backend: r.irBackend || resolveIrBackend(),
         prompt_snapshot: promptSnapshot || r.promptSnapshot || '',
         processed_prompt: r.processedPrompt || null,
         duration,
@@ -1625,7 +1807,7 @@ export class MinimaxH3IrService {
     const existing = await this.repo.findOne({ where: { episode_id: episodeId } });
     const row = existing || this.repo.create({ episode_id: episodeId });
     row.model_variant = modelId;
-    row.ir_backend = IR_BACKEND;
+    row.ir_backend = resolveIrBackend();
     row.prompt_snapshot = inputs.prompt;
     row.processed_prompt = optimized;
     row.ir_processed = true;
@@ -1639,7 +1821,7 @@ export class MinimaxH3IrService {
     row.pending_task_id = null;
     await this.repo.save(row);
     this.dbg(
-      `[upsertRow] episode=${episodeId} 已写入 id=${row.id} ir_processed=true backend=${IR_BACKEND} ` +
+      `[upsertRow] episode=${episodeId} 已写入 id=${row.id} ir_processed=true backend=${resolveIrBackend()} ` +
         `snapshot=${this.preview(inputs.prompt, 60)} duration=${inputs.duration} ratio=${inputs.ratio || '(空)'} sig=${inputs.imagesSig.slice(0, 12)}`,
     );
   }
@@ -1655,18 +1837,19 @@ export class MinimaxH3IrService {
     episodeId?: string,
   ): Promise<string> {
     const epochAtStart = MinimaxH3IrService.clearEpoch;
-    // 云端并发闸门(429 治理):提交 POST 与轮询查询都计入 MiniMax 任务并发,
-    // 因此信号量必须覆盖「提交+轮询」整个生命周期;skill 后端不调 MiniMax 云端,
-    // 不占该闸门(走改写模型自身的限流/重试)。
-    if (IR_BACKEND === 'official') {
-      await this.acquireIrCloudSlot();
-      try {
-        return await this.callContextIrApiLoop(inputs, modelId, episodeId, epochAtStart);
-      } finally {
-        this.releaseIrCloudSlot();
-      }
+    // IR 服务并发闸门(2026-11-23):**全部后端生效**(此前只约束 official)。
+    //   - official:MiniMax 把「提交 POST + 轮询查询」都计入账户级在途任务数,
+    //     信号量必须覆盖「提交+轮询」整个生命周期(429 治理);
+    //   - skill / openh3:整次改写调用本地模型/GPU,同样必须限并发 ——
+    //     批量生成视频时几十个片段的 IR 一次性全提交会把本地模型打爆(排队/OOM/超时全灭),
+    //     用户 2026-11-23 指令:ENV 配并发数(默认 5),超出的进入本进程 FIFO 队列。
+    const pendingSlot = this.acquireIrServiceSlot();
+    if (pendingSlot) await pendingSlot;
+    try {
+      return await this.callContextIrApiLoop(inputs, modelId, episodeId, epochAtStart);
+    } finally {
+      this.releaseIrServiceSlot();
     }
-    return this.callContextIrApiLoop(inputs, modelId, episodeId, epochAtStart);
   }
 
   /** 原提交+轮询+重试循环(被 callContextIrApi 的闸门包裹) */
@@ -1699,10 +1882,10 @@ export class MinimaxH3IrService {
         await new Promise((r) => setTimeout(r, delayMs));
       }
       try {
-        if (IR_BACKEND === 'skill') {
+        if (resolveIrBackend() === 'skill') {
           return await this.callSkillRewriteOnce(inputs, modelId, episodeId);
         }
-        if (IR_BACKEND === 'openh3') {
+        if (resolveIrBackend() === 'openh3') {
           return await this.callOpenH3Once(inputs, modelId, episodeId, attempt, maxAttempts);
         }
         return await this.callContextIrApiOnce(inputs, modelId, episodeId);
@@ -1818,13 +2001,21 @@ export class MinimaxH3IrService {
    * 任务状态 failed/cancelled/轮询超时 → 可重试(重新提交新任务)。
    */
   private isIrRetryable(e: Error): boolean {
-    if (
-      e instanceof ModelException &&
-      (e.code === OPENH3_DIRECT_OUTPUT_VALIDATION_FAILED ||
+    if (e instanceof ModelException) {
+      // ★结构化标记优先(2026-11-23 复审):厂商层显式标了 unrecoverable 的错误
+      //   一律不可重试。旧实现只认三个固定 code,其余 ModelException 落到下面的
+      //   文案匹配、对无法识别的消息**默认返回 true** → 确定性拒绝(如音频口径
+      //   校验失败)被反复重试,official 通道每次重试都重发一次**付费**云端任务。
+      //   不按文案关键词判可恢复性(文案会变、会被漏判),一律看结构化标记。
+      if (e.details?.unrecoverable === true) return false;
+      if (
+        e.code === OPENH3_DIRECT_OUTPUT_VALIDATION_FAILED ||
         e.code === OPENH3_REFERENCE_IMAGE_UNAVAILABLE ||
-        e.code === OPENH3_CONTEXT_BUDGET_EXCEEDED)
-    ) {
-      return e.retryable;
+        e.code === OPENH3_CONTEXT_BUDGET_EXCEEDED ||
+        e.code === IR_AUDIO_PROTOCOL_INVALID
+      ) {
+        return e.retryable;
+      }
     }
     const m = (e?.message || '').trim();
     if (m.startsWith('IR 已中止')) return false;
@@ -1851,7 +2042,8 @@ export class MinimaxH3IrService {
     modelId?: string,
     episodeId?: string,
   ): Promise<string> {
-    const key = (process.env.MINIMAX_API_KEY || '').trim();
+    // SaaS 模式感知:有会员上下文时用该会员自备的 MINIMAX_API_KEY(严格自备)
+    const key = getMemberEnvValue('MINIMAX_API_KEY').trim();
     const base = (process.env.MINIMAX_API_BASE || 'https://api.minimax.cn').replace(
       /\/+$/,
       '',
@@ -1948,17 +2140,17 @@ export class MinimaxH3IrService {
       `请把下面这段 MiniMax H3 视频片段提示词改写为符合系统提示词规范与所选模式(${mode})的最终提示词。` +
       `只输出改写结果全文,不要任何解释。\n\n【原始提示词】\n${inputs.prompt}`;
     this.dbg(
-      `[IR提交](skill) 模式=${mode} model=${IR_SKILL_MODEL} duration=${inputs.duration} ratio=${inputs.ratio || '(adaptive)'} ` +
+      `[IR提交](skill) 模式=${mode} model=${resolveIrSkillModel()} duration=${inputs.duration} ratio=${inputs.ratio || '(adaptive)'} ` +
         `参考=${inputs.imageUrls.length}张 systemPrompt=${systemPrompt.length}字 userMsg=${userMsg.length}字` +
         (refList ? `\n[IR提交](skill) 参考清单:\n${refList}` : ''),
     );
     this.emit(
       'log',
-      `[IR提交](skill) episode=${episodeId || '(无)'} mode=${mode} model=${IR_SKILL_MODEL} ` +
+      `[IR提交](skill) episode=${episodeId || '(无)'} mode=${mode} model=${resolveIrSkillModel()} ` +
         `ratio=${inputs.ratio || '(adaptive)'} duration=${inputs.duration} 参考=${inputs.imageUrls.length}张 提示词=${inputs.prompt.length}字`,
     );
     const response = await this.modelSDK.process({
-      modelId: IR_SKILL_MODEL,
+      modelId: resolveIrSkillModel(),
       taskType: 'text',
       operation: 'chat',
       input: { text: userMsg },
@@ -1979,12 +2171,15 @@ export class MinimaxH3IrService {
     });
     if (!response.success) {
       throw new Error(
-        `Skill 改写模型(${IR_SKILL_MODEL})调用失败: ${response.error?.message || '未知错误'}`,
+        `Skill 改写模型(${resolveIrSkillModel()})调用失败: ${response.error?.message || '未知错误'}`,
       );
     }
     let text = (response.data?.content || '').toString().trim();
     // 部分模型会包 markdown 代码围栏,剥掉再校验
     text = text.replace(/^```[a-zA-Z]*\s*\n/, '').replace(/\n```\s*$/, '').trim();
+    // 音频业务口径归一(配乐段强制 N/A);环境音实质性的**报错**仍在下面的
+    // inspectH3OutputQuality 里(作为最后一道门,不遮蔽台词错位等更致命错误)
+    text = this.applyAudioProtocol(text, episodeId).text;
     const { dialogue } = extractOpenH3Dialogue(inputs.prompt);
     // 源文可溯口播:剧本分解偶尔把台词写成散文(如「说晚上饭局改八点」)且 dialogue 留空,
     // H3 skill 规范要求所有口播写进 <d>,模型照做后多出的 <d> 不能算「新增语音」
@@ -2033,10 +2228,10 @@ export class MinimaxH3IrService {
     maxAttempts: number = IR_MAX_RETRY_TIMES,
   ): Promise<string> {
     void modelId; // 签位与 callSkillRewriteOnce 对齐(sidecar 编译不区分变体)
-    if (!IR_OPENH3_URL) {
+    if (!resolveIrOpenH3Url()) {
       throw new Error('openh3 后端未配置 MINIMAXH3_IR_OPENH3_URL');
     }
-    if (IR_OPENH3_MODE === 'direct') {
+    if (resolveIrOpenH3Mode() === 'direct') {
       return this.callOpenH3DirectOnce(inputs, episodeId, attempt, maxAttempts);
     }
     // 新一轮尝试清除该片段取消标记(与 official/skill 同语义)
@@ -2061,7 +2256,7 @@ export class MinimaxH3IrService {
       try {
         const asset = await fetchImageAsset(inputs.imageUrls[i], HTTP_TIMEOUT_MS);
         const transferred = await putOpenH3Asset(
-          IR_OPENH3_URL,
+          resolveIrOpenH3Url(),
           asset,
           HTTP_TIMEOUT_MS,
         );
@@ -2139,7 +2334,7 @@ export class MinimaxH3IrService {
 
     this.emit(
       'log',
-      `[IR提交](openh3) episode=${episodeId || '(无)'} url=${IR_OPENH3_URL} ` +
+      `[IR提交](openh3) episode=${episodeId || '(无)'} url=${resolveIrOpenH3Url()} ` +
         `参考图=${okAttachments.length}/${inputs.imageUrls.length}张(新上传${transferredCount}张) ` +
         `dialogue=${dialogue.length}句 duration=${inputs.duration}s 提示词=${intent.length}字` +
         ` shots=${extractOpenH3ShotCount(inputs.prompt) ?? '自动'}`,
@@ -2158,7 +2353,7 @@ export class MinimaxH3IrService {
     //    shots 预声明镜头数(取自提示词【分镜N】标记;round-02 实测可消除 P5 相机词汇失败)
     const shotCount = extractOpenH3ShotCount(inputs.prompt);
     const resp = await postOpenH3Brief(
-      IR_OPENH3_URL,
+      resolveIrOpenH3Url(),
       {
         intent: intentWithContract,
         seconds: inputs.duration,
@@ -2177,7 +2372,7 @@ export class MinimaxH3IrService {
               return line;
             })
           : undefined,
-        effort: IR_OPENH3_EFFORT,
+        effort: resolveIrOpenH3Effort(),
         ...(shotCount ? { shots: shotCount } : {}),
       },
       600_000,
@@ -2213,6 +2408,12 @@ export class MinimaxH3IrService {
             `openh3 brief 自愈文本未过字段校验(mode=${mode0}): ${invalid0}`,
           );
         }
+        // 音频业务口径(2026-11-22 复审 HIGH-4:自愈文本此前绕过全部音频门)
+        const audio0 = this.applyAudioProtocol(rescued.text, episodeId);
+        if (audio0.invalid) {
+          throw new Error(`openh3 brief 自愈文本未过音频口径校验: ${audio0.invalid}`);
+        }
+        rescued.text = audio0.text;
         // 图片覆盖门同样适用自愈文本(2026-10-31 e80ce5f7 实录):degraded 被自愈救回
         // 的稿子也可能只有部分附件被引用(苏福 2 图 + 场景,林宸/苏清鸢 4 图零引用),
         // 此前门只挂 ready 路径,自愈稿带着缺口落库——与 ready 同阈值拦截,进重试。
@@ -2250,7 +2451,7 @@ export class MinimaxH3IrService {
         `[IR响应](openh3) h3ir 请求澄清(needs_input),按 default_if_unanswered 继续;建议检查提示词语义`,
       );
     }
-    const text = extractOpenH3IrText(resp);
+    let text = extractOpenH3IrText(resp);
 
     // 5) 产物必备字段校验(h3ir 校验门在前,这里是双保险,与 skill 同构)
     const mode = this.deriveSkillMode(inputs);
@@ -2258,6 +2459,19 @@ export class MinimaxH3IrService {
     if (invalid) {
       throw new Error(`openh3 brief 校验失败(mode=${mode}): ${invalid}`);
     }
+    // 5.5) 音频业务口径(2026-11-22 复审 HIGH-4:brief 路径此前只过字段存在性,
+    //      环境音实质性与配乐归一都没跑)
+    const audio = this.applyAudioProtocol(text, episodeId);
+    if (audio.invalid) {
+      throw new ModelException(
+              `openh3 brief 音频口径校验失败: ${audio.invalid}`,
+              IR_AUDIO_PROTOCOL_INVALID,
+              400,
+              false,
+              { unrecoverable: true },
+            );
+    }
+    text = audio.text;
     // 6) 图片覆盖门(2026-10-30 e80ce5f7 生产实录):status=ready 但产物只给部分附件
     // 建 Subject/引用,其余零引用(7 张丢 4 张)——装配与配对 note 均正确,丢图发生在
     // h3ir 服务端 analyzer/写作主动剪枝。ready ≠ 全覆盖:缺口 ≥2 判劣稿,抛错进
@@ -2441,7 +2655,7 @@ export class MinimaxH3IrService {
       .join(',');
     this.emit(
       'log',
-      `[IR提交](openh3-direct) episode=${episodeId || '(无)'} url=${IR_OPENH3_URL} mode=${mode} ` +
+      `[IR提交](openh3-direct) episode=${episodeId || '(无)'} url=${resolveIrOpenH3Url()} mode=${mode} ` +
         `参考图=${keptIdx.length}/${inputs.imageUrls.length}张` +
         `${deadIdx.length ? `(剔除${deadIdx.length}张确认失效)` : ''} ` +
         `内联${inlinedPayloads.length}张/送URL${keptIdx.length - inlinedPayloads.length}张 ` +
@@ -2517,7 +2731,7 @@ export class MinimaxH3IrService {
     }
     const writeReq = (userParts: unknown[]) =>
       postOpenH3DirectWrite(
-        IR_OPENH3_URL,
+        resolveIrOpenH3Url(),
         {
           messages: toOpenAIMessages(system, userParts),
           maxTokens: outputTokens,
@@ -2525,6 +2739,7 @@ export class MinimaxH3IrService {
           dialogue,
         },
         600_000,
+        resolveIrOpenH3Token(),
       );
     let resp: Awaited<ReturnType<typeof postOpenH3DirectWrite>>;
     try {
@@ -2545,10 +2760,12 @@ export class MinimaxH3IrService {
       resp = await writeReq(buildUser(keptUrls).user);
     }
     // 部分模型会包 markdown 代码围栏,剥掉再校验(与 skill 路径同款处理)
-    const text = resp.text
+    let text = resp.text
       .replace(/^```[a-zA-Z]*\s*\n/, '')
       .replace(/\n```\s*$/, '')
       .trim();
+    // 音频业务口径归一(配乐段强制 N/A);环境音实质性报错在下面的质量门里(最后一道门)
+    text = this.applyAudioProtocol(text, episodeId).text;
     const { invalid, metrics, skipReasons } = inspectOpenH3DirectOutput(
       mode,
       text,
@@ -2619,7 +2836,8 @@ export class MinimaxH3IrService {
     episodeId: string | undefined,
     epochAtStart: number,
   ): Promise<string> {
-    const key = (process.env.MINIMAX_API_KEY || '').trim();
+    // SaaS 模式感知:有会员上下文时用该会员自备的 MINIMAX_API_KEY(严格自备)
+    const key = getMemberEnvValue('MINIMAX_API_KEY').trim();
     const base = (process.env.MINIMAX_API_BASE || 'https://api.minimax.cn').replace(
       /\/+$/,
       '',
@@ -2651,8 +2869,20 @@ export class MinimaxH3IrService {
       if (task.status === 'succeeded') {
         const optimized = (task.content?.prompt || '').toString().trim();
         if (optimized) {
-          this.dbg(`[IR轮询] 优化后提示词(全文 ${optimized.length}字):\n${optimized}`);
-          return optimized;
+          // 音频业务口径(2026-11-22 复审 HIGH-4:official 路径此前**零校验**,
+          // 产物直接落库 —— 环境音缺失/占位与违规配乐都没人拦)
+          const audio = this.applyAudioProtocol(optimized, episodeId);
+          if (audio.invalid) {
+            throw new ModelException(
+              `Context-IR 音频口径校验失败: ${audio.invalid}`,
+              IR_AUDIO_PROTOCOL_INVALID,
+              400,
+              false,
+              { unrecoverable: true },
+            );
+          }
+          this.dbg(`[IR轮询] 优化后提示词(全文 ${audio.text.length}字):\n${audio.text}`);
+          return audio.text;
         }
         throw new Error('Context-IR 返回空 prompt');
       }

@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect } from 'react';
-import { Button, Tabs, Select, Modal, Checkbox, Tooltip } from 'antd';
+import { Button, Tabs, Select, Modal, Checkbox, Radio, Tooltip } from 'antd';
 import { Users, MapPin, Globe, ArrowRight, Layers, Network, User, Contact, Image, Eye, RefreshCw, Package } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { useWorkflowStore } from '../stores/workflowStore';
@@ -50,6 +50,8 @@ export const SimplifiedScriptSplit: React.FC<SimplifiedScriptSplitProps> = ({
     textModel,
     textModels,
     setTextModel,
+    imageResolutionTier,
+    setImageResolutionTier,
   } = useWorkflowStore();
   const [activeTab, setActiveTab] = useState('characters');
   const [batchModel, setBatchModel] = useState(imageModel);
@@ -305,6 +307,19 @@ export const SimplifiedScriptSplit: React.FC<SimplifiedScriptSplitProps> = ({
                   size="small"
                   placeholder="图片模型" popupMatchSelectWidth={false} />
                 <ModelPriceTag model={imageModels.find(m => m.id === batchModel)} />
+                <Tooltip title="图片交付分辨率档位：2K 出图更快，4K 更清晰（单张重新生成同样按此档位）">
+                  <Radio.Group
+                    size="small"
+                    value={imageResolutionTier}
+                    onChange={(e) => setImageResolutionTier(e.target.value)}
+                    options={[
+                      { value: '2k', label: '2K' },
+                      { value: '4k', label: '4K' },
+                    ]}
+                    optionType="button"
+                    buttonStyle="solid"
+                  />
+                </Tooltip>
                 {activeTab === 'characters' && (
                   <>
                     <Button

@@ -13,4 +13,11 @@ interface ImportMetaEnv {
    * 会导致每次保存都把全部素材重新上传一遍
    */
   readonly VITE_OSS_CUSTOM_DOMAIN?: string
+  /**
+   * IR 服务并发数（2026-11-23）：批量 IR 预热的「在途任务数」上限，默认 5。
+   * 超出的片段在前端排队，等前面的 IR 结算后再提交（不再一次性全部提交）。
+   * ⚠️ 后端 MINIMAXH3_IR_CONCURRENCY 是**硬上限**（全后端生效），前端这层只是提前排队、
+   * 减少请求风暴与面板噪音；两者应保持一致（不一致时以服务端为准）。
+   */
+  readonly VITE_IR_CONCURRENCY?: string
 }

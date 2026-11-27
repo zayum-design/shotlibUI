@@ -16,6 +16,7 @@ import {
   hasUnsyncedImages,
 } from './workflowStore.sync.persist';
 import { ensureDramaEpisode } from './workflowStore.sync.episode';
+import { stripForeignMusicPrompts, isForeignMusicPrompts } from './workflowStore.ownership';
 import type { WorkflowState } from './workflowStore';
 
 /** 页面加载时间戳，用于防抖保存的冷却期 */
@@ -239,6 +240,36 @@ function warnStyleAnchorDowngrade(projectId: string, data: Record<string, any>):
   }
 }
 
+/**
+ * 回读服务端已保存的音乐提示词并带回载荷（避免整列替换把本项目自己的提示词抹掉）
+ *
+ * 只带回**归属正确**的（本项目的）提示词；服务端存的若是别项目的残留，同样不带回。
+ * 回读失败时保持「不带 musicPrompts」——宁可丢提示词，也不写入别项目的数据。
+ */
+async function restoreServerMusicPrompts(
+  projectId: string,
+  category: string,
+  projectData: Record<string, any>,
+): Promise<void> {
+  try {
+    const res = await projectSyncApi.getProjectData(projectId, category);
+    if (!res?.success) return;
+    const responseData = res.data as any;
+    const saved = responseData?.projectData?.data || responseData?.data || {};
+    const savedMusic = saved?.musicPrompts;
+    if (!savedMusic) return;
+    if (isForeignMusicPrompts((savedMusic as any)?.projectId, projectId)) {
+      console.warn(
+        `[saveProjectData] 服务端存的音乐提示词归属项目 ${(savedMusic as any)?.projectId}，不带回`,
+      );
+      return;
+    }
+    projectData.musicPrompts = savedMusic;
+  } catch (e) {
+    console.warn('[saveProjectData] 回读服务端音乐提示词失败，本次不写入 musicPrompts', e);
+  }
+}
+
 /** 保存项目级字段到 creator_project_data */
 export async function saveProjectData(
   state: WorkflowState,
@@ -255,6 +286,16 @@ export async function saveProjectData(
   } catch { /* ignore */ }
 
   const projectData = extractProjectData(state);
+  // ★归属校验（2026-11-23）：服务端保存路径此前**没有**校验 ——
+  //   只挡了本地缓存，服务端 creator_project_data 行仍会被写入别项目的
+  //   musicPrompts ⇒ 下次加载的权威来源被污染 ⇒ 串台未根治。
+  //   与本地缓存 / beforeunload 备份共用同一份公共函数（workflowStore.ownership.ts）。
+  const foreignStripped = stripForeignMusicPrompts(projectData, projectId);
+  if (foreignStripped) {
+    // 服务端是**整列替换**：直接不带 musicPrompts 会把本项目**自己**已存的提示词一起抹掉。
+    // → 回读服务端现值原样带回（只带回归属正确的，别项目的残留绝不带回）。
+    await restoreServerMusicPrompts(projectId, category, projectData);
+  }
   warnStyleAnchorDowngrade(projectId, projectData);
   const result = await saveWithRetry('项目数据', () =>
     projectSyncApi.saveProjectData(projectId, { category, data: projectData }),
@@ -382,6 +423,8 @@ export async function saveCharacterSceneAssets(
   } else {
     // 非 drama 模式保留原有 category 资产行保存方式
     const projectData = extractProjectData(state);
+    // 同上：服务端保存路径统一做归属校验，别项目的音乐提示词不写入
+    stripForeignMusicPrompts(projectData, projectId);
     const assetsResult = await saveWithRetry('项目资产', () =>
       projectSyncApi.saveProjectAssets(projectId, { category, data: projectData }),
       { silentConflict: options?.silentConflict },

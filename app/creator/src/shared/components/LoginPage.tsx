@@ -182,12 +182,6 @@ export const LoginPage: React.FC = () => {
           >
             账号由管理员统一创建，如需开通请联系管理员
           </p>
-          <p
-            className="text-[11px] mt-1 text-center"
-            style={{ color: token.colorTextQuaternary }}
-          >
-            初始超级管理员：admin / ***REMOVED***（登录后请在「我的 → 修改密码」及时修改）
-          </p>
         </form>
       </div>
     </div>

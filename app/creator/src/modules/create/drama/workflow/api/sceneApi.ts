@@ -55,28 +55,43 @@ export const SCENE_VIEWS = [
 ];
 
 /**
- * 构建场景完整提示词：imagePrompt + 画风提示词 + 纯场景后缀。
+ * 构建场景完整提示词：imagePrompt + 画风子分类系统提示词 + 纯场景后缀 + 画风提示词。
  * scene slice（regenerateSceneImage / generateSceneImages）与 batch slice（batchGenerateScenes）共用，
  * 保证批量预览 prompt 与单张提交 prompt 一致。
+ *
+ * @param styleSystemPrompt 画风素材子分类系统提示词（场景段：符合年代的建筑/室内装饰/家具）。
+ *   插在**纯场景约束句之前**——约束句里"画风仅作为整体色调/光影/质感参考，不改变结构"
+ *   是针对"画风表现手法"说的，而子分类段要求的是"年代与陈设的准确性"（结构性事实），
+ *   若放在约束句之后会被那句降级说明否定。
  */
 export function buildSceneFullPrompt(
   scene: { imagePrompt?: string },
   artStylePromptHint?: string,
+  styleSystemPrompt?: string,
 ): string {
   // 画风置尾（2026-11-14）：画风片段若夹在"画风仅作为整体色调/光影/质感参考"这句
   // 降级说明之前，模型会把画风当"参考"而非渲染方式（3D/2D 不生效）。
   // 置尾后当前画风成为末位权威信号，结构约束句仍在前（不改结构/物体形态）。
-  const constraint = `纯场景画面,无人物,无角色,空镜头,环境特写。画风仅作为整体色调/光影/质感参考，不改变场景本身的结构、空间关系与物体形态，严禁出现融化的时钟、漂浮的物体、不可能几何等艺术家标志性符号`;
+  // ⚠️ 画质描述必须与**档位无关**：实际分辨率由厂商按 model.json 的 supports.max_resolution
+  //    降级（不支持 4K 的模型出 1K/2K）⇒ 提示词里写死"4K"会与实际交付不符。
+  //    公共提示词不写死具体分辨率档位，只描述画质观感。
+  const constraint = `纯场景画面,无人物,无角色,空镜头,环境特写。画风仅作为整体色调/光影/质感参考，不改变场景本身的结构、空间关系与物体形态，严禁出现融化的时钟、漂浮的物体、不可能几何等艺术家标志性符号。高细节密度，材质与光影细节清晰锐利，纹理精细自然`;
   const base = scene.imagePrompt || '';
+  const sys = (styleSystemPrompt || '').trim();
+  const withSys = sys ? `${base ? `${base},` : ''}${sys},${constraint}` : `${base ? `${base},` : ''}${constraint}`;
   return artStylePromptHint
-    ? `${base ? `${base},` : ''}${constraint},${artStylePromptHint}`
-    : `${base ? `${base},` : ''}${constraint}`;
+    ? `${withSys},${artStylePromptHint}`
+    : withSys;
 }
 
 /**
  * 构建场景图生成请求体（业务语义 body，零厂商参数）。
  * generateSceneImageApi 与预览 triggerPreview 共用此函数，保证预览 local = 真实提交。
  * 厂商参数（size/seed/steps/cfgScale/negativePrompt 等）全部由后端厂商 adapter 构造。
+ *
+ * resolution：交付分辨率档位（业务语义 1k/2k/4k）。厂商按各自 model.json 的
+ * 能力声明出图——支持 4K 的出 4K，不支持的自动降级到自身最高档；
+ * 不传则走厂商默认档（非目标路径零改动）。
  */
 export function buildGenerateSceneImageRequestBody(
   prompt: string,
@@ -88,6 +103,7 @@ export function buildGenerateSceneImageRequestBody(
   sceneMultiView?: boolean,
   preview?: boolean,
   async?: boolean,
+  resolution?: string,
 ): any {
   const finalPrompt = globalPrompt ? `${globalPrompt}，${prompt}` : prompt;
   return {
@@ -103,6 +119,8 @@ export function buildGenerateSceneImageRequestBody(
       numImages,
       sceneMultiView: !!sceneMultiView,
       referenceImages,
+      // 交付分辨率档位（4k）
+      resolution,
     },
     preview,
     projectType: 'drama',
@@ -126,6 +144,7 @@ export function buildGenerateSceneViewRequestBody(
   preview?: boolean,
   async?: boolean,
   overwriteAssetId?: string,
+  resolution?: string,
 ): any {
   const view = SCENE_VIEWS[viewIndex];
   const basePrompt = globalPrompt ? `${globalPrompt}，${prompt}` : prompt;
@@ -144,6 +163,8 @@ export function buildGenerateSceneViewRequestBody(
       referenceImage: referenceImageUrl,
       viewAngle: view?.angle,
       viewIndex,
+      // 交付分辨率档位（4k）
+      resolution,
     },
     preview,
     projectType: 'drama',
@@ -170,6 +191,7 @@ export async function generateSceneImageApi(
   async?: false,
   referenceImages?: string[],
   sceneMultiView?: boolean,
+  resolution?: string,
 ): Promise<GenerateSceneImageResponse>;
 export async function generateSceneImageApi(
   prompt: string,
@@ -182,6 +204,7 @@ export async function generateSceneImageApi(
   async?: true,
   referenceImages?: string[],
   sceneMultiView?: boolean,
+  resolution?: string,
 ): Promise<ApiResponse<{ jobId: string; status: string }>>;
 export async function generateSceneImageApi(
   prompt: string,
@@ -194,6 +217,7 @@ export async function generateSceneImageApi(
   async?: boolean,
   referenceImages?: string[],
   sceneMultiView?: boolean,
+  resolution?: string,
 ): Promise<GenerateSceneImageResponse | ApiResponse<{ jobId: string; status: string }>> {
   const url = buildUrl(API_ENDPOINTS.SCENE_IMAGE_GENERATE);
 
@@ -211,6 +235,7 @@ export async function generateSceneImageApi(
     sceneMultiView,
     preview,
     async,
+    resolution,
   );
 
   console.log('[generateSceneImageApi] 发送请求体:', JSON.stringify(requestBody, null, 2));
@@ -249,6 +274,7 @@ export async function generateSceneViewApi(
   preview?: boolean,
   async?: false,
   overwriteAssetId?: string,
+  resolution?: string,
 ): Promise<GenerateSceneImageResponse>;
 export async function generateSceneViewApi(
   prompt: string,
@@ -260,6 +286,7 @@ export async function generateSceneViewApi(
   preview?: boolean,
   async?: true,
   overwriteAssetId?: string,
+  resolution?: string,
 ): Promise<ApiResponse<{ jobId: string; status: string }>>;
 export async function generateSceneViewApi(
   prompt: string,
@@ -271,6 +298,7 @@ export async function generateSceneViewApi(
   preview?: boolean,
   async?: boolean,
   overwriteAssetId?: string,
+  resolution?: string,
 ): Promise<GenerateSceneImageResponse | ApiResponse<{ jobId: string; status: string }>> {
   const url = buildUrl(API_ENDPOINTS.SCENE_IMAGE_GENERATE);
 
@@ -290,6 +318,7 @@ export async function generateSceneViewApi(
     preview,
     async,
     overwriteAssetId,
+    resolution,
   );
 
   console.log(`[generateSceneViewApi] 生成${view.name}视角，使用参考图: ${referenceImageUrl ? '是' : '否'}`);

@@ -1175,6 +1175,18 @@ export function buildUniversalReferenceRequest(
   silent = false,
   /** 图片链路复用选项（首帧/尾帧）：正文来源 + 关闭合规 asset:// / 关闭音色音频 */
   options?: UniversalReferenceOptions,
+  /**
+   * IR 输入开关（2026-11-23）：`includeFirstFrameInIr` = 「首帧进 IR」。
+   *
+   * 背景：H3 Context-IR 的「基础态契约」把衍生片段的首帧图（上一片段视频尾帧）排除在
+   * IR 输入之外 —— IR 转写时**根本没见过这张图**，首帧语义靠 ComfyUI 适配器在 IR 返回后
+   * 机械拼接「首帧严格参考 <Picture N>」补上（实测 IR 产物里「首帧」字样命中数为 0）。
+   *
+   * 打开本开关 → 衍生首帧图改为**并入参考图数组（置顶图1）**，提示词同步注入
+   * 「首帧严格参考 [图1]」，IR 转写时即可看见首帧并据此写衔接描述。
+   * 关闭（本开关缺省）→ 维持既有「后置拼接」契约，批量 IR 预热 / 批量生成视频不受影响。
+   */
+  irOptions?: { includeFirstFrameInIr?: boolean },
 ): UniversalReferenceData {
   // 静默模式(UI 预览复用本函数时):抑制诊断日志,提交路径行为不变
   const log = (...args: unknown[]) => { if (!silent) console.log(...args); };
@@ -1626,14 +1638,21 @@ export function buildUniversalReferenceRequest(
   // 提示词不注入引导语(IR 只吃片段基础态,IR 缓存签名不含运行时尾帧 → 批量预热有效);
   // 由 ComfyUI 适配器在 IR 返回后追加为参考数组最后一张并按分镜注入「首帧严格参考 <Picture N>」。
   // 其他厂商(volcengine/aliyun)维持旧契约:尾帧置顶图1 + 复用 shotFirstFrameMap 注入引导语。
+  // 2026-11-23「首帧进 IR」开关打开时,H3 也走旧契约的「置顶图1」路线:
+  //   尾帧进 referenceImageUrls → 进 IR 输入(IR 转写时看得见首帧)+ 同时进视频提交参考图数组
+  //   (IR 输入图集必须与视频提交参考图数组一致,否则 IR 产物的 <Picture N> 引用会悬空)。
   // 需在普通分镜首帧收集之前执行，保证旧契约下尾帧图始终为图1。
   // 注意：必须 shots.length > 0 才收集——无分镜走 fallback 提示词路径，不消费 shotFirstFrameMap，
   // 收集了会产生「请求带图1但提示词无[图1]引用」的孤儿参考图（Seedance 可能拒收）
   const isDerivativeFirstFrameMode =
     episode.isDerivative && (episode.derivativeRefMode ?? 'first_frame') === 'first_frame';
+  // 「首帧进 IR」开关(IR 详情弹窗 checkbox,默认关):仅影响本片段的手动/单片段 IR 与视频提交,
+  // 批量 IR 预热与批量生成视频一律走基础态(不传本开关)
+  const includeFirstFrameInIr = !!irOptions?.includeFirstFrameInIr;
   // 门控与提交模型严格同源:复用 L720 的目标模型解析(currentModelConfig 不支持 reference_image
   // 时回退到首个 reference_image 模型),与最终 referenceModel 一致
-  const useDerivativeDeferredSplice = !!refTargetModelConfig?.supports?.context_ir;
+  const useDerivativeDeferredSplice =
+    !!refTargetModelConfig?.supports?.context_ir && !includeFirstFrameInIr;
   const derivativeFirstFrames: Array<{ shotIndex: number; imageUrl: string }> = [];
   if (isDerivativeFirstFrameMode && shots.length > 0 && episode.firstFrameImageUrl) {
     let tailFrameUrl = episode.firstFrameImageUrl;
@@ -1648,7 +1667,10 @@ export function buildUniversalReferenceRequest(
     } else {
       const imgNum = addImageUrl(tailFrameUrl);
       shotFirstFrameMap.set(0, imgNum);
-      log(`[buildUniversalReferenceRequest] 衍生首帧参考: 上一视频尾帧作图${imgNum}（图1 首帧软锚点）`);
+      log(
+        `[buildUniversalReferenceRequest] 衍生首帧参考: 上一视频尾帧作图${imgNum}（图1 首帧软锚点）` +
+          `${includeFirstFrameInIr ? '；「首帧进IR」已开:该图并入IR输入,IR转写可见首帧' : ''}`,
+      );
     }
   }
   // 视频延长任务（衍生片段）：derivativePrevVideoUrl 为上一片段视频（公网 URL，官方延长示例同款；
@@ -1674,7 +1696,9 @@ export function buildUniversalReferenceRequest(
       if (shot.useReferenceAsFirstFrame && shot.referenceImageUrl) {
         // 衍生「首帧参考」方式(旧契约):分镜1首帧以衍生尾帧为准（已作图1），跳过其自有首帧参照，
         // 否则 shotFirstFrameMap.set(0, ...) 会覆盖尾帧条目，尾帧沦为提示词未引用的孤儿图1。
-        // H3 后置拼接新契约下 shotFirstFrameMap 无衍生条目,不跳过(shot[0] 自有首帧属基础态,照常收集)
+        // H3 后置拼接新契约下 shotFirstFrameMap 无衍生条目,不跳过(shot[0] 自有首帧属基础态,照常收集);
+        // 「首帧进 IR」打开时 H3 回到旧契约路线(尾帧置顶图1) → 同样跳过 shot[0] 自有首帧参照:
+        //   分镜1 的首帧位只能有一个锚点(承接尾帧),两个「首帧」互相打架会让 IR 写出自相矛盾的提示词。
         if (idx === 0 && isDerivativeFirstFrameMode && !useDerivativeDeferredSplice) {
           log(`[buildUniversalReferenceRequest] 衍生首帧参考模式: 跳过 shot[0] 自有首帧参照（尾帧已作图1）: ${shot.referenceImageUrl}`);
           return;

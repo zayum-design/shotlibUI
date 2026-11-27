@@ -52,7 +52,6 @@ export class AliyunImageAdapter extends BaseAdapter {
     baseUrl: 'https://dashscope.aliyuncs.com/api/v1',
   };
 
-  private apiKey: string = '';
   private variantBaseUrlMap = new Map<string, string>();
   private variantSupportsMap = new Map<string, Record<string, any>>();
   private variantAsyncMap = new Map<string, boolean>();
@@ -66,8 +65,6 @@ export class AliyunImageAdapter extends BaseAdapter {
   }
 
   protected async doInitialize(): Promise<void> {
-    this.apiKey = this.getApiKey();
-
     const configPath = path.resolve(__dirname, 'model.json');
     const fallbackPath = path.resolve(
       __dirname,
@@ -117,14 +114,14 @@ export class AliyunImageAdapter extends BaseAdapter {
       this.config.apiDocUrl = firstVariant?.apiDocUrl || this.config.apiDocUrl;
     }
 
-    if (!this.apiKey) {
+    if (this.disableIfNoEnvApiKey()) {
       this.logger.warn('[AliyunImageAdapter] API密钥未配置');
-      this.config.enabled = false;
     }
   }
 
   async healthCheck(): Promise<HealthStatus> {
-    if (!this.config.enabled || !this.apiKey) return HealthStatus.UNHEALTHY;
+    if (!this.config.enabled || !this.hasApiKeyForHealthCheck())
+      return HealthStatus.UNHEALTHY;
     return HealthStatus.HEALTHY;
   }
 
@@ -609,6 +606,8 @@ export class AliyunImageAdapter extends BaseAdapter {
         height: params.height,
         size: params.size,
         aspectRatio: params.aspectRatio,
+        // 交付分辨率档位：与真实提交同口径（否则 4K 档预览显示 2K）
+        resolution: params.resolution,
         numImages: params.numImages,
         seed: params.seed,
         watermark: params.watermark,

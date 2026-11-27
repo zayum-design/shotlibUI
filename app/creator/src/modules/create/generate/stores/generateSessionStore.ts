@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { removeRefTagByAssetId } from '../refTagUtils';
+import { removeRefTagByAssetId } from '../utils/refTagUtils';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import { useGenerateProjectStore } from './generateProjectStore';
 import type {

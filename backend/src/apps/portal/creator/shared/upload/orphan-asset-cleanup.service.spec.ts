@@ -1,6 +1,6 @@
 import { OrphanAssetCleanupService } from './orphan-asset-cleanup.service';
 import { AppConfigService } from '@/shared/config/config.service';
-import { CloudStorageService } from '../../modules/workspace/cloud-storage.service';
+import { CloudStorageService } from '../../modules/workspace/application/services/cloud-storage.service';
 import { AiAssetProxyService } from './ai-asset-proxy.service';
 import { ImageAssetService } from './image-asset.service';
 

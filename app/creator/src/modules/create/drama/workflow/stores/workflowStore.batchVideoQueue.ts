@@ -29,6 +29,7 @@ import { announceEpisodeDone, announceBatchFinished } from '../voice/voiceAnnoun
 import type { WorkflowState } from './workflowStore';
 import { message } from '../../../../../shared/utils/message';
 import { workerSleep } from '../../../../../shared/utils/workerTimer';
+import { userStorage } from '../../../../../shared/utils/userScopedStorage';
 import {
   launchIrEntry,
   irModelClassOf,
@@ -77,8 +78,17 @@ export interface BatchVideoQueue {
   preSkipped?: { count: number; titles: string[] };
 }
 
+/**
+ * 批量队列持久化 key。
+ * 登录隔离（2026-11-26）：经 userStorage 注入当前用户前缀（sl_u{uid}_…），
+ * 换账号登录后读不到其他用户在本机留下的批量队列——否则队列「复活续跑」
+ * 会把他人项目的任务条目建到自己名下（任务面板混入他人任务的真实来源之一）。
+ * 扫描方（taskQueueStore / isEpisodeInRunningBatchQueue / video.ts）用
+ * BATCH_QUEUE_KEY_PREFIX 同口径匹配，改动时必须同步。
+ */
+export const BATCH_QUEUE_KEY_PREFIX = 'shotlib:batch-video-queue:';
 const storageKey = (projectId: string, episodeNumber: number) =>
-  `shotlib:batch-video-queue:${projectId}:${episodeNumber}`;
+  `${userStorage.getUserPrefix()}${BATCH_QUEUE_KEY_PREFIX}${projectId}:${episodeNumber}`;
 
 /**
  * 「自动续跑」窗口（毫秒）：持久化队列最近一次活跃时间距今小于此值，
@@ -208,7 +218,8 @@ export interface BatchVideoQueueSliceActions {
    * 复用/新建 IR 任务条目 → 按当前片段状态重建预热 body → 重新提交优化。
    * 返回是否已受理（在途/无片段等返回 false 并提示）。
    */
-  retryIrTask: (episodeId: string) => Promise<string | null>;
+  /** 「首帧进 IR」开关（2026-11-23）：includeFirstFrameInIr=true 时本次 IR 的参考图输入并入首帧图 */
+  retryIrTask: (episodeId: string, opts?: { includeFirstFrameInIr?: boolean }) => Promise<string | null>;
 }
 
 export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQueueSliceState & BatchVideoQueueSliceActions {
@@ -696,7 +707,9 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
             // 提交开始：条目转「生成中」（generateEpisodeVideo 会复用同片段最新条目，不重复建行）
             tq.updateTask(entryId, { status: 'running', metadata: { ...useTaskQueueStore.getState().tasks.find((t) => t.id === entryId)?.metadata, stage: undefined } });
             try {
-              await get().generateEpisodeVideo(item.episodeId);
+              // 批量生成视频不支持「首帧进 IR」（用户 2026-11-23 指令）：强制基础态，
+              // 批量场景首帧是运行时产物（上一片段视频尾帧），带上必与预热失配 → IR 双跑计费。
+              await get().generateEpisodeVideo(item.episodeId, undefined, { disableIrFirstFrame: true });
             } catch {
               // generateEpisodeVideo 内部已处理错误提示并落 videoTaskError
             }
@@ -963,11 +976,26 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
       });
     },
 
-    retryIrTask: async (episodeId) => {
+    retryIrTask: async (episodeId, opts?: { includeFirstFrameInIr?: boolean }) => {
       const ep = get().episodes.find((e) => e.id === episodeId);
       if (!ep || ep.deleted) {
         message.warning('片段不存在（可能已删除），无法重试 IR 优化');
         return null;
+      }
+      // 「首帧进 IR」（2026-11-23）：IR 详情弹窗 checkbox，默认关。
+      // 勾选 → 本次 IR 的参考图输入并入首帧图（衍生片段=上一片段视频尾帧），IR 转写时看得见首帧。
+      // 开关写回片段(片段级持久化)：随后的单片段生成视频/预热按同一口径 → 入参字节级一致 →
+      //   手动 IR 的产物被视频提交命中复用；若只作用于本次 IR，提交会按基础态重算 → 快照失配 → 手动 IR 白跑。
+      // ⚠️ 缺省（opts 未传）时**沿用片段当前值**、且不写回：
+      //    缺省等于 false 会静默把用户的开关关掉 → 触发 IR 缓存重置 + resetMinimaxH3IrApi
+      //    → 无谓的 IR 重跑、重复计费。只有显式传值才允许写回片段。
+      const currentIncludeFirstFrame = ep.irIncludeFirstFrame === true;
+      const includeFirstFrameInIr = opts?.includeFirstFrameInIr ?? currentIncludeFirstFrame;
+      if (includeFirstFrameInIr !== currentIncludeFirstFrame) {
+        get().updateEpisode(episodeId, { irIncludeFirstFrame: includeFirstFrameInIr });
+        console.log(
+          `[batchVideoQueue] retryIrTask 「首帧进IR」开关=${includeFirstFrameInIr} episode=${episodeId.slice(0, 8)} title=${ep.title}`,
+        );
       }
       // 在途 IR（本轮批量预热/正在重试中）：不重复提交，避免双任务条目
       // （后端 inflight 单飞兜底，这里只是前置提示，让按钮点击有明确反馈）
@@ -992,7 +1020,12 @@ export function createBatchVideoQueueSlice(set: SetFn, get: GetFn): BatchVideoQu
         message.info('该片段正在优化中，将沿用当前任务并通知结果');
         return activeIr.id;
       }
-      const deps = prepareVideoSubmitDeps(get, episodeId);
+      const deps = prepareVideoSubmitDeps(
+        get,
+        episodeId,
+        undefined,
+        includeFirstFrameInIr ? { includeFirstFrameInIr: true } : undefined,
+      );
       if (!deps) {
         message.warning('构造 IR 优化参数失败，请检查片段配置');
         return null;
@@ -1070,9 +1103,11 @@ export function isEpisodeInRunningBatchQueue(episodeId: string): boolean {
     return true;
   }
   try {
+    // 登录隔离：只扫当前用户前缀下的批量队列（与 storageKey 同口径）
+    const scope = `${userStorage.getUserPrefix()}${BATCH_QUEUE_KEY_PREFIX}`;
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
-      if (!key || !key.startsWith('shotlib:batch-video-queue:')) continue;
+      if (!key || !key.startsWith(scope)) continue;
       const pq = JSON.parse(localStorage.getItem(key) || 'null');
       if (pq?.v === 1 && pq.status === 'running' && Array.isArray(pq.items) &&
           pq.currentIndex < pq.items.length &&

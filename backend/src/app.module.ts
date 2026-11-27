@@ -13,6 +13,7 @@ import { MemberJwtGuard } from './apps/portal/creator/modules/auth/guards/member
 import { RolesGuard } from './apps/portal/creator/modules/auth/guards/roles.guard';
 import { SetAuthCookieInterceptor } from './apps/portal/creator/interceptors/set-auth-cookie.interceptor';
 import { LoggingInterceptor } from './apps/portal/creator/shared/core/interceptors/logging.interceptor';
+import { MemberEnvInterceptor } from './apps/portal/creator/shared/member-env/member-env.interceptor';
 import { HttpExceptionFilter } from './core/common/filters/http-exception.filter';
 import { ResponseInterceptor } from './core/common/interceptors/response.interceptor';
 
@@ -157,6 +158,12 @@ import { ResponseInterceptor } from './core/common/interceptors/response.interce
     {
       provide: APP_INTERCEPTOR,
       useClass: LoggingInterceptor,
+    },
+    // 会员配置上下文(SaaS 模式):注册在末尾=最内层,紧贴 handler,
+    // 不改变其余拦截器时序;守卫先于拦截器执行,request.user 已就绪
+    {
+      provide: APP_INTERCEPTOR,
+      useClass: MemberEnvInterceptor,
     },
     {
       provide: APP_PIPE,

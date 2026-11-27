@@ -5,14 +5,26 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import { AppConfigService } from '@/shared/config/config.service';
+import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
 import {
   CloudStorageService,
   CloudProvider,
-} from '../../modules/workspace/cloud-storage.service';
+} from '../../modules/workspace/application/services/cloud-storage.service';
 import { ImageAssetService } from './image-asset.service';
 import { fetchAssetBuffer } from './asset-fetch.util';
+import { safeFetch } from '@core/common/utils/safe-fetch.util';
 import { AiAssetNameAllocationEntity } from './ai-asset-name-allocation.entity';
 import { AiAssetNamingHint } from './ai-asset-naming.type';
+
+/** 外链附件下载的超时（防止挂死连接拖住整条导入链路） */
+const FOREIGN_ASSET_TIMEOUT_MS = 60_000;
+/** 外链附件下载的体积上限（防止超大响应打爆内存） */
+const FOREIGN_ASSET_MAX_BYTES = 100 * 1024 * 1024;
+/** 厂商对象存储需要额外带 UA（部分 CDN/网关对无 UA 请求返回 403） */
+const FOREIGN_ASSET_HEADERS: Record<string, string> = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+};
 
 /**
  * AI 生成附件代理服务
@@ -530,10 +542,13 @@ export class AiAssetProxyService {
    * 1. 强制转存：同域名 URL 也复制（proxyUrl 对本域名 URL 直接跳过，
    *    正是导入分享数据时附件地址残留原用户路径的根因）
    * 2. 源地址范围：本站地址 + 管理员显式配置的 ComfyUI 服务器地址
-   *    （COMFYUI_BASE_URL，开源版唯一配置源，与 comfyui-shared.getComfyBaseUrl 同源）；
-   *    其余任意外链仍拒绝，防止借导入转存 SSRF 任取内网资源。
+   *    （COMFYUI_BASE_URL，开源版唯一配置源，与 comfyui-shared.getComfyBaseUrl 同源）
+   *    + 厂商自托管对象存储（火山 TOS 等）；其余任意外链仍拒绝，
+   *    防止借导入转存 SSRF 任取内网资源。
    *    ComfyUI 常部署在内网/本机，其地址不走 fetchAssetBuffer 的 SSRF 拦截，
-   *    而是按白名单主机放行后直接下载（与生成路径 proxyUrl 的下载行为一致）
+   *    而是按白名单主机放行后直接下载（与生成路径 proxyUrl 的下载行为一致）；
+   *    厂商对象存储则走 safeFetch（私网拦截 + 禁重定向 + 超时 + 体积上限，
+   *    2026-11-23 安全修复：此前裸 fetch 可被 302 拐到内网元数据）
    * 3. metadata 记录 imported_from 溯源；单次转存条数由 DTO 上限约束
    */
   async transferAssets(
@@ -588,7 +603,8 @@ export class AiAssetProxyService {
       const isPlatform = this.isPlatformAssetUrl(url, allowedOrigins);
       const isAllowedForeign =
         !!comfyBaseUrl && this.isAllowedForeignAssetUrl(url, comfyBaseUrl);
-      if (!isPlatform && !isAllowedForeign) {
+      const isVendorObjectStore = this.isVendorObjectStoreUrl(url);
+      if (!isPlatform && !isAllowedForeign && !isVendorObjectStore) {
         this.logger.warn(
           `[transferAssets] 跳过非本平台资产地址: ${url}（允许的来源: ${Array.from(allowedOrigins.keys()).join(', ') || '无'}）`,
         );
@@ -605,20 +621,21 @@ export class AiAssetProxyService {
         if (isPlatform) {
           // 本站地址：fetchAssetBuffer 走本地磁盘快路径，含 SSRF 防护
           buffer = await fetchAssetBuffer(url, ownBaseUrl);
+        } else if (isAllowedForeign) {
+          // ComfyUI 服务器（管理员显式配置，常在内网/本机）⇒ 刻意不走 SSRF 私网拦截
+          // （否则本机/内网部署全部抓不到），但仍限制超时与体积
+          const fetched = await this.fetchTrustedForeignAsset(url);
+          buffer = fetched.buffer;
+          contentType = fetched.contentType;
         } else {
-          // 已配置的 ComfyUI 地址：其主机由管理员显式配置且常位于内网/本机，
-          // 不走 SSRF 拦截，直接下载（与生成路径 proxyUrl 行为一致）
-          const response = await fetch(url, {
-            headers: {
-              'User-Agent':
-                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-            },
-          });
-          if (!response.ok) {
-            throw new Error(`下载失败: HTTP ${response.status}`);
-          }
-          contentType = response.headers.get('content-type') || undefined;
-          buffer = Buffer.from(await response.arrayBuffer());
+          // 厂商自托管对象存储（火山 TOS 等）⇒ **必须走 safeFetch**
+          //   （2026-11-23 安全修复：此前是裸 fetch ⇒ ① 默认跟随重定向，
+          //    自建 bucket 可 302 跳到 169.254.169.254（内网元数据）被后端抓走外带；
+          //    ② 无超时/体积上限 ⇒ 可挂死或 OOM；③ 无 DNS 解析后的私网拦截）
+          //   厂商分支只额外补 UA header，其余安全参数一律来自安全封装
+          const fetched = await this.fetchVendorObjectStore(url);
+          buffer = fetched.buffer;
+          contentType = fetched.contentType;
         }
         const ext = this.inferExtension(url, contentType);
         const filename = `ai_${Date.now()}_${crypto
@@ -811,14 +828,17 @@ export class AiAssetProxyService {
   }
 
   /**
-   * 读取管理员配置的 ComfyUI 服务器地址（开源版唯一配置源 COMFYUI_BASE_URL，
+   * 读取当前生效的 ComfyUI 服务器地址（开源版唯一配置源 COMFYUI_BASE_URL，
    * 与 comfyui-shared.getComfyBaseUrl 同源；未配置时返回空串表示不放行任何外国地址）。
    *
-   * 用 process.env 直读而非 import comfyui 模块：商业版没有 comfyui 模块，
+   * SaaS 模式感知：有会员上下文时返回该会员自备的地址（转存的「外国地址放行」
+   * 白名单自动跟随会员自己的 ComfyUI 主机），无上下文回退 process.env。
+   *
+   * 用 getMemberEnvValue 直读而非 import comfyui 模块：商业版没有 comfyui 模块，
    * 本共享文件必须保持两端一致。
    */
   private getComfyBaseUrlOrEmpty(): string {
-    return (process.env.COMFYUI_BASE_URL || '').trim().replace(/\/+$/, '');
+    return getMemberEnvValue('COMFYUI_BASE_URL').trim().replace(/\/+$/, '');
   }
 
   /**
@@ -836,6 +856,91 @@ export class AiAssetProxyService {
   }
 
   /**
+   * 厂商自托管对象存储地址（火山引擎 TOS 等）：域名后缀固定为云厂商域名
+   * （签名覆盖完整 key，只能读公开可读对象）。
+   *
+   * 这些地址是 AI 厂商返回的「短命签名地址」（如即梦/豆包 seedream 的 TOS 产物，
+   * 24 小时即失效）——生成路径已通过 proxyUrl 转存为本站 OSS 地址，但早期生成留下的
+   * 原始地址（或导入的旧项目数据）仍需在**导入转存**时被复制成本站地址，否则 24 小时后
+   * 变成死链、多视图/形象照/道具图整批丢失（2026-11-20 stable 实测 3 个角色多视图丢失）。
+   *
+   * ⚠️ 白名单只解决「谁能进」，不解决「进去之后能干什么」：
+   *   攻击者可自建 bucket 并 302 跳转到内网元数据地址（2026-11-23 安全修复），
+   *   ⇒ 命中白名单的地址必须仍走 safeFetch（禁重定向 + 私网拦截 + 超时 + 体积上限）。
+   *
+   * 目前仅放行火山引擎 TOS 对象存储域名（形如 ark-acg-cn-beijing.tos-cn-beijing.volces.com）。
+   */
+  private isVendorObjectStoreUrl(url: string): boolean {
+    if (!/^https?:\/\//i.test(url)) return false;
+    try {
+      const host = new URL(url).hostname.toLowerCase();
+      // 仅匹配「bucket.tos-<region>.volces.com」——前缀必须是合法 bucket 名，
+      // 且域名结尾固定 .volces.com，后缀伪装(如 x.tos-cn-beijing.volces.com.evil.com)不匹配
+      return /^[a-z0-9][a-z0-9-]*\.tos-[a-z0-9-]+\.volces\.com$/.test(host);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 下载厂商自托管对象存储（火山引擎 TOS 等）的附件
+   *
+   * ⚠️ 必须走 safeFetch（2026-11-23 安全修复）：
+   *   此前这里用裸 fetch ⇒ ① 默认 `redirect:'follow'`，自建 bucket 可用 302
+   *   跳到 `http://169.254.169.254/...`（内网元数据）绕过 IP 校验被后端抓走外带；
+   *   ② 无超时/体积上限 ⇒ 挂死连接或超大响应可打爆内存；
+   *   ③ 无 DNS 解析后的私网/环回/链路本地拦截。
+   *   ⇒ 现在这四项安全参数全部来自安全封装（safeFetch），厂商分支只补 UA header。
+   */
+  private async fetchVendorObjectStore(
+    url: string,
+  ): Promise<{ buffer: Buffer; contentType?: string }> {
+    const response = await safeFetch(
+      url,
+      { headers: { ...FOREIGN_ASSET_HEADERS } },
+      {
+        timeoutMs: FOREIGN_ASSET_TIMEOUT_MS,
+        maxSizeBytes: FOREIGN_ASSET_MAX_BYTES,
+      },
+    );
+    if (!response.ok) {
+      throw new Error(`下载失败: HTTP ${response.status}`);
+    }
+    const contentType = response.headers.get('content-type') || undefined;
+    const buffer = Buffer.from(await response.arrayBuffer());
+    // safeFetch 只校验 content-length 头；未声明长度时按实际字节数兜底拦截
+    if (buffer.length > FOREIGN_ASSET_MAX_BYTES) {
+      throw new Error(`资源超出大小限制: ${buffer.length} bytes`);
+    }
+    return { buffer, contentType };
+  }
+
+  /**
+   * 下载管理员显式配置的 ComfyUI 服务器附件（常部署在内网/本机）
+   *
+   * 该主机来自管理员显式配置（COMFYUI_BASE_URL）⇒ 刻意不走 SSRF 私网拦截
+   * （否则本机/内网部署完全抓不到），跨用户复制风险由「主机白名单」控制；
+   * 但超时与体积上限仍要兜底（挂死/超大响应会拖垮导入链路）。
+   */
+  private async fetchTrustedForeignAsset(
+    url: string,
+  ): Promise<{ buffer: Buffer; contentType?: string }> {
+    const response = await fetch(url, {
+      headers: { ...FOREIGN_ASSET_HEADERS },
+      signal: AbortSignal.timeout(FOREIGN_ASSET_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      throw new Error(`下载失败: HTTP ${response.status}`);
+    }
+    const contentType = response.headers.get('content-type') || undefined;
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.length > FOREIGN_ASSET_MAX_BYTES) {
+      throw new Error(`资源超出大小限制: ${buffer.length} bytes`);
+    }
+    return { buffer, contentType };
+  }
+
+  /**
    * 将内存 buffer 上传到本地或 OSS（transferAssets 专用，
    * 与 proxyUrl 的 uploadToOSS/uploadToLocal 同构但接收 Buffer）
    */
@@ -848,7 +953,8 @@ export class AiAssetProxyService {
     projectId?: string,
     namingHint?: AiAssetNamingHint,
   ): Promise<string> {
-    const mode = (this.configService.get('upload.mode') as string) || 'local';
+    // SaaS 模式感知:会员自备 UPLOAD_MODE(严格自备,未填 → 本地磁盘);无上下文回退 env
+    const mode = getMemberEnvValue('UPLOAD_MODE') || 'local';
     const prefix = this.buildPrefix(
       moduleName,
       userId,

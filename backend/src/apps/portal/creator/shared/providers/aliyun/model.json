@@ -25,7 +25,12 @@
     "seed": true,
     "size_preset": true,
     "size_custom": true,
-    "max_resolution": "4096x4096"
+    "max_resolution": "4096x4096",
+    "resolutions": [
+     "1k",
+     "2k",
+     "4k"
+    ]
    },
    "priceType": "per_image",
    "price": 1.2,
@@ -54,7 +59,11 @@
     "seed": true,
     "size_preset": true,
     "size_custom": true,
-    "max_resolution": "2048x2048"
+    "max_resolution": "2048x2048",
+    "resolutions": [
+     "1k",
+     "2k"
+    ]
    },
    "priceType": "per_image",
    "price": 0.8,
@@ -85,7 +94,11 @@
     "size_custom": true,
     "max_resolution": "2048x2048",
     "reference_image_max_count": 3,
-    "multi_image_per_request": true
+    "multi_image_per_request": true,
+    "resolutions": [
+     "1k",
+     "2k"
+    ]
    },
    "priceType": "per_image",
    "price": 0.5,
@@ -116,7 +129,11 @@
     "size_custom": true,
     "max_resolution": "2048x2048",
     "reference_image_max_count": 3,
-    "multi_image_per_request": true
+    "multi_image_per_request": true,
+    "resolutions": [
+     "1k",
+     "2k"
+    ]
    },
    "priceType": "per_image",
    "price": 0.5,
@@ -147,7 +164,11 @@
     "size_custom": true,
     "max_resolution": "2048x2048",
     "reference_image_max_count": 3,
-    "multi_image_per_request": true
+    "multi_image_per_request": true,
+    "resolutions": [
+     "1k",
+     "2k"
+    ]
    },
    "priceType": "per_image",
    "price": 0.5,
@@ -178,7 +199,11 @@
     "size_custom": true,
     "max_resolution": "2048x2048",
     "reference_image_max_count": 3,
-    "multi_image_per_request": true
+    "multi_image_per_request": true,
+    "resolutions": [
+     "1k",
+     "2k"
+    ]
    },
    "priceType": "per_image",
    "price": 0.3,
@@ -207,7 +232,11 @@
     "seed": true,
     "size_preset": false,
     "size_custom": true,
-    "max_resolution": "2048x2048"
+    "max_resolution": "2048x2048",
+    "resolutions": [
+     "1k",
+     "2k"
+    ]
    },
    "priceType": "per_image",
    "price": 0.3,
@@ -236,7 +265,11 @@
     "seed": true,
     "size_preset": false,
     "size_custom": true,
-    "max_resolution": "2048x2048"
+    "max_resolution": "2048x2048",
+    "resolutions": [
+     "1k",
+     "2k"
+    ]
    },
    "priceType": "per_image",
    "price": 0.3,
@@ -501,7 +534,11 @@
     "size_custom": true,
     "max_resolution": "2048x2048",
     "reference_image_max_count": 3,
-    "multi_image_per_request": true
+    "multi_image_per_request": true,
+    "resolutions": [
+     "1k",
+     "2k"
+    ]
    },
    "priceType": "per_image",
    "price": 0.5,
@@ -532,7 +569,11 @@
     "size_custom": true,
     "max_resolution": "2048x2048",
     "reference_image_max_count": 3,
-    "multi_image_per_request": true
+    "multi_image_per_request": true,
+    "resolutions": [
+     "1k",
+     "2k"
+    ]
    },
    "priceType": "per_image",
    "price": 0.18,

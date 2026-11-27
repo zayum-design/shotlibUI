@@ -19,9 +19,10 @@ import { SCENE_VIEWS } from '@/modules/create/drama/workflow/api/sceneApi';
 import { message } from '../../utils/message';
 import { useResolvedImageUrls } from '@/modules/create/drama/workflow/hooks/useWorkflowImageResolver';
 import { assetDropTarget, type DraggedProjectAsset } from '@/shared/utils/assetDragDrop';
+import { AssetDeleteButton } from './AssetDeleteButton';
 
-// 场景视角标签
-const VIEW_LABELS = ['正面', '左侧', '右侧', '背面'];
+// 场景视角标签（以 SCENE_VIEWS 为唯一事实源，避免多份副本漂移）
+const VIEW_LABELS = SCENE_VIEWS.map((v) => v.name);
 const VIEW_COLORS = ['blue', 'green', 'orange', 'purple'];
 
 interface SceneCardProps {
@@ -29,7 +30,7 @@ interface SceneCardProps {
 }
 
 export const SceneCard: React.FC<SceneCardProps> = ({ scene }) => {
-  const { updateScene, regenerateSceneImage, generateSceneImages, imageModels, currentProjectId, currentEpisodeNumber, sceneImageAspectRatio, activeSceneIds, duplicateScene } = useWorkflowStore();
+  const { updateScene, generateSceneImages, imageModels, currentProjectId, currentEpisodeNumber, sceneImageAspectRatio, activeSceneIds, duplicateScene } = useWorkflowStore();
   const [isEditingPrompt, setIsEditingPrompt] = useState(false);
   const [currentImageIndex, setCurrentImageIndex] = useState(0);
   const [sceneUploadDialogOpen, setSceneUploadDialogOpen] = useState(false);
@@ -47,7 +48,9 @@ export const SceneCard: React.FC<SceneCardProps> = ({ scene }) => {
 
   // 批量解析场景图片资产
   const sceneAssetIds = useMemo(() => scene.imageAssetIds || [], [scene.imageAssetIds]);
-  const { getUrl } = useResolvedImageUrls(sceneAssetIds);
+  // resolvedMap 引用会随资产解析完成而变化 ⇒ 必须进 useMemo 依赖，
+  // 否则解析完成后 memo 不重算，图片/视角标签停留在未解析的 fallback URL 上
+  const { getUrl, resolvedMap } = useResolvedImageUrls(sceneAssetIds);
 
   // 获取当前要显示的图片URL（优先解析assetId，回退imageUrl）
   const getImageUrl = (index: number): string | undefined => {
@@ -56,15 +59,31 @@ export const SceneCard: React.FC<SceneCardProps> = ({ scene }) => {
     return (assetId ? getUrl(assetId) : undefined) || fallbackUrl;
   };
 
-  const resolvedImageUrls = useMemo(() => {
+  // 解析后的图片 + 每张图对应的**原始槽位下标**（槽位下标 = 视角下标：
+  // 0 正面 / 1 左侧 / 2 右侧 / 3 背面）。
+  // 视角部分失败时压缩后的下标会与槽位错位，视角标签必须按原始槽位取，否则张冠李戴。
+  const resolvedImageSlots = useMemo(() => {
     const urls: string[] = [];
+    const slots: number[] = [];
     const count = Math.max(scene.imageUrls?.length || 0, scene.imageAssetIds?.length || 0);
     for (let i = 0; i < count; i++) {
       const url = getImageUrl(i);
-      if (url) urls.push(url);
+      if (url) {
+        urls.push(url);
+        slots.push(i);
+      }
     }
-    return urls;
-  }, [scene.imageUrls, scene.imageAssetIds, getUrl]);
+    return { urls, slots };
+  }, [scene.imageUrls, scene.imageAssetIds, getUrl, resolvedMap]);
+
+  const resolvedImageUrls = resolvedImageSlots.urls;
+  // 图片数变少时（如某视角被删除/重生成失败清空）收敛当前下标，避免越界渲染破图
+  const safeImageIndex =
+    resolvedImageUrls.length === 0
+      ? 0
+      : Math.min(currentImageIndex, resolvedImageUrls.length - 1);
+  // 当前显示图片对应的视角槽位（无视角语义时为 undefined）
+  const currentSlotSafe = resolvedImageSlots.slots[safeImageIndex];
 
   // 打开场景图片预览
   const openPreview = (index: number) => {
@@ -107,10 +126,6 @@ export const SceneCard: React.FC<SceneCardProps> = ({ scene }) => {
     [imageModels, scene.model],
   );
 
-  const handleRegenerateImage = async () => {
-    await regenerateSceneImage(scene.id, currentImageIndex);
-  };
-
   const handleOpenViewModal = () => {
     setSelectedViews([0]);
     setViewModalOpen(true);
@@ -119,6 +134,26 @@ export const SceneCard: React.FC<SceneCardProps> = ({ scene }) => {
   const handleConfirmViews = async () => {
     setViewModalOpen(false);
     await generateSceneImages(scene.id, undefined, selectedViews);
+    // ★视角槽位补记（2026-11-23）：视角标签依赖 scene.imageViewSlots，
+    //   多视角生成（generateSceneImages）与批量生成（batchGenerateScenes →
+    //   generateSceneImages）必须与「单张重生成」同口径记录槽位，
+    //   否则用户选 4 个视角生成完，卡片上一个视角标签都不显示。
+    //   store 侧已写，这里按**当前 store 值**补齐漏写的槽位
+    //   （只补「确实出图」的视角，失败视角不记）——
+    //   合并的是 store 里的最新值，不用闭包里的旧 scene，避免覆盖生成期间写入的槽位。
+    const latest = useWorkflowStore.getState().scenes.find((s) => s.id === scene.id);
+    if (!latest) return;
+    const slots = new Set<number>(latest.imageViewSlots || []);
+    let changed = false;
+    for (const view of selectedViews) {
+      if (slots.has(view)) continue;
+      if (!latest.imageUrls?.[view]) continue;
+      slots.add(view);
+      changed = true;
+    }
+    if (changed) {
+      updateScene(scene.id, { imageViewSlots: Array.from(slots).sort((a, b) => a - b) });
+    }
   };
 
   // 本地上传场景照（由 AvatarUploadDialog 的 local tab 调用）
@@ -128,9 +163,9 @@ export const SceneCard: React.FC<SceneCardProps> = ({ scene }) => {
       const result = await uploadFile(file, 'drama', 'scene', { projectId: currentProjectId, assetType: 'scene_image', episodeNumber: 0 });
       const newAssetIds = [...(scene.imageAssetIds || [])];
       const newUrls = [...(scene.imageUrls || []), result.url];
-      if (result.assetId) {
-        newAssetIds.push(result.assetId);
-      }
+      // assetId 缺失也要补位：imageUrls 与 imageAssetIds 是**平行数组**，
+      // 长度不一致会让 getImageUrl(i) 取到的 assetId 与 url 属于不同的图
+      newAssetIds.push(result.assetId || '');
       updateScene(scene.id, { imageAssetIds: newAssetIds, imageUrls: newUrls });
       message.success('场景照已上传');
     } catch (err: any) {
@@ -159,7 +194,8 @@ export const SceneCard: React.FC<SceneCardProps> = ({ scene }) => {
     }
     const newAssetIds = [...(scene.imageAssetIds || [])];
     const newUrls = [...(scene.imageUrls || []), asset.sourceUrl];
-    if (assetKey) newAssetIds.push(assetKey);
+    // 平行数组必须等长（assetId 缺失补位，见上传处的说明）
+    newAssetIds.push(assetKey);
     updateScene(scene.id, { imageAssetIds: newAssetIds, imageUrls: newUrls });
     setSceneUploadDialogOpen(false);
     message.success('已添加场景图');
@@ -168,24 +204,38 @@ export const SceneCard: React.FC<SceneCardProps> = ({ scene }) => {
   // 从项目资产库拖入替换场景图（asset 已是 image_asset 行，直接引用 assetId）
   // 场景图只保留一张：拖入直接替换现有图片，不再追加
   const handleDropSceneImage = (asset: DraggedProjectAsset) => {
-    updateScene(scene.id, { imageAssetIds: [asset.assetId], imageUrls: [asset.url] });
+    // 拖入的图与视角语义无关 ⇒ 清空视角槽位记录（否则会沿用旧的视角标签）
+    updateScene(scene.id, { imageAssetIds: [asset.assetId], imageUrls: [asset.url], imageViewSlots: [] });
     setCurrentImageIndex(0);
     message.success('已从资产库替换场景图');
   };
 
   // 删除当前显示的场景图（仅从场景移除引用，不删除 image_asset：资产库中的图片保留）
+  // ⚠️ 按**槽位下标**（视角）删，不是展示下标：imageAssetIds/imageUrls 是按视角槽位
+  //    索引的平行数组，用展示下标会删错槽位。且**置空而非过滤前移**——
+  //    前移会让"背面"落到"右侧"槽位，破坏后续按视角写回的落位。
   const handleDeleteCurrentImage = () => {
-    const idx = currentImageIndex;
-    const newAssetIds = (scene.imageAssetIds || []).filter((_, i) => i !== idx);
-    const newUrls = (scene.imageUrls || []).filter((_, i) => i !== idx);
-    updateScene(scene.id, { imageAssetIds: newAssetIds, imageUrls: newUrls });
+    const slot = resolvedImageSlots.slots[safeImageIndex];
+    if (slot == null) return;
+    const newAssetIds = [...(scene.imageAssetIds || [])];
+    const newUrls = [...(scene.imageUrls || [])];
+    newUrls[slot] = '';
+    newAssetIds[slot] = '';
+    updateScene(scene.id, {
+      imageAssetIds: newAssetIds,
+      imageUrls: newUrls,
+      imageViewSlots: (scene.imageViewSlots || []).filter((v) => v !== slot),
+    });
     setCurrentImageIndex(0);
     message.success('已删除场景图');
   };
 
   // 将当前场景图片添加到个人资产库
   const handleAddToAssetLibrary = async () => {
-    const imageUrl = getImageUrl(currentImageIndex);
+    // getImageUrl 吃的是**槽位下标**；safeImageIndex 是展示下标 ⇒ 必须先做映射
+    const slot = resolvedImageSlots.slots[safeImageIndex];
+    if (slot == null) return;
+    const imageUrl = getImageUrl(slot);
     if (!imageUrl) return;
     setIsAddingToLibrary(true);
     try {
@@ -209,16 +259,19 @@ export const SceneCard: React.FC<SceneCardProps> = ({ scene }) => {
 
   const handlePrevImage = () => {
     if (resolvedImageUrls.length === 0) return;
-    setCurrentImageIndex((prev) =>
-      prev === 0 ? resolvedImageUrls.length - 1 : prev - 1
-    );
+    setCurrentImageIndex((prev) => {
+      // 先收敛到合法范围（图片数变少时 prev 可能已越界）
+      const cur = Math.min(prev, resolvedImageUrls.length - 1);
+      return cur === 0 ? resolvedImageUrls.length - 1 : cur - 1;
+    });
   };
 
   const handleNextImage = () => {
     if (resolvedImageUrls.length === 0) return;
-    setCurrentImageIndex((prev) =>
-      prev === resolvedImageUrls.length - 1 ? 0 : prev + 1
-    );
+    setCurrentImageIndex((prev) => {
+      const cur = Math.min(prev, resolvedImageUrls.length - 1);
+      return cur === resolvedImageUrls.length - 1 ? 0 : cur + 1;
+    });
   };
 
   // 新增角标：isNew 是项目级标记（最近任意一集分解都会写入并随资产行落库），
@@ -245,8 +298,15 @@ export const SceneCard: React.FC<SceneCardProps> = ({ scene }) => {
           <Input
             value={scene.name}
             onChange={(e) => handleFieldChange('name', e.target.value)}
-            className="text-lg font-semibold bg-transparent border-border"
+            className="text-lg font-semibold bg-transparent border-border flex-1 min-w-0"
             placeholder="场景名称"
+          />
+          {/* 删除场景（内部自带 Tooltip；已被片段引用时禁止删除） */}
+          <AssetDeleteButton
+            kind="scene"
+            assetId={scene.id}
+            assetName={scene.name}
+            className="flex items-center justify-center w-8 h-8 flex-shrink-0 rounded-lg text-text-secondary hover:text-red-500 hover:bg-bg-tertiary transition-colors"
           />
         </div>
         <Input.TextArea
@@ -325,7 +385,7 @@ export const SceneCard: React.FC<SceneCardProps> = ({ scene }) => {
         <div className="flex items-center gap-2 flex-shrink-0 whitespace-nowrap">
           {resolvedImageUrls.length > 1 && (
             <span className="text-xs text-text-muted">
-              ({currentImageIndex + 1}/{resolvedImageUrls.length})
+              ({safeImageIndex + 1}/{resolvedImageUrls.length})
             </span>
           )}
         </div>
@@ -411,14 +471,14 @@ export const SceneCard: React.FC<SceneCardProps> = ({ scene }) => {
             <>
               <div
                 className="w-full h-full cursor-pointer"
-                onClick={() => openPreview(currentImageIndex)}
+                onClick={() => openPreview(safeImageIndex)}
               >
                 <img
-                  src={resolvedImageUrls[currentImageIndex]}
-                  alt={`场景图片 ${currentImageIndex + 1}`}
+                  src={resolvedImageUrls[safeImageIndex]}
+                  alt={`场景图片 ${safeImageIndex + 1}`}
                   className="w-full h-full object-cover"
                   onError={(e) => {
-                    console.error(`图片加载失败: ${resolvedImageUrls[currentImageIndex]}`, e);
+                    console.error(`图片加载失败: ${resolvedImageUrls[safeImageIndex]}`, e);
                     e.currentTarget.style.display = 'none';
                   }}
                 />
@@ -453,11 +513,20 @@ export const SceneCard: React.FC<SceneCardProps> = ({ scene }) => {
               </div>
               <div className="absolute top-1 left-1 flex items-center gap-1">
                 <div className="bg-black/50 text-white text-xs px-2 py-1 rounded">
-                  图片 {currentImageIndex + 1}/{resolvedImageUrls.length}
+                  图片 {safeImageIndex + 1}/{resolvedImageUrls.length}
                 </div>
-                {resolvedImageUrls.length === 4 && (
-                  <Tag color={VIEW_COLORS[currentImageIndex]} className="m-0 text-xs">
-                    {VIEW_LABELS[currentImageIndex]}视角
+                {/* 视角标签：只有「视角图」槽位才显示——上传/拖入的图没有视角语义
+                    （imageViewSlots 被显式清空为空数组）⇒ 不标视角。
+                    存量数据兜底：imageViewSlots 是后加的字段，本次改动之前生成的场景
+                    从未写过（undefined）⇒ 按「图数 = 视角数」判定是否显示，
+                    否则存量场景的视角标签会永久消失。 */}
+                {currentSlotSafe != null &&
+                  currentSlotSafe < VIEW_LABELS.length &&
+                  (scene.imageViewSlots
+                    ? scene.imageViewSlots.includes(currentSlotSafe)
+                    : resolvedImageSlots.slots.length === VIEW_LABELS.length) && (
+                  <Tag color={VIEW_COLORS[currentSlotSafe]} className="m-0 text-xs">
+                    {VIEW_LABELS[currentSlotSafe]}视角
                   </Tag>
                 )}
               </div>
@@ -534,7 +603,9 @@ export const SceneCard: React.FC<SceneCardProps> = ({ scene }) => {
           <p className="text-sm text-text-secondary mb-4">
             请选择需要生成的场景视角，默认只生成正面视角。
             {scene.imageUrls && scene.imageUrls.length > 0 && (
-              <span className="text-amber-500 ml-1">注意：重新生成将覆盖现有的 {resolvedImageUrls.length} 张图片。</span>
+              <span className="text-amber-500 ml-1">
+                注意：将重新生成所选的 {selectedViews.length} 张图片，其它视角保持不变。
+              </span>
             )}
           </p>
           <div className="grid grid-cols-2 gap-3">

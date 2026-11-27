@@ -279,9 +279,11 @@ export async function generateEpisodesStreamApi(
       body: JSON.stringify(body),
       source: 'episode-generate-stream',
       skipResponseBody: true,
-      // SSE 长流：kimi-k3 大继承提示词深度思考生成实测可超 20 分钟，须大于后端 2400s 总上限，
-      // 否则 AbortController 会掐断流（表现为思考行中途消失/误报未生成分段）
-      timeout: 2700000,
+      // SSE 长流：慢速推理模型（kimi-k3 max 档思考 15-30 分钟、自建 27B 实测 17-22 t/s，
+      // 100k 输出需 76-98 分钟）需要长预算。前端 125 分钟 > 后端 120 分钟总闸
+      // ⇒ 后端到点先下发明确「生成超时」错误，前端能收到提示而不是被自己的 AbortController 静默掐断
+      // （表现为思考行中途消失/误报未生成分段）
+      timeout: 7500000,
     });
     await consumeSseStream(res, (ev) => handlers.onEvent(ev as EpisodeStreamEvent), handlers.onDone);
   } catch (err) {
@@ -623,6 +625,12 @@ export interface EpisodeIrDetail {
   modelVariant: string;
   duration: number;
   ratio: string;
+  /**
+   * 该产物的**权威图集**(2026-11-23 复审新增):IR 实际输入的参考图 URL 序列,
+   * 即产物里 `<Picture N>` 的真实指向(下标 N-1 = 图片N)。
+   * 弹窗的「图片N ↔ 参考图」对照优先用它,不用前端现算(现算会因开关/资产变动整体错位)。
+   */
+  referenceImageUrls?: string[];
   /** 缓存行创建/更新时间(ISO 字符串,后端透传表行时间戳) */
   createdAt: string;
   updatedAt: string;

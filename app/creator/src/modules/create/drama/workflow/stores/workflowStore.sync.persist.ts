@@ -11,6 +11,7 @@ import {
   saveScriptToStorage,
 } from './workflowStore.storage';
 import type { WorkflowState } from './workflowStore';
+import { stripForeignMusicPrompts } from './workflowStore.ownership';
 
 // 延迟导入 useWorkflowStore 避免循环依赖
 const getWorkflowStore = async () => {
@@ -147,6 +148,14 @@ export async function persistWorkflowState(
   }
 
   const assets = extractProjectData(state);
+
+  // ★归属校验（项目级，2026-11-21）：音乐提示词若属于**别的项目**
+  //   （切/新建项目时内存里残留着上一个项目的 musicPrompts），
+  //   绝不能写进当前项目 —— 否则新建项目会被污染上一个项目的提示词，
+  //   下次打开该项目就会看到不属于自己的音乐提示词。
+  //   校验逻辑抽到公共函数（workflowStore.ownership.ts），
+  //   本地缓存 / 服务端保存 / beforeunload 备份三条写路径共用同一份实现。
+  stripForeignMusicPrompts(assets, projectId);
 
   // 归属校验（2026-11-15）：载荷归属的分集号与要写入的缓存键不一致时，
   // **不写分集缓存** —— 写下去就是把 A 集的载荷塞进 B 集的缓存键，

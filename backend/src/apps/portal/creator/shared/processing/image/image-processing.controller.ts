@@ -17,6 +17,7 @@ import {
   ImageProcessingResponse,
 } from '@/shared/processing/dto/image-processing.dto';
 import { ImageProcessingService } from './image-processing.service';
+import { resolveTargetCount } from './image-processing.constants';
 import { ModelMetadataService } from '@/shared/ai/application/model-metadata.service';
 import { ModelConfigService } from '@/shared/providers/model-config.service';
 import { CostPolicy } from '@/shared/billing/cost-policy';
@@ -80,17 +81,29 @@ export class ImageProcessingController {
       request.modelId ||
       this.modelMetadataService.getDefaultModelId('image') ||
       '';
-    const numImages = (request.data as any)?.numImages || 1;
+    // 目标张数：与服务层产出**同源**（resolveTargetCount）
+    //   —— 覆盖语义（overwriteAssetId）只出 1 张，扣费也必须是 1 张，
+    //      否则「请求 4 张、覆盖只出 1 张」会按 4 张扣费（4 倍超扣）。
+    const targetCount = this.resolveNumImages(request);
 
     if (request.preview) {
       const data = request.data as any;
+      // 厂商参数：与真实提交**同一个构造函数**（service.buildPreviewVendorParameters）
+      //   ⇒ 数量恒为 1（真实提交也只发 1 张）、不含 data.parameters 的
+      //   steps/cfgScale/seed（真实提交根本不进模型请求）
+      const vendorParams =
+        this.imageProcessingService.buildPreviewVendorParameters(request);
       const preview = this.imageProcessingService.buildPreview(modelId, {
         prompt: data?.prompt || '',
-        aspectRatio: data?.aspectRatio,
-        width: data?.width,
-        height: data?.height,
-        numImages: numImages,
-        referenceImages: data?.referenceImages,
+        // 参考图：与真实提交同口径（多张列表优先，空列表回退单张）
+        referenceImages:
+          data?.referenceImages && data.referenceImages.length > 0
+            ? data.referenceImages
+            : data?.referenceImage
+              ? [data.referenceImage]
+              : undefined,
+        referenceImage: data?.referenceImage,
+        ...vendorParams,
       });
       return {
         success: true,
@@ -105,6 +118,9 @@ export class ImageProcessingController {
                 parameters: request.parameters,
                 projectId: request.projectId,
                 projectType: request.projectType,
+                // 覆盖目标也要回显：预览 local 必须等于真实提交体，
+                // 否则用户看到的请求体比真实提交少一个会改写资产行的字段
+                overwriteAssetId: request.overwriteAssetId,
               },
             },
             remote: preview,
@@ -120,7 +136,7 @@ export class ImageProcessingController {
       provider,
       modelId,
     );
-    const totalPrice = creditPrice * numImages;
+    const totalPrice = creditPrice * targetCount;
     if (memberId && totalPrice > 0) {
       const currentScore =
         await this.costPolicy.getUserScore(memberId);
@@ -153,7 +169,7 @@ export class ImageProcessingController {
             variantId: modelId,
             taskId: String(job.id),
             taskType: 'image-generate',
-            extra: numImages > 1 ? { quantity: numImages } : undefined,
+            extra: targetCount > 1 ? { quantity: targetCount } : undefined,
           });
         } catch (error: any) {
           // 扣分失败回滚 job,避免白跑任务
@@ -175,20 +191,55 @@ export class ImageProcessingController {
     const result = await this.imageProcessingService.process(request);
     const processingTime = Date.now() - startTime;
 
-    // 2. 成功后扣减积分（按生成数量计费）
+    // 2. 成功后扣减积分：**按实际产出张数计费**（2026-11-23 复审修复）
+    //   服务层支持部分成功（补齐被限流/撞 deadline/厂商返回空图会提前 break），
+    //   并在 response.metadata.actualCount 里如实回传实际张数。
+    //   此前按**请求张数**扣费 ⇒ 请求 4 张、只补齐出 2 张也要按 4 张收费（超扣）。
     const taskId = `image-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
     await this.deductImageCredits(
       memberId,
       modelId,
       taskId,
       'image-generate',
-      numImages,
+      this.resolveBilledCount(result, targetCount),
     );
 
     return {
       ...result,
       processingTime,
     };
+  }
+
+  /**
+   * 解析本次请求的目标张数（扣费与产出必须同口径）
+   *
+   * 与服务层共用 resolveTargetCount（image-processing.constants）：
+   *   ① 上限与生产出上限同源 ⇒ 不会出现「按 numImages=100 扣 100 张、
+   *      实际只产出上限 8 张」的账单漂移；
+   *   ② 覆盖语义（overwriteAssetId）= 一图替一图 ⇒ 目标 1 张。
+   */
+  private resolveNumImages(request: ImageProcessingRequest): number {
+    return resolveTargetCount(request);
+  }
+
+  /**
+   * 同步路径的计费张数 = **实际产出张数**（服务层支持部分成功）
+   *
+   * @param result 服务层响应（metadata.actualCount 为实际产出张数）
+   * @param targetCount 本次目标张数（计费上限，绝不超过它）
+   */
+  private resolveBilledCount(
+    result: ImageProcessingResponse,
+    targetCount: number,
+  ): number {
+    const raw = result?.metadata?.actualCount;
+    // 拿不到实际张数（旧链路无该字段）⇒ 回落目标张数，保持原有行为
+    if (raw === undefined || raw === null || !Number.isFinite(Number(raw))) {
+      return targetCount;
+    }
+    const actual = Math.trunc(Number(raw));
+    // 计费最小单位是 1 张；实际张数也不可能超过目标张数
+    return Math.min(Math.max(1, actual), targetCount);
   }
 
   /**

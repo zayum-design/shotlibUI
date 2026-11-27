@@ -10,6 +10,7 @@
 import { Injectable } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
+import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
 import { BaseAdapter } from '@/shared/ai/domain/adapters/base.adapter';
 import { UnifiedModelRequest } from '@/shared/ai/domain/types/unified-request.type';
 import { UnifiedModelResponse } from '@/shared/ai/domain/types/unified-response.type';
@@ -28,23 +29,35 @@ import {
   ComfyWorkflowTemplate,
 } from './comfyui-workflow';
 import {
+  collectOutputFiles,
   collectOutputUrls,
   Fetcher,
+  freeComfyModels,
   getPromptHistory,
   hasClassNode,
   isPromptInQueue,
   joinComfyUrl,
   submitPrompt,
+  toOutputRelativePath,
   uploadImage,
   validateWorkflowModelFiles,
 } from './comfyui-api';
 import {
+  deriveAspectRatio,
+  findVariant,
   getComfyBaseUrl,
   numberParam,
+  resolveImageUpscaleTarget,
   resolveSize,
   resolveVariantWorkflow,
+  scaleAspectToLongSide,
   scaleCanvasToMegapixels,
+  RESOLUTION_UPSCALE_4K,
 } from './comfyui-shared';
+import {
+  imageResolutionLongSide,
+  normalizeImageResolutionTier,
+} from '@/shared/processing/image/image-resolution';
 
 /** 轮询:间隔默认 10s(可用环境变量 COMFYUI_IMAGE_POLL_INTERVAL_MS 调整)。
  * 单张图生成 1~2 分钟,3s 一询对托管网关过于频繁(无效请求多、易被限流);
@@ -429,7 +442,8 @@ export class ComfyUIImageAdapter extends BaseAdapter {
   }
 
   async healthCheck(): Promise<HealthStatus> {
-    if (!process.env.COMFYUI_BASE_URL?.trim()) return HealthStatus.UNHEALTHY;
+    // SaaS 模式感知:定时检查无会员上下文读 env 口径;请求/任务内读会员自备地址
+    if (!getMemberEnvValue('COMFYUI_BASE_URL').trim()) return HealthStatus.UNHEALTHY;
     try {
       const resp = await this.fetcher()(
         joinComfyUrl(getComfyBaseUrl(), '/system_stats'),
@@ -446,11 +460,16 @@ export class ComfyUIImageAdapter extends BaseAdapter {
 
   /** 请求转换(仅供日志/调试;实际调用走 process()) */
   transformRequest(request: UnifiedModelRequest): unknown {
+    // 与 process() 同口径（共用 resolve4kMode）
+    const { isUpscale4k } = this.resolve4kMode(request);
     const { variant, template } = resolveVariantWorkflow(
       this.config.variants,
       request.modelId,
+      { type: 'image' },
     );
-    const { width, height } = this.resolveCanvas(variant, request);
+    const { width, height } = this.resolveCanvas(variant, request, {
+      isUpscale4k,
+    });
     const text = (request.input.text || '').trim();
     const refCount = (request.input.imageUrls || []).filter(Boolean).length;
     return {
@@ -478,10 +497,44 @@ export class ComfyUIImageAdapter extends BaseAdapter {
    * 2) 目标面积(target_megapixels):给 MiniMax-H3-Image 这类**按面积调优**的模型用
    *    (官方 ~4MP 起,低于 4MP 效果差),按业务画幅等比放大到该面积。
    *    声明了目标面积的变体不吃长边上限——两者语义不同,后者由面积单独决定。
+   *
+   * 3) 4K 档(isUpscale4k):档位 = **最终交付分辨率**,生成画布仍是低清
+   *    (H3/Qwen 直接出 4096 会外推出训练分布,远景人脸糊——与视频链路同因同策,
+   *    走「低清生成 + 超分」)。此时:
+   *      - 忽略业务层下发的 width/height(那是**交付**尺寸,不是生成画布);
+   *      - 生成画布取 canvas_by_resolution['4k'] 声明的超分基线;
+   *        未声明则回落变体自身的 target_megapixels / max_side。
    */
+
+  /**
+   * 构造「按档位画布」用的请求副本：清空显式宽高，但**保留比例**
+   *
+   * ⚠️ 为什么必须保留比例（2026-11-23 修「单独生成头像变 16:9」）：
+   *   档位分支会清空 width/height 改走画幅基准表（ASPECT_SIZE），
+   *   而基准表靠比例键取值；请求若没带 aspectRatio（头像链路就是如此），
+   *   resolveSize 会回落到默认 '16:9' ⇒ 1:1 的头像出成横图。
+   *   ⇒ 清空前先记住比例：优先用请求自带的 aspectRatio，否则从显式宽高反推。
+   */
+  private buildCanvasRequest(request: UnifiedModelRequest): UnifiedModelRequest {
+    const p = (request.parameters || {}) as Record<string, unknown>;
+    const keptRatio =
+      (typeof p.aspectRatio === 'string' && p.aspectRatio) ||
+      deriveAspectRatio(p.width as number | undefined, p.height as number | undefined);
+    return {
+      ...request,
+      parameters: {
+        ...p,
+        width: undefined,
+        height: undefined,
+        ...(keptRatio ? { aspectRatio: keptRatio } : {}),
+      },
+    };
+  }
+
   private resolveCanvas(
     variant: Record<string, any> | undefined,
     request: UnifiedModelRequest,
+    opts?: { isUpscale4k?: boolean },
   ): { width: number; height: number } {
     const variantMaxSide = Number(variant?.max_side);
     const maxSide =
@@ -491,6 +544,103 @@ export class ComfyUIImageAdapter extends BaseAdapter {
     const targetMegapixels = Number(variant?.target_megapixels);
     const hasTargetArea =
       Number.isFinite(targetMegapixels) && targetMegapixels > 0;
+
+    // 非 4K 档（1k/2k）：与 4K 档同理按档位取画布声明（**不超分**，只是交付长边）
+    //   - 变体声明 canvas_by_resolution[档位] 时按声明取（H3 的 2k = 4MP 官方调优区）
+    //   - 未声明时用档位长边反推画布（等比放大画幅基准表）
+    // ⚠️ 2026-11-23 复审修复：旧实现只认 '2k'，且把 resolution 丢给
+    //   comfyui-shared 的 resolveSize（parseInt('1k')→1、parseInt('2k')→2 ⇒
+    //   RESOLUTION_BASE 无对应项 ⇒ 落回 540p 基准 960×544）⇒ model.json 声明的
+    //   1k/2k 档是装饰，同一档位在不同厂商交付尺寸不一致。
+    //   现在统一用 imageResolutionLongSide(tier)（公共层，与 aliyun/apiyi 同口径）。
+    const tier = normalizeImageResolutionTier(
+      (request.parameters as Record<string, unknown> | undefined)?.resolution,
+    );
+    const tierLongSide = imageResolutionLongSide(tier);
+    if (!opts?.isUpscale4k && tier && tier !== '4k' && tierLongSide) {
+      const canvasByRes = (
+        (variant?.canvas_by_resolution as Record<string, any> | undefined) || {}
+      )[tier] as { megapixels?: number; max_side?: number } | undefined;
+      const baseRequest = this.buildCanvasRequest(request);
+      const mp = Number(canvasByRes?.megapixels);
+      const ms = Number(canvasByRes?.max_side);
+      if (Number.isFinite(mp) && mp > 0) {
+        return scaleCanvasToMegapixels(resolveSize(baseRequest), mp);
+      }
+      if (Number.isFinite(ms) && ms >= 256) {
+        return scaleAspectToLongSide(resolveSize(baseRequest), Math.floor(ms));
+      }
+      // 未声明该档画布：
+      //   变体有目标面积（H3 官方 ~4MP 起，低于 4MP 效果差）⇒ 保持模型质量下限，
+      //   不为了凑档位把画布缩到模型没学过的区域（这类变体也不声明 1k 档）；
+      //   否则按档位长边反推。
+      if (hasTargetArea) {
+        return scaleCanvasToMegapixels(
+          resolveSize(baseRequest),
+          targetMegapixels,
+        );
+      }
+      return scaleAspectToLongSide(resolveSize(baseRequest), tierLongSide);
+    }
+
+    if (opts?.isUpscale4k) {
+      // 去掉业务层的显式宽高:4K 档下 width/height 是交付尺寸(4096 级),
+      // 直接拿去当生成画布会把模型推到训练分布之外(实测远景人脸糊)。
+      const baseRequest = this.buildCanvasRequest(request);
+      const canvasByRes = (
+        (variant?.canvas_by_resolution as Record<string, any> | undefined) || {}
+      )[RESOLUTION_UPSCALE_4K] as
+        | { megapixels?: number; max_side?: number }
+        | undefined;
+      const baseMegapixels = Number(canvasByRes?.megapixels);
+      const baseLongSide = Number(canvasByRes?.max_side);
+      if (Number.isFinite(baseMegapixels) && baseMegapixels > 0) {
+        return scaleCanvasToMegapixels(
+          resolveSize(baseRequest),
+          baseMegapixels,
+        );
+      }
+      if (Number.isFinite(baseLongSide) && baseLongSide >= 256) {
+        return scaleAspectToLongSide(
+          resolveSize(baseRequest),
+          Math.floor(baseLongSide),
+        );
+      }
+      // 变体未声明 4K 超分基线 → 回落自身规则（面积优先，其次长边）
+      if (hasTargetArea) {
+        return scaleCanvasToMegapixels(
+          resolveSize(baseRequest),
+          targetMegapixels,
+        );
+      }
+      return scaleAspectToLongSide(resolveSize(baseRequest), maxSide);
+    }
+
+    // 4K 档但变体**没声明** 4K 工作流 ⇒ 真降级（没有超分段，只有生成段）：
+    //   按档位长边出画布，并受变体 max_side 约束
+    //   （m4max 声明 max_side=1024 / max_resolution 1024x1024 ⇒ 出长边 1024；
+    //    旧实现落到 960×544，够不到自己声明的上限）
+    if (!opts?.isUpscale4k && tier === '4k' && tierLongSide) {
+      const baseRequest: UnifiedModelRequest = {
+        ...request,
+        parameters: {
+          ...((request.parameters || {}) as Record<string, unknown>),
+          width: undefined,
+          height: undefined,
+        },
+      };
+      if (hasTargetArea) {
+        return scaleCanvasToMegapixels(
+          resolveSize(baseRequest),
+          targetMegapixels,
+        );
+      }
+      return scaleAspectToLongSide(
+        resolveSize(baseRequest),
+        Math.min(tierLongSide, maxSide),
+      );
+    }
+
     const baseSize = hasTargetArea
       ? resolveSize(request)
       : resolveSize(request, maxSide);
@@ -508,14 +658,227 @@ export class ComfyUIImageAdapter extends BaseAdapter {
     );
   }
 
+  /**
+   * 4K 档判据（process() 与 transformRequest() 共用一份）
+   *
+   * 两个条件缺一不可：
+   *   ① 请求档位是 4k；
+   *   ② 变体**声明了** workflow_by_resolution['4k']（= 声明支持 4K 超分）。
+   * 只看①会让未声明 4K 的变体（如 M4Max 优化版）走 4K 画布分支——
+   * 那条分支忽略业务层像素、按画幅表放大到长边 ⇒ 比默认档还大，成了「假 4K」。
+   */
+  private resolve4kMode(request: UnifiedModelRequest): {
+    isUpscale4k: boolean;
+    variant?: Record<string, any>;
+  } {
+    const tier = normalizeImageResolutionTier(
+      (request.parameters as Record<string, unknown> | undefined)?.resolution,
+    );
+    const variant = findVariant(
+      this.config.variants,
+      request.modelId,
+      'image',
+    );
+    const declared4kWorkflow = !!(
+      variant?.workflow_by_resolution as Record<string, string> | undefined
+    )?.[RESOLUTION_UPSCALE_4K];
+    return {
+      isUpscale4k: tier === RESOLUTION_UPSCALE_4K && declared4kWorkflow,
+      variant,
+    };
+  }
+
+  /**
+   * ComfyUI 队列是否忙（GET /queue）
+   *
+   * 判定口径：queue_running 或 queue_pending 非空 ⇒ 有任务在跑/排队。
+   * ⚠️ 查询失败/异常 ⇒ **按忙处理**（保守：不确定时不要卸别人的模型）。
+   */
+  private async isComfyQueueBusy(
+    fetcher: Fetcher,
+    baseUrl: string,
+  ): Promise<boolean> {
+    try {
+      const resp = await fetcher(joinComfyUrl(baseUrl, '/queue'), {
+        method: 'GET',
+        timeout: 10000,
+      });
+      if (!resp.ok) {
+        this.logger.warn(
+          `[图片4K] 查询 ComfyUI 队列失败 HTTP ${resp.status} ⇒ 按队列忙处理（跳过 /free）`,
+        );
+        return true;
+      }
+      const data = (await resp.json()) as {
+        queue_running?: unknown[];
+        queue_pending?: unknown[];
+      };
+      const running = Array.isArray(data.queue_running)
+        ? data.queue_running.length
+        : 0;
+      const pending = Array.isArray(data.queue_pending)
+        ? data.queue_pending.length
+        : 0;
+      return running + pending > 0;
+    } catch (e) {
+      this.logger.warn(
+        `[图片4K] 查询 ComfyUI 队列异常：${(e as Error).message} ` +
+          `⇒ 按队列忙处理（跳过 /free）`,
+      );
+      return true;
+    }
+  }
+
+  /**
+   * 4K 档**第二段**：把第一段的低清产物超分到 4K（独立提交）
+   *
+   * 为什么独立提交（2026-11-23，对齐 comfyui-test/relayvsr 官方对接文档
+   * 「和 shotlib 生成流程对接」一节）：
+   *   平台侧只能连到生成实例（超分实例仅监听本机），而 H3 生成权重（12.5GB）
+   *   与 RelayVSR 超分权重（9.4GB bf16）不能同驻显存 ⇒
+   *   「推荐把超分做成生成之后的独立一步…两步之间插一次 /free 就干净了」。
+   *
+   * 失败不抛：回退交付第一段的低清图（降级），不让用户拿不到图。
+   */
+  private async runUpscaleStage(opts: {
+    fetcher: Fetcher;
+    baseUrl: string;
+    request: UnifiedModelRequest;
+    entry: any;
+    target: { width: number; height: number } | null;
+  }): Promise<string[]> {
+    const { fetcher, baseUrl, request, entry, target } = opts;
+    if (!target) return [];
+
+    // ① 取第一段产物在 output 目录里的相对路径（LoadImageOutput 要的是它）
+    const files = collectOutputFiles(entry, ['output']);
+    if (files.length === 0) {
+      this.logger.warn('[图片4K] 第一段未产出 output 文件，跳过超分');
+      return [];
+    }
+    const sourcePath = toOutputRelativePath(files[0]);
+
+    // ② 卸载生成模型、回收显存（两段错峰的关键一步）
+    //   ⚠️ /free 会把**所有**已加载模型从显存抽走 ⇒ 共享 ComfyUI 上别人正在跑的任务
+    //   会被直接打断（仓内 comfyui-test/20261123-ComfyUI-API-使用说明.md §8：
+    //   「⚠️ 队列忙时不要调 /free —— 会把正在跑的任务的模型抽走,任务直接失败」）。
+    //   ⇒ 先查队列：有任务在跑就**跳过 /free**（靠显存余量硬扛，失败回退交付原图）。
+    //   队列查询失败时**保守跳过**（不确定时不要卸别人的模型）。
+    const queueBusy = await this.isComfyQueueBusy(fetcher, baseUrl);
+    let freed = false;
+    if (queueBusy) {
+      this.logger.warn(
+        '[图片4K] 队列忙（有其它任务在跑）⇒ 跳过 /free（避免抽走别人正在用的模型）',
+      );
+    } else {
+      freed = await freeComfyModels(fetcher, baseUrl);
+    }
+    this.logger.log(
+      `[图片4K] 第二段超分：源=${sourcePath} ` +
+        `目标=${target.width}x${target.height} /free=${
+          queueBusy ? 'skipped(队列忙)' : freed ? 'ok' : 'failed'
+        }`,
+    );
+
+    // ③ 取超分工作流（变体的 workflow_by_resolution['4k']）
+    let upscaleTemplate: ComfyWorkflowTemplate;
+    try {
+      ({ template: upscaleTemplate } = resolveVariantWorkflow(
+        this.config.variants,
+        request.modelId,
+        { type: 'image', resolution: RESOLUTION_UPSCALE_4K },
+      ));
+    } catch (e) {
+      this.logger.warn(
+        `[图片4K] 超分工作流不可用，回退交付原图：${(e as Error).message}`,
+      );
+      return [];
+    }
+
+    // ④ 注入参数并提交
+    const workflow = injectWorkflow(upscaleTemplate, {
+      prompt: '',
+      width: target.width,
+      height: target.height,
+      seed: numberParam(request, 'seed', randomSeed()),
+      upscaleWidth: target.width,
+      upscaleHeight: target.height,
+      images: { OUTPUT_IMAGE_1: sourcePath },
+    });
+
+    let promptId: string;
+    try {
+      ({ prompt_id: promptId } = await submitPrompt(
+        fetcher,
+        baseUrl,
+        workflow,
+      ));
+    } catch (e) {
+      this.logger.warn(
+        `[图片4K] 超分段提交失败，回退交付原图：${(e as Error).message}`,
+      );
+      return [];
+    }
+
+    // ⑤ 轮询到终态（与生成段同构的轮询语义；独立实现以免改动既有生成段行为）
+    const deadline = Date.now() + POLL_MAX_ATTEMPTS * POLL_INTERVAL_MS;
+    let consecutiveErrors = 0;
+    while (Date.now() < deadline) {
+      await sleep(POLL_INTERVAL_MS);
+      let upEntry: any;
+      try {
+        upEntry = await getPromptHistory(fetcher, baseUrl, promptId);
+        consecutiveErrors = 0;
+      } catch (pollError) {
+        consecutiveErrors++;
+        if (consecutiveErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+          this.logger.warn(
+            `[图片4K] 超分段轮询连续失败，回退交付原图：${(pollError as Error).message}`,
+          );
+          return [];
+        }
+        continue;
+      }
+      if (!upEntry) continue;
+      if (upEntry.status?.completed) {
+        const urls = collectOutputUrls(baseUrl, upEntry);
+        if (urls.length === 0) {
+          this.logger.warn('[图片4K] 超分段完成但无产物，回退交付原图');
+          return [];
+        }
+        return urls;
+      }
+      if (upEntry.status?.status_str === 'error') {
+        this.logger.warn(
+          `[图片4K] 超分段执行失败，回退交付原图：${JSON.stringify(
+            upEntry.status?.messages ?? upEntry.status ?? {},
+          ).slice(0, 300)}`,
+        );
+        return [];
+      }
+    }
+    this.logger.warn('[图片4K] 超分段超时，回退交付原图');
+    return [];
+  }
+
   /** 统一图片生成入口(对齐 modelSDK.process) */
   async process(request: UnifiedModelRequest): Promise<UnifiedModelResponse> {
     const startedAt = Date.now();
     const baseUrl = getComfyBaseUrl();
     const fetcher = this.fetcher();
+    // 交付档位（业务语义）：'4k' 走「低清生成 + 超分」工作流。
+    // 4K 档判据（抽成方法，process() 与 transformRequest() 共用一份口径——
+    // 两处各写一遍正是「显示与提交两套口径」的温床）：
+    //   必须「档位是 4k」**且**「变体声明了 4k 工作流」。
+    //   只看档位的话，未声明 4K 的变体（如 M4Max 优化版）会走 4K 画布分支——
+    //   那条分支忽略业务层像素、反而按画幅表放大到长边 ⇒ 比默认档还大，成了「假 4K」。
+    const { isUpscale4k } = this.resolve4kMode(request);
+    // 生成段一律用变体的**默认**工作流（4K 档也不例外）：
+    //   4K 的第二段（超分）是**另一次独立提交**，不是把两段串进同一个 prompt。
     const { variant, template } = resolveVariantWorkflow(
       this.config.variants,
       request.modelId,
+      { type: 'image' },
     );
     const promptRaw = (request.input.text || '').trim();
     if (!promptRaw) {
@@ -616,16 +979,24 @@ export class ComfyUIImageAdapter extends BaseAdapter {
       );
     }
     // 画布解析(与 transformRequest 同一事实源,见 resolveCanvas 注释)
-    const { width, height } = this.resolveCanvas(variant, request);
+    const { width, height } = this.resolveCanvas(variant, request, {
+      isUpscale4k,
+    });
     const targetMegapixels = Number(
       (variant as Record<string, unknown>).target_megapixels,
     );
+    // 4K 档：超分后归一到的交付尺寸（生成画布是低清，交付尺寸才是 4K）
+    const upscaleTarget = isUpscale4k
+      ? resolveImageUpscaleTarget(width, height)
+      : null;
     // 提交诊断:画布尺寸是这类模型最容易「选了 A 出 B」的地方(画幅→面积→对齐),
     // 打出来便于对账(视频链路有同口径的 [提交诊断])
     this.logger.log(
       `[图片提交诊断] variant=${request.modelId} operation=${request.operation} ` +
         `尺寸=${width}x${height} 面积=${((width * height) / 1024 / 1024).toFixed(2)}MP ` +
         `目标MP=${Number.isFinite(targetMegapixels) && targetMegapixels > 0 ? targetMegapixels : '(未声明)'} ` +
+        `档位=${isUpscale4k ? '4k(低清生成+超分)' : '默认'} ` +
+        `交付尺寸=${upscaleTarget ? `${upscaleTarget.width}x${upscaleTarget.height}` : '(直出)'} ` +
         `参考图=${fetchedRefs.length}/${refUrls.length} 槽位=${slotPlan ? slotPlan.max : '(无)'} promptLen=${prompt.length}`,
     );
 
@@ -657,6 +1028,12 @@ export class ComfyUIImageAdapter extends BaseAdapter {
         request.operation === 'edit' ? 0.85 : 1.0,
       ),
     };
+
+    // 4K 档：注入超分归一目标（工作流里是 ImageScale 的 width/height 占位符）
+    if (upscaleTarget) {
+      params.upscaleWidth = upscaleTarget.width;
+      params.upscaleHeight = upscaleTarget.height;
+    }
 
     // 图生图:第 1 张参考图走模板自带的 LoadImage 节点(占位符 __IMAGE_1__)
     if (fetchedRefs.length > 0) {
@@ -754,6 +1131,33 @@ export class ComfyUIImageAdapter extends BaseAdapter {
             'NO_OUTPUT',
             500,
             true,
+          );
+        }
+        // ★ 4K 档第二段：超分（独立提交，不与生成同跑）
+        //   为什么分段（2026-11-23 对齐 relayvsr 官方对接文档）：
+        //   平台侧只能打到生成实例（超分实例仅监听本机），H3 生成权重与
+        //   RelayVSR 超分权重不能同驻显存 ⇒ 两步之间先 /free 卸载再超分。
+        if (isUpscale4k) {
+          const upscaled = await this.runUpscaleStage({
+            fetcher,
+            baseUrl,
+            request,
+            entry,
+            target: upscaleTarget,
+          });
+          if (upscaled && upscaled.length > 0) {
+            return this.buildSuccessResponse(
+              { urls: upscaled, status: TaskStatus.COMPLETED },
+              {
+                modelId: request.modelId,
+                processingTime: Date.now() - startedAt,
+              },
+            );
+          }
+          // 超分失败 ⇒ 回退交付原低清图（降级，不让用户拿不到图）
+          this.logger.warn(
+            `[图片4K] variant=${request.modelId} 超分段未产出，` +
+              `回退交付原图（${urls.length} 张，低清档）`,
           );
         }
         return this.buildSuccessResponse(

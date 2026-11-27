@@ -213,7 +213,8 @@ const TaskItem: React.FC<TaskItemProps> = ({ task }) => {
   const isActive = task.status === 'pending' || task.status === 'running' || task.status === 'polling';
   const duration = task.updatedAt - task.createdAt;
   // 远程任务标识：与生成任务历史(UserTaskPanel)同款读取，保证两个面板信息一致
-  const remoteTaskId = task.metadata?.videoTaskId as string | undefined;
+  const remoteTaskId = (task.metadata?.remoteTaskId ||
+    task.metadata?.videoTaskId) as string | undefined;
   const bullJobId = (task.metadata?.videoJobId || task.metadata?.jobId) as string | undefined;
   // 状态标签按真实进度区分 排队中/提交中/生成中（与 UserTaskPanel 同款判定，fixes-20261021-04）
   const qState = (task.metadata?.queue as { state?: string } | undefined)?.state;

@@ -209,15 +209,28 @@ export function isOpenH3UpstreamPayloadRejected(message: string): boolean {
   return /vLLM HTTP 4\d\d/.test(message || '');
 }
 
-/** 提交 direct 写作(POST {base}/v1/ir-write;sidecar 薄代理转发 vLLM,超时给足 10 分钟) */
+/**
+ * 提交 direct 写作(POST {base}/v1/ir-write;sidecar 薄代理转发 vLLM,超时给足 10 分钟)
+ *
+ * `authToken`(2026-11-24):部分托管/网关版 IR 服务要求鉴权,这里以
+ * `Authorization: Bearer <token>` 透传;留空则不带(自建 sidecar 无鉴权)。
+ *
+ * 注意:`baseUrl` 只填到端口(如 `http://1.2.3.4:8080`),`/v1/ir-write` 由本函数自己拼接。
+ * 不要把 `/v1/ir-write` 或 `?token=xxx` 写进 `baseUrl`——否则会被拼成
+ * `?token=xxx/v1/ir-write`(token 尾部被塞入路径),服务端判无效直接 401。
+ */
 export async function postOpenH3DirectWrite(
   baseUrl: string,
   request: OpenH3DirectRequest,
   timeoutMs: number,
+  authToken?: string,
 ): Promise<OpenH3DirectResponse> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const token = (authToken || '').trim();
+  if (token) headers['Authorization'] = `Bearer ${token}`;
   const resp = await fetch(`${baseUrl.replace(/\/+$/, '')}/v1/ir-write`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify({
       messages: request.messages,
       ...(request.maxTokens ? { max_tokens: request.maxTokens } : {}),

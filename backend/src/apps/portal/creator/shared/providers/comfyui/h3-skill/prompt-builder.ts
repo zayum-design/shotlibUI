@@ -89,13 +89,25 @@ export function buildH3SkillSystemPrompt(
 /**
  * 校验改写输出是否符合所选模式的必备字段(宽松校验:只查字段名存在性)。
  * 校验失败视为可重试错误(模型抖动),由 IR 重试循环统一处理。
+ *
+ * 2026-11-21 修正:REF2V 的必填字段此前漏了音频两段
+ * (`overall_soundscape` / `non_diegetic_music`),而 T2V/FL2V 却查了 ——
+ * 口径不对称,导致 REF2V(生产主力模式,r2v 参考生视频)的音频段**缺失也不会被拦**。
+ * 官方 REF2V 指南明确要求六段(含音频两段),此处补齐。
  */
 export function validateH3SkillOutput(mode: H3SkillMode, text: string): string | null {
   const t = (text || '').trim();
   if (!t) return '改写结果为空';
   const must =
     mode === 'REF2V'
-      ? ['subject_definitions', 'summary', 'retention_analysis', 'detailed_description']
+      ? [
+          'subject_definitions',
+          'summary',
+          'retention_analysis',
+          'detailed_description',
+          'overall_soundscape',
+          'non_diegetic_music',
+        ]
       : ['integrated_multimodal_description', 'overall_soundscape', 'non_diegetic_music'];
   const missing = must.filter((f) => !t.includes(`${f}:`));
   if (missing.length) {

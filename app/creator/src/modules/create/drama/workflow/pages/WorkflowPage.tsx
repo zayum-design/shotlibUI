@@ -10,6 +10,11 @@ import { sanitizeCachedEpisodes } from '@/modules/create/drama/workflow/stores/w
 import { setEpisodeDataVersion } from '@/modules/create/drama/workflow/stores/workflowStore.sync.save';
 import { flush as flushSave, clearEpisodeDataVersion } from '@/modules/create/drama/workflow/stores/workflowStore.sync.save';
 import { loadWorkflowFromCache, clearEpisodeStorage, WORKFLOW_TAB_ID } from '@/modules/create/drama/workflow/stores/workflowStore.storage';
+import {
+  isProjectSwitched,
+  resolveLoadedValue,
+  resolveLoadedMusicPrompts,
+} from '@/modules/create/drama/workflow/stores/workflowStore.ownership';
 import { saveGuard } from '@/modules/create/drama/workflow/utils/workflowSaveGuard';
 import { getEpisodeVideoUrl } from '@/modules/create/drama/workflow/utils/workflowUtils';
 import { useEpisodeManager } from '@/modules/create/drama/workflow/hooks/useEpisodeManager';
@@ -500,13 +505,28 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
       }
 
       prevProjectIdRef.current = projectId;
-      setStoreProjectId(projectId);
 
-      // 如果项目切换，先 flush 旧项目数据
+      // ★项目切换判定（2026-11-23）：必须在 setStoreProjectId **之前**取 ——
+      //   此刻 store 里还可能装着上一个项目的数据（musicPrompts/audioAssets/
+      //   characters/scenes/episodes）。切到新项目后若沿用这些残留，
+      //   新建项目里就会看到上一个项目的音乐提示词（串台）。
+      //   判定口径：本次载入的载荷归属（= 请求的项目 id）与 store 当前项目 id 不一致
+      //   ⇒ 视为切换 ⇒ 载入时不再沿用内存里的残留（云端/缓存有的仍以载荷为准）。
+      const prevStoreProjectId = useWorkflowStore.getState().currentProjectId;
+      const projectChanged = isProjectSwitched(projectId, prevStoreProjectId);
+      // 残留只需清一次：缓存载入已清过，服务端载入就不再清
+      // （否则会把「本项目缓存里的值」也一起清掉）
+      let residueCleared = false;
+
+      // ★如果项目切换：**先 flush 旧项目数据，再改 store 的项目 id**
+      //   flush() 用 state.currentProjectId 落库 —— 若先 setStoreProjectId 再 flush，
+      //   旧项目的角色/场景/分集数据会被写进**新项目**（跨项目数据污染）。
       if (isProjectSwitch) {
         console.log(`[WorkflowPage] 项目切换: ${previousProjectId} -> ${projectId}，flush 旧数据`);
         await flushSave();
       }
+
+      setStoreProjectId(projectId);
 
       // 尝试读取该项目的分集信息（本地缓存，用于秒开渲染）
       const episodeInfo = getProjectEpisodeInfo(projectId);
@@ -557,8 +577,21 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
             console.warn(`[LOAD-TRACE] 缓存载入 episodes ${eps.length} 个，其中带 videoTaskId ${withTask.length} 个:`, withTask);
           }
         }
+        // 项目切换时不能沿用上个项目的残留（音乐提示词/音频资产/角色/场景/道具）
+        // —— 载荷里有的仍以载荷为准，载荷没有的用默认值
+        const prevState = useWorkflowStore.getState();
         useWorkflowStore.setState({
           ...cachedData,
+          characters: resolveLoadedValue(cachedData.characters, projectChanged, prevState.characters, []),
+          scenes: resolveLoadedValue(cachedData.scenes, projectChanged, prevState.scenes, []),
+          props: resolveLoadedValue(cachedData.props, projectChanged, prevState.props, []),
+          audioAssets: resolveLoadedValue(cachedData.audioAssets, projectChanged, prevState.audioAssets, []),
+          musicPrompts: resolveLoadedMusicPrompts(
+            cachedData.musicPrompts,
+            projectId,
+            projectChanged,
+            prevState.musicPrompts,
+          ),
           // 缓存消杀：剥离无主的在途生成标记（历史幽灵写回 autosave 进缓存的旧
           // taskId/isGenerating）——不剥离的话 load 效应每次重跑都会重新注入，
           // 与清除逻辑形成永动振荡；正规在途生成（processing/任务条目认领）不受影响
@@ -575,6 +608,8 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
           previousEpisodeSummary: targetEpisode === 1 ? '' : (cachedData.previousEpisodeSummary ?? ''),
         });
         console.log('[WorkflowPage] 从缓存加载完成（秒开）');
+        // 缓存载入已按归属处理过残留（切换时用默认值、同项目时沿用原逻辑）
+        residueCleared = true;
       }
 
       // 从后端加载最新数据覆盖
@@ -608,6 +643,10 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
           // 版本基准按分集隔离（2026-11-15）
           setEpisodeDataVersion(result.episodeDataVersion, targetEpisode);
         }
+        // 项目切换残留清理：缓存载入已经清过一次（residueCleared）时不再重复清，
+        // 否则会把「本项目缓存里的值」也清掉；缓存没有命中时才需要在这里清。
+        const resetResidue = projectChanged && !residueCleared;
+        const prevState = useWorkflowStore.getState();
         useWorkflowStore.setState({
           ...result.projectData,
           characters: result.characters,
@@ -619,6 +658,19 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
           // 显式覆盖 episodes：服务端无该键时也要把缓存里的旧片段清掉
           // （浅合并 `...result.episodeData` 不会覆盖没有的键）
           episodes: (result.episodeData as any)?.episodes ?? [],
+          // 项目切换时不能沿用上个项目的残留（音频资产 / 音乐提示词）
+          audioAssets: resolveLoadedValue(
+            (result.projectData as any)?.audioAssets,
+            resetResidue,
+            prevState.audioAssets,
+            [],
+          ),
+          musicPrompts: resolveLoadedMusicPrompts(
+            (result.projectData as any)?.musicPrompts,
+            projectId,
+            resetResidue,
+            prevState.musicPrompts,
+          ),
           script: result.script,
           currentProjectId: projectId,
           currentEpisodeNumber: targetEpisode,
@@ -633,6 +685,11 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
           isGeneratingEpisodes: false,
         });
         console.log('[WorkflowPage] 后端数据加载完成，已覆盖缓存数据');
+
+        // 画风素材子分类系统提示词（头像/形象照多视图/场景/道具 4 组互不干扰的独立提示词）：
+        // 载入后按当前画风补拉一次——存量项目此前只存了画风通用词，四段子分类提示词是新增的。
+        // 派生在后端（GET /api/creator/script/art-style-hints），失败时 store 落空对象 ⇒ 各链路退化为旧行为。
+        void useWorkflowStore.getState().refreshArtStyleSystemPrompts();
 
         // URL step 参数控制当前显示的 panel
         const latestSearchParams = new URLSearchParams(window.location.search);

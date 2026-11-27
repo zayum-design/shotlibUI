@@ -43,6 +43,7 @@ describe('EpisodesController 片段生成的画幅透传', () => {
       null as any, // videoComposeService
       null as any, // promptLoader
       stylePreset as any,
+      null as any, // dramaEpisodeRepo（登录隔离归属校验用，本 spec 不触达）
       { add: queueAdd } as any, // aiQueue
     );
     return { controller, episodesService };

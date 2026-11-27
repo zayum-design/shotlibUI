@@ -139,6 +139,44 @@ export interface PollOptions {
   taskEntryId?: string;
 }
 
+/**
+ * 队列 job 404 时的**任务行兜底**（查终态与产物）
+ *
+ * 铁律：worker 完成/失败都要把终态与产物回写任务行，前端轮询 404 时查行兜底。
+ * 队列 job 被 removeOnComplete / Redis 抖动清掉后 /queue/job/:id 一直 404，
+ * 此时直接判失败 = 把**已经付费生成的产物丢掉**，还引导用户重新生成（重复扣费）。
+ *
+ * 口径与 taskQueueStore.ts 的 fetchLlmTaskRowFallback 一致：
+ * 只认行内的终态（completed/failed）；查不到行 / 行内仍在途 → 交回调用方按失败处理。
+ * ⚠️ 动态 import：taskQueueStore 会在运行时反过来 import 本模块（避免循环依赖）。
+ */
+async function fetchTaskRowTerminal(taskEntryId?: string): Promise<{
+  status?: string;
+  responseData?: Record<string, unknown>;
+  errorMessage?: string;
+} | null> {
+  if (!taskEntryId) return null;
+  try {
+    const { useTaskQueueStore } = await import('@/shared/stores/taskQueueStore');
+    const entry = useTaskQueueStore
+      .getState()
+      .tasks.find((t) => t.id === taskEntryId);
+    const backendId = entry?.metadata?.backendId as number | undefined;
+    if (!backendId) return null;
+    const { getLlmTaskApi } = await import('@/shared/api/taskHistoryApi');
+    const res = await getLlmTaskApi(backendId);
+    if (!res?.success || !res.data) return null;
+    const row = res.data;
+    return {
+      status: row.status,
+      responseData: row.response_data ?? undefined,
+      errorMessage: row.error_message || undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function pollJobStatus<T = any>(
   jobId: string | number,
   options: PollOptions = {},
@@ -149,15 +187,13 @@ export async function pollJobStatus<T = any>(
   const startTime = Date.now();
   let attempt = 0;
 
-  // 轮询开始前先把 jobId 落到任务条目：轮询超时/页面刷新后，重试按钮靠它找回任务
+  // 轮询开始前先把 jobId 绑定到任务条目**并回写后端任务行**：
+  // 页面刷新后任务条目来自后端 llm_tasks 历史，只有后端行里带了 jobId，
+  // 恢复逻辑才能凭它反查队列任务并续轮询（否则刷新后任务被判"已终止"）。
   if (taskEntryId) {
     try {
       const { useTaskQueueStore } = await import('@/shared/stores/taskQueueStore');
-      const tq = useTaskQueueStore.getState();
-      const existing = tq.tasks.find((t) => t.id === taskEntryId);
-      tq.updateTask(taskEntryId, {
-        metadata: { ...(existing?.metadata || {}), jobId: String(jobId) },
-      });
+      useTaskQueueStore.getState().attachJobId(taskEntryId, String(jobId));
     } catch {
       // 写回失败不阻塞轮询
     }
@@ -177,6 +213,29 @@ export async function pollJobStatus<T = any>(
       const job = response.data;
       onPoll?.(attempt, job.state, job.queue);
 
+      // 远端任务 ID（ComfyUI prompt_id / Suno taskId）：后端 processor 提交后写进 job.data。
+      // 拿到就绑到任务条目上（历史任务显示「任务」chip）+ 回写后端行，刷新后仍在。
+      if (taskEntryId) {
+        try {
+          const jobData = (job as any)?.data as Record<string, unknown> | undefined;
+          const remoteId = (jobData?.remoteTaskId || jobData?.sunoTaskId) as
+            | string
+            | undefined;
+          if (remoteId) {
+            const { useTaskQueueStore } = await import('@/shared/stores/taskQueueStore');
+            useTaskQueueStore
+              .getState()
+              .attachRemoteTaskId(
+                taskEntryId,
+                remoteId,
+                jobData?.remoteTaskKind as string | undefined,
+              );
+          }
+        } catch {
+          // 写回失败不阻塞轮询
+        }
+      }
+
       if (job.state === 'completed') {
         const result = job.result;
         if (result?.success) {
@@ -191,6 +250,28 @@ export async function pollJobStatus<T = any>(
 
       // 继续轮询：waiting / active / delayed 等状态
     } catch (error: any) {
+      // 队列 job 不存在（被清理/Redis 抖动）→ 不再无限等待：
+      // 先查后端任务行兜底拿终态与产物（铁律：产物必须落库，轮询 404 时查行）
+      if (error?.status === 404) {
+        console.warn(
+          `[pollJobStatus] 队列任务不存在(jobId=${jobId})，查后端任务行兜底`,
+        );
+        const row = await fetchTaskRowTerminal(taskEntryId);
+        if (
+          row?.status === 'completed' &&
+          row.responseData &&
+          Object.keys(row.responseData).length > 0
+        ) {
+          console.log(
+            `[pollJobStatus] 任务行兜底命中终态 completed(jobId=${jobId})，取回产物`,
+          );
+          return { success: true, data: row.responseData as T };
+        }
+        if (row?.status === 'failed') {
+          return { success: false, error: row.errorMessage || '任务执行失败' };
+        }
+        return { success: false, error: '队列任务记录已失效' };
+      }
       console.warn(`[pollJobStatus] 轮询异常: jobId=${jobId}, error=${error.message}`);
     }
   }

@@ -15,6 +15,7 @@ import {
 } from '@/shared/ai/domain/exceptions/model.exception';
 import { VolcEngineErrorParser } from './error-parser';
 import { sanitizeErrorMessage } from '@core/common/utils/sanitize-error.util';
+import { normalizeImageResolutionTier, imageResolutionLongSide } from '@/shared/processing/image/image-resolution';
 
 /**
  * 火山引擎图片模型适配器
@@ -36,7 +37,6 @@ export class VolcEngineImageAdapter extends BaseAdapter {
     baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
   };
 
-  private apiKey: string = '';
   private variantBaseUrlMap = new Map<string, string>();
   private variantSupportsMap = new Map<string, Record<string, any>>();
 
@@ -45,8 +45,6 @@ export class VolcEngineImageAdapter extends BaseAdapter {
   }
 
   protected async doInitialize(): Promise<void> {
-    this.apiKey = this.getApiKey();
-
     const configPath = path.resolve(__dirname, 'model.json');
     if (fs.existsSync(configPath)) {
       const modelConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
@@ -78,14 +76,14 @@ export class VolcEngineImageAdapter extends BaseAdapter {
       this.config.apiDocUrl = firstVariant?.apiDocUrl || this.config.apiDocUrl;
     }
 
-    if (!this.apiKey) {
+    if (this.disableIfNoEnvApiKey()) {
       this.logger.warn('[VolcEngineImageAdapter] API密钥未配置');
-      this.config.enabled = false;
     }
   }
 
   async healthCheck(): Promise<HealthStatus> {
-    if (!this.config.enabled || !this.apiKey) return HealthStatus.UNHEALTHY;
+    if (!this.config.enabled || !this.hasApiKeyForHealthCheck())
+      return HealthStatus.UNHEALTHY;
     return HealthStatus.HEALTHY;
   }
 
@@ -194,11 +192,15 @@ export class VolcEngineImageAdapter extends BaseAdapter {
     const height = params.height || 1024;
 
     // 比例优先用业务语义 aspectRatio（厂商层解析推荐尺寸）；无则回退 width/height
+    // resolution：业务语义交付档位（'4k' = 要 4K）。厂商按 model.json 的
+    // supports.size.aspect_presets 选档——支持 4K 的取该比例的**最高档**，
+    // 最高档超过 max_pixels 的（厂商上限）会被过滤掉 ⇒ 自动降级到次高档。
     const size = this.resolveRecommendedSize(
       actualModel,
       width,
       height,
       params.aspectRatio,
+      params.resolution,
     );
 
     const body: Record<string, any> = {
@@ -291,6 +293,9 @@ export class VolcEngineImageAdapter extends BaseAdapter {
         width: params.width,
         height: params.height,
         aspectRatio: params.aspectRatio,
+        // 预览必须与真实提交同口径 ⇒ 交付档位一起带上（否则预览显示 2K、
+        // 实际提交 4K，正是「显示与提交两套口径」的坑）
+        resolution: params.resolution,
         numImages: params.numImages,
         seed: params.seed,
         guidance_scale: params.guidance_scale,
@@ -309,15 +314,18 @@ export class VolcEngineImageAdapter extends BaseAdapter {
   /**
    * 根据模型与比例，解析火山引擎 API 推荐的 size 值。
    * 尺寸预设全部来自 model.json 的 supports.size.aspect_presets（单一配置源）：
-   * - 有 aspectRatio：取该比例预设的默认中间档
-   * - 无 aspectRatio：按 width*height 选最接近档
-   * - 预设未覆盖该比例：基于 min_pixels/max_pixels 按比例计算合规尺寸
+   * - 传了档位（1k/2k/4k）：按**长边就近**取该比例的预设（见 pickPresetIndexByTier）；
+   *   预设若超过 max_pixels（厂商上限）已在下面被过滤 ⇒ 自动降级到次高档
+   * - 未传档位 + 有 aspectRatio：取该比例预设的默认中间档
+   * - 未传档位 + 无 aspectRatio：按 width*height 选最接近档
+   * - 预设未覆盖该比例：基于 min_pixels/max_pixels 按比例 + 档位长边反算合规尺寸
    */
   private resolveRecommendedSize(
     modelId: string,
     width: number,
     height: number,
     aspectRatio?: string,
+    resolution?: string,
   ): string {
     // ratioKey 统一用横屏形式（aspect_presets 仅存横屏 key），isLandscape 决定返回顺序
     let ratioKey: string;
@@ -354,15 +362,37 @@ export class VolcEngineImageAdapter extends BaseAdapter {
           })
         : presets;
       const candidates = validPresets.length > 0 ? validPresets : presets;
-      const index = aspectRatio
-        ? Math.min(Math.floor(candidates.length / 2), candidates.length - 1)
-        : this.pickSizeIndexByPixels(candidates, width * height);
+      // 档位 → 预设索引（2026-11-23 复审修复）：
+      //   平台档位的语义是**长边**（1k=1024 / 2k=2048 / 4k=4096），
+      //   厂商预设的档位名与平台档位不完全对齐（seedream 的两档是「2K 档 / 4K 档」，
+      //   16:9 → 2848x1600 与 4096x2304）⇒ 按**长边就近**取：
+      //     · 有不超过档位长边的预设 → 取其中长边最高的（1:1 的 2k → 2048×2048）；
+      //     · 档位长边大于所有预设   → 取最高预设（1:1 的 4k → 3072×3072，厂商上限）；
+      //     · 档位长边小于所有预设   → 取最低预设（16:9 的 2k → 2848×1600，厂商 2K 档）。
+      //   未传档位 → 沿用历史口径（有 aspectRatio 取中间档，否则按像素选最近档）。
+      // ⚠️ 之前只对 4k 做了特判、1k/2k 落到历史口径 ⇒ model.json 声明的
+      //    resolutions:['1k','2k','4k'] 里 1k/2k 实际不生效（声明撒谎）。
+      // ⚠️ seedream 的 min_pixels = 3686400（≈3.7MP）⇒ 1K 档（长边 1024）在该厂商
+      //    **物理上不可交付** ⇒ model.json 已把 1k 从 resolutions 里去掉。
+      const tier = normalizeImageResolutionTier(resolution);
+      const tierLongSide = imageResolutionLongSide(tier);
+      const index = tierLongSide
+        ? this.pickPresetIndexByTier(candidates, tierLongSide)
+        : aspectRatio
+          ? Math.min(
+              Math.floor(candidates.length / 2),
+              candidates.length - 1,
+            )
+          : this.pickSizeIndexByPixels(candidates, width * height);
       const [w, h] = candidates[index].split('x').map(Number);
       return isLandscape ? `${w}x${h}` : `${h}x${w}`;
     }
 
     // 兜底：aspect_presets 未覆盖该比例时，基于 min_pixels/max_pixels 按比例计算
-    // 合规尺寸（对齐到 16 的倍数），避免传低于 min_pixels 的小尺寸被厂商拒绝
+    // 合规尺寸（对齐到 16 的倍数），避免传低于 min_pixels 的小尺寸被厂商拒绝。
+    // ⚠️ 2026-11-23 复审修复：**必须消费档位**——否则「要 4K 档」在未覆盖比例上
+    //   只能拿到按 min_pixels 起步的小图（如 4:5 + 4k → 2160×1728，长边 2160），
+    //   等于静默降档且无任何提示。
     if (aspectRatio && sizeSupports?.min_pixels) {
       const parts = aspectRatio.split(':').map(Number);
       if (parts.length === 2 && parts[0] > 0 && parts[1] > 0) {
@@ -370,16 +400,60 @@ export class VolcEngineImageAdapter extends BaseAdapter {
         const ratio = aw / ah;
         const minPx = sizeSupports.min_pixels;
         const maxPx = sizeSupports.max_pixels ?? minPx * 4;
-        let h = Math.ceil(Math.sqrt(minPx / ratio) / 16) * 16;
+        // 目标长边：传了档位就用档位长边（4k=4096）；未传档位沿用历史口径
+        // （按 min_pixels 反推出的长边）
+        const tierLongSide = imageResolutionLongSide(resolution);
+        const targetLong =
+          tierLongSide ?? Math.ceil(Math.sqrt(minPx / ratio) / 16) * 16;
+        let h = targetLong;
         let w = Math.ceil((h * ratio) / 16) * 16;
+        // 超过 max_pixels ⇒ 等比缩到上限
         while (w * h > maxPx && h > 16) {
           h -= 16;
           w = Math.ceil((h * ratio) / 16) * 16;
         }
+        // 低于 min_pixels ⇒ 抬到下限（厂商会拒收过小的尺寸）
+        while (w * h < minPx) {
+          h += 16;
+          w = Math.ceil((h * ratio) / 16) * 16;
+          if (w * h > maxPx) break; // 配置异常（max_pixels < min_pixels）时不再抬
+        }
+        this.logger.warn(
+          `[图片尺寸] 模型=${modelId} 比例 ${ratioKey} 未在 aspect_presets 中预设` +
+            `，按 min_pixels..max_pixels 反算为 ${w}x${h}` +
+            (tierLongSide ? `（档位长边 ${tierLongSide}）` : '（未传档位）'),
+        );
         return isLandscape ? `${w}x${h}` : `${h}x${w}`;
       }
     }
     return `${width}x${height}`;
+  }
+
+  /**
+   * 档位长边 → 预设索引（长边就近）
+   *
+   * @param presets 该比例的尺寸预设（长边升序）
+   * @param tierLongSide 档位长边（1k=1024 / 2k=2048 / 4k=4096）
+   */
+  private pickPresetIndexByTier(
+    presets: string[],
+    tierLongSide: number,
+  ): number {
+    let best = 0;
+    let bestDiff = Infinity;
+    let bestLong = Number.POSITIVE_INFINITY;
+    presets.forEach((p, i) => {
+      const [pw, ph] = p.split('x').map(Number);
+      const long = Math.max(pw, ph);
+      const diff = Math.abs(long - tierLongSide);
+      // 同距离时取长边更小的（更便宜，且不越过档位上限）
+      if (diff < bestDiff || (diff === bestDiff && long < bestLong)) {
+        best = i;
+        bestDiff = diff;
+        bestLong = long;
+      }
+    });
+    return best;
   }
 
   /** 从尺寸预设中选最接近目标总像素的档位 */

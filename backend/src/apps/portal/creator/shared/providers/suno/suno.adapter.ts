@@ -40,15 +40,12 @@ export class SunoAdapter extends BaseAdapter {
     baseUrl: 'https://api.sunoapi.org/api/v1',
   };
   private readonly callbackUrl = 'https://boot.zayum.com/music_callback.php';
-  private apiKey: string = '';
 
   protected createErrorParser(): SunoErrorParser {
     return new SunoErrorParser();
   }
 
   protected async doInitialize(): Promise<void> {
-    this.apiKey = process.env.SUNO_API_KEY || '';
-
     const configPath = path.resolve(__dirname, 'model.json');
     if (fs.existsSync(configPath)) {
       const modelConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
@@ -60,14 +57,14 @@ export class SunoAdapter extends BaseAdapter {
       this.config.apiDocUrl = firstVariant?.apiDocUrl || this.config.apiDocUrl;
     }
 
-    if (!this.apiKey) {
+    if (this.disableIfNoEnvApiKey()) {
       this.logger.warn('[SunoAdapter] API密钥未配置');
-      this.config.enabled = false;
     }
   }
 
   async healthCheck(): Promise<HealthStatus> {
-    if (!this.config.enabled || !this.apiKey) return HealthStatus.UNHEALTHY;
+    if (!this.config.enabled || !this.hasApiKeyForHealthCheck())
+      return HealthStatus.UNHEALTHY;
     return HealthStatus.HEALTHY;
   }
 

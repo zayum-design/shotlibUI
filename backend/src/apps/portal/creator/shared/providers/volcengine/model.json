@@ -93,7 +93,12 @@
     "watermark": true,
     "optimize_prompt_options": true,
     "tools": true,
-    "web_search": true
+    "web_search": true,
+    "max_resolution": "3136x1344",
+    "resolutions": [
+     "2k"
+    ],
+    "resolution_note": "厂商 max_pixels=4624220 把 4K 档(4096x4096 / 5504x3040)全部挡掉 ⇒ 只支持 2K 档;min_pixels=3686400(≈3.7MP)⇒ 1K 档物理上不可交付 ⇒ 不声明 1k;max_resolution 取各比例真实最高档(21:9 → 3136x1344)"
    },
    "price": 0.35,
    "credit_price": 4,
@@ -166,7 +171,13 @@
     "watermark": true,
     "optimize_prompt_options": true,
     "tools": true,
-    "web_search": true
+    "web_search": true,
+    "max_resolution": "4704x2016",
+    "resolutions": [
+     "2k",
+     "4k"
+    ],
+    "resolution_note": "支持 4K:16:9 档最高 4096x2304、21:9 档最高 4704x2016、1:1 最高 3072x3072;min_pixels=3686400(≈3.7MP)⇒ 1K 档物理上不可交付 ⇒ 不声明 1k;max_resolution 取各比例真实最高档(21:9 → 4704x2016)"
    },
    "price": 0.25,
    "credit_price": 3,
@@ -234,7 +245,13 @@
     "watermark": true,
     "optimize_prompt_options": true,
     "tools": true,
-    "web_search": true
+    "web_search": true,
+    "max_resolution": "4704x2016",
+    "resolutions": [
+     "2k",
+     "4k"
+    ],
+    "resolution_note": "支持 4K:16:9 档最高 4096x2304、21:9 档最高 4704x2016、1:1 最高 3072x3072;min_pixels=3686400(≈3.7MP)⇒ 1K 档物理上不可交付 ⇒ 不声明 1k;max_resolution 取各比例真实最高档(21:9 → 4704x2016)"
    },
    "price": 0.25,
    "credit_price": 3,

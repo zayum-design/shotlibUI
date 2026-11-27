@@ -181,12 +181,26 @@ def _build_locked_dialogue_guard(dialogues: list[Any]) -> str:
         if voiceover:
             source = voiceover.get("source", "unspecified") if isinstance(voiceover, dict) else "unspecified"
             instruction = source_instructions.get(source, source_instructions["unspecified"])
-            lines.append(
-                "  画外音要求:分配不与任何可见 <Subject N> 绑定的独立 (Sx),使用 "
-                f"says in an off-screen voiceover {instruction};</d> 后紧接 "
-                "No visible character's lips move; every on-screen character keeps their lips completely closed. "
-                "同一 Shot 与 overall_soundscape 都必须写出该实际声源。"
-            )
+            if source == "narration":
+                # 内心独白/非剧情旁白:角色自己的思想(non-diegetic narration)。
+                # 无需独立 (Sx)、无需 off-screen/unseen 句式、无需全员闭嘴声明、
+                # 也无需写进 overall_soundscape(非剧情声不属环境音)。
+                # 与外部画外音(司仪/广播/电话/门外喊)是两种声源,口径不同。
+                lines.append(
+                    "  内心独白/非剧情旁白要求:该台词是角色的内心声音(non-diegetic narration),"
+                    "不要分配独立 (Sx),不要写成 off-screen/unseen 声源;"
+                    "用「his/her inner voice … says in a non-diegetic narration」"
+                    "或「… as non-diegetic narration / an internal monologue」标注;"
+                    "它是非剧情声,画面中人物嘴唇保持闭合自然成立,无需写全员闭嘴声明,"
+                    "也不要把它写进 overall_soundscape。"
+                )
+            else:
+                lines.append(
+                    "  画外音要求:分配不与任何可见 <Subject N> 绑定的独立 (Sx),使用 "
+                    f"says in an off-screen voiceover {instruction};</d> 后紧接 "
+                    "No visible character's lips move; every on-screen character keeps their lips completely closed. "
+                    "同一 Shot 与 overall_soundscape 都必须写出该实际声源。"
+                )
     return "\n".join(lines)
 
 

@@ -48,7 +48,6 @@ export class MiniMaxAdapter extends BaseAdapter {
     baseUrl: 'https://api.minimaxi.com/v1',
   };
 
-  private apiKey: string = '';
   private variantBaseUrlMap = new Map<string, string>();
   /** 推理模型集合（配置驱动：model.json variant.reasoning=true，如 MiniMax-M2.7） */
   private reasoningModelSet = new Set<string>();
@@ -64,8 +63,6 @@ export class MiniMaxAdapter extends BaseAdapter {
   }
 
   protected async doInitialize(): Promise<void> {
-    this.apiKey = this.getApiKey();
-
     const configPath = path.resolve(__dirname, 'model.json');
     if (fs.existsSync(configPath)) {
       const modelConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
@@ -104,14 +101,14 @@ export class MiniMaxAdapter extends BaseAdapter {
       this.config.apiDocUrl = firstVariant?.apiDocUrl || this.config.apiDocUrl;
     }
 
-    if (!this.apiKey) {
+    if (this.disableIfNoEnvApiKey()) {
       this.logger.warn('[MiniMaxAdapter] API密钥未配置');
-      this.config.enabled = false;
     }
   }
 
   async healthCheck(): Promise<HealthStatus> {
-    if (!this.config.enabled || !this.apiKey) return HealthStatus.UNHEALTHY;
+    if (!this.config.enabled || !this.hasApiKeyForHealthCheck())
+      return HealthStatus.UNHEALTHY;
     return HealthStatus.HEALTHY;
   }
 

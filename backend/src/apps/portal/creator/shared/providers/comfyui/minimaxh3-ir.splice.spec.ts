@@ -22,6 +22,8 @@ describe('MinimaxH3IrService spliceSupplementaryBlocks', () => {
     svc.debug = false;
     svc.videoProcessing = {
       appendVideoPromptDirectives: (text: string) => `${text}\n\n无字幕、无水印`,
+      appendVideoAudioDirective: (text: string) =>
+        `${text}\n\n禁止生成背景音乐，但环境音必须要有`,
     };
     const rawPrompt = [
       '【表演指令——角色必须活着，不能只是张嘴】',
@@ -42,6 +44,7 @@ describe('MinimaxH3IrService spliceSupplementaryBlocks', () => {
     svc.debug = false;
     svc.videoProcessing = {
       appendVideoPromptDirectives: (text: string) => text,
+      appendVideoAudioDirective: (text: string) => text,
     };
     const perf = [
       '【表演指令——角色必须活着，不能只是张嘴】',

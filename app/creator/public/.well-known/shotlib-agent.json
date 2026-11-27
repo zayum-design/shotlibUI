@@ -1,0 +1,15 @@
+{
+  "schema_version": "1.0",
+  "name": "shotlibUI",
+  "description": "agent 自发现端点：所有地址都是相对路径，拼到取得本文档的 origin 即为完整 URL",
+  "api_base": "/api",
+  "uploads_base": "/uploads",
+  "frontend_base": "/",
+  "endpoints": {
+    "models": "/api/creator/models",
+    "agent_auth_request": "/api/auth/agent/request",
+    "agent_auth_poll": "/api/auth/agent/{authId}/token",
+    "authorize_page": "/agent-auth?auth={authId}",
+    "qr_host": "/api/creator/mobile/qr-host"
+  }
+}

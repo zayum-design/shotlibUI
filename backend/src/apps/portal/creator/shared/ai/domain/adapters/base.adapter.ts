@@ -26,6 +26,10 @@ import {
   writeToLogFile,
   writeLLMLog,
 } from '@/shared/core/utils/log-writer.util';
+import {
+  getMemberEnvValue,
+  isSaasMode,
+} from '@/shared/member-env/member-env.context';
 
 /**
  * 上游 SSE 空闲掐流阈值（毫秒）：超过该时长流上无任何数据，
@@ -688,11 +692,55 @@ export abstract class BaseAdapter implements IModelAdapter {
   }
 
   /**
-   * 获取 API Key
+   * 获取 API Key(SaaS 模式感知)
+   *
+   * 经 getMemberEnvValue 读取:SaaS 模式下有会员上下文时返回该会员自己的 Key
+   * (严格自备,未填返回空串);无上下文(定时健康检查/非 SaaS)回退 process.env。
+   * 每次调用现取——适配器是单例,禁止把 Key 缓存进字段(并发请求会串 Key)。
    */
   protected getApiKey(): string {
     if (!this.config.apiKeyEnv) return '';
-    return process.env[this.config.apiKeyEnv] || '';
+    return getMemberEnvValue(this.config.apiKeyEnv);
+  }
+
+  /**
+   * 当前 API Key(getApiKey 的属性形态,供子类 `this.apiKey` 引用点零改动地动态化)
+   *
+   * 为什么是 getter 而不是缓存字段:适配器是单例,缓存字段会让并发请求互相覆盖
+   * (用户 A 的 Key 被用户 B 覆盖后 A 用错凭据);getter 每次现取,无 setter——
+   * 任何残留赋值编译期即报错,由 tsc 兜底防漏改。
+   */
+  protected get apiKey(): string {
+    return this.getApiKey();
+  }
+
+  /**
+   * doInitialize 里的「env 缺 Key 即禁用」判定(SaaS 模式感知)
+   *
+   * - 非 SaaS:与旧行为完全一致——env 无 Key 时 config.enabled=false(全局禁用)
+   * - SaaS 模式:不禁用(model.json 声明为准);可用性在调用时按当前会员上下文
+   *   由 ModelRouter 的凭证闸门拦截(缺 Key 报错引导填写)
+   *
+   * @returns 是否执行了禁用(便于调用处保留原有 warn 分支)
+   */
+  protected disableIfNoEnvApiKey(): boolean {
+    if (isSaasMode()) return false;
+    if (!this.getApiKey()) {
+      this.config.enabled = false;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * 健康检查的 Key 判定(SaaS 模式感知)
+   *
+   * 定时健康检查(30s)无会员上下文,读的是 env 口径;SaaS 模式下 env 缺 Key
+   * 不代表模型不可用(会员可能填了自己的 Key),故不因此判 UNHEALTHY——
+   * 模型列表的可用性由 model-router 按会员上下文单独修正。
+   */
+  protected hasApiKeyForHealthCheck(): boolean {
+    return !!this.getApiKey() || isSaasMode();
   }
 
   /**

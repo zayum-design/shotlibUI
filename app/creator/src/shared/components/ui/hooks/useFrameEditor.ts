@@ -1,6 +1,10 @@
 import { useState, useCallback } from 'react';
 import { message } from '../../../utils/message';
 import { stripVideoPromptSuffix } from '@/modules/create/drama/workflow/stores/workflowStore.episode.utils';
+import {
+  completeEpisodeSubjects,
+  describeSubjectSync,
+} from '@/modules/create/drama/workflow/utils/subjectManifestSync';
 
 interface UseFrameEditorOptions {
   episodeId: string;
@@ -32,9 +36,21 @@ export function useFrameEditor({
   }, [firstFramePrompt]);
 
   const handleFirstFrameConfirm = useCallback(() => {
-    updateEpisode(episodeId, { firstFramePrompt: firstFramePromptValue, firstFrameDialogue: '' });
+    // 主体清单补全:首帧提示词里 @/#/! 引用到的主体同样要在清单里(否则装配层不收它的参考图)
+    const subjectsUpdate = completeEpisodeSubjects(episodeId, {
+      firstFramePrompt: firstFramePromptValue,
+    });
+    updateEpisode(episodeId, {
+      firstFramePrompt: firstFramePromptValue,
+      firstFrameDialogue: '',
+      ...(subjectsUpdate ? { subjects: subjectsUpdate.specs } : {}),
+    });
     setIsEditingFirstFrame(false);
     message.success('首帧提示词已保存');
+    if (subjectsUpdate) {
+      console.info('[useFrameEditor] 主体清单已自动补全(首帧):', subjectsUpdate.added);
+      message.info(describeSubjectSync(subjectsUpdate));
+    }
   }, [episodeId, firstFramePromptValue, updateEpisode]);
 
   const handleFirstFrameCancel = useCallback(() => {
@@ -49,9 +65,21 @@ export function useFrameEditor({
   }, [lastFramePrompt]);
 
   const handleLastFrameConfirm = useCallback(() => {
-    updateEpisode(episodeId, { lastFramePrompt: lastFramePromptValue, lastFrameDialogue: '' });
+    // 主体清单补全(同首帧)
+    const subjectsUpdate = completeEpisodeSubjects(episodeId, {
+      lastFramePrompt: lastFramePromptValue,
+    });
+    updateEpisode(episodeId, {
+      lastFramePrompt: lastFramePromptValue,
+      lastFrameDialogue: '',
+      ...(subjectsUpdate ? { subjects: subjectsUpdate.specs } : {}),
+    });
     setIsEditingLastFrame(false);
     message.success('尾帧提示词已保存');
+    if (subjectsUpdate) {
+      console.info('[useFrameEditor] 主体清单已自动补全(尾帧):', subjectsUpdate.added);
+      message.info(describeSubjectSync(subjectsUpdate));
+    }
   }, [episodeId, lastFramePromptValue, updateEpisode]);
 
   const handleLastFrameCancel = useCallback(() => {
