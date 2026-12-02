@@ -1,0 +1,106 @@
+{
+  "views-photo-noavatar": {
+    "prompt": "生成目标：人物三视图设定图，纯白背景，无场景环境。\n三视图组成：要求在同一张图中，按从左至右的顺序，依次生成同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀。必须全身照，脚部/鞋履按角色设定自然呈现（允许赤脚）。\n姿态要求：每个视图均为自然放松的直立站姿，双臂自然垂于身侧，无僵硬动作。\n面部要求（无脸处理）：人物面部一律不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，正面与侧面视图的面部区域均为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型；严禁生成具体五官。\n一致性要求：同一人物在三个视图中，体型、肤色、发型轮廓、身材比例、服装配饰必须 100% 统一，无透视畸变。\n着装要求：人物必须穿着完整、得体且符合角色设定的服装——包括上衣、裤子/裙子/下装与鞋履，服装覆盖身体躯干与四肢。\n\n画面规范：统一光影、比例，三视图等高排列，间距均匀，纯浅灰或纯白无缝背景，无场景、无环境元素、无文字、无水印、无 UI 元素。\n\n负面提示词（Negative Prompt）：half body, cropped, missing feet, cut off legs, nude, naked, no pants, no clothes, missing clothes, exposed body, underwear only, bare chest, bare legs, bare buttocks, topless, bottomless, undressed, revealing clothes, ripped clothes, torn outfit，2020年代28岁中国女性，身材高挑，深灰色羊毛西装三件套，黑色尖头高跟鞋。人物面部一律做无脸处理——正面与侧面视图均不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，面部区域为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型。(以上服装与外观描述如有冲突，以用户描述为准)构图硬性要求（优先级最高，覆盖前文一切冲突）：单张图内从左至右并排呈现同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀；若前文出现多套服装，三个视图统一采用第一套；严禁只生成单一视图，严禁出现两个及以上不同人物",
+    "negativePrompt": "blurry, low quality, deformed, ugly, extra limbs, dislocated, cropped, partial body, close-up, portrait, different outfit, inconsistent character, airbrushed skin, plastic skin, over-beautified, over-sharpened, polished studio glamour look, nude, naked, no pants, no clothes, missing clothes, exposed body, underwear only, bare chest, bare legs, bare buttocks, topless, bottomless, undressed, revealing clothes, ripped clothes, torn outfit",
+    "aspectRatio": "16:9",
+    "width": 2048,
+    "height": 1152
+  },
+  "views-photo-avatar": {
+    "prompt": "生成目标：人物三视图设定图，纯白背景，无场景环境。\n三视图组成：要求在同一张图中，按从左至右的顺序，依次生成同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀。必须全身照，脚部/鞋履按角色设定自然呈现（允许赤脚）。\n姿态要求：每个视图均为自然放松的直立站姿，双臂自然垂于身侧，无僵硬动作。\n面部要求（无脸处理）：人物面部一律不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，正面与侧面视图的面部区域均为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型；严禁生成具体五官。\n一致性要求：同一人物在三个视图中，体型、肤色、发型轮廓、身材比例、服装配饰必须 100% 统一，无透视畸变。\n着装要求：人物必须穿着完整、得体且符合角色设定的服装——包括上衣、裤子/裙子/下装与鞋履，服装覆盖身体躯干与四肢。\n\n画面规范：统一光影、比例，三视图等高排列，间距均匀，纯浅灰或纯白无缝背景，无场景、无环境元素、无文字、无水印、无 UI 元素。\n\n负面提示词（Negative Prompt）：half body, cropped, missing feet, cut off legs, nude, naked, no pants, no clothes, missing clothes, exposed body, underwear only, bare chest, bare legs, bare buttocks, topless, bottomless, undressed, revealing clothes, ripped clothes, torn outfit，2020年代28岁中国女性，身材高挑，深灰色羊毛西装三件套，黑色尖头高跟鞋。参考图说明：图1为该角色的头像，人物的头部轮廓、脸型、发型与体型比例必须与图1保持一致（用于区分不同角色的头部特征）；但人物面部一律做无脸处理——不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，正面与侧面视图的面部区域均为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型，严禁照搬参考头像中的具体五官。(以上服装与外观描述如有冲突，以用户描述为准)构图硬性要求（优先级最高，覆盖前文一切冲突）：单张图内从左至右并排呈现同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀；若前文出现多套服装，三个视图统一采用第一套；严禁只生成单一视图，严禁出现两个及以上不同人物",
+    "negativePrompt": "blurry, low quality, deformed, ugly, extra limbs, dislocated, cropped, partial body, close-up, portrait, different outfit, inconsistent character, airbrushed skin, plastic skin, over-beautified, over-sharpened, polished studio glamour look, nude, naked, no pants, no clothes, missing clothes, exposed body, underwear only, bare chest, bare legs, bare buttocks, topless, bottomless, undressed, revealing clothes, ripped clothes, torn outfit",
+    "referenceImages": [
+      "https://example.com/avatar.png"
+    ],
+    "aspectRatio": "16:9",
+    "width": 2048,
+    "height": 1152
+  },
+  "views-anime-avatar-4k": {
+    "prompt": "生成目标：人物三视图设定图，纯白背景，无场景环境。\n三视图组成：要求在同一张图中，按从左至右的顺序，依次生成同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀。必须全身照，脚部/鞋履按角色设定自然呈现（允许赤脚）。\n姿态要求：每个视图均为自然放松的直立站姿，双臂自然垂于身侧，无僵硬动作。\n面部要求（无脸处理）：人物面部一律不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，正面与侧面视图的面部区域均为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型；严禁生成具体五官。\n一致性要求：同一人物在三个视图中，体型、肤色、发型轮廓、身材比例、服装配饰必须 100% 统一，无透视畸变。\n着装要求：人物必须穿着完整、得体且符合角色设定的服装——包括上衣、裤子/裙子/下装与鞋履，服装覆盖身体躯干与四肢。\n\n画面规范：统一光影、比例，三视图等高排列，间距均匀，纯浅灰或纯白无缝背景，无场景、无环境元素、无文字、无水印、无 UI 元素。\n\n负面提示词（Negative Prompt）：half body, cropped, missing feet, cut off legs, nude, naked, no pants, no clothes, missing clothes, exposed body, underwear only, bare chest, bare legs, bare buttocks, topless, bottomless, undressed, revealing clothes, ripped clothes, torn outfit，1990年代22岁中国女性，白色连衣裙，帆布鞋。参考图说明：图1为该角色的头像，人物的头部轮廓、脸型、发型与体型比例必须与图1保持一致（用于区分不同角色的头部特征）；但人物面部一律做无脸处理——不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，正面与侧面视图的面部区域均为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型，严禁照搬参考头像中的具体五官。(以上服装与外观描述如有冲突，以用户描述为准)构图硬性要求（优先级最高，覆盖前文一切冲突）：单张图内从左至右并排呈现同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀；若前文出现多套服装，三个视图统一采用第一套；严禁只生成单一视图，严禁出现两个及以上不同人物",
+    "negativePrompt": "blurry, low quality, deformed, ugly, extra limbs, dislocated, cropped, partial body, close-up, portrait, different outfit, inconsistent character, airbrushed skin, plastic skin, over-beautified, over-sharpened, polished studio glamour look, nude, naked, no pants, no clothes, missing clothes, exposed body, underwear only, bare chest, bare legs, bare buttocks, topless, bottomless, undressed, revealing clothes, ripped clothes, torn outfit",
+    "referenceImages": [
+      "https://example.com/avatar.png"
+    ],
+    "aspectRatio": "16:9",
+    "width": 4096,
+    "height": 2304,
+    "resolution": "4k"
+  },
+  "views-cel-avatar": {
+    "prompt": "生成目标：人物三视图设定图，纯白背景，无场景环境。\n三视图组成：要求在同一张图中，按从左至右的顺序，依次生成同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀。必须全身照，脚部/鞋履按角色设定自然呈现（允许赤脚）。\n姿态要求：每个视图均为自然放松的直立站姿，双臂自然垂于身侧，无僵硬动作。\n面部要求（无脸处理）：人物面部一律不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，正面与侧面视图的面部区域均为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型；严禁生成具体五官。\n一致性要求：同一人物在三个视图中，体型、肤色、发型轮廓、身材比例、服装配饰必须 100% 统一，无透视畸变。\n着装要求：人物必须穿着完整、得体且符合角色设定的服装——包括上衣、裤子/裙子/下装与鞋履，服装覆盖身体躯干与四肢。\n\n画面规范：统一光影、比例，三视图等高排列，间距均匀，纯浅灰或纯白无缝背景，无场景、无环境元素、无文字、无水印、无 UI 元素。\n\n负面提示词（Negative Prompt）：half body, cropped, missing feet, cut off legs, nude, naked, no pants, no clothes, missing clothes, exposed body, underwear only, bare chest, bare legs, bare buttocks, topless, bottomless, undressed, revealing clothes, ripped clothes, torn outfit，2020年代35岁中国男性，黑色立领大衣，皮靴。参考图说明：图1为该角色的头像，人物的头部轮廓、脸型、发型与体型比例必须与图1保持一致（用于区分不同角色的头部特征）；但人物面部一律做无脸处理——不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，正面与侧面视图的面部区域均为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型，严禁照搬参考头像中的具体五官。(以上服装与外观描述如有冲突，以用户描述为准)构图硬性要求（优先级最高，覆盖前文一切冲突）：单张图内从左至右并排呈现同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀；若前文出现多套服装，三个视图统一采用第一套；严禁只生成单一视图，严禁出现两个及以上不同人物",
+    "negativePrompt": "blurry, low quality, deformed, ugly, extra limbs, dislocated, cropped, partial body, close-up, portrait, different outfit, inconsistent character, airbrushed skin, plastic skin, over-beautified, over-sharpened, polished studio glamour look, nude, naked, no pants, no clothes, missing clothes, exposed body, underwear only, bare chest, bare legs, bare buttocks, topless, bottomless, undressed, revealing clothes, ripped clothes, torn outfit",
+    "referenceImages": [
+      "https://example.com/avatar.png"
+    ],
+    "aspectRatio": "16:9",
+    "width": 2048,
+    "height": 1152
+  },
+  "views-comfyui-no-inline-negative": {
+    "prompt": "生成目标：人物三视图设定图，纯白背景，无场景环境。\n三视图组成：要求在同一张图中，按从左至右的顺序，依次生成同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀。必须全身照，脚部/鞋履按角色设定自然呈现（允许赤脚）。\n姿态要求：每个视图均为自然放松的直立站姿，双臂自然垂于身侧，无僵硬动作。\n面部要求（无脸处理）：人物面部一律不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，正面与侧面视图的面部区域均为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型；严禁生成具体五官。\n一致性要求：同一人物在三个视图中，体型、肤色、发型轮廓、身材比例、服装配饰必须 100% 统一，无透视畸变。\n着装要求：人物必须穿着完整、得体且符合角色设定的服装——包括上衣、裤子/裙子/下装与鞋履，服装覆盖身体躯干与四肢。\n\n画面规范：统一光影、比例，三视图等高排列，间距均匀，纯浅灰或纯白无缝背景，无场景、无环境元素、无文字、无水印、无 UI 元素。，2020年代28岁中国女性，深灰色羊毛西装三件套。参考图说明：图1为该角色的头像，人物的头部轮廓、脸型、发型与体型比例必须与图1保持一致（用于区分不同角色的头部特征）；但人物面部一律做无脸处理——不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，正面与侧面视图的面部区域均为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型，严禁照搬参考头像中的具体五官。(以上服装与外观描述如有冲突，以用户描述为准)构图硬性要求（优先级最高，覆盖前文一切冲突）：单张图内从左至右并排呈现同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀；若前文出现多套服装，三个视图统一采用第一套；严禁只生成单一视图，严禁出现两个及以上不同人物",
+    "negativePrompt": "blurry, low quality, deformed, ugly, extra limbs, dislocated, cropped, partial body, close-up, portrait, different outfit, inconsistent character, airbrushed skin, plastic skin, over-beautified, over-sharpened, polished studio glamour look, nude, naked, no pants, no clothes, missing clothes, exposed body, underwear only, bare chest, bare legs, bare buttocks, topless, bottomless, undressed, revealing clothes, ripped clothes, torn outfit",
+    "referenceImages": [
+      "https://example.com/avatar.png"
+    ],
+    "aspectRatio": "16:9",
+    "width": 2048,
+    "height": 1152
+  },
+  "regen-photo": {
+    "prompt": "Character reference sheet in one image, arranged left-to-right as: front full-body view, side full-body view, back full-body view, equally spaced and aligned. Upright standing pose with arms naturally at ease. Full body views must include feet/footwear. All views are FACELESS: no eyes, eyebrows, nose or mouth details — smooth blank skin tone on the face (mannequin-like), head silhouette and hairstyle intact. Pure light-gray seamless background, no scene environment. Character body and outfit fidelity preserved. Variation 1.，2020年代28岁中国女性，深灰色羊毛西装三件套，黑色尖头高跟鞋。人物面部一律做无脸处理——正面与侧面视图均不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，面部区域为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型。(以上服装与外观描述如有冲突，以用户描述为准)构图硬性要求（优先级最高，覆盖前文一切冲突）：单张图内从左至右并排呈现同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀；若前文出现多套服装，三个视图统一采用第一套；严禁只生成单一视图，严禁出现两个及以上不同人物",
+    "negativePrompt": "blurry, low quality, deformed, ugly, extra limbs, dislocated, cropped, partial body, close-up, portrait, airbrushed skin, plastic skin, over-beautified, over-sharpened, polished studio glamour look, nude, naked, no pants, no clothes, missing clothes, exposed body, underwear only, bare chest, bare legs, bare buttocks, topless, bottomless, undressed, revealing clothes, ripped clothes, torn outfit",
+    "aspectRatio": "16:9",
+    "width": 2048,
+    "height": 1152
+  },
+  "regen-anime-4k": {
+    "prompt": "Character reference sheet in one image, arranged left-to-right as: front full-body view, side full-body view, back full-body view, equally spaced and aligned. Upright standing pose with arms naturally at ease. Full body views must include feet/footwear. All views are FACELESS: no eyes, eyebrows, nose or mouth details — smooth blank skin tone on the face (mannequin-like), head silhouette and hairstyle intact. Pure light-gray seamless background, no scene environment. Character body and outfit fidelity preserved. Variation 2.，1990年代22岁中国女性，白色连衣裙，帆布鞋。人物面部一律做无脸处理——正面与侧面视图均不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，面部区域为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型。(以上服装与外观描述如有冲突，以用户描述为准)构图硬性要求（优先级最高，覆盖前文一切冲突）：单张图内从左至右并排呈现同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀；若前文出现多套服装，三个视图统一采用第一套；严禁只生成单一视图，严禁出现两个及以上不同人物",
+    "negativePrompt": "blurry, low quality, deformed, ugly, extra limbs, dislocated, cropped, partial body, close-up, portrait, airbrushed skin, plastic skin, over-beautified, over-sharpened, polished studio glamour look, nude, naked, no pants, no clothes, missing clothes, exposed body, underwear only, bare chest, bare legs, bare buttocks, topless, bottomless, undressed, revealing clothes, ripped clothes, torn outfit",
+    "aspectRatio": "16:9",
+    "width": 4096,
+    "height": 2304,
+    "resolution": "4k"
+  },
+  "portrait-photo-16x9": {
+    "prompt": "生成目标：短剧角色形象三视图设定图，纯白背景，无场景环境。\n\n三视图组成：要求在同一张图中，按从左至右的顺序，依次生成同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀。必须全身照，脚部/鞋履按角色设定自然呈现（允许赤脚）。\n\n姿态要求：每个视图均为自然放松的直立站姿，双臂自然垂于身侧，无僵硬动作。\n\n面部要求（无脸处理）：人物面部一律不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，正面与侧面视图的面部区域均为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型；严禁生成具体五官。\n\n\n一致性要求：同一人物在三个视图中，体型、肤色、发型轮廓、身材比例、服装配饰必须 100% 统一，无透视畸变。\n\n着装要求：人物必须穿着完整、得体且符合角色设定的服装——包括上衣、裤子/裙子/下装与鞋履，服装覆盖身体躯干与四肢。\n\n画面规范：统一光影、比例，三视图等高排列，间距均匀，纯浅灰或纯白无缝背景，无场景、无环境元素、无文字、无水印、无 UI 元素。\n画质要求：超高清 4K 画质，高细节密度，边缘清晰锐利，纹理精细自然，服装与配饰的褶皱与材质细节清晰可辨。\n\n负面提示词（Negative Prompt）：half body, cropped, missing feet, cut off legs, nude, naked, no pants, no clothes, missing clothes, exposed body, underwear only, bare chest, bare legs, bare buttocks, topless, bottomless, undressed, revealing clothes, ripped clothes, torn outfit，2020年代28岁中国女性，职场通勤装：白色衬衫、黑色西裤、黑色低跟鞋。参考图说明：图1为该角色的头像，人物的头部轮廓、脸型、发型与体型比例必须与图1保持一致（用于区分不同角色的头部特征）；但人物面部一律做无脸处理——不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，正面与侧面视图的面部区域均为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型，严禁照搬参考头像中的具体五官。(以上服装与外观描述如有冲突，以用户描述为准)构图硬性要求（优先级最高，覆盖前文一切冲突）：单张图内从左至右并排呈现同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀；若前文出现多套服装，三个视图统一采用第一套；严禁只生成单一视图，严禁出现两个及以上不同人物",
+    "negativePrompt": "复杂背景, 环境场景, 背景杂物, 模糊, 低质量, 变形, 丑陋, 不合理的构图, 透视畸变, 五官不一致, 发型不一致, 服装不统一, 文字, 水印, UI元素, 阴影过重, 半身照, 半身, 特写, 大头照, 身体裁切, 脚部缺失, 缺脚, 腿部裁切, 脚底出画, 磨皮, 过度美颜, 塑料感皮肤, 过度锐化, 精致商业写真感, 裸体, 裸露, 不穿衣服, 未穿裤子, 未穿下装, 赤裸上身, 仅穿内衣, 暴露身体, 隐私部位, 衣衫不整, 破烂衣服",
+    "referenceImages": [
+      "https://example.com/avatar.png"
+    ],
+    "aspectRatio": "16:9",
+    "width": 2048,
+    "height": 1152
+  },
+  "portrait-anime-4k": {
+    "prompt": "生成目标：短剧角色形象三视图设定图，纯白背景，无场景环境。\n\n三视图组成：要求在同一张图中，按从左至右的顺序，依次生成同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀。必须全身照，脚部/鞋履按角色设定自然呈现（允许赤脚）。\n\n姿态要求：每个视图均为自然放松的直立站姿，双臂自然垂于身侧，无僵硬动作。\n\n面部要求（无脸处理）：人物面部一律不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，正面与侧面视图的面部区域均为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型；严禁生成具体五官。\n\n\n一致性要求：同一人物在三个视图中，体型、肤色、发型轮廓、身材比例、服装配饰必须 100% 统一，无透视畸变。\n\n着装要求：人物必须穿着完整、得体且符合角色设定的服装——包括上衣、裤子/裙子/下装与鞋履，服装覆盖身体躯干与四肢。\n\n画面规范：统一光影、比例，三视图等高排列，间距均匀，纯浅灰或纯白无缝背景，无场景、无环境元素、无文字、无水印、无 UI 元素。\n画质要求：超高清 4K 画质，高细节密度，边缘清晰锐利，纹理精细自然，服装与配饰的褶皱与材质细节清晰可辨。\n\n负面提示词（Negative Prompt）：half body, cropped, missing feet, cut off legs, nude, naked, no pants, no clothes, missing clothes, exposed body, underwear only, bare chest, bare legs, bare buttocks, topless, bottomless, undressed, revealing clothes, ripped clothes, torn outfit，1990年代22岁中国女性，夏季校服：白衬衫、蓝色百褶裙、黑色皮鞋。参考图说明：图1为该角色的头像，人物的头部轮廓、脸型、发型与体型比例必须与图1保持一致（用于区分不同角色的头部特征）；但人物面部一律做无脸处理——不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，正面与侧面视图的面部区域均为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型，严禁照搬参考头像中的具体五官。(以上服装与外观描述如有冲突，以用户描述为准)构图硬性要求（优先级最高，覆盖前文一切冲突）：单张图内从左至右并排呈现同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀；若前文出现多套服装，三个视图统一采用第一套；严禁只生成单一视图，严禁出现两个及以上不同人物",
+    "negativePrompt": "复杂背景, 环境场景, 背景杂物, 模糊, 低质量, 变形, 丑陋, 不合理的构图, 透视畸变, 五官不一致, 发型不一致, 服装不统一, 文字, 水印, UI元素, 阴影过重, 半身照, 半身, 特写, 大头照, 身体裁切, 脚部缺失, 缺脚, 腿部裁切, 脚底出画, 磨皮, 过度美颜, 塑料感皮肤, 过度锐化, 精致商业写真感, 裸体, 裸露, 不穿衣服, 未穿裤子, 未穿下装, 赤裸上身, 仅穿内衣, 暴露身体, 隐私部位, 衣衫不整, 破烂衣服",
+    "referenceImages": [
+      "https://example.com/avatar.png"
+    ],
+    "aspectRatio": "9:16",
+    "width": 2304,
+    "height": 4096,
+    "resolution": "4k"
+  },
+  "portrait-cel": {
+    "prompt": "生成目标：短剧角色形象三视图设定图，纯白背景，无场景环境。\n\n三视图组成：要求在同一张图中，按从左至右的顺序，依次生成同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀。必须全身照，脚部/鞋履按角色设定自然呈现（允许赤脚）。\n\n姿态要求：每个视图均为自然放松的直立站姿，双臂自然垂于身侧，无僵硬动作。\n\n面部要求（无脸处理）：人物面部一律不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，正面与侧面视图的面部区域均为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型；严禁生成具体五官。\n\n\n一致性要求：同一人物在三个视图中，体型、肤色、发型轮廓、身材比例、服装配饰必须 100% 统一，无透视畸变。\n\n着装要求：人物必须穿着完整、得体且符合角色设定的服装——包括上衣、裤子/裙子/下装与鞋履，服装覆盖身体躯干与四肢。\n\n画面规范：统一光影、比例，三视图等高排列，间距均匀，纯浅灰或纯白无缝背景，无场景、无环境元素、无文字、无水印、无 UI 元素。\n画质要求：超高清 4K 画质，高细节密度，边缘清晰锐利，纹理精细自然，服装与配饰的褶皱与材质细节清晰可辨。\n\n负面提示词（Negative Prompt）：half body, cropped, missing feet, cut off legs, nude, naked, no pants, no clothes, missing clothes, exposed body, underwear only, bare chest, bare legs, bare buttocks, topless, bottomless, undressed, revealing clothes, ripped clothes, torn outfit，2020年代35岁中国男性，黑色立领大衣，皮靴。参考图说明：图1为该角色的头像，人物的头部轮廓、脸型、发型与体型比例必须与图1保持一致（用于区分不同角色的头部特征）；但人物面部一律做无脸处理——不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，正面与侧面视图的面部区域均为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型，严禁照搬参考头像中的具体五官。(以上服装与外观描述如有冲突，以用户描述为准)构图硬性要求（优先级最高，覆盖前文一切冲突）：单张图内从左至右并排呈现同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀；若前文出现多套服装，三个视图统一采用第一套；严禁只生成单一视图，严禁出现两个及以上不同人物",
+    "negativePrompt": "复杂背景, 环境场景, 背景杂物, 模糊, 低质量, 变形, 丑陋, 不合理的构图, 透视畸变, 五官不一致, 发型不一致, 服装不统一, 文字, 水印, UI元素, 阴影过重, 半身照, 半身, 特写, 大头照, 身体裁切, 脚部缺失, 缺脚, 腿部裁切, 脚底出画, 磨皮, 过度美颜, 塑料感皮肤, 过度锐化, 精致商业写真感, 裸体, 裸露, 不穿衣服, 未穿裤子, 未穿下装, 赤裸上身, 仅穿内衣, 暴露身体, 隐私部位, 衣衫不整, 破烂衣服",
+    "referenceImages": [
+      "https://example.com/avatar.png"
+    ],
+    "aspectRatio": "16:9",
+    "width": 2048,
+    "height": 1152
+  },
+  "portrait-painting": {
+    "prompt": "生成目标：短剧角色形象三视图设定图，纯白背景，无场景环境。\n\n三视图组成：要求在同一张图中，按从左至右的顺序，依次生成同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀。必须全身照，脚部/鞋履按角色设定自然呈现（允许赤脚）。\n\n姿态要求：每个视图均为自然放松的直立站姿，双臂自然垂于身侧，无僵硬动作。\n\n面部要求（无脸处理）：人物面部一律不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，正面与侧面视图的面部区域均为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型；严禁生成具体五官。\n\n\n一致性要求：同一人物在三个视图中，体型、肤色、发型轮廓、身材比例、服装配饰必须 100% 统一，无透视畸变。\n\n着装要求：人物必须穿着完整、得体且符合角色设定的服装——包括上衣、裤子/裙子/下装与鞋履，服装覆盖身体躯干与四肢。\n\n画面规范：统一光影、比例，三视图等高排列，间距均匀，纯浅灰或纯白无缝背景，无场景、无环境元素、无文字、无水印、无 UI 元素。\n画质要求：超高清 4K 画质，高细节密度，边缘清晰锐利，纹理精细自然，服装与配饰的褶皱与材质细节清晰可辨。\n\n负面提示词（Negative Prompt）：half body, cropped, missing feet, cut off legs, nude, naked, no pants, no clothes, missing clothes, exposed body, underwear only, bare chest, bare legs, bare buttocks, topless, bottomless, undressed, revealing clothes, ripped clothes, torn outfit，1930年代40岁中国男性，长衫，布鞋。参考图说明：图1为该角色的头像，人物的头部轮廓、脸型、发型与体型比例必须与图1保持一致（用于区分不同角色的头部特征）；但人物面部一律做无脸处理——不呈现眼睛、眉毛、鼻子、嘴部等任何五官细节，正面与侧面视图的面部区域均为平滑的皮肤色过渡（类似无脸人台），仅保留头部轮廓与发型，严禁照搬参考头像中的具体五官。(以上服装与外观描述如有冲突，以用户描述为准)构图硬性要求（优先级最高，覆盖前文一切冲突）：单张图内从左至右并排呈现同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀；若前文出现多套服装，三个视图统一采用第一套；严禁只生成单一视图，严禁出现两个及以上不同人物",
+    "negativePrompt": "复杂背景, 环境场景, 背景杂物, 模糊, 低质量, 变形, 丑陋, 不合理的构图, 透视畸变, 五官不一致, 发型不一致, 服装不统一, 文字, 水印, UI元素, 阴影过重, 半身照, 半身, 特写, 大头照, 身体裁切, 脚部缺失, 缺脚, 腿部裁切, 脚底出画, 磨皮, 过度美颜, 塑料感皮肤, 过度锐化, 精致商业写真感, 裸体, 裸露, 不穿衣服, 未穿裤子, 未穿下装, 赤裸上身, 仅穿内衣, 暴露身体, 隐私部位, 衣衫不整, 破烂衣服",
+    "referenceImages": [
+      "https://example.com/avatar.png"
+    ],
+    "aspectRatio": "3:4",
+    "width": 1536,
+    "height": 2048
+  }
+}

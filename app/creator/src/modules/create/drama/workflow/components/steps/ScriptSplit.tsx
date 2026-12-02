@@ -1,6 +1,6 @@
 import { useState, useMemo, useEffect } from 'react';
 import { Button, Spin, Empty, Tabs, Select, Modal, Checkbox, Radio, Tooltip, message } from 'antd';
-import { Users, MapPin, Globe, ArrowRight, Layers, Network, User, Contact, Image, Eye, Package } from 'lucide-react';
+import { Users, MapPin, Globe, ArrowRight, Layers, Network, User, Contact, Image, Package } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { useWorkflowStore } from '../../stores/workflowStore';
 import { CharacterCard } from '@/shared/components/ui/CharacterCard';
@@ -15,6 +15,8 @@ import { filterImageModelsByMode } from '@/shared/utils/imageModelCapability';
 import { EpisodeDeepThinkingSwitch } from './ScriptInput';
 import { useResolvedImageUrls } from '../../hooks/useWorkflowImageResolver';
 import { filterEpisodeProps } from '../../utils/workflowUtils';
+import { isPortraitOfEpisode } from '../../utils/portraitSlots';
+import { PROP_NUM_IMAGES } from '../../api/propApi';
 
 interface ScriptSplitProps {
   onStepChange?: (step: number) => void;
@@ -44,6 +46,7 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
     imageModels,
     imageModel,
     currentProjectId,
+    currentEpisodeNumber,
     videoModel,
     videoModels,
     episodeMaxDuration,
@@ -99,9 +102,7 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
   const [previewIndex, setPreviewIndex] = useState(0);
   const [previewTitle, setPreviewTitle] = useState('');
 
-  // 批量场景图视角选择
-  const [sceneViewModalOpen, setSceneViewModalOpen] = useState(false);
-  const [selectedSceneViews, setSelectedSceneViews] = useState<number[]>([0]);
+  // 场景批量生成不再弹视角选择：固定只生成正面（正面是代表图与其他视角图的生成参考）
   const [isBatchGeneratingScenes, setIsBatchGeneratingScenes] = useState(false);
 
   // 按当前分集活跃ID过滤（旧数据无活跃ID时回退按本集剧本名称匹配，≥2字，
@@ -121,9 +122,16 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
   const displayedProps = filterEpisodeProps(props, activePropIds, script);
 
   // 批量生成道具图确认弹窗（流程与场景批量生成对齐：弹窗确认 → store 批量任务）
+  // propForceRegenerate：全部道具已有图时，确认后走 force 全部重新生成（覆盖现有图）
   const [propConfirmModalOpen, setPropConfirmModalOpen] = useState(false);
+  const [propForceRegenerate, setPropForceRegenerate] = useState(false);
   const [isBatchGeneratingProps, setIsBatchGeneratingProps] = useState(false);
   const pendingPropCount = displayedProps.filter((p) => !p.imageUrls?.length && !p.isGenerating).length;
+  const allPropsHaveImages = displayedProps.length > 0 && displayedProps.every((p) => p.imageUrls?.length);
+  const openPropConfirm = () => {
+    setPropForceRegenerate(allPropsHaveImages);
+    setPropConfirmModalOpen(true);
+  };
 
   // 批量解析场景图片资产
   const sceneAssetIds = useMemo(
@@ -152,8 +160,16 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
       }
     : relationshipNetwork;
 
-  // 第4步完成后锁定（片段已生成，不可重新分解）
+  // 第4步完成后锁定（片段已生成，不可重新分解）。
+  // 锁定只针对「重新分解剧本」（会清空片段）；批量生成头像/形象照/场景图/道具图不受此锁影响——
+  // 它们只覆盖资产行的图片，片段数据不动，分镜参考图由 renderVisualPrompt 按角色/场景 ID 实时解析
   const isLocked = episodes.length > 0;
+
+  // 片段已生成时批量生成的说明文案（确认弹窗附带）
+  const batchWithEpisodesHint = '已生成的片段不受影响，分镜中的参考图会实时更新为新图。';
+  // 形象照按当前集判定（与 store 的 clearDerivedImages / batchGeneratePortraits 同口径：
+  // 未标记分集的旧数据对所有集可见，视作当前集）
+  const episodeNumber = currentEpisodeNumber ?? 1;
 
   // 批量生成头像：全部已有头像时，弹出与单个「重新生成头像」一致的二次确认
   const handleBatchGenerateAvatars = () => {
@@ -174,8 +190,13 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
               (window as any).__avatarClearChecked = e.target.checked;
             }}
           >
-            清空多视图和形象照
+            清空多视图和当前集形象照
           </Checkbox>
+          {isLocked && (
+            <p className="text-xs text-text-muted">
+              {batchWithEpisodesHint}勾选后，分镜引用的多视图/当前集形象照会暂时无图，需重新生成形象照恢复；其他分集的形象照保留不动。
+            </p>
+          )}
         </div>
       ),
       okText: '确定',
@@ -187,10 +208,12 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
     });
   };
 
-  // 批量生成形象照：已有多视图/形象照时，二次确认后清空并重新生成
+  // 批量生成形象照：已有多视图/当前集形象照时，二次确认后清空并重新生成
+  // （只看当前集槽位：清空与重新生成都只作用于当前集，他集形象照不在本次范围内）
   const handleBatchGeneratePortraits = () => {
     const hasDerived = displayedCharacters.some(
-      c => c.multiViewImages?.some(img => img.imageUrl) || c.fullBodyImages?.some(img => img.imageUrl),
+      c => c.multiViewImages?.some(img => img.imageUrl)
+        || c.fullBodyImages?.some(img => img.imageUrl && isPortraitOfEpisode(img, episodeNumber)),
     );
     if (!hasDerived) {
       batchGeneratePortraits(batchModel);
@@ -198,11 +221,41 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
     }
     Modal.confirm({
       title: '重新生成形象照',
-      content: '将清空现有的多视图和形象照，已生成的图片会被清除并重新生成，是否继续？',
+      content: isLocked
+        ? `将清空现有的多视图和当前集形象照并重新生成（其他分集的形象照不受影响）。${batchWithEpisodesHint}重新生成完成前，分镜引用的多视图/当前集形象照暂无图。是否继续？`
+        : '将清空现有的多视图和当前集形象照并重新生成（其他分集的形象照不受影响），是否继续？',
       okText: '确定',
       cancelText: '取消',
       onOk() {
         batchGeneratePortraits(batchModel, true);
+      },
+    });
+  };
+
+  // 批量生成场景图：有缺正面图的场景时直接补缺；全部已有场景图时二次确认后全部重新生成（覆盖现有图）
+  const runBatchGenerateScenes = async (force?: boolean) => {
+    setIsBatchGeneratingScenes(true);
+    try {
+      await batchGenerateScenes(batchModel, undefined, { force });
+    } finally {
+      setIsBatchGeneratingScenes(false);
+    }
+  };
+  const handleBatchGenerateScenes = () => {
+    const allScenesHaveFront = displayedScenes.length > 0
+      && displayedScenes.every(s => s.imageUrls?.[0] || s.imageAssetIds?.[0]);
+    if (!allScenesHaveFront) {
+      runBatchGenerateScenes();
+      return;
+    }
+    Modal.confirm({
+      title: '重新生成场景图',
+      content: `当前集 ${displayedScenes.length} 个场景均已有场景图，将逐个重新生成正面图并覆盖现有正面图（其他视角图保留）。${isLocked ? batchWithEpisodesHint : ''}是否继续？`,
+      okText: '确定',
+      cancelText: '取消',
+      // 不返回 Promise：批量任务耗时较长，确认后立即关弹窗，进度在按钮 loading 与任务面板查看
+      onOk() {
+        runBatchGenerateScenes(true);
       },
     });
   };
@@ -276,7 +329,7 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
           {isLocked && (
             <div className="flex items-center gap-2 px-4 py-3 rounded-lg bg-amber-500/10 border border-amber-500/20 text-amber-500 text-sm">
               <Layers size={16} />
-              <span>片段已生成，当前步骤锁定不可重新分解。如需修改请返回前面步骤重新生成。</span>
+              <span>片段已生成，当前步骤锁定不可重新分解剧本；仍可批量生成/重新生成头像、形象照、场景图与道具图（不影响已生成片段，分镜参考图实时更新）。</span>
             </div>
           )}
           {/* Tab 导航 */}
@@ -297,12 +350,13 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
                   size="small"
                   placeholder="图片模型" popupMatchSelectWidth={false} />
                 <ModelPriceTag model={imageModels.find(m => m.id === batchModel)} />
-                <Tooltip title="图片交付分辨率档位：2K 出图更快，4K 更清晰（单张重新生成同样按此档位）">
+                <Tooltip title="图片交付分辨率档位：1K 最快最省，2K 更清晰，4K 最清晰（单张重新生成同样按此档位）">
                   <Radio.Group
                     size="small"
                     value={imageResolutionTier}
                     onChange={(e) => setImageResolutionTier(e.target.value)}
                     options={[
+                      { value: '1k', label: '1K' },
                       { value: '2k', label: '2K' },
                       { value: '4k', label: '4K' },
                     ]}
@@ -312,9 +366,10 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
                 </Tooltip>
                 {activeTab === 'characters' && (
                   <>
+                    {/* 批量头像/形象照不受「片段已生成」锁定：只覆盖角色资产图，片段数据不动 */}
                     <Button
                       size="small"
-                      disabled={isLocked || isParsingScript}
+                      disabled={isParsingScript}
                       onClick={handleBatchGenerateAvatars}
                       icon={<User size={14} />}
                       className="border-border"
@@ -323,7 +378,7 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
                     </Button>
                     <Button
                       size="small"
-                      disabled={isLocked || isParsingScript || !displayedCharacters.some(c => c.avatarImages?.length)}
+                      disabled={isParsingScript || !displayedCharacters.some(c => c.avatarImages?.length)}
                       onClick={handleBatchGeneratePortraits}
                       icon={<Contact size={14} />}
                       className="border-border"
@@ -336,11 +391,8 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
                   <Button
                     size="small"
                     loading={isBatchGeneratingScenes}
-                    disabled={isLocked || isParsingScript || displayedScenes.every(s => s.imageUrls?.length) || isBatchGeneratingScenes}
-                    onClick={() => {
-                      setSelectedSceneViews([0]);
-                      setSceneViewModalOpen(true);
-                    }}
+                    disabled={isParsingScript || displayedScenes.length === 0 || isBatchGeneratingScenes}
+                    onClick={handleBatchGenerateScenes}
                     icon={<Image size={14} />}
                     className="border-border"
                   >
@@ -351,8 +403,8 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
                   <Button
                     size="small"
                     loading={isBatchGeneratingProps}
-                    disabled={isLocked || isParsingScript || displayedProps.every(p => p.imageUrls?.length) || isBatchGeneratingProps}
-                    onClick={() => setPropConfirmModalOpen(true)}
+                    disabled={isParsingScript || displayedProps.length === 0 || isBatchGeneratingProps}
+                    onClick={openPropConfirm}
                     icon={<Package size={14} />}
                     className="border-border"
                   >
@@ -774,69 +826,6 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
         title={previewTitle}
       />
 
-      {/* 批量场景图视角选择弹窗 */}
-      <Modal
-        title={
-          <div className="flex items-center gap-2">
-            <Eye size={18} className="text-accent-primary" />
-            <span>批量生成场景图 - 选择视角</span>
-          </div>
-        }
-        open={sceneViewModalOpen}
-        onOk={async () => {
-          setSceneViewModalOpen(false);
-          setIsBatchGeneratingScenes(true);
-          try {
-            await batchGenerateScenes(batchModel, selectedSceneViews);
-          } finally {
-            setIsBatchGeneratingScenes(false);
-          }
-        }}
-        onCancel={() => setSceneViewModalOpen(false)}
-        okText="确认生成"
-        cancelText="取消"
-        okButtonProps={{ disabled: selectedSceneViews.length === 0 }}
-      >
-        <div className="py-4">
-          <p className="text-sm text-text-secondary mb-4">
-            请选择需要生成的场景视角，默认只生成正面视角。将为 {displayedScenes.filter(s => !s.imageUrls?.length).length} 个未生成场景各生成 {selectedSceneViews.length} 张图片。
-          </p>
-          <div className="grid grid-cols-2 gap-3">
-            {[
-              { name: '正面', angle: 'front', description: '正前方视角，展示场景的正面全貌' },
-              { name: '左侧', angle: 'left', description: '正左方视角，从场景左侧90度角展示' },
-              { name: '右侧', angle: 'right', description: '正右方视角，从场景右侧90度角展示' },
-              { name: '背面', angle: 'back', description: '正后方视角，从场景背面180度展示' },
-            ].map((view, index) => (
-              <div
-                key={view.angle}
-                className={`p-3 rounded-lg border cursor-pointer transition-all ${
-                  selectedSceneViews.includes(index)
-                    ? 'border-accent-primary bg-accent-primary/10'
-                    : 'border-border hover:border-accent-primary/50'
-                }`}
-                onClick={() => {
-                  setSelectedSceneViews((prev) =>
-                    prev.includes(index)
-                      ? prev.filter((v) => v !== index)
-                      : [...prev, index]
-                  );
-                }}
-              >
-                <div className="flex items-center gap-2">
-                  <Checkbox checked={selectedSceneViews.includes(index)} />
-                  <span className="font-medium text-sm">{view.name}</span>
-                </div>
-                <p className="text-xs text-text-muted mt-1 ml-6">{view.description}</p>
-              </div>
-            ))}
-          </div>
-          <div className="mt-4 text-xs text-text-muted bg-bg-tertiary rounded p-2">
-            已选择 {selectedSceneViews.length} 个视角，每个场景将生成 {selectedSceneViews.length} 张图片
-          </div>
-        </div>
-      </Modal>
-
       {/* 批量生成道具图确认弹窗（与场景批量流程对齐） */}
       <Modal
         title={
@@ -850,7 +839,7 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
           setPropConfirmModalOpen(false);
           setIsBatchGeneratingProps(true);
           try {
-            await batchGenerateProps(batchModel);
+            await batchGenerateProps(batchModel, { force: propForceRegenerate });
           } finally {
             setIsBatchGeneratingProps(false);
           }
@@ -860,9 +849,15 @@ export const ScriptSplit: React.FC<ScriptSplitProps> = ({
         cancelText="取消"
       >
         <div className="py-4">
-          <p className="text-sm text-text-secondary mb-4">
-            将为 {pendingPropCount} 个未生成道具各生成 4 张候选图片。
-          </p>
+          {propForceRegenerate ? (
+            <p className="text-sm text-text-secondary mb-4">
+              当前集 {displayedProps.length} 个道具均已有图片，将全部重新生成并覆盖现有图片。{isLocked ? batchWithEpisodesHint : ''}
+            </p>
+          ) : (
+            <p className="text-sm text-text-secondary mb-4">
+              将为 {pendingPropCount} 个未生成道具各生成 {PROP_NUM_IMAGES} 张候选图片。
+            </p>
+          )}
           <div className="text-xs text-text-muted bg-bg-tertiary rounded p-2">
             生成任务将加入任务队列并发执行，可在任务面板中查看进度
           </div>

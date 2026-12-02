@@ -18,6 +18,7 @@ import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflo
 import {
   countSceneUsage,
   countPropUsage,
+  countCharacterUsage,
   type AssetUsage,
 } from '@/modules/create/drama/workflow/utils/assetUsageCount';
 import { loadEpisodeDataFromStorage } from '@/modules/create/drama/workflow/stores/workflowStore.storage';
@@ -25,7 +26,7 @@ import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { userStorage } from '@/shared/utils/userScopedStorage';
 import { message } from '@/shared/utils/message';
 
-type AssetKind = 'scene' | 'prop';
+type AssetKind = 'character' | 'scene' | 'prop';
 
 interface AssetDeleteButtonProps {
   kind: AssetKind;
@@ -142,12 +143,12 @@ export const AssetDeleteButton: React.FC<AssetDeleteButtonProps> = ({
   assetName,
   className = '',
 }) => {
-  const { episodes, currentProjectId, currentEpisodeNumber, removeScene, removeProp } =
+  const { episodes, currentProjectId, currentEpisodeNumber, removeCharacter, removeScene, removeProp } =
     useWorkflowStore();
   const [open, setOpen] = useState(false);
   const [state, setState] = useState<UsageState>({ loading: true, usage: EMPTY });
 
-  const label = kind === 'scene' ? '场景' : '道具';
+  const label = kind === 'character' ? '角色' : kind === 'scene' ? '场景' : '道具';
 
   /** 打开弹窗并检查全分集引用 */
   const handleOpen = useCallback(async () => {
@@ -160,9 +161,11 @@ export const AssetDeleteButton: React.FC<AssetDeleteButtonProps> = ({
         episodes,
       );
       const usage =
-        kind === 'scene'
-          ? countSceneUsage(assetId, all)
-          : countPropUsage(assetId, assetName, all);
+        kind === 'character'
+          ? countCharacterUsage(assetId, all)
+          : kind === 'scene'
+            ? countSceneUsage(assetId, all)
+            : countPropUsage(assetId, assetName, all);
       // 任一分集读失败 ⇒ 计数偏小、不能按「无引用」放行 ⇒ 标记失败，弹窗按「有引用」处理
       setState({ loading: false, usage: { ...usage, failed: hadFailure || undefined } });
     } catch (e) {
@@ -178,11 +181,12 @@ export const AssetDeleteButton: React.FC<AssetDeleteButtonProps> = ({
   const handleConfirm = useCallback(() => {
     // 引用检查失败时禁止删除（保守处理）
     if (state.usage.failed) return;
-    if (kind === 'scene') removeScene(assetId);
+    if (kind === 'character') removeCharacter(assetId);
+    else if (kind === 'scene') removeScene(assetId);
     else removeProp(assetId);
     setOpen(false);
     message.success(`已删除${label}「${assetName}」`);
-  }, [assetId, assetName, kind, label, removeProp, removeScene, state.usage.failed]);
+  }, [assetId, assetName, kind, label, removeCharacter, removeProp, removeScene, state.usage.failed]);
 
   /** 引用检查失败：无法确认是否被引用 ⇒ 禁止删除 */
   const checkFailed = !state.loading && !!state.usage.failed;

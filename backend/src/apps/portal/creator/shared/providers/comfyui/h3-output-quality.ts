@@ -57,6 +57,11 @@ export interface H3OutputQualityOptions {
   text: string;
   dialogue: OpenH3DialogueLine[];
   pictureCount: number;
+  /**
+   * 独立参考音频数(仅 r2v 的 ref_audios)。缺省=不校验音频引用(存量调用方零改动);
+   * 传入时越界的 <Audio N> 判为幻觉引用——提示词点名了不存在的音频槽位。
+   */
+  audioCount?: number;
   /** direct 传入原始提示词以启用源语义校验;skill/旧调用缺省时行为不变 */
   sourcePrompt?: string;
   /**
@@ -1325,6 +1330,11 @@ export function inspectH3OutputQuality(
     const refs = [...text.matchAll(/<Picture (\d+)>/g)].map((m) => Number(m[1]));
     const out = refs.find((n) => n < 1 || n > pictureCount);
     if (out !== undefined) invalid = `输出引用越界 <Picture ${out}>(附件共 ${pictureCount} 张)`;
+  }
+  if (!invalid && opts.audioCount !== undefined && opts.audioCount > 0) {
+    const audioRefs = [...text.matchAll(/<Audio (\d+)>/g)].map((m) => Number(m[1]));
+    const out = audioRefs.find((n) => n < 1 || n > opts.audioCount!);
+    if (out !== undefined) invalid = `输出引用越界 <Audio ${out}>(附件共 ${opts.audioCount} 条)`;
   }
   if (!invalid && voiceoverIssues.length > 0) {
     invalid = `画外音结构不完整: ${voiceoverIssues[0]}`;

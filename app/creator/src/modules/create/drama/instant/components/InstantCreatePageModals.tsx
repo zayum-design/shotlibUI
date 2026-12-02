@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { readAnyCompliance } from '@/modules/create/drama/workflow/providers/compliance-factory';
+import { pickInstantCompliancePortrait } from '@/modules/create/drama/instant/utils/instantVideoPromptUtils';
 import { CreateCharacterDialog } from './CreateCharacterDialog';
 import { CreateSceneDialog } from './CreateSceneDialog';
 import { ShotEditorModal } from './ShotEditorModal';
@@ -430,6 +431,12 @@ export const InstantCreatePageModals: React.FC<InstantCreatePageModalsProps> = (
                 const item = page.activeSegment?.canvasItems.find((i) => i.id === page.complianceItemId);
                 return item?.videoGenerationMode === 'first_last_frame' ? [] : (page.characters as any);
               })()}
+              // 单张形象照选图（2026-11-27 合规口径升级，取消头像送审）：
+              // 与装配侧装束参照同源（引用形象照→fullBodyImages[0]），审的图 = 提交的图
+              pickCharacterPortrait={(char) => {
+                const item = page.activeSegment?.canvasItems.find((i) => i.id === page.complianceItemId);
+                return pickInstantCompliancePortrait(item?.shots, char as any);
+              }}
               frameImages={(() => {
                 const item = page.activeSegment?.canvasItems.find((i) => i.id === page.complianceItemId);
                 if (item?.videoGenerationMode !== 'first_last_frame') return undefined;

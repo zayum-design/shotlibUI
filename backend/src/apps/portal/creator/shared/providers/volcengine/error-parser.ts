@@ -105,6 +105,12 @@ export class VolcEngineErrorParser extends BaseErrorParser {
     BackendError: '服务响应异常，请稍后重试',
     /** 模型暂时不可用 */
     ModelCurrentlyUnavailable: '模型暂时不可用，请稍后重试或切换其他模型',
+    /** 模型快照已下线/接入点已关闭（如 doubao-seedream-5-0-lite-260128 于 2026-11 下线）：
+     *  厂商定期下线旧日期快照，重试无意义，须切换到其他模型版本 */
+    'InvalidEndpoint.ClosedEndpoint':
+      '当前模型版本已下线或暂时不可用，请切换其他模型后重试',
+    /** 账号未开通该模型服务（如 doubao-seedream-5-5-261028 需在方舟控制台开通） */
+    ModelNotOpen: '该模型服务尚未开通，请先在服务商控制台开通后使用',
 
     // ========== 内容生成专项 ==========
     /** 文本过长 */
@@ -251,6 +257,9 @@ export class VolcEngineErrorParser extends BaseErrorParser {
     const isQuotaExceeded = /quota|limit|insufficient|throttle/i.test(
       `${code} ${rawMessage}`,
     );
+    // 模型快照下线/未开通均为永久故障，重试无意义（重试只会反复命中同类错误）
+    const isEndpointClosed = code === 'InvalidEndpoint.ClosedEndpoint';
+    const isModelNotOpen = code === 'ModelNotOpen';
 
     return {
       message: `[${this.providerName}] ${translatedMessage}`,
@@ -260,7 +269,11 @@ export class VolcEngineErrorParser extends BaseErrorParser {
         : isQuotaExceeded
           ? ErrorCategory.QUOTA_EXCEEDED
           : ErrorCategory.API_ERROR,
-      retryable: !isContentPolicy && code !== 'NO_TASK_ID',
+      retryable:
+        !isContentPolicy &&
+        !isEndpointClosed &&
+        !isModelNotOpen &&
+        code !== 'NO_TASK_ID',
       raw: rawData,
     };
   }

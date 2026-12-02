@@ -18,6 +18,7 @@ import type { TaskEntry } from '@/shared/stores/taskQueueStore';
 import { pollJobStatus } from '../api/aiJobApi';
 import { loggedFetch } from '@/shared/config/api';
 import { saveWorkflowStateToLocal } from '../utils/workflowUtils';
+import { sheetAssetIdFromResponse } from '../utils/characterSheet';
 import { message } from '../../../../../shared/utils/message';
 
 /** 从 Bull job result 提取图片 URL 列表(Bull result = 处理器 return 值) */
@@ -55,8 +56,15 @@ function persist() {
   }
 }
 
+/** 从 Bull job result 提取实际产出的设定图版式（views/portrait/regenerate-view 三种形态） */
+function extractSheetLayout(data: any): string | undefined {
+  if (!data) return undefined;
+  const inner = data.data ?? data;
+  return inner?.sheetLayout ?? inner?.portraitSheetLayouts?.[0] ?? undefined;
+}
+
 /** 按 kind 把产物写回 workflowStore;返回是否成功识别 */
-function writebackByKind(kind: string, meta: any, urls: string[], assetIds: string[]): boolean {
+function writebackByKind(kind: string, meta: any, urls: string[], assetIds: string[], data?: any): boolean {
   const store = useWorkflowStore;
   switch (kind) {
     case 'prop-image': {
@@ -84,11 +92,21 @@ function writebackByKind(kind: string, meta: any, urls: string[], assetIds: stri
     case 'scene-image': {
       const { sceneId } = meta;
       store.setState((state: any) => ({
-        scenes: (state.scenes || []).map((s: any) =>
-          s.id === sceneId
-            ? { ...s, imageUrls: urls, imageAssetIds: assetIds, isGenerating: false }
-            : s,
-        ),
+        scenes: (state.scenes || []).map((s: any) => {
+          if (s.id !== sceneId) return s;
+          // 按**槽位下标增量写回**（补齐空位），不能整体替换数组——
+          // 恢复的任务只产出本次的 1~N 张（如正面），整体替换会把
+          // 其它视角槽位（左侧/右侧/背面）已有的图吞掉
+          const imageUrls = [...(s.imageUrls || [])];
+          const imageAssetIds = [...(s.imageAssetIds || [])];
+          urls.forEach((u, i) => {
+            while (imageUrls.length <= i) imageUrls.push('');
+            while (imageAssetIds.length <= i) imageAssetIds.push('');
+            imageUrls[i] = u;
+            imageAssetIds[i] = assetIds[i] || '';
+          });
+          return { ...s, imageUrls, imageAssetIds, isGenerating: false };
+        }),
       }));
       persist();
       return true;
@@ -100,6 +118,10 @@ function writebackByKind(kind: string, meta: any, urls: string[], assetIds: stri
           if (s.id !== sceneId) return s;
           const imageUrls = [...(s.imageUrls || [])];
           const imageAssetIds = [...(s.imageAssetIds || [])];
+          // 槽位下标可能高于当前数组长度（如直接恢复"背面"=3）⇒ 空串补齐，
+          // 避免稀疏数组空洞落库成 null（与 regenerateSceneImage 的 '' 占位同口径）
+          while (imageUrls.length <= index) imageUrls.push('');
+          while (imageAssetIds.length <= index) imageAssetIds.push('');
           imageUrls[index] = urls[0];
           imageAssetIds[index] = assetIds[0] || '';
           return { ...s, imageUrls, imageAssetIds, isGenerating: false };
@@ -138,11 +160,16 @@ function writebackByKind(kind: string, meta: any, urls: string[], assetIds: stri
           c.id === characterId
             ? {
                 ...c,
-                multiViewImages: urls.map((url, i) => ({
-                  assetId: assetIds[i] || '',
-                  imageUrl: url,
-                  name: c.multiViewImages?.[i]?.name || `多视图${i + 1}`,
-                })),
+                multiViewImages: urls.map((url, i) => {
+                  // 设定图标记以任务回传的实际版式为准（刷新恢复与在线生成同口径）
+                  const sheetAssetId = sheetAssetIdFromResponse(extractSheetLayout(data), assetIds[i]);
+                  return {
+                    assetId: assetIds[i] || '',
+                    imageUrl: url,
+                    name: c.multiViewImages?.[i]?.name || `多视图${i + 1}`,
+                    ...(sheetAssetId ? { sheetAssetId } : {}),
+                  };
+                }),
               }
             : c,
         ),
@@ -156,11 +183,14 @@ function writebackByKind(kind: string, meta: any, urls: string[], assetIds: stri
         characters: (state.characters || []).map((c: any) => {
           if (c.id !== characterId) return c;
           const fullBodyImages = [...(c.fullBodyImages || [])];
+          const sheetAssetId = sheetAssetIdFromResponse(extractSheetLayout(data), assetIds[0]);
           fullBodyImages[index] = {
             ...(fullBodyImages[index] || {}),
             imageUrl: urls[0],
             assetId: assetIds[0] || '',
             name: fullBodyImages[index]?.name || `形象照${(index ?? 0) + 1}`,
+            // 经典版式显式置 undefined，清除残留标记
+            sheetAssetId,
           };
           return { ...c, fullBodyImages };
         }),
@@ -242,7 +272,7 @@ export async function retryImageTask(
             return true;
           }
           const assetIds = extractAssetIds(job.result);
-          if (!writebackByKind(meta.kind, meta, urls, assetIds)) {
+          if (!writebackByKind(meta.kind, meta, urls, assetIds, job.result)) {
             notify.warning('该任务类型的写回暂不支持,请重新生成');
             return true;
           }
@@ -266,7 +296,7 @@ export async function retryImageTask(
           }
           const urls = extractImages(pollResult.data);
           const assetIds = extractAssetIds(pollResult.data);
-          if (urls.length > 0 && writebackByKind(meta.kind, meta, urls, assetIds)) {
+          if (urls.length > 0 && writebackByKind(meta.kind, meta, urls, assetIds, pollResult.data)) {
             completeTask(task.id, { imageUrls: urls });
             notify.success('图片生成成功');
           } else {

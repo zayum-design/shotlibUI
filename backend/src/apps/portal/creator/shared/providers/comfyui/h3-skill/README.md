@@ -24,8 +24,9 @@
 | `overlay-direct-semantics.md` | direct 专属语义一致性(Subject/speaker 编号、参考图绑定、牌面事实) | direct(`openh3/openh3-direct.ts`) |
 
 音色护栏的由来:官方 REF2V 指南把 `<Subject N>` 定义为「可复用的**可见**内容」,
-音色只在其余位置有槽位(① `<Audio N>` 音频参考 —— H3 r2v 的 ComfyUI 节点
-`MiniMaxH3ReferenceToVideo` 没有音频输入口;② detailed_description 里说话人首次出现)。
+音色只在其余位置有槽位(① `<Audio N>` 音频参考 —— 仅当片段挂了独立参考音频、
+ComfyUI 节点 `MiniMaxH3ReferenceToVideo` 的 `ref_audios` 有输入时可用;
+② detailed_description 里说话人首次出现)。
 实测(skill 后端 292 条真实改写):音色在 `subject_definitions` 里只有 170 条保留(58%),
 其余被降级挪进说话镜头;**该片段没有台词的角色,音色在最终提示词里彻底消失**。
 

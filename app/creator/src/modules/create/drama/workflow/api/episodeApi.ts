@@ -199,6 +199,9 @@ export interface GenerateEpisodeSynopsisApiBody {
   characters?: Array<{ id: string; name: string; description?: string; age?: string }>;
   /** 场景清单(按当前分集 activeSceneIds 过滤;id/name 必填——后端 DTO id 为必填字段) */
   scenes?: Array<{ id: string; name: string; description?: string }>;
+  /** 创作模式(drama/story/mood):三模式提示词隔离后,简介模板按模式渲染(2026-11-29)。
+   *  只透传 story/mood;缺省不传 ⇒ 后端按 drama(与旧后端兼容) */
+  creationMode?: string;
 }
 
 /**
@@ -515,6 +518,7 @@ export async function preprocessMinimaxH3IrApi(
     firstFrameUrl?: string;
     lastFrameUrl?: string;
     referenceImageUrls?: string[];
+    referenceAudioUrls?: string[];
     /** 手动重新优化:跳过已有缓存,按当前完整参数强制重跑 */
     reprocess?: boolean;
     /** 只查缓存不优化:返回 cached/stale/absent(不触发模型调用) */
@@ -558,6 +562,7 @@ export async function checkMinimaxH3IrCacheBatchApi(
     firstFrameUrl?: string;
     lastFrameUrl?: string;
     referenceImageUrls?: string[];
+    referenceAudioUrls?: string[];
   }>,
 ): Promise<
   ApiResponse<{

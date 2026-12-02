@@ -132,7 +132,7 @@ const readAudioDuration = (file: File): Promise<number> =>
  * 每批均携带完整角色声音定义（音色跨批一致），生成后按顺序连续播放。
  */
 export const ScriptDialoguePreviewButton: React.FC<ScriptDialoguePreviewButtonProps> = ({ disabled }) => {
-  const { script, summary, textModel, textModels } = useWorkflowStore();
+  const { script, summary, textModel, textModels, creationMode } = useWorkflowStore();
 
   const [open, setOpen] = useState(false);
   const [characters, setCharacters] = useState<ParsedDialogueCharacter[]>([]);
@@ -491,7 +491,11 @@ export const ScriptDialoguePreviewButton: React.FC<ScriptDialoguePreviewButtonPr
             </div>
             {characters.length === 0 ? (
               <div className="px-3 py-6 text-center text-sm text-text-muted">
-                未在剧本中解析到对白（对白格式：角色名：「台词内容」）
+                {creationMode === 'mood'
+                  ? '本片没有解析到对白——氛围影像默认无对白，属正常状态；若需只言片语，可在剧本节拍里写 角色名：「台词」'
+                  : creationMode === 'story'
+                    ? '未在剧本中解析到对白（电影叙事对白克制，若本集确无对白属正常；需要时在节拍里写 角色名：「台词」）'
+                    : '未在剧本中解析到对白（对白格式：角色名：「台词内容」）'}
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2">

@@ -220,25 +220,36 @@ SaaS 自备配置与流程环节的对应关系（`saasMode=true` 时逐项核�
 
 ### 0.5.3 口径基线（判读用；**以模板现值为准**，别拿旧数字当异常）
 
-唯一事实源 = 后端提示词模板（`backend/src/assets/prompts/drama/shared/DIRECTING_CORE.md`、
-`workflow/EPISODE_GENERATION.md`、`workflow/modes/**`）。下表是 2026-11-26 按模板核对的现值；
-模板再改时以模板为准（铁律 #10）。
+唯一事实源 = 后端提示词模板。**2026-11-29 起三种创作模式的系统提示词完全隔离**，各自一套目录、互不引用：
+
+| 模式 | 提示词目录 | 形态 |
+|---|---|---|
+| `drama` 付费短剧 | `backend/src/assets/prompts/drama/` | 基座模板 + 叠加层 `workflow/modes/SHORT_DRAMA.md`、`workflow/modes/episode/EPISODE_DRAMA.md` |
+| `story` 电影叙事（原「故事短片」，id 不变） | `backend/src/assets/prompts/cinema/` | 自带 `workflow/`（10 个链路模板）+ `shared/`（导演守则 / 剧作方法 / 镜头语言 / 画幅合同）+ `directives/`（深度思考自检 / 片段时长规则） |
+| `mood` 氛围影像（原「氛围情绪短片」，id 不变） | `backend/src/assets/prompts/atmosphere/` | 与 `cinema/` 同构 |
+
+两套新模式**没有叠加层**；旧文件 `drama/workflow/modes/STORY.md`、`MOOD.md`、
+`drama/workflow/modes/episode/EPISODE_STORY.md`、`EPISODE_MOOD.md` **已删除**——别再去找它们。
+题材库同样隔离：`presets/drama/workflow/genres.json` / `presets/cinema/workflow/genres.json` /
+`presets/atmosphere/workflow/genres.json`。下表是 2026-11-29 按模板核对的现值；模板再改时以模板为准（铁律 #10）。
 
 | 概念 | 口径 | 出处 |
 |---|---|---|
 | 正常对白语速 | **6 字/秒**（抢话 8 / 断续哽咽 4） | `DIRECTING_CORE.md`「对白容量口径」 |
 | 单镜时长下限 | 台词正文字数 ÷ 6 + 1 秒 | 同上 |
-| 单个 15 秒片段（episode）对白上限 | **付费短剧 60 字 / 故事短片 50 字**（基座默认 60）；氛围情绪短片对白非必须（单镜 ≤ 40 字、整片段 ≤ 60 字） | 同上「单个片段的对白上限」+ 各模式片段层 |
-| 剧本每拍对白 | 付费短剧 对抗拍 **70-110 字 / 5-8 回合**（信息拍 4-6 回合 / 60-100 字）；故事短片 **60-90 字 / 4-6 回合**；氛围情绪短片不设每拍要求；基座默认 45-70 字 / 4-6 回合 | 各模式剧本层（`SHORT_DRAMA.md` / `STORY.md` / `MOOD.md`） |
-| 拆段判据 | 一拍对白 > 该模式片段上限 ⇒ **拆成 2-3 个 episode**（正常结果，不是超载） | 各模式片段层（`EPISODE_DRAMA.md` / `EPISODE_STORY.md` / `EPISODE_MOOD.md`） |
-| 每集片段数（硬约束） | **总片段数 ≤ 剧本节拍数 × 2**；超出 ⇒ 模型在复读或过度拆分 | `EPISODE_DRAMA.md` / `EPISODE_STORY.md` |
-| 每集节拍数 / 时长（举例值，**不作判据**） | 模板两处举例并不一致：剧本层写「8-12 拍 ⇒ 16-36 片段、4-9 分钟」，片段层举例「12-15 拍 ⇒ 24-30 片段」。输入是完整故事文本时可不受节拍数限制 | `SHORT_DRAMA.md` / `EPISODE_DRAMA.md` |
+| 单个 15 秒片段（episode）对白上限 | **三模式统一 60 字**（这是「说得多快才不念经」的物理上限，与模式无关）；**电影叙事 / 氛围影像不设对白密度下限** | 付费短剧 `drama/shared/DIRECTING_CORE.md`「单个片段的对白上限」；电影叙事 `cinema/shared/DIRECTING_CORE.md`「一个片段（episode）的对白上限」；氛围影像 `atmosphere/shared/DIRECTING_CORE.md`「对白」 |
+| 剧本每拍对白 | **付费短剧**：对抗拍 **70-110 字 / 5-8 回合**（信息拍 4-6 回合 / 60-100 字），基座默认 45-70 字 / 4-6 回合。**电影叙事：不设每拍下限**（单句 ≤ 25 字、每拍硬上限 60 字、建议 ≤ 40 字；零对白拍合法，整集三到五成无对白是常态）。**氛围影像：默认零对白**（只言片语每拍 ≤ 1 句、每句 ≤ 12 字；旁白整集 ≤ 3 句、每句 ≤ 15 字） | 付费短剧 `drama/workflow/modes/SHORT_DRAMA.md`；电影叙事 `cinema/workflow/SCRIPT_GENERATION.md`「产能红线」；氛围影像 `atmosphere/workflow/SCRIPT_GENERATION.md`「产能红线」 |
+| 拆段判据 | **付费短剧**：一拍对白 > 60 字 ⇒ 拆成 2-3 个 episode（正常结果，不是超载）。**电影叙事 / 氛围影像：一拍 = 一个 episode**（一拍约 15 秒的镜头组）；仅当剧本在该拍内明确换了场景或时间、或该拍台词 > 60 字，才拆成 2 个 | 付费短剧 `drama/workflow/modes/episode/EPISODE_DRAMA.md`；电影叙事 / 氛围影像各自的 `EPISODE_GENERATION.md`「从节拍到片段」 |
+| 每集片段数（硬约束） | **总片段数 ≤ 剧本节拍数 × 2**（三模式相同）；超出 ⇒ 模型在复读或过度拆分 | 同上 |
+| 每集节拍数 / 时长（举例值，**不作判据**） | **付费短剧**：模板两处举例并不一致——剧本层写「8-12 拍 ⇒ 16-36 片段、4-9 分钟」，片段层举例「12-15 拍 ⇒ 24-30 片段」。**电影叙事**：12-20 拍 ⇒ 约 12-20 个片段 ≈ 3-5 分钟（一集 = 影片的一个段落）。**氛围影像**：8-14 拍 ⇒ 约 8-14 个片段 ≈ 2-3.5 分钟（一集 = 一段情绪旅程）。输入是完整故事文本时可不受节拍数限制 | 付费短剧 `SHORT_DRAMA.md` / `EPISODE_DRAMA.md`；两种新模式的 `SCRIPT_GENERATION.md` |
 | 每批拍数（步骤 11 分批） | `pickBeatsPerBatch(outputTokenBudget)` 实际只返回 **2 或 3**：预算 > 0 且 < 60000 ⇒ 2 拍（如 32k 档的 oMLX / selfhosted、火山 reasoning）；≥ 60000 或拿不到预算 ⇒ 3 拍 | `workflow/utils/episodeBatching.ts`（2026-11-26 转译实测） |
 
-⇒ **判读**：看到「一拍 104 字被拆成 2 个 episode」「整集 30 个片段」都是**正常的**；
-反过来，下面三类才是异常信号（处置见 §6.1）：① 整集片段数 > 节拍数 × 2；② 单个 15 秒片段对白超过
-该模式上限；③ 每拍对白远低于该模式区间、整集只有寥寥几个片段（模型没吃透密度：先查 dist 是否 rebuild、
-是否选了小上下文模型）。
+⇒ **判读**：付费短剧模式下，看到「一拍 104 字被拆成 2 个 episode」「整集 30 个片段」都是**正常的**；
+反过来，下面三类才是异常信号（处置见 §6.1）：① 整集片段数 > 节拍数 × 2（三模式通用）；② 单个 15 秒片段
+对白超过 60 字（三模式通用）；③ **仅付费短剧**：每拍对白远低于 70-110 字、整集只有寥寥几个片段
+（模型没吃透密度：先查 dist 是否 rebuild、是否选了小上下文模型）。
+⚠️ **电影叙事 / 氛围影像下，「一拍只出一个片段」「整集没有几句台词」「氛围影像全片无人」都是正常的**，
+不要当成「模型没吃透」去重跑——那是这两种模式的设计（2026-11-29）。
 
 
 ### 0.6 项目创作锁（Skill 独占编辑，2026-11-27）

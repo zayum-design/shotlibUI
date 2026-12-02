@@ -69,6 +69,13 @@ export interface RawRefBinding {
   subjectKey: string;
   /** 1 起编号,与提交数组下标一致 */
   num: number;
+  /**
+   * 设定图标记（2026-11-27）：该图是「头像+四格表情+三视图」新版式设定图，
+   * 一张图同时承载面部(左侧大头像)/表情(左侧四宫格)/装束(右侧三视图)三种参考语义，
+   * 且该角色**不再单独提交头像**。前置提示词按设定图形态渲染（见 renderSubjectPrefix）。
+   * 数据来源见 utils/characterSheet.ts（开关 + sheetAssetId===assetId 判定）。
+   */
+  sheet?: boolean;
 }
 
 /** 归组后的绑定(与 RawRefBinding 同构 —— subjectKey 在采集期就已知) */
@@ -123,6 +130,22 @@ export const HAIR_CLAUSE = '角色发型完全参考';
 const FACE_ANCHORS = ['面部', '五官', '长相'];
 /** 装束语义特征词(全部取自 COSTUME_CLAUSE / HAIR_CLAUSE) */
 const COSTUME_ANCHORS = ['穿搭', '造型', '装束', '发型'];
+
+/* ============================ 设定图（avatar_expressions）区域短句 ============================ */
+/**
+ * 新版式设定图的角色行区域指引。**必须沿用 FACE_CLAUSE / COSTUME_CLAUSE / HAIR_CLAUSE 原句**
+ * ——后端 H3 IR（extractOpenH3CharacterPictureRoles）按引用点前后 60 字窗口里的
+ * 面部/装束语义特征词判别每张图的分工，换了措辞会让设定图被判成「语义不明」锁脸变弱。
+ * 已按该窗口规则逐引用点核过：面部引用 → faces；表情/穿着/发型引用 → outfits
+ * （同一张图同时进 faces 与 outfits 两桶，binding block 输出「面部/五官=<Picture N>; 服装/造型/发型=<Picture N>」）。
+ */
+/** 面部引用区域：该图左侧上方的大头像 */
+export const SHEET_FACE_REGION = '（取该图左侧上方的大头像）';
+/** 表情引用短句 + 区域：左侧下方四宫格中与剧情情绪对应的一格 */
+export const SHEET_EXPRESSION_CLAUSE = '角色表情参考';
+export const SHEET_EXPRESSION_REGION = '左侧下方四宫格中与剧情情绪对应的一格';
+/** 装束引用区域：该图右侧三个全身视图 */
+export const SHEET_COSTUME_REGION = '右侧三个全身视图';
 
 /* ============================ 主体清单 ============================ */
 
@@ -256,12 +279,23 @@ export function renderSubjectPrefix(
       // 年龄(行身,不能进行首括号)
       if (subject.age) parts.push(subject.age);
 
-      if (face) parts.push(`${FACE_CLAUSE} [图${face.num}]，绝对不能改动`);
-      if (portrait) {
-        parts.push(`${COSTUME_CLAUSE} [图${portrait.num}]`);
-        parts.push(`${HAIR_CLAUSE} [图${portrait.num}]，全程保持一致不得改动`);
-      } else if (costume) {
-        parts.push(`${COSTUME_CLAUSE} [图${costume.num}]`);
+      // ── 设定图形态（2026-11-27）：一张图同时承载面部/表情/装束/发型 ──
+      // 该角色未提交头像（装配层免交），全部引用点指向同一张设定图的不同区域。
+      const sheet = (portrait?.sheet && portrait) || (costume?.sheet && costume) || undefined;
+      if (sheet) {
+        const n = sheet.num;
+        parts.push(`${FACE_CLAUSE} [图${n}]${SHEET_FACE_REGION}，绝对不能改动`);
+        parts.push(`${SHEET_EXPRESSION_CLAUSE} [图${n}]${SHEET_EXPRESSION_REGION}`);
+        parts.push(`${COSTUME_CLAUSE} [图${n}]${SHEET_COSTUME_REGION}`);
+        parts.push(`${HAIR_CLAUSE} [图${n}]，全程保持一致不得改动`);
+      } else {
+        if (face) parts.push(`${FACE_CLAUSE} [图${face.num}]，绝对不能改动`);
+        if (portrait) {
+          parts.push(`${COSTUME_CLAUSE} [图${portrait.num}]`);
+          parts.push(`${HAIR_CLAUSE} [图${portrait.num}]，全程保持一致不得改动`);
+        } else if (costume) {
+          parts.push(`${COSTUME_CLAUSE} [图${costume.num}]`);
+        }
       }
       if (voice) parts.push(`发音音色必须严格参考 [音频${voice.num}]`);
 
@@ -389,9 +423,29 @@ export function prefixTextToTemplate(text: string, numMap: PrefixNumberMap): Pre
 }
 
 /**
+ * 设定图回退（2026-11-27）：用户手改过的前置提示词（旧形态落库）里存有 `{{ref:char:x:face}}`，
+ * 该角色的形象照换成设定图后头像不再单独提交 ⇒ face key 失效。此时回指该角色的设定图绑定
+ * （面部语义仍成立——设定图左侧上方的大头像就是面部参考），避免「面部锁定」句丢掉图号。
+ */
+function fallbackSheetFaceBinding(
+  key: string,
+  bindings: RawRefBinding[],
+): RawRefBinding | undefined {
+  const m = key.match(/^char:(.+):face$/);
+  if (!m) return undefined;
+  return bindings.find(
+    (b) =>
+      !!b.sheet &&
+      b.kind === 'image' &&
+      (b.key === `char:${m[1]}:portrait` || b.key === `char:${m[1]}:costume`),
+  );
+}
+
+/**
  * 渲染时:占位符模板 → 文本(把 `{{ref:key}}` 换成 `[图N]` / `[音频N]`)。
  *
  * key 已失效(资产被删/主体消失)→ 占位符直接去掉(该图也没被提交,不留悬空引用)。
+ * face key 失效但该角色有设定图 → 回指设定图（见 fallbackSheetFaceBinding）。
  */
 export function prefixTemplateToText(
   template: string,
@@ -402,7 +456,7 @@ export function prefixTemplateToText(
   const missingKeys: string[] = [];
 
   const text = template.replace(REF_PLACEHOLDER_RE, (_m: string, key: string) => {
-    const binding = byKey.get(key);
+    const binding = byKey.get(key) || fallbackSheetFaceBinding(key, bindings);
     if (!binding) {
       missingKeys.push(key);
       return '';
@@ -484,10 +538,15 @@ export function repairSubjectPrefix(
     }
 
     // ② 语义锚点自愈:面部图 / 装束图前必须各有规范短句
-    const faceKey = pickRef(subject, 'face')?.key;
-    const costumeKey = pickRef(subject, 'portrait')?.key || pickRef(subject, 'costume')?.key;
-    if (faceKey) working = ensureAnchor(working, faceKey, FACE_CLAUSE, FACE_ANCHORS, repairs, subject);
-    if (costumeKey) working = ensureAnchor(working, costumeKey, COSTUME_CLAUSE, COSTUME_ANCHORS, repairs, subject);
+    //    设定图行（sheet）:面部/装束引用同一个 key —— 面部锚补在首处引用（左侧大头像），
+    //    装束锚补在「之前窗口含装束特征词」的那处引用（右侧三视图），不碰中间的表情引用。
+    const portraitRef = pickRef(subject, 'portrait');
+    const costumeRef = pickRef(subject, 'costume');
+    const sheetRef = (portraitRef?.sheet && portraitRef) || (costumeRef?.sheet && costumeRef) || undefined;
+    const faceKey = pickRef(subject, 'face')?.key || sheetRef?.key;
+    const costumeKey = portraitRef?.key || costumeRef?.key;
+    if (faceKey) working = ensureAnchorAt(working, faceKey, FACE_CLAUSE, FACE_ANCHORS, repairs, subject, 'first');
+    if (costumeKey) working = ensureAnchorAt(working, costumeKey, COSTUME_CLAUSE, COSTUME_ANCHORS, repairs, subject, 'costume');
 
     return working;
   });
@@ -497,25 +556,52 @@ export function repairSubjectPrefix(
 
 /**
  * 确保某个占位符之前(同一行内、与上一个引用点之间)有对应语义特征词,没有则补上规范短句。
+ *
+ * 同 key 多引用（设定图行一个 key 连写面部/表情/穿着/发型四个引用点）:
+ * - target='first'   → 锚定首处引用（面部语义在最前）；
+ * - target='costume' → 在首处之后的引用里找「之前窗口已含装束特征词」的那处，
+ *   都没有（用户删了装束短句）→ 补到最后一处之前。
+ * 单引用（旧形态面部/装束各一个 key）时两种 target 都落到首处 —— 与改造前 ensureAnchor 行为逐字节一致。
  */
-function ensureAnchor(
+function ensureAnchorAt(
   line: string,
   refKey: string,
   clause: string,
   anchors: string[],
   repairs: string[],
   subject: SubjectEntry,
+  target: 'first' | 'costume',
 ): string {
   const placeholder = `{{ref:${refKey}}}`;
-  const idx = line.indexOf(placeholder);
-  if (idx < 0) return line;
+  const positions: number[] = [];
+  let searchFrom = 0;
+  for (;;) {
+    const idx = line.indexOf(placeholder, searchFrom);
+    if (idx < 0) break;
+    positions.push(idx);
+    searchFrom = idx + placeholder.length;
+  }
+  if (positions.length === 0) return line;
+
+  let targetIdx: number;
+  if (target === 'first') {
+    targetIdx = positions[0];
+  } else {
+    const candidates = positions.slice(1);
+    const withAnchor = candidates.find((idx) => {
+      const beforeStart = findPrevRefEnd(line, idx);
+      const before = line.slice(beforeStart, idx);
+      return anchors.some((a) => before.includes(a));
+    });
+    targetIdx = withAnchor ?? candidates[candidates.length - 1] ?? positions[0];
+  }
 
   // 该引用点之前、且上一个引用点之后的文字(与后端 extractOpenH3CharacterPictureRoles 同口径)
-  const beforeStart = findPrevRefEnd(line, idx);
-  const before = line.slice(beforeStart, idx);
+  const beforeStart = findPrevRefEnd(line, targetIdx);
+  const before = line.slice(beforeStart, targetIdx);
   if (anchors.some((a) => before.includes(a))) return line;
 
-  const repaired = `${line.slice(0, idx)}${clause} ${line.slice(idx)}`;
+  const repaired = `${line.slice(0, targetIdx)}${clause} ${line.slice(targetIdx)}`;
   repairs.push(`已为「${subject.name}」补回语义锚点「${clause}」(后端靠它区分面部图/装束图)`);
   return repaired;
 }
@@ -578,11 +664,15 @@ export function stripSubjectDetails(text: string): string {
   out = out.replace(
     /(@<role(?:\s+[^>]*)?>[^<]*<\/role>)(】)?\s*（([^）]*)）/g,
     (m, tag: string, closeBracket: string | undefined, inner: string) => {
-      const cleaned = inner
+      // 年龄占位（2026-12-01）：「年龄未知」逐处删；「不适用」「未知」（非人类角色 / 未注明年龄）
+      // 只在括号里**整个**就是它时才把括号去掉——夹在其它文字里的同名词是表演提示
+      // （「（神情未知）」「（来意不适用）」），不能动
+      const noAge = inner
         .replace(/\d+\s*岁/g, '')
         .replace(/年龄未知/g, '')
-        .replace(/[，,、]\s*$/, '')
-        .trim();
+        .replace(/[，,、\s]+$/, '')
+        .replace(/^[，,、\s]+/, '');
+      const cleaned = noAge === '不适用' || noAge === '未知' ? '' : noAge;
       if (!cleaned) return `${tag}${closeBracket || ''}`;
       return `${tag}${closeBracket || ''}（${cleaned}）`;
     },

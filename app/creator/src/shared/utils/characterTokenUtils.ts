@@ -144,12 +144,16 @@ function stripPortraitShell(raw: string): string {
 
 /**
  * 判断一段文本是不是「年龄」而不是「形象照名」。
- * 规则（解析器定，不依赖 LLM 自觉）：含「岁」或等于「年龄未知」→ 年龄。
+ * 规则（解析器定，不依赖 LLM 自觉）：含「岁」，或等于「年龄未知」「不适用」「未知」→ 年龄。
+ * 「不适用」「未知」是非人类角色在清单里的年龄占位（2026-12-01 起计入年龄：
+ * 此前单段令牌 `名(不适用)` 会被判成形象照名，前端拿「不适用」去找形象照）。
+ * ⚠ 与后端同名实现（backend …/shared/ai/utils/character-token.util.ts）保持同一语义，改一处必须同步另一处。
  */
+const AGE_PLACEHOLDERS = ['年龄未知', '不适用', '未知'];
 function looksLikeAge(text: string): boolean {
   const t = text.trim();
   if (!t) return false;
-  return t.endsWith('岁') || t === '年龄未知';
+  return t.endsWith('岁') || AGE_PLACEHOLDERS.includes(t);
 }
 
 /**

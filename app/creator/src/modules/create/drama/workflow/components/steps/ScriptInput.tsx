@@ -5,6 +5,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { useWorkflowStore } from '../../stores/workflowStore';
 import { useAgentTypes, type SubStyleItem, type ArtStyleItem, type HotScriptItem } from '@/modules/create/drama/workflow/hooks/useAgentTypes';
 import { getArtStylePreview } from '@/modules/create/drama/workflow/utils/artStylePreviews';
+import { CREATION_MODE_META, CREATION_MODE_ORDER, getCreationModeMeta } from '@/modules/create/drama/workflow/utils/creationModes';
 import { useGenres, type GenreItem } from '@/modules/create/drama/workflow/hooks/useGenres';
 import { useSkills } from '@/modules/create/drama/workflow/hooks/useSkills';
 import { useDevelopmentDirections, type DevelopmentCategory, type DevelopmentDirection } from '@/modules/create/drama/workflow/hooks/useDevelopmentDirections';
@@ -116,8 +117,7 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
     setCurrentStep,
     setAgentType,
     setArtStyle,
-    refreshArtStyleSystemPrompts,
-    artStyleSystemPrompts,
+    refreshArtStyleVideoPrompt,
     setSubStyle,
     setSkills,
     setGenre,
@@ -140,9 +140,10 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
   const [searchDropdownOpen, setSearchDropdownOpen] = useState(false); // 搜索下拉开关
   const searchRef = useRef<HTMLDivElement>(null);
   const { agentTypes, loading: loadingAgentTypes } = useAgentTypes();
-  const { genres, loading: loadingGenres } = useGenres();
+  // 2026-11-29 三模式题材库隔离：题材按创作模式加载（story→电影题材库 / mood→氛围题材库 / drama→付费短剧）
+  const { genres, loading: loadingGenres, loadedMode: genresLoadedMode } = useGenres(creationMode);
   const { skills: skillOptions, loading: loadingSkills } = useSkills();
-  const { categories: directionCategories, isLoading: loadingDirections } = useDevelopmentDirections();
+  const { categories: directionCategories, isLoading: loadingDirections } = useDevelopmentDirections(creationMode);
   const [directionModalOpen, setDirectionModalOpen] = useState(false);
 
   // 获取当前选中的主风格
@@ -214,12 +215,16 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
   };
 
   // 类型列表加载完成后，默认选中第一个剧本类型
+  // 2026-11-29 三模式题材库隔离：列表必须属于当前模式才能用来选默认值——
+  // 切换模式后新库到达之前，旧库的列表不得被用来选第一项（否则会把上一模式的题材 id 带进新模式）
+  const normalizedCreationMode = creationMode === 'story' || creationMode === 'mood' ? creationMode : 'drama';
   useEffect(() => {
+    if (genresLoadedMode !== normalizedCreationMode) return;
     if (genres.length > 0 && !genre) {
       setGenre(genres[0].id);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [genres, genre]);
+  }, [genres, genre, genresLoadedMode, normalizedCreationMode]);
 
   const handleGenreChange = (genreId: string) => {
     setGenre(genreId);
@@ -232,7 +237,8 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
 
       // 子风格同步（store 为唯一真相源）：持久值有效时本地向 store 对齐——
       // 依赖 storeSubStyle 使项目数据晚于 agentTypes 到达时仍能纠正（防默认值先写 store 后被
-      // 服务器值覆盖、本地展示与持久值漂移）；持久值为空时才取默认第一个并双写
+      // 服务器值覆盖、本地展示与持久值漂移）；持久值为空时保持空（默认不选任何子风格，
+      // 2026-11-27 需求：由用户主动点选，不再自动选第一个）
       if (currentType?.subStyles && currentType.subStyles.length > 0) {
         const persisted = storeSubStyle
           ? currentType.subStyles.find((s) => s.id === storeSubStyle)
@@ -242,10 +248,6 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
             setSubStyle(persisted.id, persisted.promptHint);
             setSubStyleLocal(persisted.id);
           }
-        } else if (!subStyle) {
-          const firstSubStyle = currentType.subStyles[0];
-          setSubStyle(firstSubStyle.id, firstSubStyle.promptHint);
-          setSubStyleLocal(firstSubStyle.id);
         }
       }
 
@@ -254,14 +256,7 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
         const firstArtStyle = currentType.artStyles[0];
         setArtStyle(firstArtStyle.id, firstArtStyle.promptHint);
         // 拉取画风素材子分类系统提示词（头像/形象照多视图/场景/道具 4 组）
-        void refreshArtStyleSystemPrompts();
-      } else if (
-        // 存量项目：store 里已有画风，但子分类提示词还没拉过（首次进入/预设升级后）
-        // → 补拉一次，让老项目直接拿到新画风的四段独立提示词
-        storeArtStyle &&
-        Object.keys(artStyleSystemPrompts || {}).length === 0
-      ) {
-        void refreshArtStyleSystemPrompts();
+        void refreshArtStyleVideoPrompt();
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -272,15 +267,10 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
     // 找到新选中风格
     const newAgentType = agentTypes.find((t) => t.id === type);
     
-    // 设置默认子风格（第一个）+ 同步 store
-    if (newAgentType?.subStyles && newAgentType.subStyles.length > 0) {
-      const firstSubStyle = newAgentType.subStyles[0];
-      setSubStyle(firstSubStyle.id, firstSubStyle.promptHint);
-      setSubStyleLocal(firstSubStyle.id);
-    } else {
-      setSubStyle('', '');
-      setSubStyleLocal('');
-    }
+    // 子风格默认不选（2026-11-27 需求）：切换电影风格后清空子风格，由用户主动点选；
+    // 旧子风格 id 属于旧分类，切换后必须清空
+    setSubStyle('', '');
+    setSubStyleLocal('');
     
     // 设置默认画风（第一个）
     const artStyles = newAgentType?.artStyles || [];
@@ -289,8 +279,8 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
     } else {
       setArtStyle('', '');
     }
-    // 画风变了 ⇒ 素材子分类系统提示词也要跟着重拉（旧画风的段对新画风无效）
-    void refreshArtStyleSystemPrompts();
+    // 画风变了 ⇒ 视频画风描述重拉（video.md 新画风默认值）；分解注入由后端按 id 直读
+    void refreshArtStyleVideoPrompt();
   };
 
   const handleSubStyleChange = (subStyleId: string) => {
@@ -304,8 +294,6 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
     // 找到选中的画风对象，获取其 promptHint
     const selectedArtStyle = currentArtStyles.find((art) => art.id === artStyleId);
     setArtStyle(artStyleId, selectedArtStyle?.promptHint); // 保存到store
-    // 拉取该画风在四个素材子分类上的独立系统提示词（后端派生，单源）
-    void refreshArtStyleSystemPrompts();
   };
 
   const handleSkillToggle = (skill: string) => {
@@ -447,26 +435,31 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
         {/* 风格配置：仅在第1集显示，第2集+隐藏（项目级资产） */}
         {!isInherited && (
           <>
-            {/* 创作模式选择（项目级，决定剧本结构规则：钩子爽点 / 完整叙事 / 氛围情绪） */}
+            {/* 创作模式选择（项目级）：三种模式的系统提示词完全隔离（2026-11-29）——
+                付费短剧 / 电影叙事 / 氛围影像，各自决定从剧本到分镜的全链口径；
+                名称与描述统一取自 utils/creationModes.ts，不在这里各写一份 */}
             <div>
               <label className="flex items-center text-sm font-medium text-text-secondary mb-3">
                 <Clapperboard size={16} className="mr-2 text-accent-primary" />
                 选择创作模式
-                <span className="ml-2 text-xs text-text-muted">决定剧本的结构规则（项目级，全部分集统一）</span>
+                <span className="ml-2 text-xs text-text-muted">决定从剧本到分镜的全链创作口径（项目级，全部分集统一）</span>
               </label>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                {[
-                  { id: 'drama', name: '付费短剧', icon: '🎬', desc: '黄金三秒钩子、反转爽点、集末悬念留钩，驱动付费追更' },
-                  { id: 'story', name: '故事短片', icon: '📖', desc: '开端-发展-高潮-结局完整叙事，结尾可收束留白，无钩子绑架' },
-                  { id: 'mood', name: '氛围情绪短片', icon: '🌙', desc: '弱剧情重氛围，情绪曲线+视觉诗意，治愈/孤独/怀念等情绪表达' },
-                ].map((mode) => {
-                  const isSelected = (creationMode || 'drama') === mode.id;
+                {CREATION_MODE_ORDER.map((modeId) => {
+                  const mode = CREATION_MODE_META[modeId];
+                  const isSelected = (creationMode || 'drama') === modeId;
                   return (
-                    <Tooltip key={mode.id} title={mode.desc} placement="top">
+                    <Tooltip key={modeId} title={mode.desc} placement="top">
                       <button
                         type="button"
                         disabled={isLocked}
-                        onClick={() => setCreationMode(mode.id)}
+                        onClick={() => {
+                          setCreationMode(modeId);
+                          // 三模式题材库隔离：旧题材不属于新模式的题材库 ⇒ 清空，
+                          // 由「默认选中第一个剧本类型」的 effect 在新库到达后回落到第一项。
+                          // 只在用户主动切换时清空——存量项目的题材不做自动改写。
+                          setGenre('');
+                        }}
                         className={`
                           px-3 py-2 rounded-lg border text-sm font-medium transition-all duration-200 text-left
                           flex items-start gap-2
@@ -709,7 +702,7 @@ export const ScriptInput: React.FC<ScriptInputProps> = ({ onStepChange }) => {
           <TextArea
             value={topic}
             onChange={(e) => !isLocked && setTopic(e.target.value)}
-            placeholder={isInherited ? "例如：上一集结尾的悬念揭晓，主角面临新的挑战..." : "例如：一位年轻女记者与成功企业家之间的悬疑爱情故事..."}
+            placeholder={isInherited ? getCreationModeMeta(creationMode).inheritedPlaceholder : getCreationModeMeta(creationMode).placeholder}
             autoSize={{ minRows: 4, maxRows: 8 }}
             readOnly={isLocked}
             className={`bg-bg-tertiary border-border rounded-lg ${isLocked ? 'opacity-60 cursor-not-allowed' : ''}`}

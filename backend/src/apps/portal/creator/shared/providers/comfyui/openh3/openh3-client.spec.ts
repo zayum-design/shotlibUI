@@ -1015,6 +1015,22 @@ describe('extractOpenH3CharacterPictureRoles(角色→参考图分工解析)', (
       extractOpenH3CharacterPictureRoles('- 场景：参考 <Picture 1>。', 1),
     ).toEqual([]);
   });
+
+  it('设定图形态(2026-11-27):同一张图的四个引用点(面部/表情/穿着/发型)→ 同图入 faces+outfits 两桶', () => {
+    // 前置提示词设定图行的逐字形态（subjectManifest.renderSubjectPrefix 的 sheet 分支产物，
+    // 编号换算成 H3 的 <Picture N> 形态）。区域短句必须保持现状——
+    // 面部特征词在首处引用之前,穿着/发型特征词在后续引用之前,表情引用靠后向窗口归入 outfits。
+    const SHEET_LINE =
+      '- 林小满（女）：24岁；专属面部五官长相全程锁定完美复刻 <Picture 2>（取该图左侧上方的大头像），绝对不能改动；' +
+      '角色表情参考 <Picture 2>左侧下方四宫格中与剧情情绪对应的一格；' +
+      '穿衣穿搭造型、装束样式严格遵守 <Picture 2>右侧三个全身视图；' +
+      '角色发型完全参考 <Picture 2>，全程保持一致不得改动；发音音色必须严格参考 [音频1]。';
+    const roles = extractOpenH3CharacterPictureRoles(SHEET_LINE, 2);
+    expect(roles.map((r) => r.name)).toEqual(['林小满']);
+    expect(roles[0].faces).toEqual([2]);
+    expect(roles[0].outfits).toEqual([2]);
+    expect(roles[0].pictures).toEqual([2]);
+  });
 });
 
 describe('extractOpenH3Dialogue(槽位标记 slotMarkers)', () => {

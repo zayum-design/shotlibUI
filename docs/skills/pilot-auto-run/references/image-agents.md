@@ -2,11 +2,11 @@
 1. `POST /api/creator/script/parse` `{script, model:textModel, previousCharacters:[{name,age}],
    agentType, subStyle, artStyle, creationMode:<锁定值>, genre:<锁定 genre id>, projectId, async:true}`
    → job 轮询。
-   ⚠️ **`creationMode` 必须传**（2026-11-21 起后端把创作模式叠加层改成**条件注入**：
-   `ai-model.service.ts` 的 5 处 `loadScriptModeOverlay(creationMode)` 全部改为
-   `creationMode ? loadScriptModeOverlay(...) : ''` ⇒ **不传 = 完全没有叠加层**
-   （剧集结构 / 幕标题 / 节拍功能 / 对白密度一整块缺失），**不再回落 drama**）。
-   ⇒ 漏传的典型症状：分解产物「不像短剧」（没有节拍结构、没有幕标题、密度口径不对）。
+   ⚠️ **`creationMode` 必须传**（2026-11-29 起后端按创作模式路由到三套**完全隔离**的提示词集：
+   `drama`→`drama/`、`story`→`cinema/`、`mood`→`atmosphere/`；**不传 = 按付费短剧（drama）整套提示词处理**）。
+   ⇒ 漏传的典型症状：电影叙事 / 氛围影像项目的分解产物按短剧口径生成——角色描述里出现「冲突 / 悬念」
+   类设定、分集纲要要求「留钩」（这两种模式的分解不写这些）。
+   `genre` 必须是**所选模式题材库里的 id**（三库完全隔离，付费短剧库的 id 在新库里无效）。
    `genre` 一并传（题材指引块；不传则该块为空）。
    ⚠️ `previousCharacters[]` 的 `age` 必须是**字符串**（传数字 400）。
 2. 产物 `{characters[], scenes[], props?, era, relationshipNetwork?, episodeOutlines?}`。
@@ -110,7 +110,7 @@ POST /api/creator/character/:id/avatar
 
 ### 步骤 6.5 · 【人工确认点】头像候选采用确认
 
-**这是整条流程里第二个（也是最后一个）人工确认点**——第一个是步骤 0.5 的五项类型二次确认；
+**这是整条流程里第二个（也是最后一个）人工确认点**——第一个是步骤 0.5 的五项类型候选选择；
 除此之外全自动。
 
 1. 主 agent 汇报：每个角色的候选张数 + 候选图 URL（可直接贴 URL 让用户看），
@@ -146,16 +146,30 @@ POST /api/creator/character/:id/avatar
           └─ 形象照 agent ─┴→ 汇总 → 落库（主 agent 串行做）
 ```
 
+0. **先拉设定图开关（2026-11-27 起，必做）**：
+   `GET {BASE}/api/creator/character/sheet-ref-enabled` → 剥层后 `res.data.enabled`。
+   - `enabled === true` ⇒ 本步骤的多视图 / 形象照请求**都带 `sheetLayout: "avatar_expressions"`**
+     （人物设定图新版式：左栏 1/3 宽＝上格正面头肩特写 + 下格 2×2 四宫格表情；
+       右栏 2/3 宽＝正/侧/背三个全身视图，脸部透明挖空）；
+   - `enabled` 为 false / undefined / 请求失败 ⇒ **不带 `sheetLayout`**（旧经典三视图，行为不变）。
+   ⚠️ 后端还有 **env 总闸**（`CHARACTER_SHEET_REF`，默认关闭）二次判定：请求带了但总闸关着，
+   后端**静默回退经典版式、不报错**——所以**实际版式只认响应回传**（见下方标记规则），
+   不要以为带了字段就一定是新版式（坑 #97）。
 1. **多视图** `POST /api/creator/character/:id/views`
    `{model:imageEditModel, referenceAvatarUrl:<选中头像URL>, globalPrompt,
-   styleHint:<artStylePromptHint>, imagePrompt:<角色imagePrompt>, aspectRatio:"16:9",
-   styleSystemPrompt:<artStyleHints.portrait，年代服饰/鞋履/手上饰物着重点；无则省略>,
-   episodeNumber:0, projectId, async:true}`
+    styleHint:<artStylePromptHint>, imagePrompt:<角色imagePrompt>, aspectRatio:"16:9",
+    styleSystemPrompt:<artStyleHints.portrait，年代服饰/鞋履/手上饰物着重点；无则省略>,
+    episodeNumber:0, projectId, async:true, sheetLayout:"avatar_expressions"<开关开启时才带>}`
    （可选字段全集：`views?` / `model?` / `referenceAvatarUrl?` / `globalPrompt?` / `styleHint?` /
-   `styleSystemPrompt?` / `imagePrompt?` / `width?` / `height?` / `aspectRatio?` / `resolution?` /
-   `preview?` / `async?` / `episodeNumber?` / `projectId?`；pilot 页面固定 `aspectRatio:'16:9'`、不传档位。）
-   → `{fullBodyUrls, fullBodyAssetIds}` → **只写进 `multiViewImages`**（每条 `{assetId, imageUrl, isPortrait: false}`；
-   pilot 页面是**整体替换**该数组、不写 `name`）。
+    `styleSystemPrompt?` / `imagePrompt?` / `width?` / `height?` / `aspectRatio?` / `resolution?` /
+    `preview?` / `async?` / `episodeNumber?` / `projectId?` / `sheetLayout?`（`@IsIn` 只认
+    `avatar_expressions`，传别的值 400）；pilot 页面固定 `aspectRatio:'16:9'`、不传档位。）
+   → `{fullBodyUrls, fullBodyAssetIds, sheetLayout?}` → **只写进 `multiViewImages`**（每条
+   `{assetId, imageUrl, isPortrait: false}`；pilot 页面是**整体替换**该数组、不写 `name`）。
+   ⚠️ **`sheetLayout` 标记规则（2026-11-27）**：响应 `data.sheetLayout === "avatar_expressions"`
+   ⇒ 该条目**追加写 `sheetAssetId: <对应 assetId>`**（设定图标记）；**没回传** ⇒ 不写
+   （后端回退经典版式了，标记了会丢面部参考）。标记绑定 assetId：上传/拖拽替换后
+   `assetId` 变化 ⇒ 标记自动失效（`sheetAssetId === assetId` 才算设定图）。
    ⚠️ **`styleHint` 必传**（2026-11-21 修）：它参与后端的「渲染方式判定」
    （`detectRenderKind(globalPrompt, imagePrompt, styleHint)`：动漫 vs 写实）⇒ 漏传时
    动漫项目会掉回写实模板 ⇒ **同一个角色两种画风**（首次三渲二、重生成变真人）。
@@ -165,13 +179,16 @@ POST /api/creator/character/:id/avatar
 2. **形象照**：每个角色 1 个槽位即可（prompt 缺省取角色 `imagePrompt`）：
    `POST /api/creator/character/:id/portrait`
    `{avatarUrl:<选中头像URL>, portraitPrompt, model:imageEditModel, globalPrompt,
-   styleHint:<artStylePromptHint>,
-   styleSystemPrompt:<artStyleHints.portrait，同多视图段；无则省略>,
-   episodeNumber:<所属集号>, projectId, async:true}`
+    styleHint:<artStylePromptHint>,
+    styleSystemPrompt:<artStyleHints.portrait，同多视图段；无则省略>,
+    episodeNumber:<所属集号>, projectId, async:true, sheetLayout:"avatar_expressions"<开关开启时才带>}`
    （`avatarUrl` / `portraitPrompt` **必填**；可选 `model?` / `count?`（默认 1）/ `globalPrompt?` /
-   `styleHint?` / `styleSystemPrompt?` / `aspectRatio?` / `resolution?` / `preview?` / `async?` /
-   `episodeNumber?` / `projectId?` / `overwriteAssetId?`。该端点**支持 `count`** 一次出多张
-   → `{portraitUrls, portraitAssetIds}`，其余端口径同 creator。）
+    `styleHint?` / `styleSystemPrompt?` / `aspectRatio?` / `resolution?` / `preview?` / `async?` /
+    `episodeNumber?` / `projectId?` / `overwriteAssetId?` / `sheetLayout?`。该端点**支持 `count`** 一次出多张
+    → `{portraitUrls, portraitAssetIds, portraitSheetLayouts?}`，其余端口径同 creator。
+    ⚠️ **标记规则同上**：`data.portraitSheetLayouts` 是**与 `portraitUrls` 下标对齐的数组**，
+    第 i 项 === `"avatar_expressions"` ⇒ 第 i 条形象照写 `sheetAssetId: <portraitAssetIds[i]>`；
+    该数组缺失 ⇒ 全部不标记。）
    ⚠️ 同上，**`styleHint` 必传**（漏传 ⇒ 动漫项目形象照掉回写实模板）。
    ⚠️ 参考头像的字段名这里是 **`avatarUrl`**（多视图端点用的则是 `referenceAvatarUrl`，别混）。
 
@@ -179,8 +196,12 @@ POST /api/creator/character/:id/avatar
 
    | 数组 | 条目字段 | 说明 |
    |---|---|---|
-   | `multiViewImages[]` | `{assetId, imageUrl, isPortrait: false}` | 多视图（16:9 三视图拼图） |
-   | `fullBodyImages[]` | `{assetId, imageUrl, isPortrait: true, prompt, name, episodeNumber}` | 形象照，一条 = 一个槽位（每角色上限 9） |
+   | `multiViewImages[]` | `{assetId, imageUrl, isPortrait: false, sheetAssetId?}` | 多视图（16:9 三视图拼图 / 开关开启时为设定图版式） |
+   | `fullBodyImages[]` | `{assetId, imageUrl, isPortrait: true, prompt, name, episodeNumber, sheetAssetId?}` | 形象照，一条 = 一个槽位（每角色上限 9） |
+
+   `sheetAssetId`（可选，2026-11-27 新增）：响应回传了设定图版式才写（值 = 同条目的
+   `assetId`）。它随 `assets/bulk` 的 `data` 原样落库，读回原样带出——标记了的图在装配侧
+   按「设定图」消费；没标记的图照旧。
 
    | 字段 | pilot 页面的写法 | **agent 的写法** |
    |---|---|---|
@@ -189,6 +210,12 @@ POST /api/creator/character/:id/avatar
    | `prompt` | 该槽位的提示词 | 该张的 `portraitPrompt` |
    | `name` | **默认 `形象照N`**（通用名） | **必须按下方命名规范** `<角色名>-<描述照>`——页面的默认名多角色会撞名 |
    | `episodeNumber` | **写 `0`** | 写**所属集号**（新建模式 = 1）。语义（2026-11-26 转译实测）：`undefined` = 对所有分集可见；等于当前集号 = 本集专属照；小于当前集号（含 0）= 历史分集的照——**本集有自己的专属照时会被清空，否则回退使用**；大于当前集号 = 未来分集的照，一律不可见 |
+
+   **设定图与单张参考口径（2026-11-27 起，agent 无额外动作但必须知道）**：
+   装配层（`pilot/contracts/videoAssembly.ts`，步骤 12 的转译产物）已是**单张口径**——
+   角色参考图**只提交 1 张形象照**（面部/表情/装束/发型四连引用指向同一张），**不再单独提交头像**
+   （2026-11-27 起**无条件生效**，与设定图标记无关；旧项目同样单张，面部参考由形象照承担）。
+   ⇒ 若你在装配结果里发现「参考图里没有角色头像」，那是**预期行为**，不要当 bug 去补头像。
 
 3. 落库：同步骤 6 的**全池 bulk**（串行、一次提交），`idRemap` 回写。
    ⚠️ **续作模式**读到的形象照若叫 `形象照N`（pilot 页面生成的），说明它用的是通用名——
@@ -228,6 +255,7 @@ POST /api/creator/character/:id/avatar
    | 每条 `fullBodyImages[].isPortrait === true` | 出现 `false` ⇒ **多视图落错数组** ⇒ 从 `fullBodyImages` 移除该条（它应在 `multiViewImages`） |
    | 每条 name 非空 / 以角色名开头 / 以「照」结尾 / 不叫「人物多视图」 | 不合格 ⇒ **改名**（改名字不重出图；若 assetId 在、只是名字错，改名即可） |
    | `multiViewImages` 里的条目 `isPortrait === false` | 对 ✓（多视图本来就该是 false） |
+   | 开关开启且响应回传了版式的条目带 `sheetAssetId`（= 自身 assetId） | 缺失 ⇒ 补写该字段后**重新全池 bulk**（不重出图）；未回传版式的条目**不该有**该字段，多了 ⇒ 删掉再 bulk |
    - ⚠️ 改名/移除都要**重新全池 bulk**（步骤 6 的落库口径），否则不会生效；
    - ⚠️ 「形象照缺失」是**硬失败**：步骤 6 的完成判定 = 全部角色 `fullBodyImages.length>0`
      ⇒ 缺一个就不能进步骤 7；不要用多视图顶替（铁律：只补输入侧，不拿多视图冒充形象照）。
@@ -472,6 +500,10 @@ POST /api/creator/script/review-episodes
      审阅会重点查、也最容易出 ❌ 的几项：出镜角色的**形象照覆盖度**（每个出镜角色都必须标注形象照或「多视图」托底）、
      带形象照标记的角色 prompt 里**不应再写服装文字**、`{对白}` 之前最近的那个角色名**必须是说话人**
      （否则出片串台词）、相邻片段的 `isDerivative` 标记与尾帧→首帧承接。
+- ⚠️ **报告结构随创作模式不同**（2026-11-29 三模式隔离，2026-11-30 二次升级）：上面的「14 个维度」是付费短剧的；
+     电影叙事是 14 项、氛围影像是 16 项，**末尾都多一项「可生成性」**（视频模型拍不拍得动：画内人数、每镜两层运动、
+     手上的精细活、关键道具是否被遮住又露出、递物与接触是否放在切点上；氛围影像另查无人项目里会不会凭空画出人），
+     并会查「上一片段末镜里已完成的动作 / 变化，有没有被下一片段重演」。**不要按付费短剧的项数去对号**。
 - **可选的按建议改写**（`mode:"modify"`）：返回的是**结构化变更集**（不是 diff）：
   ```json
   { "mode":"modify", "changes": { "episodes": [

@@ -1,4 +1,6 @@
 import { Injectable } from '@nestjs/common';
+import * as fs from 'fs';
+import * as path from 'path';
 import { loadPresetJson } from '../../common/preset-json-loader';
 
 /**
@@ -94,100 +96,157 @@ export class StylePresetService {
     return styleGuide;
   }
 
-  /**
-   * 画风素材子分类定义（头像/形象照多视图/场景/道具）——各分类的独立系统提示词。
-   *
-   * 数据源：assets/presets/drama/workflow/art-style-categories.json
-   * 与 agent-types.json 同目录、同 dist 优先 / src 回退口径。
-   */
-  private cachedArtStyleCategories: any[] | null = null;
 
-  private getArtStyleCategoriesFromCache(): any[] {
-    if (this.cachedArtStyleCategories) return this.cachedArtStyleCategories;
-    const loaded = loadPresetJson<any[]>(
-      'assets/presets/drama/workflow/art-style-categories.json',
-    );
-    if (Array.isArray(loaded) && loaded.length) {
-      this.cachedArtStyleCategories = loaded;
-      return this.cachedArtStyleCategories;
+  /* ==================== 画风素材 md 资产（2026-11-27 架构改造） ====================
+   * 画风提示词按「画风 × 素材」独立成 md（assets/prompts/drama/art-styles/<id>/<asset>.md），
+   * 剧本分解时注入给大模型，由大模型写入返回的图片提示词字段；图片生成的系统提示词
+   * 不再携带任何画风（只剩构图规则骨架）。
+   * md 格式：## 正向 / ## 负向 两节。
+   */
+
+  static readonly STYLE_ASSET_KEYS = [
+    'avatar',
+    'views',
+    'portrait',
+    'scene',
+    'prop',
+    'video',
+  ] as const;
+
+  /** 每个渲染态的锚词表（与 gen-art-style-prompts.js lint 同源）——兜底判「LLM 是否已写入画风」 */
+  private static readonly KIND_ANCHORS: Record<string, string[]> = {
+    photo: ['写实', '实拍'],
+    anime2d: ['赛璐璐', '2D动漫', '作画'],
+    anime3d: ['3D', 'CG'],
+    anime3d_cel: ['三渲二', 'cel-shading'],
+    painting: ['绘画', '手绘', '水彩', '油画', '水墨'],
+  };
+
+  /** 渲染态五态判定（词表与 characters.service.detectRenderKind 同源；P3 退役后者后由本处单一维护） */
+  private detectRenderKind(text: string): string {
+    const CEL = ['三渲二', 'cel-shading', 'cel-shaded', 'cel shading'];
+    const D3 = ['3d动漫', '3d动画', '3d动', '皮克斯', 'pixar', '梦工厂', 'dreamworks', '迪士尼3d', '照明娱乐', 'illumination', '原神', '星穹铁道', '二次元3d', '国漫3d', '三渲二', '卡通渲染', 'cel-shading', 'cel shading', '3dcg', '3d cg'];
+    const D2 = ['动漫', '动画', '漫画', 'anime', '新海诚', '吉卜力', '宫崎骏', '京阿尼', '京都动画', '扳机社', 'TRIGGER', 'MAPPA', '飞碟社', 'Ufotable', '赛璐', 'Q版', '卡通', '二次元', '2D动', 'webtoon', '韩漫', '骨头社', 'bones', 'madhouse', 'shaft', '今敏', '汤浅政明', '汤浅', '大友克洋', '阿基拉', 'akira', '庵野秀明', '福音战士'];
+    const PA = ['水彩', '油画', '水墨', '浮世绘', '插画', '绘本', '印象派', '蜡笔', '马赛克', '拜占庭', '文艺复兴', '达芬奇', '米开朗基罗', '达利', '马格利特', '丙烯', '版画', '手绘'];
+    const t = (text || '').toLowerCase();
+    if (CEL.some((s) => t.includes(s.toLowerCase()))) return 'anime3d_cel';
+    if (D3.some((s) => t.includes(s.toLowerCase()))) return 'anime3d';
+    if (D2.some((s) => t.includes(s.toLowerCase()))) return 'anime2d';
+    if (PA.some((s) => t.includes(s.toLowerCase()))) return 'painting';
+    return 'photo';
+  }
+
+  /** 按画风 id 读 md 目录（dist 优先 / src 回退），解析正向/负向两节；进程级缓存 */
+  private mdCache = new Map<string, Record<string, { positive: string; negative: string }>>();
+
+  resolveArtStylePrompts(
+    artStyle: string,
+  ): Record<string, { positive: string; negative: string }> {
+    if (!artStyle) return {};
+    const cached = this.mdCache.get(artStyle);
+    if (cached) return cached;
+    const result: Record<string, { positive: string; negative: string }> = {};
+    for (const asset of StylePresetService.STYLE_ASSET_KEYS) {
+      const rel = path.join(
+        'assets/prompts/drama/art-styles',
+        artStyle,
+        `${asset}.md`,
+      );
+      const srcPath = path.join(process.cwd(), 'src', rel);
+      const distPath = path.join(process.cwd(), 'dist', rel);
+      const filePath = fs.existsSync(srcPath)
+        ? srcPath
+        : fs.existsSync(distPath)
+          ? distPath
+          : null;
+      if (!filePath) continue;
+      const content = fs.readFileSync(filePath, 'utf-8');
+      const posMatch = content.match(/##\s*正向\s*\n([\s\S]*?)(?=\n##\s*负向|$)/);
+      const negMatch = content.match(/##\s*负向\s*\n([\s\S]*?)$/);
+      result[asset] = {
+        positive: (posMatch?.[1] || '').trim(),
+        negative: (negMatch?.[1] || '').trim(),
+      };
     }
-    console.error(
-      '[StylePresetService] 读取画风子分类文件失败，请检查 dist/assets/presets/drama/workflow/art-style-categories.json',
+    // 读到 0 份 md（目录缺失/复制窗口）时不缓存空对象——否则进程生命周期内该画风永久为空；
+    // 下次调用重读（资产落位后自愈）
+    if (Object.keys(result).length) this.mdCache.set(artStyle, result);
+    return result;
+  }
+
+  /**
+   * 分解注入用：取 5 个图片素材的正向画风要求（video 不进剧本分解，只在生成视频时提交）。
+   * 缺某素材 md 时该键为空串（模板 {{#if}} 块自动移除）。
+   */
+  /** 文本是否已含该画风的渲染态锚词（供融合/改写结果的确定性校验） */
+  hasStyleAnchor(text: string, artStyle?: string): boolean {
+    const prompts = this.resolveArtStylePrompts(artStyle || '');
+    const kind = this.detectRenderKind(
+      Object.values(prompts).map((p) => p.positive).join(' '),
     );
-    this.cachedArtStyleCategories = [];
-    return this.cachedArtStyleCategories;
+    const anchors = StylePresetService.KIND_ANCHORS[kind] || [];
+    return anchors.some((a) => (text || '').includes(a));
+  }
+
+  resolveStyleAssetTexts(artStyle?: string): Record<string, string> {
+    const prompts = this.resolveArtStylePrompts(artStyle || '');
+    const out: Record<string, string> = {};
+    for (const key of ['avatar', 'views', 'portrait', 'scene', 'prop']) {
+      out[key] = prompts[key]?.positive || '';
+    }
+    return out;
   }
 
   /**
-   * 画风素材子分类定义（对外只读，agent-types 端点一并下发）。
+   * 分解返回的确定性兜底（不依赖大模型自觉）：
+   * - 逐字段校验画风是否已写入（含 md 正向原文 ⇒ 通过；命中渲染态锚词 ⇒ 视为已融合；
+   *   两者皆否 ⇒ 追加 md 正向原文，幂等）
+   * - 顶层附带 styleNegatives（六素材负向词，来自 md 负向节；供图片/视频生成拼 negativePrompt）
    */
-  getArtStyleCategories(): any[] {
-    return this.getArtStyleCategoriesFromCache();
-  }
-
-  /**
-   * 派生「画风 × 素材子分类」的系统提示词（4 组互不干扰的独立提示词）。
-   *
-   * 为什么要按素材子分类拆：
-   * 画风只有一段通用风格词，丢给头像/形象照多视图/场景/道具四条链路时，
-   * 四类图各丢一块——头像缺画风相关的头饰耳饰帽冠、形象照缺年代服饰鞋履手上饰物、
-   * 场景缺年代建筑室内装饰家具、道具缺年代产物。本方法按子分类各派一段，
-   * 每段的着重点不同、互不干扰。
-   *
-   * ⚠️ 为什么不把族级段/画风专属段拼进 styleHint：
-   * styleHint 是 characters.service.ts 的 detectRenderKind（渲染方式判定）与前端
-   * withVisualStyleSuffix（视频锚定句选择）的输入，段里一旦含渲染方式判定词，
-   * 整族画风的模板选择会集体翻转（历史风族若一刀切写"油画"会把"民国旧影"从
-   * photo 翻成 painting）。故：styleHint 保持"单画风通用风格词"语义不变，
-   * 族级段/专属段/子分类系统提示词全部走本方法的 styleSystemPrompt 槽位。
-   *
-   * @param agentType 一级分类 id（提供族级 artStyleCategoryHints）
-   * @param artStyle  画风 id（提供画风级 categoryHints）
-   * @returns { [子分类id]: 系统提示词 }；缺输入时返回空对象
-   */
-  resolveArtStyleSystemPrompts(
-    agentType?: string,
+  applyStyleAssetFallback<T extends Record<string, any>>(
+    result: T,
     artStyle?: string,
-  ): Record<string, string> {
-    const categories = this.getArtStyleCategoriesFromCache();
-    if (!categories.length) {
-      console.warn('[StylePresetService] 画风子分类为空，styleSystemPrompts 返回空');
-      return {};
+  ): T {
+    const prompts = this.resolveArtStylePrompts(artStyle || '');
+    const kind = this.detectRenderKind(
+      Object.values(prompts)
+        .map((p) => p.positive)
+        .join(' '),
+    );
+    const anchors = StylePresetService.KIND_ANCHORS[kind] || [];
+    const ensure = (field: unknown, positive: string): string => {
+      const text = typeof field === 'string' ? field.trim() : '';
+      if (!text || !positive) return text;
+      if (text.includes(positive)) return text;
+      if (anchors.some((a) => text.includes(a))) return text;
+      console.log(
+        `[StylePresetService] 画风兜底追加（${artStyle}）：字段缺画风要求，追加 ${positive.length}字`,
+      );
+      return `${text}，${positive}`;
+    };
+    for (const c of result.characters || []) {
+      c.avatarPrompt = ensure(c.avatarPrompt, prompts.avatar?.positive || '');
+      c.imagePrompt = ensure(c.imagePrompt, prompts.views?.positive || '');
+      // 形象照挂在角色下（enrichCharacters 把 portraits 合并进 characters[].portraits[]）
+      for (const p of c.portraits || []) {
+        p.prompt = ensure(p.prompt, prompts.portrait?.positive || '');
+      }
     }
-
-    const agentTypes = this.getAgentTypesFromCache();
-    const current = agentTypes.find((t: any) => t.id === agentType);
-    const art = current
-      ? (current.artStyles || []).find((a: any) => a.id === artStyle)
-      : undefined;
-
-    const familyHints = (current?.artStyleCategoryHints || {}) as Record<
-      string,
-      string
-    >;
-    const ownHints = (art?.categoryHints || {}) as Record<string, string>;
-
-    const result: Record<string, string> = {};
-    for (const cat of categories) {
-      const catId: string = cat.id;
-      // 递进顺序：子分类着重点（通用）→ 族级基调 → 画风专属（最具体，权重最高）
-      // 尾部句读/逗号先剥掉：三段用「，」连接，保留句号会出现「…表现力。，历史年代…」的标点重复
-      const parts = [
-        cat.systemPrompt || '',
-        familyHints[catId] || '',
-        ownHints[catId] || '',
-      ]
-        .map((p) => p.trim().replace(/[。.，,、;；\s]+$/, ''))
-        .filter(Boolean);
-      if (!parts.length) continue;
-      result[catId] = parts.join('，');
+    // 兼容：若上游 someday 暴露顶层 portraits，同样兜底
+    for (const p of result.portraits || []) {
+      p.prompt = ensure(p.prompt, prompts.portrait?.positive || '');
     }
-
-    console.log(
-      `[StylePresetService] 画风子分类系统提示词派生完成: agentType=${agentType || '(无)'} artStyle=${artStyle || '(无)'} → ${Object.keys(result).length} 组 ` +
-        Object.entries(result)
-          .map(([k, v]) => `${k}=${v.length}字`)
-          .join(' '),
+    for (const s of result.scenes || []) {
+      s.imagePrompt = ensure(s.imagePrompt, prompts.scene?.positive || '');
+    }
+    for (const p of result.props || []) {
+      p.imagePrompt = ensure(p.imagePrompt, prompts.prop?.positive || '');
+    }
+    (result as any).styleNegatives = Object.fromEntries(
+      StylePresetService.STYLE_ASSET_KEYS.map((k) => [
+        k,
+        prompts[k]?.negative || '',
+      ]),
     );
     return result;
   }

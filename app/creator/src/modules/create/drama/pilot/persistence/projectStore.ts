@@ -121,6 +121,8 @@ interface PilotState {
   subStyleHint: string
   artStyle: string
   artStylePromptHint: string
+  /** 视频画风描述（2026-11-27 架构：art-styles/<id>/video.md 正向；仅生成视频时提交） */
+  artStyleVideoPrompt: string
   /**
    * 画风按**素材子分类**派生的系统提示词（4 组互不干扰的独立提示词）。
    *
@@ -132,7 +134,6 @@ interface PilotState {
    * 白名单与保存/导入导出任一处不一致就会把字段清空；派生值可随时按
    * agentType+artStyle 重新拉取，落库反而引入"漏一处就静默清空"的风险。
    */
-  artStyleSystemPrompts: Record<string, string>
   skills: string[]
   textModel: string
   imageModel: string
@@ -212,7 +213,6 @@ interface PilotState {
    * 拉取画风素材子分类系统提示词（头像/形象照多视图/场景/道具 4 组）。
    * 派生逻辑单源在后端（pilot 与 creator 共用同一端点）。
    */
-  refreshArtStyleSystemPrompts: () => Promise<void>
   setScriptResult: (script: string, summary: string) => void
   setParseResult: (r: { characters: Character[]; scenes: Scene[]; props: Prop[]; era: Era | null; relationshipNetwork: unknown; episodeOutlines?: EpisodeOutline[] }) => void
   setEpisodes: (episodes: Episode[]) => void
@@ -238,7 +238,7 @@ interface PilotState {
 
 /** PROJECT_DATA_FIELDS 白名单（与 creator workflowStore.storage.ts:25-30 一致） */
 const PROJECT_DATA_FIELDS = [
-  'agentType', 'artStyle', 'artStylePromptHint', 'subStyle', 'subStyleHint', 'skills', 'genre', 'creationMode',
+  'agentType', 'artStyle', 'artStylePromptHint', 'artStyleVideoPrompt', 'subStyle', 'subStyleHint', 'skills', 'genre', 'creationMode',
   'textModel', 'imageModel', 'videoModel', 'episodeMaxDuration', 'audioAssets',
   'sceneModel', 'eraModel', 'voiceModel', 'era', 'relationshipNetwork',
 ] as const
@@ -305,6 +305,7 @@ function deriveProgress(s: Pick<PilotState, 'script' | 'characters' | 'scenes' |
 }
 
 export const usePilotStore = create<PilotState>((set, get) => ({
+  artStyleVideoPrompt: '',
   sessionOpen: false,
   episodeSelectOpen: false,
   episodeRows: [],
@@ -321,7 +322,6 @@ export const usePilotStore = create<PilotState>((set, get) => ({
   subStyleHint: '',
   artStyle: '',
   artStylePromptHint: '',
-  artStyleSystemPrompts: {},
   skills: ['character', 'scene', 'dialogue', 'plot'],
   textModel: '',
   imageModel: '',
@@ -618,26 +618,6 @@ export const usePilotStore = create<PilotState>((set, get) => ({
    * pilot 与 creator 共用同一端点，避免两端各写一份拼装规则而漂移。
    * 失败/未选画风 ⇒ 落空对象，各链路退化为旧行为（不传该段，提示词逐字节不变）。
    */
-  refreshArtStyleSystemPrompts: async () => {
-    const { agentType, artStyle } = get()
-    if (!agentType || !artStyle) {
-      set({ artStyleSystemPrompts: {} })
-      return
-    }
-    try {
-      const { getArtStyleHintsApi } = await import('../api/scriptApi')
-      const res = await getArtStyleHintsApi(agentType, artStyle)
-      const hints = (res?.success && res.data) || {}
-      set({ artStyleSystemPrompts: hints })
-      console.log(
-        `[pilot] 画风素材子分类系统提示词已更新: agentType=${agentType} artStyle=${artStyle} → ` +
-          Object.entries(hints).map(([k, v]) => `${k}=${(v as string).length}字`).join(' '),
-      )
-    } catch (e) {
-      console.warn('[pilot] 画风素材子分类系统提示词拉取失败，退化为旧行为:', e)
-      set({ artStyleSystemPrompts: {} })
-    }
-  },
 
   setScriptResult: (script, summary) => set({ script, summary }),
 

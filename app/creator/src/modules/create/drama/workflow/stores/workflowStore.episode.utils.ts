@@ -23,6 +23,7 @@ import {
   type PortraitOverrides,
 } from '../utils/portraitOverride';
 import { buildPortraitIndexMaps, resolvePortraitIndexByName } from '../utils/portraitSlots';
+import { isCharacterSheet } from '../utils/characterSheet';
 
 import { getComplianceHelpers, readAnyCompliance } from '../providers/compliance-factory';
 import { checkEpisodeDialogueCapacity, checkShotDialogueTiming, formatDialogueTimingWarning, formatEpisodeCapacityWarning } from '../utils/dialogueTiming';
@@ -116,41 +117,17 @@ export function withVideoPromptSuffix(prompt: string): string {
  * 「3D渲染动画电影质感」偏皮克斯级全 3D CG，会把块面明暗的三渲二质感稀释掉。
  * 检测顺序必须先于通用 3D 词表——「三渲二/cel-shading」同时含两类信号词。
  */
-const ANIME_3D_CEL_STYLE_SIGNALS = [
-  '三渲二', 'cel-shading', 'cel-shaded', 'Cel-Shading', 'cel shading', 'Cel Shading',
-];
 
 /**
  * 3D 动漫风格信号词（与后端 characters.service detectRenderKind 同源，2026-10-25）：
  * 检测画风 hint 是否为 3D 动画电影/二次元3D类（皮克斯/梦工厂/迪士尼/照明娱乐/国漫3D/原神式）。
  * 检测顺序必须先于 2D 词表——「3D动漫/二次元3D」同时含两类信号词，3D 优先才不被 2D 吞掉。
  */
-const ANIME_3D_STYLE_SIGNALS = [
-  // 3D动/3D动漫/3D动画 需同时存大小写变体（前端判定无 toLowerCase，hint 常见"3D动漫"大写 D 写法）
-  '3d动漫', '3D动漫', '3d动画', '3D动画', '3d动', '3D动',
-  '皮克斯', 'pixar', 'Pixar', '梦工厂', 'dreamworks', 'Dreamworks', 'DreamWorks',
-  '迪士尼3d', '迪士尼3D', '照明娱乐', 'illumination', 'Illumination',
-  '原神', '星穹铁道', '二次元3d', '二次元3D', '国漫3d', '国漫3D',
-  '三渲二', '卡通渲染', 'cel-shading', 'cel shading', 'Cel-Shading',
-  '3dcg', '3dCG', '3D CG', '3d cg',
-];
 
 /**
  * 动漫风格信号词：检测画风 hint 是否为动漫/插画类画风
  * （覆盖内置预设 anime_* 系列：新海诚/吉卜力/京阿尼/扳机社/MAPPA/飞碟社/Q版/复古赛璐璐等）
  */
-const ANIME_STYLE_SIGNALS = [
-  '动漫', '动画', '漫画', 'anime', 'Anime', 'ANIME',
-  '新海诚', '吉卜力', '宫崎骏', '京阿尼', '京都动画', '扳机社', 'TRIGGER',
-  'MAPPA', '飞碟社', 'Ufotable', '赛璐', 'Q版', '卡通', '二次元', '韩漫',
-  // 与后端词表对齐（后端 toLowerCase 匹配，前端需存大小写变体）:
-  // webtoon/2D动 + 2026-10-25 补漏的 7 组工作室厂牌词(骨头社/MADHOUSE/EVA/SHAFT/
-  // 今敏/汤浅政明/大友克洋的 hint 无泛化信号词,漏判会走写实分支)
-  'webtoon', 'Webtoon', 'WEBTOON', '2d动', '2D动',
-  '骨头社', 'BONES', 'bones', 'MADHOUSE', 'madhouse',
-  'SHAFT', 'shaft', '今敏', '汤浅政明', '汤浅',
-  '大友克洋', '阿基拉', 'AKIRA', 'akira', '庵野秀明', '福音战士',
-];
 
 /**
  * 绘画系信号词（与后端 PAINTING_SIGNALS 同源，2026-10-25 painting 第四态）：
@@ -158,13 +135,6 @@ const ANIME_STYLE_SIGNALS = [
  * 刻意不含裸'绘画'（子风格"音乐绘画"误命中陷阱，后端同样排除）。
  * 检测顺序在 2D 之后——动漫分类的 sketch/ink_wash（蜡笔/水墨）被 2D 先命中。
  */
-const PAINTING_STYLE_SIGNALS = [
-  '水彩', '油画', '水墨', '浮世绘', '插画', '绘本', '印象派', '蜡笔',
-  '马赛克', '拜占庭', '文艺复兴', '达芬奇', '米开朗基罗',
-  '达利', '马格利特', '丙烯', '版画',
-  // '手绘':painting 锚定句含"手绘绘画艺术质感",回流检测时命中(子串已验证零误伤)
-  '手绘',
-];
 
 /**
  * 动漫项目视频提示词的画风锚定句（H3/Seedance 通用）：
@@ -172,32 +142,24 @@ const PAINTING_STYLE_SIGNALS = [
  * 2D 风格锚时模型回退写实真人先验）；且 H3 无独立负面词通道，排除词必须写进正文。
  * 关键词选自社区 anime prompt guide 验证词：2D anime / flat cel shading / clean line art。
  */
-const ANIME_VIDEO_ANCHOR =
-  '画面为2D动漫赛璐璐平涂上色，清晰线条描边，人物与场景严格保持参考图的动漫画风，非3D渲染，非真人实拍质感';
 
 /**
  * 3D 动漫项目视频提示词的画风锚定句：
  * 与 2D 锚定互斥——2D 句的「非3D渲染」会把 3D 动漫项目压回平面。3D 句锚定
  * 三维渲染动画电影质感（角色定风格、提示词锚质感），同时排除真人实拍与写实仿真CG。
  */
-const ANIME_3D_VIDEO_ANCHOR =
-  '画面为3D渲染动画电影质感，三维角色造型圆润饱满，卡通渲染材质细腻，人物与场景严格保持参考图的3D动漫画风，非真人实拍，非写实仿真人';
 
 /**
  * 三渲二动漫项目视频提示词的画风锚定句（2026-11-14）：
  * 与 3D 锚定句互斥——3D 句锚「3D渲染动画电影质感」（皮克斯级全 3D CG 渲染），
  * 会把块面明暗的三渲二稀释成全 3D；本句锚「3D模型基底 + 块面明暗 + 干净轮廓线」。
  */
-const ANIME_3D_CEL_VIDEO_ANCHOR =
-  '画面为3D卡通渲染（三渲二）质感，3D模型基底加块面明暗，干净轮廓线，柔和体积阴影，人物与场景严格保持参考图的3D动漫画风，非真人实拍，非写实仿真人，非2D平面插画';
 
 /**
  * 绘画系项目视频提示词的画风锚定句（2026-10-25 painting 第四态）：
  * 与动漫锚定同理——H3 写实先验对绘画系同样存在（提示词无显式绘画锚时回退写实真人），
  * 锚定手绘绘画质感并排除照片写实；画种（水彩/油画/水墨）由画风 hint 主导，锚句不写死。
  */
-const PAINTING_VIDEO_ANCHOR =
-  '画面为手绘绘画艺术质感，保留笔触与颜料肌理的手绘质感，人物与场景严格保持参考图的绘画画风，非真人实拍，非照片写实质感';
 
 /**
  * 为视频/首末帧提示词追加 step1 选择的视觉风格提示词（子风格 hint + 画风 hint）。
@@ -224,20 +186,10 @@ export function withVisualStyleSuffix(
   const missing = parts.filter((p) => !prompt.includes(p));
   if (missing.length === 0) return prompt;
   const joined = missing.join('，');
-  // 四态互斥检测：顺序即优先级（三渲二 → 3D → 2D → painting）
-  const anchor = ANIME_3D_CEL_STYLE_SIGNALS.some((s) => joined.includes(s))
-    ? ANIME_3D_CEL_VIDEO_ANCHOR
-    : ANIME_3D_STYLE_SIGNALS.some((s) => joined.includes(s))
-      ? ANIME_3D_VIDEO_ANCHOR
-      : ANIME_STYLE_SIGNALS.some((s) => joined.includes(s))
-        ? ANIME_VIDEO_ANCHOR
-        : PAINTING_STYLE_SIGNALS.some((s) => joined.includes(s))
-          ? PAINTING_VIDEO_ANCHOR
-          : '';
-  const styleText =
-    anchor && !prompt.includes(anchor)
-      ? `${joined}，${anchor}`
-      : joined;
+  // 2026-11-27 架构：hints 即「视频画风描述」（video.md 正向/项目级可编辑），
+  // 渲染态锚词已内置于各画风 video.md（生成脚本 lint 保证），运行时四态判定与
+    // 锚定句选择退役——hints 原样追加即可。
+  const styleText = joined;
   return `${prompt}，${styleText}`;
 }
 
@@ -1211,6 +1163,13 @@ export function buildUniversalReferenceRequest(
   // 角色→本片使用形象照的年龄变体（如 70）。用于把面部参考图从主头像切换到对应年龄的头像变体，
   // 避免老年镜头被主头像（青年面部参考图）拉回年轻
   const charIdToAgeVariant = new Map<string, number>();
+  // ── 设定图参考模式（2026-11-27）──────────────────────────────────────
+  // 已按设定图绑定的角色（「头像+四格表情+三视图」新版式）：不单独提交头像，
+  // 面部/表情/装束由前置提示词指向设定图的对应区域（subjectManifest sheet 渲染）。
+  // 每角色参考图 2→1；未标记的图（旧图/上传图/素材库图）不受影响，仍走头像+形象照。
+  const charIdToSheet = new Set<string>();
+  // addCharImages 已处理完的角色（设定图角色没有 face 绑定，靠它防重复处理）
+  const addCharDone = new Set<string>();
   const sceneIdToImageNum = new Map<string, number>();
   // ── 主体清单采集(2026-11-11)────────────────────────────────────────────
   // 参考图收集顺序与数组内容**保持不变**；这里只在既有扫描循环里顺带记录「谁被用到了」
@@ -1449,9 +1408,14 @@ export function buildUniversalReferenceRequest(
 
   const resolveCharImageUrl = (char: any, url: string): string => {
     if (!needsCompliance || !url || !complianceHelpers) return url;
-    // 合规 dialog 只审头像（形象照/多视图已去除人脸、不送审），仅头像可换 asset://，
-    // 形象照/多视图即使缓存里残留历史合规 assetId 也保持原始 URL 提交
-    const found = (char.avatarImages || []).find((img: any) => img.imageUrl === url);
+    // 2026-11-27 合规口径升级：每角色只审 1 张形象照（取消头像送审），
+    // 三类图中已有合规结果的都换 asset://——形象照/多视图是新送审主体必须替换
+    //（否则白审），头像保留存量利用（历史已入库的照常替换）
+    const found = [
+      ...(char.fullBodyImages || []),
+      ...(char.multiViewImages || []),
+      ...(char.avatarImages || []),
+    ].find((img: any) => img.imageUrl === url);
     // 从 image_asset.data 缓存读取厂商合规 assetId
     const imgData = found?.assetId ? projectSyncApi.getCachedImageData(found.assetId) : undefined;
     const compliance = imgData ? readAnyCompliance(imgData) : undefined;
@@ -1506,8 +1470,39 @@ export function buildUniversalReferenceRequest(
       currentEpisodeNumber,
     );
 
+  /**
+   * 按展示 URL 反查角色图片条目并判定是否为「头像+四格表情+三视图」设定图。
+   * 走**未过滤的原始角色**（分集过滤会清空其它分集形象照的 URL，但覆盖/显式引用是 deliberate 的）。
+   */
+  const sheetFlagForUrl = (charId: string, displayUrl: string): boolean => {
+    if (!displayUrl) return false;
+    const raw = (unfilteredCharacters || characters).find((c) => c.id === charId);
+    if (!raw) return false;
+    const img = [...(raw.fullBodyImages || []), ...(raw.multiViewImages || [])].find(
+      (i: any) => i && i.imageUrl === displayUrl,
+    );
+    return isCharacterSheet(img);
+  };
+
+  /**
+   * 默认装束候选（无显式形象照标记时）是否为设定图 —— 与 addCharImages 下方
+   * 「装束参照（形象照优先，多视图兜底）」块同源的三段选择：覆盖 → 本集第一张形象照 → 多视图托底。
+   * 仅用于决定「是否跳过头像收集」，不改变收集顺序与绑定行为。
+   */
+  const defaultCostumeIsSheet = (charId: string, char: Character): boolean => {
+    const override = findPortraitOverride(charId);
+    if (override) return sheetFlagForUrl(charId, override.imageUrl);
+    const portraits = (char.fullBodyImages || []).filter((img) => !!img.imageUrl);
+    if (portraits[0]?.imageUrl) return sheetFlagForUrl(charId, portraits[0].imageUrl);
+    const mvImages = char.multiViewImages || [];
+    const costumeMv =
+      mvImages.find((i: any) => !!i?.imageUrl && (i.viewType === 'right' || i.viewType === 'back')) ||
+      mvImages.find((i: any) => !!i?.imageUrl && !i?.viewType);
+    return costumeMv?.imageUrl ? sheetFlagForUrl(charId, costumeMv.imageUrl) : false;
+  };
+
   const addCharImages = (charId: string) => {
-    if (charIdToFaceImageNum.has(charId)) return;
+    if (charIdToFaceImageNum.has(charId) || addCharDone.has(charId)) return;
     const char = characters.find((c) => c.id === charId);
     if (!char) return;
     // 年龄匹配：本片若使用年龄变体形象照（名称含"N岁"），面部参考图必须切换到
@@ -1521,20 +1516,33 @@ export function buildUniversalReferenceRequest(
       const variantAvatar = allAvatars.find((a) => a.ageVariant === ageVariant && a.imageUrl);
       if (variantAvatar?.imageUrl) faceImage = variantAvatar.imageUrl;
     }
-    const faceImageUrl = resolveCharImageUrl(char, faceImage);
-    if (faceImageUrl) {
-      const imgNum = addImageUrl(faceImageUrl);
-      charIdToFaceImageNum.set(charId, imgNum);
-      addRefBinding({
-        key: `char:${charId}:face`,
-        displayUrl: faceImage,
-        submitUrl: faceImageUrl,
-        kind: 'image',
-        role: 'face',
-        ownerId: charId,
-        ownerKind: 'char',
-        num: imgNum,
-      });
+    // ── 设定图参考模式（2026-11-27）：装束参照是新版式设定图 ⇒ 不再单独提交头像，
+    // 面部/表情/装束由前置提示词指向设定图的对应区域（subjectManifest sheet 渲染）。
+    // 开关关闭或图未标记 ⇒ explicitSheet/defaultCostumeSheet 均为 false ⇒ 与改造前逐字节一致。
+    const explicitSheet = charIdToSheet.has(charId);
+    const defaultCostumeSheet =
+      !explicitSheet && !charIdToPortraitCostumeUrl.has(charId) && defaultCostumeIsSheet(charId, char);
+    if (!explicitSheet && !defaultCostumeSheet) {
+      const faceImageUrl = resolveCharImageUrl(char, faceImage);
+      if (faceImageUrl) {
+        const imgNum = addImageUrl(faceImageUrl);
+        charIdToFaceImageNum.set(charId, imgNum);
+        addRefBinding({
+          key: `char:${charId}:face`,
+          displayUrl: faceImage,
+          submitUrl: faceImageUrl,
+          kind: 'image',
+          role: 'face',
+          ownerId: charId,
+          ownerKind: 'char',
+          num: imgNum,
+        });
+      }
+    } else {
+      log(
+        `[buildUniversalReferenceRequest] 设定图参考: ${char.name} 不单独提交头像` +
+          `（面部=设定图左侧大头像，表情=左侧四宫格，穿着=右侧三视图）`,
+      );
     }
 
     // 装束参照（形象照优先，多视图兜底）——与 prompt 是否标注 @<portrait> 无关，
@@ -1553,6 +1561,9 @@ export function buildUniversalReferenceRequest(
         ? { imageUrl: portraits[0].imageUrl!, name: portraits[0].name }
         : null;
     if (pickedPortrait && !hasExplicitPortrait) {
+      // 设定图判定（与上方 defaultCostumeIsSheet 同一候选：覆盖 → 本集第一张形象照）
+      const isSheet = sheetFlagForUrl(charId, pickedPortrait.imageUrl);
+      if (isSheet) charIdToSheet.add(charId);
       const defaultPortraitUrl = resolveCharImageUrl(char, pickedPortrait.imageUrl);
       const imgNum = addImageUrl(defaultPortraitUrl);
       charIdToPortraitCostumeUrl.set(charId, defaultPortraitUrl);
@@ -1566,6 +1577,8 @@ export function buildUniversalReferenceRequest(
         ownerId: charId,
         ownerKind: 'char',
         num: imgNum,
+        // 设定图：一图承载面部/表情/装束（前置提示词按区域指引渲染）
+        ...(isSheet ? { sheet: true } : {}),
       });
       if (override) {
         log(`[buildUniversalReferenceRequest] 形象照覆盖生效 character=${charId} 形象照=${override.name}`);
@@ -1583,6 +1596,8 @@ export function buildUniversalReferenceRequest(
         mvImages.find((i: any) => !!i?.imageUrl && (i.viewType === 'right' || i.viewType === 'back')) ||
         mvImages.find((i: any) => !!i?.imageUrl && !i?.viewType);
       if (costumeMv?.imageUrl) {
+        const isSheet = sheetFlagForUrl(charId, costumeMv.imageUrl);
+        if (isSheet) charIdToSheet.add(charId);
         const costumeImageUrl = resolveCharImageUrl(char, costumeMv.imageUrl);
         const imgNum = addImageUrl(costumeImageUrl);
         charIdToCostumeImageNum.set(charId, imgNum);
@@ -1595,6 +1610,7 @@ export function buildUniversalReferenceRequest(
           ownerId: charId,
           ownerKind: 'char',
           num: imgNum,
+          ...(isSheet ? { sheet: true } : {}),
         });
       }
     }
@@ -1624,6 +1640,8 @@ export function buildUniversalReferenceRequest(
         });
       }
     }
+    // 设定图角色没有 face 绑定 ⇒ 靠此标记防重复处理（与 charIdToFaceImageNum 早退同语义）
+    addCharDone.add(charId);
   };
 
   // 首帧参考图收集（成为图1，排在所有参考图最前）：
@@ -1761,6 +1779,9 @@ export function buildUniversalReferenceRequest(
           }
         }
         if (!url) continue;
+        // 设定图判定（IR 清单指定的形象照/多视图托底，或用户覆盖）——设定图角色不再提交头像
+        const isSheet = sheetFlagForUrl(char.id, url!);
+        if (isSheet) charIdToSheet.add(char.id);
         const finalUrl = resolveCharImageUrl(char, url);
         const num = addImageUrl(finalUrl);
         charIdToPortraitCostumeUrl.set(char.id, finalUrl);
@@ -1774,6 +1795,8 @@ export function buildUniversalReferenceRequest(
           ownerId: char.id,
           ownerKind: 'char',
           num,
+          // 设定图：一图承载面部/表情/装束（前置提示词按区域指引渲染）
+          ...(isSheet ? { sheet: true } : {}),
         });
         // 年龄变体:形象照名里的「N岁」→ 面部参考图切到同年龄头像变体
         const ageVariant = extractAgeVariant(portraitName);
@@ -1843,6 +1866,9 @@ export function buildUniversalReferenceRequest(
             if (mv?.imageUrl) portraitUrl = mv.imageUrl;
           }
           if (portraitUrl) {
+            // 设定图判定（@<portrait> 标签/多视图托底解析出的那张）——设定图角色不再提交头像
+            const isSheet = sheetFlagForUrl(charId, portraitUrl);
+            if (isSheet) charIdToSheet.add(charId);
             const finalPortraitUrl = resolveCharImageUrl(resolvedChar, portraitUrl);
             charIdToPortraitCostumeUrl.set(charId, finalPortraitUrl);
             const imgNum = addImageUrl(finalPortraitUrl);
@@ -1858,6 +1884,8 @@ export function buildUniversalReferenceRequest(
               ownerId: charId,
               ownerKind: 'char',
               num: imgNum,
+              // 设定图：一图承载面部/表情/装束（前置提示词按区域指引渲染）
+              ...(isSheet ? { sheet: true } : {}),
             });
             if (override) {
               log(`[buildUniversalReferenceRequest] 形象照覆盖生效 character=${charId} 形象照=${override.name}(覆盖提示词里的 portrait-index=${portraitIdx})`);
@@ -2047,7 +2075,8 @@ export function buildUniversalReferenceRequest(
       .replace(/[@#]<scene>([^<]*)<img[^>]*><\/scene>/g, (_match: any, name: string) => name.trim())
       .replace(/[@#]<scene>([^<]*)<\/scene>/g, (_match: any, name: string) => name.trim());
 
-    const charEntries = characters.filter((c) => charIdToFaceImageNum.has(c.id) || charIdToCostumeImageNum.has(c.id)).map((c) => ({ charId: c.id, name: c.name })).sort((a, b) => b.name.length - a.name.length);
+    // 设定图角色没有 face/costume 绑定（只有 portrait），也要参与「@角色名（…）」令牌回源
+    const charEntries = characters.filter((c) => charIdToFaceImageNum.has(c.id) || charIdToCostumeImageNum.has(c.id) || charIdToSheet.has(c.id)).map((c) => ({ charId: c.id, name: c.name })).sort((a, b) => b.name.length - a.name.length);
     for (const entry of charEntries) { processedPrompt = processedPrompt.replace(new RegExp(`@${entry.name}(?:（([^）]*)）)?`, 'g'), (_match: any, parenContent: string) => buildCharRef(entry.charId, entry.name, parenContent)); }
     const sceneEntries = scenes.filter((s) => sceneIdToImageNum.has(s.id)).map((s) => ({ name: s.name })).sort((a, b) => b.name.length - a.name.length);
     for (const entry of sceneEntries) { processedPrompt = processedPrompt.replace(new RegExp(`[@#]${entry.name}`, 'g'), entry.name); }

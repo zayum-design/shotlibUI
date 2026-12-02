@@ -31,6 +31,7 @@ import {
   TaskStatus,
 } from '@/shared/ai/domain/types/task-status.enum';
 import { ModelException } from '@/shared/ai/domain/exceptions/model.exception';
+import { maskSecretsInText } from '@/shared/core/utils/secret-mask.util';
 import { ComfyUIErrorParser } from './comfyui-error.parser';
 import {
   injectWorkflow,
@@ -71,6 +72,11 @@ import {
   resolveVariantWorkflow,
 } from './comfyui-shared';
 import { MinimaxH3IrService } from './minimaxh3-ir.service';
+import {
+  audioExtensionFromUrl,
+  H3_MAX_REF_AUDIOS,
+  normalizeAudioReferenceTags,
+} from './h3-audio-refs';
 
 /**
  * 提交链路分阶段超时预算(2026-11-03 双任务修复):
@@ -487,12 +493,22 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
     const referenceVideoUrls = (request.input.referenceVideoUrls || []).filter(
       (u) => !!u,
     );
+    const referenceAudioUrls = (request.input.referenceAudioUrls || []).filter(
+      (u) => !!u,
+    );
     if (template['r2v']) {
       prompt = prompt
         .replace(/\[视频(\d+)\]/g, '<Video $1>')
         // [图N] 与 [图片N] 都是生产形态(道具引用多为后者;2026-10-30 实测黑石赌场片段
         // [图片2] 未转换导致道具图锚点全丢),两种都转
         .replace(/\[图片?(\d+)\]/g, '<Picture $1>');
+      // H3 官方 ref_audios 用 <Audio N> 寻址(N 按连接顺序,1 起);前端统一产出
+      // [音频N](角色音色/分镜音频附件),不转换则音频挂上了但模型无法点名 → 参考无效。
+      // 只在真的挂了音频时转换:无音频却把标记转成 <Audio N> 会造出悬空引用
+      // (未走 IR 时没人清理它),属于非目标路径回归。取料失败的删标/重编号在注入后处理。
+      if (referenceAudioUrls.length > 0) {
+        prompt = normalizeAudioReferenceTags(prompt);
+      }
     } else if (referenceVideoUrls.length > 0) {
       prompt = prompt.replace(/\[视频(\d+)\]/g, '<Video $1>');
     }
@@ -509,7 +525,7 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
       const p = (request.parameters || {}) as Record<string, unknown>;
       const isUpscale4k = effectiveResolution === RESOLUTION_UPSCALE_4K;
       logger.log(
-        `[提交诊断] ComfyUI submit 入口 variant=${request.modelId} ratio=${p.ratio || '(未传,将按 16:9)'} resolution=${p.resolution || '(未传)'} 生效档=${effectiveResolution || '(默认)'} 尺寸=${width}x${height} 画布=${hdShortEdge !== null ? `原生(短边${hdShortEdge})` : '标准阶梯'} 短边=${Math.min(width, height)} refImages=${(request.input.referenceImageUrls || []).length} refVideos=${(request.input.referenceVideoUrls || []).length} promptLen=${prompt.length}` +
+        `[提交诊断] ComfyUI submit 入口 variant=${request.modelId} ratio=${p.ratio || '(未传,将按 16:9)'} resolution=${p.resolution || '(未传)'} 生效档=${effectiveResolution || '(默认)'} 尺寸=${width}x${height} 画布=${hdShortEdge !== null ? `原生(短边${hdShortEdge})` : '标准阶梯'} 短边=${Math.min(width, height)} refImages=${(request.input.referenceImageUrls || []).length} refVideos=${referenceVideoUrls.length} refAudios=${referenceAudioUrls.length} promptLen=${prompt.length}` +
           (isUpscale4k
             ? ` | 4K超分档:生成基线=${resolveGenerationBaseResolution(effectiveResolution)}(${width}x${height}) → RelayVSR x2 + Lanczos归一到 ${resolveUpscaleTargetWidth(width, height)} 宽交付`
             : ''),
@@ -571,6 +587,7 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
             firstFrameUrl: request.input.firstFrameUrl,
             lastFrameUrl: request.input.lastFrameUrl,
             referenceImageUrls: request.input.referenceImageUrls,
+            referenceAudioUrls,
             imageUrl: request.input.imageUrl,
           }),
           STAGE_IR_BUDGET_MS,
@@ -945,7 +962,7 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
         // 对比本行与「上一片段写回的视频URL」即可定位错串发生在前端选料还是后端注入
         logger.log(
           `[ComfyUI] r2v 参考视频注入 promptLen=${prompt.length} refVideos=${referenceVideoUrls
-            .map((u, i) => `[${i}]${u}`)
+            .map((u, i) => `[${i}]${maskSecretsInText(u)}`)
             .join(' | ')}`,
         );
         const stamp = Date.now();
@@ -970,6 +987,76 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
           r2vNode.inputs[`ref_videos.ref_video_${i}`] = [compId, 0];
           r2vNode.inputs[`ref_video_audios.ref_video_audio_${i}`] = [compId, 1];
         }
+      }
+    }
+
+    // 独立参考音频(ref_audios):官方 MiniMaxH3ReferenceToVideo 有 ref_audio_0..2
+    // 三个独立 AUDIO 槽(与 ref_video_audios「参考视频自带音轨」不同),用于音色/音乐/
+    // 音效参考。API 格式同样用点分键 ref_audios.ref_audio_N,LoadAudio 核心节点输出 AUDIO。
+    // 与参考图不同:这里不要求「至少一张参考图挂载成功」,音频独立注入;
+    // 单条取料失败不拖垮整单,失败的 <Audio N> 从提示词删除,存活项按新槽位重编号。
+    if (needRefImages && referenceAudioUrls.length > 0) {
+      const r2vNode = workflow['r2v'] as
+        | { inputs: Record<string, unknown> }
+        | undefined;
+      if (r2vNode) {
+        if (!(await hasClassNode(fetcher, baseUrl, 'LoadAudio'))) {
+          throw new ModelException(
+            'ComfyUI 服务器缺少核心节点 LoadAudio(参考音频注入依赖,需 ComfyUI ≥ 0.31)',
+            'COMFYUI_MISSING_NODE',
+            400,
+            false,
+          );
+        }
+        const audioNode = r2vNode;
+        const stamp = Date.now();
+        const selected = referenceAudioUrls.slice(0, H3_MAX_REF_AUDIOS);
+        const keptIndices: number[] = [];
+        if (selected.length < referenceAudioUrls.length) {
+          logger.warn(
+            `[ComfyUI] 参考音频 ${referenceAudioUrls.length} 条超过 H3 上限 ${H3_MAX_REF_AUDIOS},尾部 ${referenceAudioUrls.length - selected.length} 条跳过`,
+          );
+        }
+        for (let i = 0; i < selected.length; i++) {
+          assertFetchUploadBudget(`参考音频 ${i + 1}/${selected.length}`);
+          try {
+            const blob = await fetchAudioBlob(selected[i]);
+            const name = await uploadImage(
+              fetcher,
+              baseUrl,
+              blob,
+              `shotlib_refaudio_${stamp}_${i}${audioExtensionFromUrl(selected[i])}`,
+            );
+            // 槽位按「取料成功的顺序」密集分配:失败项留下的空洞会让 <Audio N>
+            // 与实际连接顺序错位(H3 按连接顺序编号,不按数组下标编号)。
+            const slot = keptIndices.length;
+            const loadId = `load_refaudio_${slot + 1}`;
+            workflow[loadId] = {
+              class_type: 'LoadAudio',
+              inputs: { audio: name },
+            };
+            audioNode.inputs[`ref_audios.ref_audio_${slot}`] = [loadId, 0];
+            keptIndices.push(i);
+          } catch (e) {
+            logger.warn(
+              `[ComfyUI] 参考音频 ${i + 1}/${selected.length} 取料失败,跳过本条: ${(e as Error).message}`,
+            );
+          }
+        }
+        // 始终重编号并回写(即使全部成功):①IR 未启用时原始 [音频N] 已转成标签,
+        // 超出 3 条的尾部引用会被这里剔除;②injectWorkflow 已跑过,提示词已写进节点
+        // inputs,不回写就会留下指向不存在槽位的悬空 <Audio N>。
+        prompt = normalizeAudioReferenceTags(prompt, keptIndices);
+        audioNode.inputs.prompt = prompt;
+        if (keptIndices.length !== selected.length) {
+          logger.warn(
+            `[ComfyUI] 参考音频取料失败 ${selected.length - keptIndices.length} 条,已删除对应 <Audio N> 并重编号`,
+          );
+        }
+        logger.log(
+          `[ComfyUI] H3 独立参考音频注入完成 kept=${keptIndices.length}/${referenceAudioUrls.length} ` +
+            `refAudios=${maskSecretsInText(keptIndices.map((i) => selected[i]).join(' | ') || '(无)')}`,
+        );
       }
     }
 
@@ -1226,7 +1313,7 @@ async function fetchImageBlob(url: string): Promise<Blob> {
   } catch (e) {
     // 排查日志:打出完整 URL——参考图取料失败几乎都是 URL 不可达
     // (OSS 域名网络抖动 / mock 重启产物丢失 / 内网地址后端无法解析)
-    console.error(`[ComfyUI] 获取参考图失败 url=${url}: ${(e as Error).message}`);
+    console.error(`[ComfyUI] 获取参考图失败 url=${maskSecretsInText(url)}: ${(e as Error).message}`);
     throw new Error(`获取参考图失败: ${(e as Error).message}`);
   }
 }
@@ -1242,7 +1329,24 @@ async function fetchVideoBlob(url: string): Promise<Blob> {
   } catch (e) {
     // 排查日志:打出完整 URL——衍生片段的参考视频取料失败几乎都是 URL 已死
     // (mock 重启产物丢失 / OSS 对象被清 / 代理降级回原 URL)
-    console.error(`[ComfyUI] 获取参考视频失败 url=${url}: ${(e as Error).message}`);
+    console.error(`[ComfyUI] 获取参考视频失败 url=${maskSecretsInText(url)}: ${(e as Error).message}`);
     throw new Error(`获取参考视频失败: ${(e as Error).message}`);
+  }
+}
+
+/**
+ * 远程音频 URL → Blob(独立参考音频上传前的取料步骤)。
+ * TTS 预览/用户上传音频通常远小于视频,但公网/签名地址抖动仍可能拖住,给 120s。
+ */
+async function fetchAudioBlob(url: string): Promise<Blob> {
+  try {
+    const resp = await fetch(url, { signal: AbortSignal.timeout(120000) });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    return new Blob([await resp.arrayBuffer()]);
+  } catch (e) {
+    console.error(`[ComfyUI] 获取参考音频失败 url=${maskSecretsInText(url)}: ${(e as Error).message}`);
+    throw new Error(`获取参考音频失败: ${(e as Error).message}`);
   }
 }

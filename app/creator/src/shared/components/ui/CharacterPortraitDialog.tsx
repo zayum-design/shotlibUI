@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Modal, Button, Input, Select, Tooltip } from 'antd';
-import { Plus, Sparkles } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { ModelPriceTag } from '@/shared/utils/modelPrice';
 import {
   filterImageModelsByMode,
@@ -9,8 +9,6 @@ import {
 import type { Character } from '@/shared/types';
 import { ImagePreview } from './ImagePreview';
 import { useResolvedImageUrl } from '@/modules/create/drama/workflow/hooks/useWorkflowImageResolver';
-import { generatePortraitPromptApi } from '@/modules/create/drama/workflow/api/sceneApi';
-import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { message } from '@/shared/utils/message';
 
 interface ImageModel {
@@ -109,41 +107,6 @@ export const CharacterPortraitDialog: React.FC<CharacterPortraitDialogProps> = (
     // 仅在开窗时机检查;预览数变化不重复打点,避免日志噪音误导排障
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
-
-  // AI 生成形象提示词（与即时创作一致：根据形象标题调用文本模型）
-  const textModels = useWorkflowStore((s) => s.textModels);
-  const storeTextModel = useWorkflowStore((s) => s.textModel);
-  const [selectedTextModel, setSelectedTextModel] = useState<string>(storeTextModel);
-  const [isGeneratingPrompt, setIsGeneratingPrompt] = useState(false);
-
-  const handleGeneratePrompt = async () => {
-    if (!portraitName.trim()) {
-      message.warning('请先输入形象标题');
-      return;
-    }
-    if (!selectedTextModel) {
-      message.warning('请选择文本模型');
-      return;
-    }
-    if (isGeneratingPrompt) return;
-    setIsGeneratingPrompt(true);
-    try {
-      const res = await generatePortraitPromptApi(
-        selectedTextModel,
-        portraitName.trim(),
-      );
-      if (res.success && res.data?.prompt) {
-        setPortraitPrompt(res.data.prompt);
-        message.success('提示词已生成');
-      } else {
-        message.error(res.message || '生成提示词失败');
-      }
-    } catch (err) {
-      message.error(err instanceof Error ? err.message : '生成提示词失败');
-    } finally {
-      setIsGeneratingPrompt(false);
-    }
-  };
 
   const avatarImg = character.avatarImages?.[firstAvatarIndex];
   const resolvedAvatarUrl = useResolvedImageUrl(avatarImg?.assetId, avatarImg?.imageUrl);
@@ -283,37 +246,6 @@ export const CharacterPortraitDialog: React.FC<CharacterPortraitDialogProps> = (
               maxLength={20}
               showCount
             />
-          </div>
-          <div>
-            <label className="text-xs font-medium text-text-secondary block mb-1">AI 生成提示词</label>
-            <div className="flex items-center gap-2">
-              <Select
-                value={selectedTextModel}
-                onChange={setSelectedTextModel}
-                options={(textModels || []).map((m) => ({
-                  label: m.name,
-                  value: m.id,
-                  disabled: m.disabled,
-                }))}
-                className="flex-1"
-                size="small"
-                popupMatchSelectWidth={false}
-                disabled={isGeneratingPrompt}
-              />
-              <Tooltip title="根据形象标题，用文本模型生成形象提示词">
-                <Button
-                  type="primary"
-                  size="small"
-                  icon={<Sparkles size={14} />}
-                  onClick={handleGeneratePrompt}
-                  loading={isGeneratingPrompt}
-                  disabled={!portraitName.trim() || isGeneratingPrompt}
-                  className="!text-white"
-                >
-                  AI生成
-                </Button>
-              </Tooltip>
-            </div>
           </div>
           <div>
             <label className="text-xs font-medium text-text-secondary block mb-1">形象提示词</label>

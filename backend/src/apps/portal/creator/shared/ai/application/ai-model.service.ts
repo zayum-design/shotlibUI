@@ -56,6 +56,12 @@ import {
   fixDialogueSpeakers,
   parseScriptDialogueSpeakers,
 } from '../utils/script-dialogue.util';
+// 三模式提示词路由（2026-11-29）：story/mood → cinema/atmosphere 独立提示词集
+import {
+  resolvePromptType,
+  REVIEW_THINKING_SECTIONS,
+  isModeRewriteKind,
+} from '../prompt-type.registry';
 
 /**
  * 剧本解析的输出预算（2026-11-21 复审 S7：收敛为单一常量）
@@ -200,6 +206,10 @@ export class AIModelService {
    * 自检指令再写一套数字 = 同一条提示词里两份互相打架的口径（2026-11-13 深度核查修正）。
    */
   buildThinkingSelfCheckInstruction(creationMode?: string): string {
+    // 三模式隔离（2026-11-29）：story/mood 的自检指令外置于 cinema|atmosphere/directives/THINKING_GUIDES.md
+    // 的「script-self-check」节；未登记模式（含缺省）走下方硬编码原文，付费短剧路径逐字不变
+    const external = this.promptLoader.getModeThinkingGuide(creationMode, 'script-self-check');
+    if (external) return external;
     return [
       '',
       '【深度思考与自检要求】',
@@ -237,9 +247,10 @@ export class AIModelService {
     } = options;
 
     // 加载模板
+    // 三模式路由（2026-11-29）：story→cinema / mood→atmosphere / 其余（含缺省）原样
     const template = this.promptLoader.loadPromptTemplate(
       modelId,
-      'drama/script-generation',
+      resolvePromptType('drama/script-generation', creationMode),
     );
 
     // 优先使用子风格的 promptHint，如果没有则使用主风格的 agentType
@@ -353,6 +364,56 @@ export class AIModelService {
     return this.lyricsGenerator.generateLyrics(modelId, options);
   }
 
+  /**
+   * 融合画风要求到提示词（2026-11-27 三层架构「融入画风」按钮）：
+   * 事实描述原样保留 + 画风要点完整落在描述对象上。
+   * 轻量文本生成，走 drama/fuse-style 模板（registry 登记，无共享内联）。
+   */
+  async fuseStylePrompt(
+    modelId: string,
+    options: { prompt: string; stylePrompt: string },
+  ): Promise<string> {
+    const template = this.promptLoader.loadPromptTemplate(
+      modelId,
+      'drama/fuse-style',
+    );
+    // 注入文本防模板语法污染：值里的 {{ }} 会参与 renderTemplate 的条件块配对 → 中和为全角括号
+    const safe = (v: unknown): string =>
+      String(v ?? '').replace(/\{\{/g, '｛｛').replace(/\}\}/g, '｝｝');
+    const systemPrompt = this.promptLoader.renderTemplate(template, {
+      stylePrompt: safe(options.stylePrompt),
+      prompt: safe(options.prompt),
+    });
+    const response = await this.modelSDK.process({
+      modelId,
+      taskType: 'text',
+      operation: 'generate',
+      input: { text: options.prompt || '' },
+      systemPrompt,
+      parameters: { temperature: 0.3 },
+      options: { timeout: 300000 },
+    });
+    if (!response.success) {
+      throw new Error(response.error?.message || '融合画风失败');
+    }
+    // 剥 markdown 代码围栏/成对包裹引号（与改写链 stripPromptRewriteWrapper 同口径）
+    let fused = this.stripPromptRewriteWrapper((response.data.content || '').trim());
+    if (!fused) throw new Error('融合画风失败：模型返回为空');
+    // 原提示词已包含画风要求（分解时已写入）⇒ 融合是幂等操作：LLM 复述原文属正确行为，
+    // 机械追加会把画风段重复一遍（用户实测：原文+画风原样再追加一次）——直接返回原文
+    const original = (options.prompt || '').trim();
+    const style = (options.stylePrompt || '').trim();
+    const stylePhrases = style.split(/[，,]/).map((p) => p.trim()).filter(Boolean);
+    const covered = stylePhrases.filter((p) => original.includes(p)).length;
+    const alreadyHasStyle = stylePhrases.length > 0 && covered / stylePhrases.length >= 0.6;
+    if (fused === original && style && !alreadyHasStyle) {
+      // 原文本无画风而 LLM 仍复述原文 ⇒ 才机械追加（真正的手写新条目场景）
+      console.warn('[AIModelService] 融合画风结果与原文相同（原文本无画风），已机械追加画风');
+      fused = `${original}，${style}`;
+    }
+    return fused;
+  }
+
   async parseScript(
     modelId: string,
     options: ScriptParsingOptions,
@@ -436,6 +497,8 @@ export class AIModelService {
         characters,
       );
 
+      // 画风确定性兜底在调用方执行（scripts.controller / ai-job.processor 持有
+      // StylePresetService；此处无该依赖，避免跨模块循环依赖）
       return {
         characters,
         scenes,
@@ -459,7 +522,7 @@ export class AIModelService {
     // 加载模板
     const template = this.promptLoader.loadPromptTemplate(
       modelId,
-      'drama/script-parsing',
+      resolvePromptType('drama/script-parsing', options?.creationMode),
     );
     // 续集年龄基线注入：前面分集的角色清单（name+age）作为跨集年龄桶判定依据，
     // 同名角色跨桶时模型按「姓名-年龄段」拆分命名（如 6岁→19岁 = 李丝丝-青年）。
@@ -480,13 +543,21 @@ export class AIModelService {
       previousCharacters,
       // 视觉风格契约（step1 电影风格/子风格/画风）：空串时 {{#if}} 条件块自动移除
       styleGuide: options?.styleGuide || '',
+      // 画风素材要求（avatar/views/portrait/scene/prop 五份 md 正向文本）：
+      // 分别注入五个 {{#if styleXxx}} 块，指令大模型把对应画风要求完整写入对应提示词字段
+      styleAvatar: options?.styleAssets?.avatar || '',
+      styleViews: options?.styleAssets?.views || '',
+      stylePortrait: options?.styleAssets?.portrait || '',
+      styleScene: options?.styleAssets?.scene || '',
+      styleProp: options?.styleAssets?.prop || '',
       // 创作模式叠加层（剧本生成侧 drama/story/mood）：其剧集结构/幕标题/节拍功能
       // 口径决定分集纲要 episodeOutlines 的 dramaticFunction/emotionalArc/cliffhanger 形态
       modeGuide: options?.creationMode
         ? this.promptLoader.loadScriptModeOverlay(options.creationMode)
         : '',
       // 剧本类型指引（题材）：影响角色/场景/道具提取口径与分集纲要的题材贴合度
-      genreGuide: this.promptLoader.loadGenreGuide(options?.genre),
+      // （2026-11-29 三模式隔离：story/mood 读 cinema|atmosphere 预设库）
+      genreGuide: this.promptLoader.loadGenreGuide(options?.genre, options?.creationMode),
     });
   }
 
@@ -538,7 +609,10 @@ export class AIModelService {
    * 让模型在思考阶段先逐项自检角色/场景/道具/故事背景/人物关系的完整性与一致性，
    * 再输出合法的 JSON 分解结果。
    */
-  buildParseThinkingInstruction(): string {
+  buildParseThinkingInstruction(creationMode?: string): string {
+    // 三模式隔离（2026-11-29）：story/mood 读外置指令「script-parse」节
+    const external = this.promptLoader.getModeThinkingGuide(creationMode, 'script-parse');
+    if (external) return external;
     return [
       '',
       '【深度思考与自检要求】',
@@ -579,7 +653,7 @@ export class AIModelService {
     if (mode === 'audience-review') {
       const template = this.promptLoader.loadPromptTemplate(
         modelId,
-        'drama/script-audience-review',
+        resolvePromptType('drama/script-audience-review', options.creationMode),
       );
       const audienceList = (options.audiences || [])
         .filter((a) => a && String(a).trim())
@@ -601,7 +675,7 @@ export class AIModelService {
     if (mode === 'modify') {
       const template = this.promptLoader.loadPromptTemplate(
         modelId,
-        'drama/script-modify',
+        resolvePromptType('drama/script-modify', options.creationMode),
       );
       const systemPrompt = this.promptLoader.renderTemplate(template, {
         summary: options.summary || '（未提供故事梗概）',
@@ -615,7 +689,7 @@ export class AIModelService {
     }
     const template = this.promptLoader.loadPromptTemplate(
       modelId,
-      'drama/script-review',
+      resolvePromptType('drama/script-review', options.creationMode),
     );
     // 「节奏」维度的检查标准随创作模式分流：付费短剧查钩子，故事片查叙事弧线，氛围片查情绪曲线
     const reviewRhythmHint =
@@ -662,7 +736,16 @@ export class AIModelService {
       | 'audience-review'
       | 'episode-review'
       | 'episode-modify',
+    creationMode?: string,
   ): string {
+    // 三模式隔离（2026-11-29）：story/mood 读外置指令；节名经 REVIEW_THINKING_SECTIONS 显式映射
+    // （mode='review'/'modify' 是剧本审阅/修改，节名是 'script-review'/'script-modify'——
+    //   直接拿 mode 当节名会查找落空 ⇒ 回落付费短剧硬编码）；其余模式走下方硬编码原文
+    const external = this.promptLoader.getModeThinkingGuide(
+      creationMode,
+      REVIEW_THINKING_SECTIONS[mode],
+    );
+    if (external) return external;
     if (mode === 'episode-modify') {
       return [
         '',
@@ -1003,6 +1086,226 @@ export class AIModelService {
   }
 
   /**
+   * AI 改写单条提示词（Step3 剧本分解卡片的「AI改写」按钮）：
+   * 按用户改写要求 + 分解同源上下文（剧本/故事背景/角色关系/资产设定/同资产其他提示词）
+   * 改写一条提示词，返回改写后的提示词正文（纯文本，非 JSON）
+   */
+  async rewritePrompt(
+    modelId: string,
+    options: {
+      kind: 'avatar' | 'fullbody' | 'voice' | 'scene' | 'prop' | 'global' | 'portrait' | 'firstFrame' | 'lastFrame' | 'firstLastFrameVideo' | 'shot';
+      prompt?: string;
+      requirement: string;
+      context?: {
+        assetName?: string;
+        assetDescription?: string;
+        assetGender?: string;
+        assetAge?: string;
+        assetMeta?: string;
+        script?: string;
+        era?: Record<string, any>;
+        relationships?: Array<Record<string, any>>;
+        siblingPrompts?: Record<string, string>;
+      };
+      styleGuide?: string;
+      /** 画风素材要求（对应素材 md 正向，按 kind 映射）：注入改写系统提示词，改写结果须保留画风要点 */
+      styleAsset?: string;
+      /** 创作模式（drama/story/mood，缺省 drama）：分镜与首尾帧四类字段的改写契约随模式分化，
+       *  story/mood 读各自 directives/REWRITE_RULES.md；资产类字段三模式相同，不看这个值 */
+      creationMode?: string;
+    },
+  ): Promise<string> {
+    const template = this.promptLoader.loadPromptTemplate(
+      modelId,
+      'drama/asset-prompt-rewrite',
+    );
+
+    const kindLabels: Record<string, string> = {
+      avatar: '头像提示词（avatarPrompt）',
+      fullbody: '全身提示词（imagePrompt）',
+      voice: '音色提示词（voicePrompt）',
+      scene: '场景图提示词（imagePrompt）',
+      prop: '道具图提示词（imagePrompt）',
+      global: '故事全局提示词（globalPrompt）',
+      portrait: '形象照提示词（portraits prompt）',
+      firstFrame: '首帧提示词（firstFramePrompt）',
+      lastFrame: '尾帧提示词（lastFramePrompt）',
+      firstLastFrameVideo: '首尾帧视频提示词（firstLastFrameVideoPrompt）',
+      shot: '分镜提示词（shot prompt）',
+    };
+    // 各字段类型的提示词契约（与剧本分解 SCRIPT_PARSING / 资产提示词修改 ASSET_PROMPT_MODIFY 同源口径）
+    const kindRules: Record<string, string> = {
+      avatar:
+        '- 人类角色：以「年代+年龄+国别+性别」开头（如"上世纪90年代28岁中国女性，…"），第一眼能明确识别男女；只写稳定的面部特征：脸型轮廓、眼睛（形状/大小/眼距/眼尾）、鼻子（鼻梁/鼻翼/鼻头）、嘴唇（薄厚/唇形/嘴角）、眉毛、发型发色、肤色、特殊标记（疤痕/痣/酒窝/雀斑）\n' +
+        '- 非人类角色：以「种族/物种+头部特写」开头（如"上古赤红巨龙头部特写"），写头部形态、眼睛（位置/数量/形状/颜色）、口鼻/喙/獠牙/触须、角/耳/鳍等附属结构、表皮质感（鳞片/皮毛/金属等）\n' +
+        '- 严禁：表情、情绪、神态（微笑/冷峻/忧郁等）；临时状态（头发凌乱/汗湿/沾血等）；场景背景；服装衣领（头像只有脖颈以上）\n' +
+        '- 该角色的面部特征组合必须独一无二，与其他角色明显可区分',
+      fullbody:
+        '- 人类角色：以「年代+年龄+国别+性别」开头；只写身材体型、身高体态、穿着服装、鞋履状态（允许赤脚）\n' +
+        '- 非人类角色：以「种族/物种+体型量级」开头（如"三米高独眼魔兽，…"），写完整种族形态+身体结构+外观细节，并写明头部的存在形式（如"头部生有独角"——只写结构，不写五官细节）\n' +
+        '- 人类角色严禁任何头部描述（发型/发色/面部特征——头部以头像为准）；严禁场景背景环境描述；严禁表情情绪神态；严禁剧情临时状态与动作（袖口挽起/衣角沾血/汗湿等）\n' +
+        '- 人物为标准站立姿势、纯白背景、中性无情绪',
+      voice:
+        '- 人类角色：官方音色描述格式——「年龄段+性别（含具体年龄，如28岁的中青年女声），嗓音特质词1，特质词2，特质词3」（如"28岁的中青年女声，嗓音硬朗有力，带着疲惫沙哑感"）；只描述静态声线（音色/质感/年龄感/气场）\n' +
+        '- 口音以剧本明文约定为准：剧本明确约定方言/口音的必须包含该方言；未约定的固定为「标准普通话」，只写这一种\n' +
+        '- 严禁出现「语气」「XX时」「贴合台词」等条件性或演绎性描述\n' +
+        '- 非人类角色：严禁硬套人类性别声线词（男声/女声/中青年男性），必须按其发声方式与物种特质描述独特音色（如龙吟/虫鸣/电子合成音/缥缈气音）；从不发声的写「无声存在，依靠动作与表情传达情绪」',
+      scene:
+        '- 开头必须包含「国别+年代+地理位置/地域特征」（如"中国上世纪80年代西北农村，…"），并按故事背景的年代与地理推断建筑风格与环境特征\n' +
+        '- 紧接着写镜头视角锚点（如"高角度三分之四俯拍，镜头斜向下45度俯视整个房间"、"平视中景"），禁止抽象构图术语\n' +
+        '- 只写肉眼可见的静态画面元素：空间、陈设、道具物件、光照、色调、材质纹理；空间布局必须明确（主体陈设的位置关系+前景/中景/背景纵深层次）\n' +
+        '- 灯光写「光源+方向+性质」（如"单一顶光柔光2:1光比"），材质写真实材料与表面处理（清水混凝土/做旧木纹/磨砂玻璃）\n' +
+        '- 严禁：听觉/嗅觉/触觉描写；抽象氛围/情感词（紧张感/温馨/苍凉等）；任何人物/人影/剪影；动态过程词（渐渐/缓缓/开始）；比喻拟人；画外不可见元素（窗外xx/远处传来/仿佛）\n' +
+        '- 正向表述：写期望状态而非否定堆叠（"空无一人的街道"而非"没有人的街道"）',
+      prop:
+        '- 只描述道具本身：材质、颜色、形状、磨损/新旧程度、标志性细节；年代相关的道具须在开头标明年代与地域特征\n' +
+        '- 产品图公式：「俯拍或三分之四斜侧视角 + 中性灰或纯色台面 + 柔和定向光 + 孤立主体」（如"俯拍产品图，一枚黄铜怀表置于中性灰水泥台面，柔和定向光从左上方45度照射，孤立主体"）\n' +
+        '- 严禁：人物、手部、场景背景、环境描述；简洁纯色背景、产品级打光\n' +
+        '- 材质与磨损状态必须具体（"黄铜表壳氧化发暗，表盖缠枝纹磨损"优于"旧怀表"）',
+      global:
+        '- 故事全局风格定义：贯穿全片所有图像生成的系统级风格基调，写「人物装束基调 + 建筑环境基调 + 整体视觉风格」\n' +
+        '- 示例：现代办公室故事 → "现代写实人物，现代都市装束，现代建筑，精英面孔，写实风格"；古代武侠故事 → "古装人物，传统汉服，古代建筑，水墨风格"\n' +
+        '- 只写全局视觉基调，不写具体角色的长相细节，不写具体某个场景的陈设细节',
+      portrait:
+        '- 开头以「年代+年龄+国别+性别」标明人物身份（如"2026年，22岁中国女性，…"）；年龄跨度变体必须写明目标年龄与该年龄段的外貌变化（如"70岁中国男性，两鬓花白，眼角皱纹明显，背微驼"——形象照以头像为参考图生成，面部老化/年轻化必须靠提示词里的年龄描述驱动）\n' +
+        '- 只写纯着装：服装颜色/材质/款式、鞋履、配饰、发型状态；不得添加剧本与原提示词中没有的着装信息\n' +
+        '- 严禁：剧情动作（摘下帽子/挽起袖口/取下耳环放在桌上）；展示性动作（露出耳后小痣/撩起头发露出额头）；身体标记（痣/疤痕/纹身/胎记——由头像提示词承载，形象照不重复）；情绪/表情/神态（神情憔悴/眼神躲闪）；场景/道具/摆放描述（坐在床边/手里拿着缴费单）\n' +
+        '- 形象照以头像为参考图生成（图生图），面部特征以头像为准，不在提示词中重复五官描述',
+      firstFrame:
+        '- 首帧提示词是纯静态定格画面：严禁动态过程词（渐渐/缓缓/开始）、对白、运镜描述\n' +
+        '- 写镜头能拍到的可见内容：场景环境、人物位置与姿势、表情情绪落点、关键道具状态、光线\n' +
+        '- 结构化标签必须完整保留：`@<role character-id="...">角色名</role>`、`#<scene scene-id="...">场景名</scene>`、`@<portrait character-id="..." portrait-index="N">形象照名</portrait>`、`【道具:名】`——标签文本与属性值（character-id/scene-id/portrait-index）原样保留，不得删除或改动；已有的形象照标注不得丢失\n' +
+        '- 该首帧是该片段的起始画面，与片段简介/分镜内容的起始状态保持一致',
+      lastFrame:
+        '- 尾帧提示词是纯静态定格画面：严禁动态过程词、对白、运镜描述\n' +
+        '- 写镜头能拍到的可见内容：场景环境、人物位置与姿势、表情情绪落点、关键道具状态、光线\n' +
+        '- 结构化标签必须完整保留（同首帧规则），已有的形象照标注不得丢失\n' +
+        '- 尾帧是该片段的结束画面，必须与片段内容的结尾状态一致；下一片段首帧将承接该画面，修改时不得破坏可承接性',
+      firstLastFrameVideo:
+        '- 首尾帧视频提示词描述首帧到尾帧之间的视频过程：动作与运镜，从首帧状态自然演变到尾帧状态\n' +
+        '- **`{}` 之外严禁出现角色姓名与人称代词**——人物一律用视觉特征指代（如「黑发女子」「穿青色长袍的男子」「白发老人」），与首尾帧画面中的人物外观对应\n' +
+        '- 对白以 `{台词}` 格式嵌入且必须是台词原文，禁止新增或改写台词；`{}` 内一个字都不许加标记，发现混入标签必须剥回纯文本\n' +
+        '- 末尾画面约束（无字幕/无水印等）不得丢失；不写秒数分配（时长由系统控制）',
+      shot:
+        '- 结构化标签红线：`@<role character-id="...">角色名</role>`、`#<scene scene-id="...">场景名</scene>`、`@<portrait character-id="..." portrait-index="N">形象照名</portrait>` 标签文本与属性值必须原样保留，不得删除标签、不得改动标签内文字或属性值；已有的 @<portrait> 形象照标注不得丢失，也不得给没有形象照清单的角色编造标注\n' +
+        '- `{台词}` 对白是配音与字幕原文的红线保护区：一个字都不许改、不许增删；`{}` 内禁止出现任何标记（发现混入必须剥回纯文本）；说话者全名必须紧贴 `{对白}`（固定句式「说话者全名 + 短动作 + 说话动词 + {对白}」），`{对白}` 之前不得出现其他角色名，其余表演描写写在 `{对白}` 之后\n' +
+        '- 单镜只承载一个主体动作 + 一个主要运镜，写清结束帧画面状态；已有的子镜头结构（「镜头N：」「过肩镜头：」「特写：」「主观镜头：」等具名景别标识与「前景：」「后景：」层次）必须原样保留，严禁把子镜头压回一个没有标识的长句，也不要反向补切原本一镜到底的内容\n' +
+        '- 画面描述部分（`{对白}` 之外）严禁人称代词（她/他/它/你/对方/那人/自己等），一律改为角色全名；每个动作都要有明确的人名主语\n' +
+        '- 微表情写到「部位 + 变化方向」（起点→渐变→终点，如「攥紧的拳头从指节发白到一根根松开」），禁止「眼神复杂/神色凝重/表情到位」式套话；含对白的分镜必须写说话者的视线锚点且锚点是台词接收者\n' +
+        '- 末尾画面约束（无字幕/无水印等）不得丢失；时长由分镜元数据管理，禁止在正文中改动秒数',
+    };
+    const kindLabel = kindLabels[options.kind] || options.kind;
+    // 三模式隔离（2026-11-29）：分镜 / 首帧 / 尾帧 / 首尾帧视频四类字段的改写契约含创作口径
+    // （视线落点、表演密度、首尾帧是否必须有人物与表情），随模式分化——story/mood 读各自
+    // directives/REWRITE_RULES.md 的同名节；缺省 / 未知模式、以及资产类字段（头像、全身、
+    // 音色、场景、道具、故事全局、形象照——三模式相同的生图与音色契约）走上方硬编码原文，
+    // 付费短剧路径逐字不变。
+    const modeRewriteRule = this.promptLoader.getModeRewriteRule(
+      options.creationMode,
+      options.kind,
+    );
+    const kindRule =
+      (isModeRewriteKind(options.kind) ? modeRewriteRule : null) ??
+      kindRules[options.kind] ??
+      '';
+    const ctx = options.context || {};
+
+    // 注入文本防模板语法污染：值里的 {{ }} 会参与 renderTemplate 的条件块配对，
+    // 导致大段模板被静默吞掉 → 一律中和为全角括号
+    const safe = (v: unknown): string =>
+      String(v ?? '')
+        .replace(/\{\{/g, '｛｛')
+        .replace(/\}\}/g, '｝｝');
+
+    const originalPrompt = safe((options.prompt || '').trim()) || '（空——请按改写要求直接撰写这条提示词）';
+
+    // 资产设定文本
+    const assetLines: string[] = [];
+    if (ctx.assetName) assetLines.push(`名称：${safe(ctx.assetName)}`);
+    if (ctx.assetGender) assetLines.push(`性别：${safe(ctx.assetGender)}`);
+    if (ctx.assetAge) assetLines.push(`年龄：${safe(ctx.assetAge)}`);
+    if (ctx.assetDescription) assetLines.push(`描述：${safe(ctx.assetDescription)}`);
+    if (ctx.assetMeta) assetLines.push(safe(ctx.assetMeta));
+    const assetText = assetLines.join('\n');
+
+    // 故事背景文本（改写 globalPrompt 本身时不再重复注入 era.globalPrompt）
+    const era = ctx.era || {};
+    const eraLines: string[] = [];
+    for (const key of ['name', 'description', 'year', 'location', 'socialBackground', 'culturalFeatures', 'visualStyle']) {
+      if (era[key]) eraLines.push(`${key}: ${safe(era[key])}`);
+    }
+    if (era.globalPrompt && options.kind !== 'global') {
+      eraLines.push(`globalPrompt: ${safe(era.globalPrompt)}`);
+    }
+    const eraText = eraLines.join('\n');
+
+    // 角色关系文本（只保留与当前角色相关的关系）
+    const assetName = (ctx.assetName || '').trim();
+    const relLines: string[] = [];
+    for (const rel of ctx.relationships || []) {
+      const from = safe(rel?.fromCharacterName || '');
+      const to = safe(rel?.toCharacterName || '');
+      if (assetName && from !== assetName && to !== assetName) continue;
+      const desc = rel?.description ? `：${safe(rel.description)}` : '';
+      relLines.push(`${from} → ${to}（${safe(rel?.relationship || '')}，强度 ${safe(rel?.intensity ?? '')}）${desc}`);
+    }
+    const relationshipsText = relLines.join('\n');
+
+    // 同资产其他提示词（如改全身时参照头像提示词，保证同角色外貌一致）
+    const siblingLines: string[] = [];
+    for (const [key, value] of Object.entries(ctx.siblingPrompts || {})) {
+      if (!value) continue;
+      siblingLines.push(`${kindLabels[key] || key}：${safe(value)}`);
+    }
+    const siblingPromptsText = siblingLines.join('\n');
+
+    const systemPrompt = this.promptLoader.renderTemplate(template, {
+      kindLabel,
+      kindRule,
+      originalPrompt,
+      requirement: safe(options.requirement.trim()),
+      styleGuide: options.styleGuide ? safe(options.styleGuide) : '',
+      styleAsset: options.styleAsset ? safe(options.styleAsset) : '',
+      assetText,
+      eraText,
+      relationshipsText,
+      siblingPromptsText,
+    });
+
+    // 剧本正文放 user 消息（与 review-assets 同构）；超长截头，防止撑爆上下文
+    const scriptText = safe((ctx.script || '').trim()).slice(0, 30000);
+    const userText = scriptText
+      ? `剧本正文：\n${scriptText}`
+      : '（未提供剧本正文，请以上下文信息与原提示词为准）';
+
+    const startTime = Date.now();
+    const taskLabel = `AI改写${kindLabel}`;
+    console.log(`[AIModelService] 使用模型 ${modelId} ${taskLabel}`);
+    try {
+      const content = await this.callTextModel(modelId, systemPrompt, userText, taskLabel);
+      console.log(`[AIModelService] ${taskLabel}完成 model=${modelId}, 总耗时=${Date.now() - startTime}ms`);
+      return this.stripPromptRewriteWrapper(content);
+    } catch (error) {
+      console.error(`[AIModelService] ${taskLabel}失败:`, error);
+      throw error;
+    }
+  }
+
+  /**
+   * 剥离改写结果外层包装（markdown 代码块围栏 / 成对包裹引号），返回纯提示词正文
+   */
+  private stripPromptRewriteWrapper(content: string): string {
+    let text = (content || '').trim();
+    const fence = text.match(/^```[\w-]*\s*\n([\s\S]*?)\n?```$/);
+    if (fence) text = fence[1].trim();
+    // 整体被成对引号包裹且内部无换行时剥离（提示词正文可能合法含引号，仅在整体包裹时剥）
+    if (/^["「『“‘](?![\s\S]*\n)["」』”’]$/.test(text)) {
+      text = text.slice(1, -1).trim();
+    }
+    return text;
+  }
+
+  /**
    * 将角色/场景数组渲染为提示词清单文本（供校验/修改模板使用）
    */
   /**
@@ -1151,7 +1454,10 @@ export class AIModelService {
   ): { systemPrompt: string; userText: string } {
     const template = this.promptLoader.loadPromptTemplate(
       modelId,
-      mode === 'modify' ? 'drama/episode-prompt-modify' : 'drama/episode-prompt-review',
+      resolvePromptType(
+        mode === 'modify' ? 'drama/episode-prompt-modify' : 'drama/episode-prompt-review',
+        options.creationMode,
+      ),
     );
     const systemPrompt = this.promptLoader.renderTemplate(template, {
       episodes: this.buildEpisodePromptListText(options.episodes),
@@ -1468,7 +1774,7 @@ export class AIModelService {
         // （镜内子镜头规则因此在 27 个分镜里 0 命中）。
         // 这里补齐队列路径，让两条路径同源。
         input: {
-          text: `剧本：\n${options.script}\n${this.buildEpisodeThinkingInstruction()}`,
+          text: `剧本：\n${options.script}\n${this.buildEpisodeThinkingInstruction(options.creationMode)}`,
         },
         systemPrompt,
         parameters,
@@ -1499,7 +1805,10 @@ export class AIModelService {
    * 片段生成的深度思考引导（仅流式深度思考端点附加）：
    * 推理模型在思考阶段先逐项自检分镜方案，再输出最终 JSON
    */
-  buildEpisodeThinkingInstruction(): string {
+  buildEpisodeThinkingInstruction(creationMode?: string): string {
+    // 三模式隔离（2026-11-29）：story/mood 读外置指令「episode-generate」节
+    const external = this.promptLoader.getModeThinkingGuide(creationMode, 'episode-generate');
+    if (external) return external;
     return [
       '',
       '【深度思考与自检要求】',
@@ -1659,7 +1968,7 @@ export class AIModelService {
     // 加载模板
     const template = this.promptLoader.loadPromptTemplate(
       modelId,
-      'drama/episode-generation',
+      resolvePromptType('drama/episode-generation', options.creationMode),
     );
 
     // 创作模式叠加层（drama 付费短剧 / story 故事短片 / mood 氛围情绪短片）：
@@ -1671,8 +1980,8 @@ export class AIModelService {
       `[buildEpisodeGenerationPrompt] creationMode=${options.creationMode || '(缺省→drama)'} 叠加层=${episodeModeGuide.length}字`,
     );
 
-    // 剧本类型指引（题材）：不同题材 → 不同分镜（爽点/必备元素/节奏悬念/禁忌）
-    const genreGuide = this.promptLoader.loadGenreGuide(options.genre);
+    // 剧本类型指引（题材）：不同题材 → 不同分镜（2026-11-29 三模式隔离：按模式读预设库）
+    const genreGuide = this.promptLoader.loadGenreGuide(options.genre, options.creationMode);
 
     // 渲染模板
     const rendered = this.promptLoader.renderTemplate(template, {
@@ -1689,13 +1998,14 @@ export class AIModelService {
       styleGuide: options.styleGuide || '',
       // 画幅镜头合同（2026-11-06）：按项目画幅抽对应那一节注入；
       // 缺省画幅 → 空串 → 条件块整体移除（行为退化为改动前）
-      aspectRatioGuide: this.promptLoader.loadAspectRatioGuide(options.aspectRatio),
+      aspectRatioGuide: this.promptLoader.loadAspectRatioGuide(options.aspectRatio, options.creationMode),
     });
 
     // 片段时长规则叠加层：以请求注入的上限为准（15s 或 30s,30s 仅长片段模型如 seedance2.5 支持），
     // 覆盖模板中的默认时长约束
     const durationRule = this.buildEpisodeDurationRule(
       options.maxEpisodeDuration,
+      options.creationMode,
     );
 
     return rendered + durationRule;
@@ -1705,8 +2015,12 @@ export class AIModelService {
    * 片段时长规则后缀（整集生成与单片段按简介重新生成共用）。
    * 以请求注入的上限为准（15s 或 30s），覆盖模板中的默认时长约束。
    */
-  private buildEpisodeDurationRule(maxEpisodeDuration?: number): string {
+  private buildEpisodeDurationRule(maxEpisodeDuration?: number, creationMode?: string): string {
     const maxTotal = maxEpisodeDuration === 30 ? 30 : 15;
+    // 三模式隔离（2026-11-29）：story/mood 的时长规则外置于 directives/EPISODE_DURATION_RULE.md；
+    // 未登记模式走下方硬编码原文（付费短剧路径逐字不变）
+    const external = this.promptLoader.getModeDurationRule(creationMode, maxTotal);
+    if (external) return external;
     const rhythm =
       maxTotal >= 30
         ? '0-6s 建立 / 6-12s 引入 / 12-18s 发展 / 18-24s 高潮 / 24-30s 落点留钩'
@@ -1760,15 +2074,15 @@ export class AIModelService {
 
     const template = this.promptLoader.loadPromptTemplate(
       modelId,
-      'drama/episode-shots-regeneration',
+      resolvePromptType('drama/episode-shots-regeneration', options.creationMode),
     );
 
     const episodeModeGuide = this.promptLoader.loadEpisodeModeOverlay(
       options.creationMode,
     );
 
-    // 剧本类型指引（题材）：与整集生成同源，保证「整集生成」与「单片段重生成」口径一致
-    const genreGuide = this.promptLoader.loadGenreGuide(options.genre);
+    // 剧本类型指引（题材）：与整集生成同源（2026-11-29 三模式隔离：按模式读预设库）
+    const genreGuide = this.promptLoader.loadGenreGuide(options.genre, options.creationMode);
 
     const rendered = this.promptLoader.renderTemplate(template, {
       title: options.title || '',
@@ -1781,7 +2095,8 @@ export class AIModelService {
       // 可选段：空串时 {{#if}} 条件块自动移除（与整集生成同机制）
       styleGuide: options.styleGuide || '',
       // 画幅镜头合同（2026-11-06）：与整集生成同机制——按画幅抽一节注入，缺省则不注入
-      aspectRatioGuide: this.promptLoader.loadAspectRatioGuide(options.aspectRatio),
+      // （2026-11-29 三模式隔离：story/mood 读各自 shared/ASPECT_RATIO_GUIDE）
+      aspectRatioGuide: this.promptLoader.loadAspectRatioGuide(options.aspectRatio, options.creationMode),
       eventBuckets: options.eventBuckets || '',
       anchorPrevious: options.anchorPrevious || '',
       anchorNext: options.anchorNext || '',
@@ -1791,7 +2106,7 @@ export class AIModelService {
       `[buildEpisodeShotsRegenerationPrompt] title=「${options.title || ''}」 清单: 角色${characters?.length ?? 0}/场景${scenes?.length ?? 0}/道具${props?.length ?? 0} 叠加层=${episodeModeGuide.length}字`,
     );
 
-    return rendered + this.buildEpisodeDurationRule(options.maxEpisodeDuration);
+    return rendered + this.buildEpisodeDurationRule(options.maxEpisodeDuration, options.creationMode);
   }
 
   /**
@@ -1828,7 +2143,7 @@ export class AIModelService {
       // 与流式路径同源（2026-11-12）：队列路径此前只有简介、没有自检清单，
       // 两条路径不一致 ⇒ 清单缺项的维度（镜内子镜头）模型根本不会想起。
       input: {
-        text: `片段简介：\n${options.description}\n${this.buildEpisodeThinkingInstruction()}`,
+        text: `片段简介：\n${options.description}\n${this.buildEpisodeThinkingInstruction(options.creationMode)}`,
       },
       systemPrompt,
       parameters,
@@ -1950,7 +2265,7 @@ export class AIModelService {
 
     const template = this.promptLoader.loadPromptTemplate(
       modelId,
-      'drama/episode-synopsis-generation',
+      resolvePromptType('drama/episode-synopsis-generation', options.creationMode),
     );
     const systemPrompt = this.promptLoader.renderTemplate(template, {
       scenes: scenesText,

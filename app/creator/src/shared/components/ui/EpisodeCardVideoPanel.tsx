@@ -219,7 +219,7 @@ export const EpisodeCardVideoPanel: React.FC<EpisodeCardVideoPanelProps> = ({
   // 对白时长体检(2026-11-15)：分镜 duration 是 LLM 给的，可能装不下台词
   // ⇒ 成片念经（加速念白）。口径与《导演核心协议》「对白容量口径」同源(5 字/秒 + 每镜 1 秒)。
   const characters = useWorkflowStore((s) => s.characters);
-  // 创作模式：episode 级对白容量上限按模式取（付费短剧 60 / 故事短片 50），与后端提示词同源
+  // 创作模式：episode 级对白容量上限按模式取（三模式统一为物理上限 60），与后端各模式的提示词同源
   const creationMode = useWorkflowStore((s) => s.creationMode);
   const overDialogueShots = useMemo(() => {
     const checks = checkShotDialogueTiming(

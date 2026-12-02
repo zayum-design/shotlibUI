@@ -13,6 +13,7 @@ import { DevelopmentDirectionModal } from './DevelopmentDirectionModal';
 import type { SimplifiedPanel } from './EpisodeSidebarSteps';
 import { message } from '../../../../../shared/utils/message';
 import { useDevelopmentDirections, type DevelopmentCategory, type DevelopmentDirection } from '../hooks/useDevelopmentDirections';
+import { getCreationModeMeta } from '../utils/creationModes';
 import { useAgentTypes } from '../hooks/useAgentTypes';
 import { WorkflowStep } from './WorkflowContainer';
 import { EpisodeGenerate } from './steps/EpisodeGenerate';
@@ -55,6 +56,7 @@ const SimplifiedEpisodeFlowInner: React.FC<SimplifiedEpisodeFlowProps> = ({
     setIsEnding,
     agentType,
     artStyle,
+    creationMode,
     resetAfterStep1,
     activeCharacterIds,
     activeSceneIds,
@@ -63,7 +65,8 @@ const SimplifiedEpisodeFlowInner: React.FC<SimplifiedEpisodeFlowProps> = ({
   // 简化模式：用是否已解析出活跃角色或场景来判断
   const isParsed = (activeCharacterIds?.length ?? 0) > 0 || (activeSceneIds?.length ?? 0) > 0;
 
-  const { categories: directionCategories, isLoading: loadingDirections } = useDevelopmentDirections();
+  // 2026-11-29 三模式隔离：发展方向预设按创作模式加载
+  const { categories: directionCategories, isLoading: loadingDirections } = useDevelopmentDirections(creationMode);
   const [directionModalOpen, setDirectionModalOpen] = useState(false);
   const { agentTypes } = useAgentTypes();
 
@@ -225,7 +228,7 @@ const SimplifiedEpisodeFlowInner: React.FC<SimplifiedEpisodeFlowProps> = ({
               <TextArea
                 value={topic}
                 onChange={(e) => setTopic(e.target.value)}
-                placeholder="例如：上一集结尾的悬念揭晓，主角面临新的挑战..."
+                placeholder={getCreationModeMeta(creationMode).inheritedPlaceholder}
                 autoSize={{ minRows: 3, maxRows: 6 }}
                 className="bg-bg-tertiary border-border rounded-lg max-md:text-base"
               />

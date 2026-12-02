@@ -7,7 +7,7 @@ import { Modal } from 'antd';
 import type { StoreApi } from 'zustand';
 import * as workflowApi from '../api/workflowApi';
 import { checkMinimaxH3IrCacheBatchApi } from '../api/episodeApi';
-import { getCurrentProjectAspectRatio, saveWorkflowStateToLocal, filterCharacterPortraitsByEpisode } from '../utils/workflowUtils';
+import { getCurrentProjectAspectRatio, saveWorkflowStateToLocal, filterCharacterPortraitsByEpisode, resolveSegmentVideoUrl } from '../utils/workflowUtils';
 import { buildUrl } from '@/shared/config/api';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { supportsFirstFrameVideo, supportsLastFrameVideo } from '@/shared/utils/videoModelCapability';
@@ -38,13 +38,12 @@ type SetFn = StoreApi<WorkflowState>['setState'];
 type GetFn = StoreApi<WorkflowState>['getState'];
 
 /**
- * step1 视觉风格提示词（子风格 hint + 画风 hint）：
- * 提交视频/首末帧生成时追加到提示词尾部，统一全片画面基调（与场景图 buildSceneFullPrompt 同思路）。
- * 皆空时下游 withVisualStyleSuffix 原样返回，instant 页面/旧项目零影响。
+ * 视频画风描述（2026-11-27 架构）：独立的第③层——只在生成视频时提交（图片生成不用）。
+ * 默认值来自该画风 art-styles/<id>/video.md 正向节（选画风时经 refreshArtStyleVideoPrompt 加载），
+ * 三层可编辑架构中属项目级可编辑字段。为空时下游 withVisualStyleSuffix 原样返回。
  */
 const getVisualStyleHints = (get: GetFn): Array<string | undefined> => [
-  get().subStyleHint || undefined,
-  get().artStylePromptHint || undefined,
+  get().artStyleVideoPrompt || undefined,
 ];
 
 // ===== 视频生成模拟进度计时器 =====
@@ -388,7 +387,7 @@ export interface VideoSubmitDeps {
   styleHints: Array<string | undefined>;
   /** 项目片段时长上限（15/30 秒）——视频时长口径统一为「分镜时长之和」后按它夹一次 */
   episodeMaxDuration?: number;
-  /** 创作模式（项目级）：决定 episode 级对白容量上限（付费短剧 60 / 故事短片 50） */
+  /** 创作模式（项目级）：episode 级对白容量上限按模式取（2026-11-29 三模式统一为物理上限 60，见 utils/dialogueTiming.ts） */
   creationMode?: string;
 }
 
@@ -442,8 +441,15 @@ export function prepareVideoSubmitDeps(
     const { characters: allChars } = get();
     effectiveAssetIdMap = new Map<string, string>();
     for (const char of allChars) {
-      // 合规 dialog 只审头像（形象照/多视图已去除人脸、不送审），仅头像进映射
-      for (const img of (char.avatarImages || [])) {
+      // 2026-11-27 合规口径升级：每角色只审 1 张形象照（取消头像送审），
+      // fallback map 并入三类图中「已有合规结果」的项——形象照/多视图是新送审主体
+      // 必须并入（否则批量生成白审），头像保留存量利用（历史已入库的照常替换）
+      const allImages = [
+        ...(char.avatarImages || []),
+        ...(char.multiViewImages || []),
+        ...(char.fullBodyImages || []),
+      ];
+      for (const img of allImages) {
         const imgData = img.assetId ? projectSyncApi.getCachedImageData(img.assetId) : undefined;
         const compliance = imgData ? readAnyCompliance(imgData) : undefined;
         if (compliance?.assetId && img.imageUrl && !effectiveAssetIdMap.has(img.imageUrl)) {
@@ -493,9 +499,14 @@ export function prepareVideoSubmitDeps(
     // 传公网 URL 即可——官方延长示例即用公网 URL；asset:// 仅真人人像(LivenessFace)素材强制，
     // AIGC 组视频资产用作 reference_video 会被火山判为 internal error（实测 500），不再使用。
     // 首帧参考（first_frame）方式不提交上一视频，derivativePrevVideoUrl 传空串，尾帧由请求构建侧作图1收集
-    const derivativePrevVideoUrl = isDerivativeVideoRefMode(episode)
-      ? (getPrevVisibleEpisode(get().episodes, episodeId)?.generatedVideoUrl || '')
-      : '';
+    // 2026-12-01:改走 resolveSegmentVideoUrl —— 片段重出期间 generatedVideoUrl 会被清空,
+    // 视频只在 generatedVideos 历史里;旧口径只读 generatedVideoUrl ⇒ 视频 URL 为空 ⇒
+    // 提交给 ComfyUI 的工作流 ref_videos 槽位空,同时 derivativeGuidance 仍注入 <Video 1>
+    // 造成 IR 幻觉引用报错(两个现象同源)。
+    const prevEpisode = isDerivativeVideoRefMode(episode)
+      ? getPrevVisibleEpisode(get().episodes, episodeId)
+      : undefined;
+    const derivativePrevVideoUrl = prevEpisode ? resolveSegmentVideoUrl(prevEpisode) : '';
     return buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, finalAssetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl, get().currentEpisodeNumber ?? 1, getVisualStyleHints(get), false, undefined, irOptions);
   };
 
@@ -512,7 +523,7 @@ export function prepareVideoSubmitDeps(
     assetIdMap,
     styleHints: getVisualStyleHints(get),
     episodeMaxDuration: get().episodeMaxDuration || 15,
-    // 创作模式：episode 级对白容量上限按模式取（付费短剧 60 / 故事短片 50）
+    // 创作模式：episode 级对白容量上限按模式取（三模式统一为物理上限 60）
     creationMode: get().creationMode,
   };
 }
@@ -529,6 +540,7 @@ export interface EpisodeVideoSubmitPlan {
     firstFrameUrl?: string;
     lastFrameUrl?: string;
     referenceImageUrls?: string[];
+    referenceAudioUrls?: string[];
   };
 }
 
@@ -785,7 +797,7 @@ export function buildEpisodeVideoSubmitRequest(
       console.warn(`[buildEpisodeVideoSubmitRequest] ${timingWarning}`);
     }
     // 片段级：整个片段的对白装不装得进一个 15 秒片段（超了 ⇒ 这一拍需要拆成几个片段）
-    // 阈值按创作模式取（付费短剧 60 / 故事短片 50），与后端提示词同源
+    // 阈值按创作模式取（三模式统一为物理上限 60），与后端各模式的提示词同源
     const capacityWarning = formatEpisodeCapacityWarning(
       checkEpisodeDialogueCapacity(
         episode.shots || [],
@@ -916,7 +928,12 @@ export function buildEpisodeVideoSubmitRequest(
       // 紧贴镜头内容；全能参考不支持 first_frame 角色与参考图混用。
       // 「向后延续」为官方文档要求的时间延长任务关键词（文档：提示词需表达向前/向后延长、延续、续写意图）。
       // 首帧参考方式无视频1，不注入该引导语（首帧引导由 buildUniversalReferenceRequest 的图1机制承担）
-      const derivativeGuidance = isDerivativeVideoRefMode(episode) ? '向后延续<Video 1>，画面无缝延续，' : '';
+      // 2026-12-01:必须真的挂上了视频 URL 才注入 —— 上一片段视频未生成/历史里也没有时,
+      // referenceVideos 为空,若仍写 <Video 1> 则 IR 输入含悬空引用(skill 报「幻觉引用(未附视频)」),
+      // 提交给 ComfyUI 的工作流也根本没有视频可点名。
+      const derivativeGuidance = isDerivativeVideoRefMode(episode) && refData.referenceVideos.length > 0
+        ? '向后延续<Video 1>，画面无缝延续，'
+        : '';
       const finalPrompt = withDerivativeGuidance(refData.processedPrompt, derivativeGuidance);
       console.log('[buildEpisodeVideoSubmitRequest] referenceImageUrls after replace:', referenceImageUrls);
       console.log('[buildEpisodeVideoSubmitRequest] derivativeGuidance:', derivativeGuidance || '(none)');
@@ -943,10 +960,12 @@ export function buildEpisodeVideoSubmitRequest(
           true, VIDEO_GENERATION_API_TIMEOUT,
         ),
         // prewarm 保持基础态(不含 derivativeFirstFrames,与 IR 输入口径一致,预热结果提交时直接命中);
-        // 与真实提交「基础部分字节级一致」
+        // 与真实提交「基础部分字节级一致」——参考音频也必须带(后端 IR 缓存签名含音频 URL,
+        // 漏带会让预热产物在提交时判 stale、同步重跑一轮 5 分钟 IR)。
         prewarm: {
           videoPrompt: finalPrompt, model: refData.referenceModel,
           duration: refData.totalDuration, ratio, referenceImageUrls,
+          referenceAudioUrls: refData.referenceAudios.length > 0 ? refData.referenceAudios : undefined,
         },
       };
     }
@@ -1336,12 +1355,18 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
       const needsCompliance = complianceHelpers?.isComplianceRequired(currentModelConfig) ?? false;
 
       // 构建统一的 assetIdMap：imageUrl → 厂商合规 assetId（从 image_asset.data 缓存读取）。
-      // 仅含角色头像——合规 dialog 只审头像（形象照/多视图已去除人脸、不送审），
-      // 故形象照/多视图不加入此 map，保持原始 URL 提交；场景图由 resolveSceneImageUrl 单独解析
+      // 2026-11-27 合规口径升级：每角色只审 1 张形象照（取消头像送审），并入三类图中
+      // 「已有合规结果」的项（形象照/多视图必须进 map，否则预览与批量生成保持原始 URL 提交）；
+      // 场景图由 resolveSceneImageUrl 单独解析
       const assetIdMap = new Map<string, string>();
       if (needsCompliance) {
         for (const char of characters) {
-          for (const img of (char.avatarImages || [])) {
+          const allImages = [
+            ...(char.avatarImages || []),
+            ...(char.multiViewImages || []),
+            ...(char.fullBodyImages || []),
+          ];
+          for (const img of allImages) {
             const imgData = img.assetId ? projectSyncApi.getCachedImageData(img.assetId) : undefined;
             const compliance = imgData ? readAnyCompliance(imgData) : undefined;
             if (compliance?.assetId && img.imageUrl && !assetIdMap.has(img.imageUrl)) {
@@ -1416,9 +1441,11 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         // 传公网 URL 即可——官方延长示例即用公网 URL；asset:// 仅真人人像(LivenessFace)素材强制，
         // AIGC 组视频资产用作 reference_video 会被火山判为 internal error（实测 500），不再使用。
         // 首帧参考（first_frame）方式不提交上一视频，尾帧由 buildUniversalReferenceRequest 作图1收集
-        const derivativePrevVideoUrl = isDerivativeVideoRefMode(episode)
-          ? (getPrevVisibleEpisode(episodes, episodeId)?.generatedVideoUrl || '')
-          : '';
+        // 2026-12-01:与真实提交路径同口径,改走 resolveSegmentVideoUrl 覆盖 generatedVideos 历史
+        const prevEpisode = isDerivativeVideoRefMode(episode)
+          ? getPrevVisibleEpisode(episodes, episodeId)
+          : undefined;
+        const derivativePrevVideoUrl = prevEpisode ? resolveSegmentVideoUrl(prevEpisode) : '';
         const refData = buildUniversalReferenceRequest(episode, episodeCharacters, scenes, videoModels, getVideoPromptFormatter, assetIdMap, characters, get().episodeMaxDuration || 15, get().props, derivativePrevVideoUrl, get().currentEpisodeNumber ?? 1, getVisualStyleHints(get), false, undefined,
           // 「首帧进 IR」：与**真实提交路径**同一口径(片段级 episode.irIncludeFirstFrame,
           // 见 EpisodeShotListSection 传给 submitFn 的 irOptions)。
@@ -1432,7 +1459,10 @@ export function createEpisodeVideoSlice(set: SetFn, get: GetFn): EpisodeVideoSli
         } else {
           // 衍生片段（参考视频=视频延长方式）：首帧引导语（延续视频1=上一片段视频）仅该方式注入；
           // 首帧参考方式无视频1，由 buildUniversalReferenceRequest 的图1首帧机制引导
-          const derivativeGuidance = isDerivativeVideoRefMode(episode) ? '向后延续<Video 1>，画面无缝延续，' : '';
+          // 2026-12-01:与真实提交路径同口径,没有视频 URL 时不注入 <Video 1> 悬空引用
+          const derivativeGuidance = isDerivativeVideoRefMode(episode) && refData.referenceVideos.length > 0
+            ? '向后延续<Video 1>，画面无缝延续，'
+            : '';
           const refResolution = resolveEffectiveVideoResolution(
             episode.videoResolution,
             videoModels.find((m: any) => m.id === refData.referenceModel),

@@ -364,6 +364,8 @@ export class EpisodesService {
         idea: body.idea,
         characters: body.characters as any,
         scenes: body.scenes as any,
+        // 创作模式（2026-11-29 三模式隔离）：story/mood 渲染各自模式的简介模板，缺省 drama
+        creationMode: body.creationMode,
       },
     );
     return { success: true, data: { synopsis } };

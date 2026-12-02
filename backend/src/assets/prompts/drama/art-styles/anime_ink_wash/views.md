@@ -1,0 +1,6 @@
+<!-- 由 backend/scripts/gen-art-style-prompts.js 自动生成（渲染态：anime2d）；人工精修后请勿重跑该脚本覆盖 -->
+## 正向
+国风水墨动画风格，雾山五行/大鱼海棠式泼墨写意，毛笔笔触线条，青绿设色，东方武侠气韵，2D动漫赛璐璐平涂上色，清晰线条描边，色块化明暗
+
+## 负向
+photorealistic, realistic photo, 3d render, 真实毛孔照片质感, 厚重写实笔触

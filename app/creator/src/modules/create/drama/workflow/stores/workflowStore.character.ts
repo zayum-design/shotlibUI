@@ -8,12 +8,15 @@ import {
 } from '../api/characterApi';
 import { saveWorkflowStateToLocal, syncEpisodePromptImages, withStyleGlobalPrompt } from '../utils/workflowUtils';
 import { resolvePurposeImageModel } from '../utils/imageModelSelection';
+import { characterSheetLayoutRequest, sheetAssetIdFromResponse } from '../utils/characterSheet';
 import { MAX_PORTRAITS_PER_CHARACTER } from '@/shared/types/index';
 import { isPortraitOfEpisode } from '../utils/portraitSlots';
 import { userStorage } from '@/shared/utils/userScopedStorage';
+import { pushCharacterImageHistory } from '@/shared/utils/characterImageHistory';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { shouldPreview, triggerPreview, persistWorkflowState } from './workflowStore';
+import { useWorkflowStore } from './workflowStore';
 import type { WorkflowState } from './workflowStore';
 import { message } from '../../../../../shared/utils/message';
 
@@ -54,7 +57,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
       // avatarPrompt 保持角色专属描述不变，风格只落在 globalPrompt 层。
       const avatarPromptWithStyle = character.avatarPrompt;
       // globalPrompt 单点：doGenerate 与 triggerPreview 共用（含风格 hint 并入）
-      const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
+      const filteredGlobalPrompt = era?.globalPrompt;
 
       // 年龄阶段拆分角色（如「林小满-童年」）：以同名家族中剧本首次出场阶段角色的头像为参考图，
       // 保证跨年龄段面部特征延续（各阶段 avatarPrompt 独立，但五官轮廓须一致）
@@ -111,11 +114,11 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             referenceAvatarUrl,
             character.avatarImages?.[character.currentAvatarIndex || 0]?.assetId,
             // 画风提示词（纯风格词）：后端拼进头像提示词，此前随 globalPrompt 被丢弃 → 出图与画风无关
-            get().artStylePromptHint || undefined,
+            undefined,
             // 交付分辨率档位：厂商按能力声明出 4K，不支持的自动降级
             get().imageResolutionTier,
             // 画风素材子分类系统提示词（头像段：画风相关的头饰/耳饰/帽冠）
-            get().artStyleSystemPrompts?.avatar || undefined,
+            undefined,
           );
 
           if (!response.success) {
@@ -165,6 +168,18 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           }
 
           if (avatarUrlList.length > 0) {
+            // 旧头像入生成历史：头像重生成走覆盖写（后端同名覆盖旧文件）⇒ 复制快照，
+            // 否则历史条目会因文件被覆盖而显示成新图。
+            // 生成含长时间轮询，取最新角色数据（生成期间头像可能已被上传/素材替换）
+            const staleCharacter = get().characters.find((c) => c.id === characterId);
+            pushCharacterImageHistory(
+              useWorkflowStore,
+              characterId,
+              'avatar',
+              staleCharacter?.avatarImages?.[staleCharacter.currentAvatarIndex || 0],
+              { copyWhenOverwritten: true },
+            );
+
             // 将 URL 列表转换为 CharacterImage 数组，同时保存资产 ID
             const avatarImages = avatarUrlList.map((url, index) => ({
               assetId: avatarAssetIdList[index] || '',
@@ -256,7 +271,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           {
             endpoint: `/api/creator/character/${characterId}/avatar`,
             // 预览 body 复用 build（与 generateAvatarApi 真实提交一致，仅 preview=true）
-            body: buildGenerateAvatarRequestBody(avatarPromptWithStyle, effectiveModel, filteredGlobalPrompt, true, true, 0, referenceAvatarUrl, character.avatarImages?.[character.currentAvatarIndex || 0]?.assetId, get().artStylePromptHint || undefined, get().imageResolutionTier, get().artStyleSystemPrompts?.avatar || undefined),
+            body: buildGenerateAvatarRequestBody(avatarPromptWithStyle, effectiveModel, filteredGlobalPrompt, true, true, 0, referenceAvatarUrl, character.avatarImages?.[character.currentAvatarIndex || 0]?.assetId, undefined, get().imageResolutionTier, undefined),
           },
           doGenerate
         );
@@ -319,7 +334,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           variantPrompt,
           effectiveModel,
           // 年龄变体头像同样并入风格 hint（原实现连 era globalPrompt 都未传，此处补齐全片基调）
-          withStyleGlobalPrompt(undefined, [get().subStyleHint, get().artStylePromptHint]),
+          undefined,
           undefined,
           undefined,
           true,
@@ -327,11 +342,11 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           baseAvatarUrl,
           undefined,
           // 画风提示词（纯风格词）：年龄变体头像同样需要，否则与主头像画风不一致
-          get().artStylePromptHint || undefined,
+          undefined,
           // 交付分辨率档位（与主头像同档）
           get().imageResolutionTier,
           // 画风素材子分类系统提示词（头像段）：与主头像同一份，保证同一角色两种画风
-          get().artStyleSystemPrompts?.avatar || undefined,
+          undefined,
         );
 
         if (!response.success) {
@@ -413,7 +428,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
       // 角色简介会污染多视图的生成效果（多视图要求纯白背景、人物站姿）
       const imagePrompt = character.imagePrompt || '';
       // globalPrompt 单点：doGenerate 与 triggerPreview 共用（含风格 hint 并入）
-      const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
+      const filteredGlobalPrompt = era?.globalPrompt;
 
       // 全身照/多视图 = 图生图编辑口径：以头像为参考图保证人物一致性
       const effectiveModel = resolvePurposeImageModel(
@@ -424,6 +439,10 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
         character.model,
         imageModel,
       );
+
+      // 角色设定图版式（2026-11-27）：后端开关（env CHARACTER_SHEET_REF）开启时请求新版式；
+      // 后端无参考头像时自动回退经典版式并以响应回传实际版式（以此为准打标记）
+      const sheetLayoutRequest = characterSheetLayoutRequest();
 
       const doGenerate = async () => {
         set((state) => ({
@@ -450,11 +469,13 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
 				// 角色三视图属于项目级资产（episode_number=0），跨集统一
 				0,
             // 画风提示词（纯风格词）：后端拼进三视图提示词，此前随 globalPrompt 被丢弃
-            get().artStylePromptHint || undefined,
+            undefined,
             // 画风素材子分类系统提示词（形象照多视图段：年代服饰/鞋履/手上饰物）
-            get().artStyleSystemPrompts?.portrait || undefined,
+            undefined,
             // 交付分辨率档位（2k/4k）：多视图与头像/形象照同一档位
             get().imageResolutionTier,
+            // 角色设定图版式（avatar_expressions）
+            sheetLayoutRequest,
           );
 
           console.log(`[generateCharacterViews] API响应:`, response);
@@ -472,6 +493,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           const jobData = response.data as any;
           let fullBodyUrlList: string[] = [];
           let fullBodyAssetIdList: string[] = [];
+          let producedSheetLayout: string | undefined;
 
           if (jobData?.jobId) {
             const jobId = jobData.jobId;
@@ -498,25 +520,39 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
 
             fullBodyUrlList = (pollResult.data?.fullBodyUrls || []).filter((url) => !!url);
             fullBodyAssetIdList = pollResult.data?.fullBodyAssetIds || [];
+            producedSheetLayout = pollResult.data?.sheetLayout;
           } else {
             // 同步模式回退
             const syncData = (response.data as any) || {};
             fullBodyUrlList = (syncData.fullBodyUrls || []).filter((url: any) => !!url);
             fullBodyAssetIdList = syncData.fullBodyAssetIds || [];
+            producedSheetLayout = syncData.sheetLayout;
           }
 
           if (fullBodyUrlList.length > 0) {
+            // 旧多视图入生成历史：views 生成新建资产（不覆盖旧文件）⇒ 直接引用旧 assetId；
+            // 兼容旧数据多张（现仅 1 张），逐张去重入历史
+            const staleCharacter = get().characters.find((c) => c.id === characterId);
+            for (const oldView of staleCharacter?.multiViewImages || []) {
+              pushCharacterImageHistory(useWorkflowStore, characterId, 'views', oldView);
+            }
+
             set((state) => ({
               characters: state.characters.map((c) => {
                 if (c.id !== characterId) return c;
                 const existingMultiViews = c.multiViewImages || [];
-                const newMultiView = fullBodyUrlList.map((url, index) => ({
-                  assetId: fullBodyAssetIdList[index] || '',
-                  imageUrl: url,
-                  isGenerating: false,
-                  name: '人物多视图',
-                  isPortrait: false, // 标记为多视图，不是形象照
-                }));
+                const newMultiView = fullBodyUrlList.map((url, index) => {
+                  // 设定图标记以**响应回传的实际版式**为准（后端回退经典版式时不标记）
+                  const sheetAssetId = sheetAssetIdFromResponse(producedSheetLayout, fullBodyAssetIdList[index]);
+                  return {
+                    assetId: fullBodyAssetIdList[index] || '',
+                    imageUrl: url,
+                    isGenerating: false,
+                    name: '人物多视图',
+                    isPortrait: false, // 标记为多视图，不是形象照
+                    ...(sheetAssetId ? { sheetAssetId } : {}),
+                  };
+                });
                 // 合规状态由 image_asset.data 缓存提供，不再保留 isCompliant
                 return {
                   ...c,
@@ -556,7 +592,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           {
             endpoint: `/api/creator/character/${characterId}/views`,
             // 预览 body 复用 build（与 generateCharacterViewsApi 真实提交一致，仅 preview=true）
-            body: buildGenerateCharacterViewsRequestBody(model || imageModel, referenceAvatarUrl, filteredGlobalPrompt, imagePrompt, '16:9', true, true, 0, get().artStylePromptHint || undefined, get().artStyleSystemPrompts?.portrait || undefined, get().imageResolutionTier),
+            body: buildGenerateCharacterViewsRequestBody(model || imageModel, referenceAvatarUrl, filteredGlobalPrompt, imagePrompt, '16:9', true, true, 0, undefined, undefined, get().imageResolutionTier, sheetLayoutRequest),
           },
           doGenerate
         );
@@ -587,10 +623,17 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
         console.log(`[regenerateFullBody] 模型 ${preferredModel} 不支持参考图,自动切换到 ${effectiveImageModel}`);
       }
 
-      const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
+      const filteredGlobalPrompt = era?.globalPrompt;
       // args 单点：doGenerate 与 triggerPreview 共用（多视图/形象照均固定 16:9）
       const aspectRatio = '16:9';
       const currentEpisodeNumber = get().currentEpisodeNumber ?? 1;
+
+      // 角色设定图版式（2026-11-27）：重新生成新版式设定图需要参考头像复现左栏大头像；
+      // 不传头像或后端无参考 ⇒ 回退经典版式，响应回传实际版式
+      const sheetLayoutRequest = characterSheetLayoutRequest();
+      const sheetRefAvatarUrl = sheetLayoutRequest
+        ? character.avatarImages?.[character.currentAvatarIndex || 0]?.imageUrl
+        : undefined;
 
       const doGenerate = async () => {
         set((state) => ({
@@ -617,13 +660,16 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             isMultiView ? 0 : currentEpisodeNumber,
             isMultiView ? character.multiViewImages?.[index]?.assetId : character.fullBodyImages?.[index]?.assetId,
             // 画风锚（2026-11-21 复审 M2）：漏传 ⇒ 动漫项目重生成出真人写实图
-            get().artStylePromptHint || undefined,
+            undefined,
             // 用户描述：漏传 ⇒ 重生成只剩模板+globalPrompt，角色外观全丢
             character.imagePrompt || character.description || undefined,
             // 画风素材子分类系统提示词（形象照多视图段）
-            get().artStyleSystemPrompts?.portrait || undefined,
+            undefined,
             // 交付分辨率档位（2k/4k）：重生成全身照与首次生成同档
             get().imageResolutionTier,
+            // 设定图版式 + 参考头像（左栏头像复现来源）
+            sheetRefAvatarUrl,
+            sheetLayoutRequest,
           );
 
           if (!response.success) {
@@ -640,6 +686,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           const jobData = response.data as any;
           let imageUrl: string | undefined;
           let imageAssetId: string | undefined;
+          let producedSheetLayout: string | undefined;
 
           if (jobData?.jobId) {
             const jobId = jobData.jobId;
@@ -667,21 +714,43 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
 
             imageUrl = pollResult.data?.imageUrl;
             imageAssetId = pollResult.data?.imageAssetId;
+            producedSheetLayout = pollResult.data?.sheetLayout;
           } else {
             // 同步模式回退
             const syncData = (response.data as any) || {};
             imageUrl = syncData.imageUrl;
             imageAssetId = syncData.imageAssetId;
+            producedSheetLayout = syncData.sheetLayout;
           }
 
           if (imageUrl) {
+            // 旧槽位图入生成历史：regenerateView 传旧 assetId 走覆盖写 ⇒ 复制快照；
+            // 形象照条目记录来源槽位下标（恢复时优先原位替换）
+            const staleCharacter = get().characters.find((c) => c.id === characterId);
+            const oldSlotImage = isMultiView
+              ? staleCharacter?.multiViewImages?.[index]
+              : staleCharacter?.fullBodyImages?.[index];
+            pushCharacterImageHistory(
+              useWorkflowStore,
+              characterId,
+              isMultiView ? 'views' : 'portrait',
+              oldSlotImage,
+              {
+                copyWhenOverwritten: true,
+                ...(isMultiView ? {} : { slotIndex: index }),
+              },
+            );
+
             set((state) => ({
               characters: state.characters.map((c) => {
                 if (c.id !== characterId) return c;
+                const resolvedAssetId = imageAssetId || (isMultiView ? c.multiViewImages?.[index]?.assetId : c.fullBodyImages?.[index]?.assetId) || '';
                 const updates: Partial<CharacterImage> = {
                   imageUrl,
-                  assetId: imageAssetId || (isMultiView ? c.multiViewImages?.[index]?.assetId : c.fullBodyImages?.[index]?.assetId) || '',
+                  assetId: resolvedAssetId,
                   isGenerating: false,
+                  // 设定图标记以**响应回传的实际版式**为准（经典版式显式置 undefined 清除残留标记）
+                  sheetAssetId: sheetAssetIdFromResponse(producedSheetLayout, resolvedAssetId),
                 };
                 // 形象照标记当前分集（复用顶部 currentEpisodeNumber 单点）
                 if (!isMultiView) {
@@ -723,7 +792,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             // 预览 body 复用 build（与 regenerateViewApi 真实提交一致，仅 preview=true）
             // ⚠️ styleHint/imagePrompt 必须与真实提交**完全一致**（2026-11-21 复审 M2），
             //   否则「预览显示的画风」≠「实际出图的画风」
-            body: buildRegenerateViewRequestBody(index, imageModel, filteredGlobalPrompt, aspectRatio, true, true, isMultiView ? 0 : currentEpisodeNumber, isMultiView ? character.multiViewImages?.[index]?.assetId : character.fullBodyImages?.[index]?.assetId, get().artStylePromptHint || undefined, character.imagePrompt || character.description || undefined, get().artStyleSystemPrompts?.portrait || undefined, get().imageResolutionTier),
+            body: buildRegenerateViewRequestBody(index, imageModel, filteredGlobalPrompt, aspectRatio, true, true, isMultiView ? 0 : currentEpisodeNumber, isMultiView ? character.multiViewImages?.[index]?.assetId : character.fullBodyImages?.[index]?.assetId, undefined, character.imagePrompt || character.description || undefined, undefined, get().imageResolutionTier, sheetRefAvatarUrl, sheetLayoutRequest),
           },
           doGenerate
         );
@@ -735,7 +804,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
 
 
     // 生成单张形象照（基于头像）
-    generatePortrait: async (characterId: string, portraitPrompt: string, model?: string, name?: string, overwriteAssetId?: string): Promise<{ imageUrl: string; assetId?: string } | null> => {
+    generatePortrait: async (characterId: string, portraitPrompt: string, model?: string, name?: string, overwriteAssetId?: string): Promise<{ imageUrl: string; assetId?: string; sheetAssetId?: string } | null> => {
       const character = get().characters.find((c) => c.id === characterId);
       const era = get().era;
       if (!character) return null;
@@ -778,7 +847,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
         }
       }
 
-      const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
+      const filteredGlobalPrompt = era?.globalPrompt;
       // 形象照按当前分集隔离：doGenerate 与 triggerPreview 共用
       const currentEpisodeNumber = get().currentEpisodeNumber ?? 1;
 
@@ -791,7 +860,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
         character.model,
       );
 
-      const doGenerate = async (): Promise<{ imageUrl: string; assetId?: string } | null> => {
+      const doGenerate = async (): Promise<{ imageUrl: string; assetId?: string; sheetAssetId?: string } | null> => {
         const { addTask, completeTask, failTask, incrementPollCount, removeTask } = useTaskQueueStore.getState();
         const taskId = addTask({ type: 'character-portrait', name: `生成角色形象照: ${character.name}`, status: 'running', prompt: portraitPrompt, modelVariant: effectiveModel, metadata: { kind: 'character-portrait', characterId } });
 
@@ -803,9 +872,9 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             count: 1,
             globalPrompt: filteredGlobalPrompt,
             // 画风提示词（纯风格词）：后端拼进形象照提示词，此前随 globalPrompt 被丢弃
-            styleHint: get().artStylePromptHint || undefined,
+            styleHint: undefined,
             // 画风素材子分类系统提示词（形象照多视图段：年代服饰/鞋履/手上饰物）
-            styleSystemPrompt: get().artStyleSystemPrompts?.portrait || undefined,
+            styleSystemPrompt: undefined,
             aspectRatio: '16:9',
             // 交付分辨率档位：厂商按能力声明出 4K，不支持的自动降级
             resolution: get().imageResolutionTier,
@@ -813,6 +882,8 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             // 形象照按当前分集隔离
             episodeNumber: currentEpisodeNumber,
             overwriteAssetId,
+            // 角色设定图版式（avatar_expressions）：响应回传实际版式，据此打标记
+            sheetLayout: characterSheetLayoutRequest(),
           });
 
           if (!response.success) {
@@ -825,6 +896,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
           const jobData = response.data as any;
           let portraitUrls: string[] = [];
           let portraitAssetIds: string[] = [];
+          let producedSheetLayout: string | undefined;
 
           if (jobData?.jobId) {
             const jobId = jobData.jobId;
@@ -843,15 +915,22 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
             const pollData = (pollResult.data as any) || {};
             portraitUrls = pollData.portraitUrls || [];
             portraitAssetIds = pollData.portraitAssetIds || [];
+            producedSheetLayout = pollData.portraitSheetLayouts?.[0];
           } else {
             portraitUrls = jobData?.portraitUrls || [];
             portraitAssetIds = jobData?.portraitAssetIds || [];
+            producedSheetLayout = jobData?.portraitSheetLayouts?.[0];
           }
 
           if (portraitUrls.length > 0) {
             completeTask(taskId, { portraitUrls });
             message.success('形象照已生成');
-            return { imageUrl: portraitUrls[0], assetId: portraitAssetIds[0] };
+            return {
+              imageUrl: portraitUrls[0],
+              assetId: portraitAssetIds[0],
+              // 设定图标记以**响应回传的实际版式**为准（经典版式为 undefined）
+              sheetAssetId: sheetAssetIdFromResponse(producedSheetLayout, portraitAssetIds[0]),
+            };
           } else {
             failTask(taskId, '未返回形象照');
             message.error('生成失败，未返回形象照');
@@ -874,9 +953,9 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
               model: effectiveModel,
               count: 1,
               globalPrompt: filteredGlobalPrompt,
-              styleHint: get().artStylePromptHint || undefined,
+              styleHint: undefined,
               // 画风素材子分类系统提示词（形象照多视图段）：预览必须与真实提交完全一致
-              styleSystemPrompt: get().artStyleSystemPrompts?.portrait || undefined,
+              styleSystemPrompt: undefined,
               aspectRatio: '16:9',
               // 交付分辨率档位（与真实提交同口径）
               resolution: get().imageResolutionTier,
@@ -884,6 +963,8 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
               async: true,
               episodeNumber: currentEpisodeNumber,
               overwriteAssetId,
+              // 预览与真实提交同口径：设定图版式（2026-11-27）
+              sheetLayout: characterSheetLayoutRequest(),
             }),
           },
           doGenerate
@@ -906,7 +987,7 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
     },
 
     // 添加形象照（本地上传或生成后添加）
-    addPortraitImages: (characterId: string, images: { imageUrl: string; assetId?: string; prompt?: string; name?: string; episodeNumber?: number }[]) => {
+    addPortraitImages: (characterId: string, images: { imageUrl: string; assetId?: string; prompt?: string; name?: string; episodeNumber?: number; sheetAssetId?: string }[]) => {
       set((state) => ({
         characters: state.characters.map((c) => {
           if (c.id !== characterId) return c;
@@ -994,6 +1075,8 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
               isPortrait: true, // 标记为形象照
               // 形象照标记所属分集；若 caller 已指定则优先使用
               episodeNumber: img.episodeNumber ?? currentEpisodeNumber,
+              // 设定图标记（AI 生成的新版式形象照才带；上传/素材库不带）
+              ...(img.sheetAssetId ? { sheetAssetId: img.sheetAssetId } : {}),
             };
           });
 
@@ -1060,6 +1143,116 @@ export function createCharacterSlice(set: SetFn, get: GetFn) {
         }),
       }));
 
+      if (projectId && projectId !== 'default') {
+        persistWorkflowState(projectId, episodeNumber);
+      }
+    },
+
+    /**
+     * 从生成历史恢复图片为当前使用（头像/多视图/形象照三类）。
+     * - avatar：替换头像数组并同步 episode 提示词；clearDerived 时同步清空多视图与形象照；
+     * - views：原位替换 multiViewImages[0]（显式清除设定图标记，以历史条目自身标记为准）；
+     * - portrait：优先原位恢复到来源槽位（historySlotIndex），槽位不可用（越界/被多视图占用）
+     *   时走 addPortraitImages 追加（配额/空槽逻辑由其内部处理）。
+     */
+    restoreCharacterHistoryImage: (
+      characterId: string,
+      kind: 'avatar' | 'views' | 'portrait',
+      img: CharacterImage,
+      opts?: { clearDerived?: boolean },
+    ) => {
+      const state = get();
+      if (kind === 'avatar') {
+        const avatarImage: CharacterImage = {
+          assetId: img.assetId || '',
+          imageUrl: img.imageUrl || '',
+          name: '头像',
+          isPortrait: true,
+        };
+        // 头像变更同步所有 episode 提示词中的头像引用（与 generateAvatar 同口径）
+        const updatedEpisodes = avatarImage.imageUrl
+          ? syncEpisodePromptImages(state.episodes, 'role', characterId, avatarImage.imageUrl)
+          : state.episodes;
+        set((s) => ({
+          episodes: updatedEpisodes,
+          characters: s.characters.map((c) => {
+            if (c.id !== characterId) return c;
+            return {
+              ...c,
+              avatarImages: [avatarImage],
+              currentAvatarIndex: 0,
+              avatarSource: 'generated' as const,
+              // 换头像后派生资产与新头像不匹配：同「更换头像」确认流程的清空口径
+              ...(opts?.clearDerived
+                ? {
+                    multiViewImages: [],
+                    fullBodyImages: (c.fullBodyImages || []).map((i) => ({
+                      ...i,
+                      imageUrl: '',
+                      assetId: '',
+                      isGenerating: false,
+                    })),
+                  }
+                : {}),
+            };
+          }),
+        }));
+      } else if (kind === 'views') {
+        // 原位替换多视图：sheetAssetId 以历史条目自身为准（undefined 显式覆盖旧值）
+        get().updateCharacterFullBody(
+          characterId,
+          0,
+          {
+            assetId: img.assetId || '',
+            imageUrl: img.imageUrl || '',
+            isGenerating: false,
+            name: '人物多视图',
+            isPortrait: false,
+            sheetAssetId: img.sheetAssetId,
+          },
+          true,
+        );
+      } else {
+        const slotIndex = img.historySlotIndex;
+        const character = state.characters.find((c) => c.id === characterId);
+        const images = character?.fullBodyImages || [];
+        const slotUsable =
+          typeof slotIndex === 'number' &&
+          slotIndex >= 0 &&
+          slotIndex < images.length &&
+          !!images[slotIndex] &&
+          images[slotIndex].isPortrait !== false;
+        if (slotUsable) {
+          // 原位恢复到来源槽位（保留槽位名称/提示词/分集元数据）
+          get().updateCharacterFullBody(
+            characterId,
+            slotIndex!,
+            {
+              assetId: img.assetId || '',
+              imageUrl: img.imageUrl || '',
+              isGenerating: false,
+              prompt: img.prompt,
+              name: img.name,
+              episodeNumber: img.episodeNumber,
+              sheetAssetId: img.sheetAssetId,
+            },
+            false,
+          );
+        } else {
+          // 槽位不可用 → 追加为新形象照（配额/空槽/命名由 addPortraitImages 统一处理）
+          get().addPortraitImages(characterId, [{
+            imageUrl: img.imageUrl || '',
+            assetId: img.assetId,
+            prompt: img.prompt,
+            name: img.name,
+            episodeNumber: img.episodeNumber,
+            sheetAssetId: img.sheetAssetId,
+          }]);
+        }
+      }
+
+      const projectId = get().currentProjectId;
+      const episodeNumber = get().currentEpisodeNumber ?? 1;
       if (projectId && projectId !== 'default') {
         persistWorkflowState(projectId, episodeNumber);
       }

@@ -78,8 +78,11 @@ export class TextProcessingService {
   ): Record<string, any> {
     const vars = { ...(parameters || {}) };
     if (vars.aspectRatio && vars.aspectRatioGuide === undefined) {
-      vars.aspectRatioGuide =
-        this.promptLoaderService.loadAspectRatioGuide(vars.aspectRatio);
+      // 2026-11-29 三模式隔离：预览参数带 creationMode 时按模式取画幅合同（story/mood 各有版本；缺省 drama 不变）
+      vars.aspectRatioGuide = this.promptLoaderService.loadAspectRatioGuide(
+        vars.aspectRatio,
+        typeof vars.creationMode === 'string' ? vars.creationMode : undefined,
+      );
     }
     return vars;
   }

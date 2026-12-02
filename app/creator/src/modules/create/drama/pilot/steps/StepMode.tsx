@@ -3,11 +3,12 @@ import { Button, Radio, Space, Typography, message } from 'antd'
 import { usePilotStore } from '@/modules/create/drama/pilot/persistence/projectStore'
 import type { CreationMode } from '@/modules/create/drama/pilot/persistence/projectStore'
 
-/** 创作模式选项（与 creator ScriptInput.tsx 的三选一一致） */
+/** 创作模式选项（名称与 creator 的 workflow/utils/creationModes.ts 同一口径；hint 是 pilot 自己的操作提示）
+ *  2026-11-29 三种模式的系统提示词完全隔离：story=电影叙事、mood=氛围影像（id 不变） */
 const MODE_OPTIONS: { value: CreationMode; label: string; hint: string }[] = [
   { value: 'drama', label: '付费短剧', hint: '强钩子强反转，单集 1-2 分钟，追求付费点转化' },
-  { value: 'story', label: '故事短片', hint: '完整叙事闭环，节奏舒缓，注重情绪表达' },
-  { value: 'mood', label: '氛围情绪短片', hint: '以画面与氛围为主，弱剧情，适合 MV/情绪向内容' },
+  { value: 'story', label: '电影叙事', hint: '画面先于语言，一集是影片的一个段落（约 3-5 分钟）' },
+  { value: 'mood', label: '氛围影像', hint: '以光、材质、运动与声音承载情绪，默认无对白' },
 ]
 
 /**

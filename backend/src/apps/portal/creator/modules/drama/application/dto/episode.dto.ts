@@ -683,6 +683,15 @@ export class GenerateEpisodeSynopsisRequest {
   @IsOptional()
   @IsString()
   projectId?: string;
+
+  @ApiProperty({
+    example: 'story',
+    description: '创作模式（drama/story/mood，缺省 drama）：决定渲染哪个模式的片段简介模板',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  creationMode?: string;
 }
 
 export class GenerateEpisodeResponse {

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Tooltip, Spin, Modal, Input } from 'antd';
+import { Tooltip, Spin, Modal, Input, Button } from 'antd';
 import { RefreshCw, Image as ImageIcon, Plus, Trash2, Check, Pencil } from 'lucide-react';
 import type { Character } from '@/shared/types';
 import { MAX_PORTRAITS_PER_CHARACTER } from '@/shared/types';
@@ -8,7 +8,9 @@ import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflo
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { readAnyCompliance } from '@/modules/create/drama/workflow/providers/compliance-factory';
 import { assetDropTarget, type DraggedProjectAsset } from '@/shared/utils/assetDragDrop';
+import { pushCharacterImageHistory } from '@/shared/utils/characterImageHistory';
 import { message } from '@/shared/utils/message';
+import { PromptAiRewriteButton } from '@/modules/create/drama/workflow/components/PromptAiRewrite';
 
 /** 从缓存读取图片合规状态 */
 const getIsCompliant = (assetId?: string): boolean => {
@@ -26,11 +28,16 @@ interface CharacterPortraitGridProps {
   onRegeneratePortrait: (actualIndex: number) => void;
   onRemovePortrait: (actualIndex: number) => void;
   onPreviewPortrait: (actualIndex: number) => void;
+  /** 打开形象照生成历史弹窗（标题行右侧历史按钮） */
+  onOpenHistory?: () => void;
+  /** 生成历史条数（0 时按钮禁用） */
+  historyCount?: number;
 }
 
 /**
  * 角色形象照网格：9 张形象照展示 + 添加按钮
- * 按当前分集过滤，只展示属于当前分集的形象照。
+ * 按当前分集过滤，只展示属于当前分集的形象照；历史分集（含未标记分集的旧照，
+ * 第 2 集起）归入「复用历史形象照」区，由用户点选后才复制到本集。
  */
 export const CharacterPortraitGrid: React.FC<CharacterPortraitGridProps> = ({
   character,
@@ -38,9 +45,31 @@ export const CharacterPortraitGrid: React.FC<CharacterPortraitGridProps> = ({
   onRegeneratePortrait,
   onRemovePortrait,
   onPreviewPortrait,
+  onOpenHistory,
+  historyCount,
 }) => {
   const currentEpisodeNumber = useWorkflowStore((state) => state.currentEpisodeNumber);
   const updateCharacter = useWorkflowStore((state) => state.updateCharacter);
+
+  // 分集归属口径（本组件内统一）：未标记分集的旧数据（episodeNumber === undefined）
+  // 是引入分集标记前的存量形象照，仅第 1 集视为本集；第 2 集起一律视为历史照，
+  // 进「复用历史形象照」区供用户选择，不再每集都被当成本集形象照直接展示
+  // （2026-11-29 事故：刘爷/家仆导入的旧照在第 4 集直接显示为本集形象照、无复用入口）
+  const isFirstEpisode = (currentEpisodeNumber ?? 1) <= 1;
+  const isCurrentEpisodePortrait = (
+    img: NonNullable<Character['fullBodyImages']>[number] | undefined,
+  ) =>
+    !!img &&
+    (img.episodeNumber === currentEpisodeNumber ||
+      (img.episodeNumber === undefined && isFirstEpisode));
+
+  // 本集配额计数（store 口径：未标记分集的旧照也占名额），与 addPortraitImages /
+  // useCharacterPortrait.handleFileSelect 的当前分集计数一致，避免 UI 可加但提交被截断
+  const episodeQuotaCount = (character.fullBodyImages || []).filter(
+    (img) =>
+      img?.isPortrait !== false &&
+      (img?.episodeNumber === undefined || img?.episodeNumber === currentEpisodeNumber),
+  ).length;
 
   // 形象照名称编辑：双击名称进入编辑，点对号（或回车）保存
   const [editingNameIndex, setEditingNameIndex] = useState<number | null>(null);
@@ -72,7 +101,8 @@ export const CharacterPortraitGrid: React.FC<CharacterPortraitGridProps> = ({
         idx !== actualIndex &&
         img?.isPortrait !== false &&
         img?.name === newName &&
-        (img?.episodeNumber === undefined || img?.episodeNumber === currentEpisodeNumber),
+        // 只查本集槽位（与 portraitItems 展示口径一致）：历史照跨集同名合法共存
+        isCurrentEpisodePortrait(img),
     );
     if (duplicated) {
       message.warning(`本集已存在同名形象照「${newName}」，请换一个名称`);
@@ -88,6 +118,8 @@ export const CharacterPortraitGrid: React.FC<CharacterPortraitGridProps> = ({
   const handleDropToSlot = (actualIndex: number, asset: DraggedProjectAsset) => {
     const images = [...(character.fullBodyImages || [])];
     if (!images[actualIndex]) return;
+    // 旧槽位图入生成历史（拖拽替换不删除旧资产文件，直接引用）
+    pushCharacterImageHistory(useWorkflowStore, character.id, 'portrait', images[actualIndex], { slotIndex: actualIndex });
     images[actualIndex] = { ...images[actualIndex], assetId: asset.assetId, imageUrl: asset.url, isGenerating: false };
     updateCharacter(character.id, { fullBodyImages: images });
     message.success('已从资产库替换形象照');
@@ -99,9 +131,8 @@ export const CharacterPortraitGrid: React.FC<CharacterPortraitGridProps> = ({
   // 改为按【当前分集】的槽位数判上限，命名也按本集序号。
   const handleDropToAdd = (asset: DraggedProjectAsset) => {
     const images = [...(character.fullBodyImages || [])];
-    const episodeSlotCount = images.filter(
-      (img) => img?.isPortrait !== false && (img?.episodeNumber === undefined || img?.episodeNumber === currentEpisodeNumber),
-    ).length;
+    // 上限沿用配额口径（含未标记分集的旧照），与组件级 episodeQuotaCount 同源
+    const episodeSlotCount = episodeQuotaCount;
     if (episodeSlotCount >= MAX_PORTRAITS_PER_CHARACTER) {
       message.warning(`本集形象照已达 ${MAX_PORTRAITS_PER_CHARACTER} 张上限`);
       return;
@@ -122,36 +153,41 @@ export const CharacterPortraitGrid: React.FC<CharacterPortraitGridProps> = ({
   // 按当前分集过滤形象照，保留真实索引用于回调
   const portraitItems = (character.fullBodyImages || [])
     .map((img, index) => ({ img, actualIndex: index }))
-    .filter(({ img }) => {
-      // 未标记分集的旧数据默认显示（兼容已有项目）
-      return img.episodeNumber === undefined || img.episodeNumber === currentEpisodeNumber;
-    });
+    .filter(({ img }) => isCurrentEpisodePortrait(img));
 
   // 历史分集的形象照（有图）：仅早于当前分集的可复用到当前分集；
-  // 第1集没有历史分集，不展示复用区；后续分集的形象照对当前集是"未来"而非"历史"，也不展示
+  // 第1集没有历史分集，不展示复用区；后续分集的形象照对当前集是"未来"而非"历史"，也不展示；
+  // 未标记分集的旧照（episodeNumber === undefined）第 2 集起同样视为历史，进本区供复用
   // 复用 = 追加一条 episodeNumber=当前分集的副本（共享同一 assetId/imageUrl），
   // 原分集的形象照保持不变；副本即成为本集形象照，视频生成/提示词标记自然可用
   const reusableItems = (character.fullBodyImages || [])
     .map((img, index) => ({ img, actualIndex: index }))
     .filter(({ img }) =>
-      img.episodeNumber !== undefined &&
-      img.episodeNumber < currentEpisodeNumber &&
+      // 槽位可能是稀疏数组的空位（undefined）⇒ 可选链，与 episodeQuotaCount 口径一致
+      !!img &&
       img.isPortrait !== false &&
-      !!(img.imageUrl || img.assetId),
+      !!(img.imageUrl || img.assetId) &&
+      ((img.episodeNumber !== undefined && img.episodeNumber < currentEpisodeNumber) ||
+        (img.episodeNumber === undefined && !isFirstEpisode)),
     );
 
-  const canAddPortrait = portraitItems.length < 9;
+  // 添加上限沿用配额口径（含未标记分集的旧照占名额），与 store 配额一致
+  const canAddPortrait = episodeQuotaCount < MAX_PORTRAITS_PER_CHARACTER;
 
   // 复用历史形象照到当前分集；本集已有同名形象照时弹确认框，确认后覆盖同名条目
   const handleReusePortrait = (img: NonNullable<Character['fullBodyImages']>[number]) => {
     const images = [...(character.fullBodyImages || [])];
     const name = img.name || '形象照';
     // 同一角色同一分集下形象照名不得重复（名称用于分镜提示词的形象照引用匹配）
+    // 只查【本集】同名槽位（与 portraitItems 口径一致）且排除源槽位自身：
+    // 未标记分集的历史照若被查重命中，会被改写成当前集（episodeNumber 被覆盖），
+    // 其他分集就再也看不到这张照
     const duplicateIndex = images.findIndex(
       (x) =>
+        x !== img &&
         x?.isPortrait !== false &&
         x?.name === name &&
-        (x.episodeNumber === undefined || x.episodeNumber === currentEpisodeNumber),
+        x?.episodeNumber === currentEpisodeNumber,
     );
     const doReuse = () => {
       if (duplicateIndex >= 0) {
@@ -192,6 +228,17 @@ export const CharacterPortraitGrid: React.FC<CharacterPortraitGridProps> = ({
         <span className="text-xs text-text-muted">
           ({portraitItems.length}/9)
         </span>
+        <Tooltip title="形象照生成历史：罗列历次生成/替换前的旧图，点选可恢复为当前使用">
+          <Button
+            size="small"
+            type="text"
+            onClick={onOpenHistory}
+            disabled={!historyCount}
+            className="ml-auto text-text-secondary hover:text-accent-primary"
+          >
+            历史{historyCount ? `(${historyCount})` : ''}
+          </Button>
+        </Tooltip>
       </div>
       {/* 固定 5 列，条目尺寸不随数量变化 */}
       <div
@@ -303,13 +350,28 @@ export const CharacterPortraitGrid: React.FC<CharacterPortraitGridProps> = ({
                   </button>
                 </div>
               ) : (
-                <span
-                  className="text-xs text-text-secondary text-center truncate w-full cursor-text hover:text-accent-primary"
-                  title={`${img.name || ''}（双击编辑）`}
-                  onDoubleClick={() => handleStartEditName(actualIndex, img.name || `形象照${displayIndex + 1}`)}
-                >
-                  {img.name || `形象照${displayIndex + 1}`}
-                </span>
+                <div className="flex flex-col items-center gap-0.5 w-full min-w-0">
+                  <span
+                    className="text-xs text-text-secondary text-center truncate w-full cursor-text hover:text-accent-primary"
+                    title={`${img.name || ''}（双击编辑）`}
+                    onDoubleClick={() => handleStartEditName(actualIndex, img.name || `形象照${displayIndex + 1}`)}
+                  >
+                    {img.name || `形象照${displayIndex + 1}`}
+                  </span>
+                  {/* AI改写：改写该形象照的提示词（与卡片其他提示词输入框同一功能） */}
+                  <PromptAiRewriteButton
+                    label={`形象照「${img.name || `形象照${displayIndex + 1}`}」提示词`}
+                    kind="portrait"
+                    value={img.prompt || ''}
+                    asset={character}
+                    onApply={(next) => {
+                      const images = [...(character.fullBodyImages || [])];
+                      if (!images[actualIndex]) return;
+                      images[actualIndex] = { ...images[actualIndex], prompt: next };
+                      updateCharacter(character.id, { fullBodyImages: images });
+                    }}
+                  />
+                </div>
               )}
             </div>
           );
@@ -351,9 +413,9 @@ export const CharacterPortraitGrid: React.FC<CharacterPortraitGridProps> = ({
                     style={{ aspectRatio: '16/9' }}
                     onClick={() => resolvedUrl ? onPreviewPortrait(actualIndex) : undefined}
                   >
-                    {/* 来源分集角标 */}
+                    {/* 来源分集角标（未标记分集的旧照显示「历史」） */}
                     <span className="absolute top-1 left-1 z-20 text-[9px] leading-none px-1 py-0.5 rounded bg-black/60 text-white pointer-events-none">
-                      第{img.episodeNumber}集
+                      {img.episodeNumber === undefined ? '历史' : `第${img.episodeNumber}集`}
                     </span>
                     {resolvedUrl ? (
                       <img

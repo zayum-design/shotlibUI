@@ -16,6 +16,7 @@ import type { GenerateEpisodeVideoData, GenerateEpisodeVideoBody, GenerateEpisod
 import { buildUniversalReference } from '@/modules/create/drama/pilot/contracts/videoAssembly'
 import { planVideoSubmit } from '@/modules/create/drama/pilot/video/submitVideo'
 import type { VideoSubmitPlan } from '@/modules/create/drama/pilot/video/submitVideo'
+import { isPilotComplianceRequired, ensurePilotEpisodeCompliance } from '@/modules/create/drama/pilot/video/compliance'
 import { pilotDeriveEpisodeFromVideo, pilotPrepareDerivativeFirstFrame } from '@/modules/create/drama/pilot/video/derive'
 import { getEpisodeVideoUrl } from '@/modules/create/drama/pilot/utils/episodeVideo'
 import { VisualPromptEditor } from '@/shared/components/ui/VisualPromptEditor'
@@ -38,7 +39,7 @@ export default function StepVideo() {
   const {
     currentStep, gotoStep, markStepDone,
     projectId, characters, scenes, props, episodes,
-    episodeMaxDuration, aspectRatio, subStyleHint, artStylePromptHint, models, videoModel,
+    episodeMaxDuration, aspectRatio, subStyleHint, artStylePromptHint, artStyleVideoPrompt, models, videoModel,
     currentEpisodeNumber, creationMode,
     setOption, saveEpisodeData,
   } = usePilotStore()
@@ -196,8 +197,8 @@ export default function StepVideo() {
           currentEpisodeNumber,
           maxTotalDuration: episodeMaxDuration,
           aspectRatio,
-          styleHints: [subStyleHint, artStylePromptHint],
-          // 创作模式：episode 级对白容量上限按模式取（付费短剧 60 / 故事短片 50）
+          styleHints: [artStyleVideoPrompt || undefined],
+          // 创作模式：episode 级对白容量上限按模式取（三模式统一为物理上限 60）
           creationMode,
           derivativePrevVideoUrl:
             isVideoRefMode ? (prev?.generatedVideoUrl || '') : '',
@@ -221,6 +222,7 @@ export default function StepVideo() {
     aspectRatio,
     subStyleHint,
     artStylePromptHint,
+    artStyleVideoPrompt,
     models.video,
   ])
 
@@ -253,6 +255,7 @@ export default function StepVideo() {
         ratio: plan.body.ratio,
         firstFrameUrl: plan.body.firstFrameUrl,
         referenceImageUrls: plan.body.referenceImageUrls,
+        referenceAudioUrls: plan.body.referenceAudios,
       }, { reprocess, source: 'manual' })
     } finally {
       setIrBusy((m) => ({ ...m, [episode.id]: false }))
@@ -371,7 +374,7 @@ export default function StepVideo() {
         currentEpisodeNumber,
         maxTotalDuration: episodeMaxDuration,
         aspectRatio,
-        styleHints: [subStyleHint, artStylePromptHint],
+        styleHints: [artStyleVideoPrompt || undefined],
         // 创作模式：episode 级对白容量上限按模式取
         creationMode,
         derivativePrevVideoUrl,
@@ -494,9 +497,32 @@ export default function StepVideo() {
     // prepare 可能刚往 store 注入 firstFrame 字段，闭包 ep 已过期——装配前重读最新片段
     const latestEp = usePilotStore.getState().episodes.find((e) => e.id === ep.id) ?? ep
     const plan = directPlan ?? buildPlanFor(latestEp)
+    // Seedance 自动合规送审（2026-11-27，零人工干预）：requires_compliance 模型在提交前
+    // 把装配结果参考图程序化送审入库（审的图 = 提交的图），替换为 asset:// 后再提交；
+    // 任一图送审失败即中止该片段生成并提示（不弹人工 dialog）。
+    // 送审结果持久化 image_asset.data.seedance，会话级缓存免重审。
+    let submitPlan = plan
+    if (isPilotComplianceRequired(models.video, plan.body.model)) {
+      try {
+        submitPlan = await ensurePilotEpisodeCompliance({
+          projectId: projectId!,
+          plan,
+          provider: models.video.find((x) => x.id === plan.body.model)?.provider,
+          characters,
+          scenes,
+          props,
+          episodes,
+        })
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        message.error(`合规送审失败，已中止生成：${msg}`)
+        console.warn('[pilot-step-12] 合规送审失败:', ep.id, msg)
+        return
+      }
+    }
     // IR 预热门控（契约 §9 提交前步骤4）：仅 supports.context_ir 模型，失败不阻断；
     // 登记任务面板条目并轮询状态（cached/skipped 即完成，processing 轮询至 irProcessed/error）
-    const m = models.video.find((x) => x.id === plan.body.model)
+    const m = models.video.find((x) => x.id === submitPlan.body.model)
     if (m?.supports?.context_ir) {
       // ⚠️ 必须 **await**（2026-11-15 修正）：此前是 `void trackIrTask(...)`（不等待），
       // 视频提交与 IR 预热并发 ⇒ IR 还没算完就提交 ⇒ adapter 在提交内**串行同步跑 IR**，
@@ -504,34 +530,35 @@ export default function StepVideo() {
       // 现在先等 IR 完成再提交：命中缓存则零成本直接返回（后端权威判定）。
       // 失败不阻断（trackIrTask 内部 catch 并 failTask），降级仍由 adapter 兜底。
       await trackIrTask(ep, {
-        videoPrompt: plan.body.videoPrompt,
-        model: plan.body.model,
-        duration: plan.body.duration,
-        ratio: plan.body.ratio,
-        firstFrameUrl: plan.body.firstFrameUrl,
-        referenceImageUrls: plan.body.referenceImageUrls,
+        videoPrompt: submitPlan.body.videoPrompt,
+        model: submitPlan.body.model,
+        duration: submitPlan.body.duration,
+        ratio: submitPlan.body.ratio,
+        firstFrameUrl: submitPlan.body.firstFrameUrl,
+        referenceImageUrls: submitPlan.body.referenceImageUrls,
+        referenceAudioUrls: submitPlan.body.referenceAudios,
       }, { source: 'prewarm' })
     }
     setPhase('generating')
-    console.log('[pilot-step-12] 确认生成, 片段:', ep.id, 'mode:', plan.mode)
+    console.log('[pilot-step-12] 确认生成, 片段:', ep.id, 'mode:', submitPlan.mode)
     try {
       const data = await runVideoTask<GenerateEpisodeVideoData>({
         episodeId: ep.id,
         episodeIndex: index,
         // 条目名/模型/分辨率与 PC 同口径（面板上两端条目长得一样）
         name: `生成视频: ${ep.title || '片段'}`,
-        modelVariant: plan.body.model,
-        resolution: plan.body.resolution,
+        modelVariant: submitPlan.body.model,
+        resolution: submitPlan.body.resolution,
         submit: () =>
-          plan.mode === 'video-with-references'
-            ? generateEpisodeVideoWithReferencesApi(ep.id, plan.body as GenerateEpisodeVideoWithReferencesBody)
-            : generateEpisodeVideoApi(ep.id, plan.body as GenerateEpisodeVideoBody),
+          submitPlan.mode === 'video-with-references'
+            ? generateEpisodeVideoWithReferencesApi(ep.id, submitPlan.body as GenerateEpisodeVideoWithReferencesBody)
+            : generateEpisodeVideoApi(ep.id, submitPlan.body as GenerateEpisodeVideoBody),
         extraQuery: {
-          modelId: plan.body.model,
+          modelId: submitPlan.body.model,
           projectId: projectId ?? undefined,
           episodeNumber: currentEpisodeNumber,
           episodeIndex: index,
-          resolution: plan.body.resolution,
+          resolution: submitPlan.body.resolution,
         },
       })
       if (!data.videoUrl) throw new Error('任务完成但未返回视频地址')

@@ -2,7 +2,7 @@ import type {
   InstantCharacter,
   InstantScene,
 } from '@/shared/types/project';
-import type { Shot, ModelConfig } from '@/shared/types/index';
+import type { Shot, ModelConfig, CharacterImage } from '@/shared/types/index';
 import {
   SHOT_TYPES,
   CAMERA_MOVEMENTS,
@@ -114,6 +114,60 @@ function getFormatter(provider: string): VideoPromptFormatter | undefined {
 }
 
 // ============================================================
+// 形象照引用解析（2026-11-27 合规单张口径：装配与合规送审共用同一选图）
+// ============================================================
+
+/**
+ * 解析某角色在本 item 分镜提示词中被实际引用的形象照（装配侧装束参照同源）：
+ * 1. @<portrait character-id="..." portrait-index="N"> 标签（AI 按场景选定的）
+ * 2. 纯文本形象照名（如 "姓名（39岁，生活常规照）"）
+ * 3. 兜底：第一张形象照
+ * 无形象照时返回 ''（调用方回退 fullBodyImages[0]）。
+ */
+export function resolveInstantPortraitReference(
+  shots: Array<{ prompt?: string }> | undefined,
+  char: InstantCharacter,
+): string {
+  const portraits = char.portraitImages || [];
+  if (portraits.length === 0) return '';
+  for (const shot of shots || []) {
+    const prompt = shot.prompt || '';
+    // 标签形式：@<portrait character-id="X" portrait-index="N">
+    for (const m of prompt.matchAll(/@<portrait\s+[^>]*character-id="([^"]+)"[^>]*>/g)) {
+      if (m[1] !== char.id) continue;
+      const idxM = m[0].match(/portrait-index="(\d+)"/);
+      const idx = idxM ? parseInt(idxM[1], 10) : 0;
+      const url = portraits[idx]?.imageUrl;
+      if (url) return url;
+    }
+    // 纯文本形式：形象照名出现在该角色的括号标注中
+    for (const p of portraits) {
+      if (p?.name && p.imageUrl && prompt.includes(p.name)) return p.imageUrl;
+    }
+  }
+  return portraits[0]?.imageUrl || '';
+}
+
+/**
+ * 合规送审的单张形象照选图（2026-11-27 合规口径升级，取消头像送审）。
+ * 与装配侧 addCharImages 的装束参照严格同源：引用形象照（标签/名字/第一张）
+ * → fullBodyImages[0]；两者皆无 → undefined（调用方跳过该角色不拦截）。
+ */
+export function pickInstantCompliancePortrait(
+  shots: Array<{ prompt?: string }> | undefined,
+  char: Pick<InstantCharacter, 'id' | 'portraitImages' | 'fullBodyImages'>,
+): CharacterImage | undefined {
+  const referenced = resolveInstantPortraitReference(shots, char as InstantCharacter);
+  if (referenced) {
+    const img = (char.portraitImages || []).find((p) => p.imageUrl === referenced);
+    if (img) return img;
+  }
+  const fullBody = (char.fullBodyImages || []).filter((i) => !!i.imageUrl);
+  if (fullBody[0]) return fullBody[0];
+  return undefined;
+}
+
+// ============================================================
 // 全能参考生成请求构建
 // ============================================================
 
@@ -189,26 +243,8 @@ export function buildUniversalReferenceRequest(params: {
   // 2. 纯文本形象照名（如 "姓名（39岁，生活常规照）"）
   // 3. 兜底：第一张形象照
   console.log('形象图参考 [instant 预扫描]', { charactersCount: characters.length, charsWithPortraits: characters.filter(c => c.portraitImages && c.portraitImages.length > 0).map(c => ({ id: c.id, name: c.name, count: c.portraitImages?.length })) });
-  const resolveReferencedPortrait = (char: InstantCharacter): string => {
-    const portraits = char.portraitImages || [];
-    if (portraits.length === 0) return '';
-    for (const shot of shots) {
-      const prompt = shot.prompt || '';
-      // 标签形式：@<portrait character-id="X" portrait-index="N">
-      for (const m of prompt.matchAll(/@<portrait\s+[^>]*character-id="([^"]+)"[^>]*>/g)) {
-        if (m[1] !== char.id) continue;
-        const idxM = m[0].match(/portrait-index="(\d+)"/);
-        const idx = idxM ? parseInt(idxM[1], 10) : 0;
-        const url = portraits[idx]?.imageUrl;
-        if (url) return url;
-      }
-      // 纯文本形式：形象照名出现在该角色的括号标注中
-      for (const p of portraits) {
-        if (p?.name && p.imageUrl && prompt.includes(p.name)) return p.imageUrl;
-      }
-    }
-    return portraits[0]?.imageUrl || '';
-  };
+  const resolveReferencedPortrait = (char: InstantCharacter): string =>
+    resolveInstantPortraitReference(shots, char);
   for (const char of characters) {
     if (char.portraitImages && char.portraitImages.length > 0) {
       const url = resolveReferencedPortrait(char);

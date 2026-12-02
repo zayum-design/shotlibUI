@@ -1,0 +1,341 @@
+{
+  "version": "1.0.0",
+  "categories": [
+    {
+      "id": "setup",
+      "name": "进入与建立",
+      "directions": [
+        {
+          "id": "c-setup-01",
+          "name": "进入一个新空间，第一次看清它的样子",
+          "isEnding": false
+        },
+        {
+          "id": "c-setup-02",
+          "name": "一个日常的清晨，人物开始一天的劳作",
+          "isEnding": false
+        },
+        {
+          "id": "c-setup-03",
+          "name": "初来乍到的局促，处处不合手的陌生感",
+          "isEnding": false
+        },
+        {
+          "id": "c-setup-04",
+          "name": "回到久别的旧地，先认出没变的那些东西",
+          "isEnding": false
+        },
+        {
+          "id": "c-setup-05",
+          "name": "季节刚换，穿衣、光线、食物都换了样",
+          "isEnding": false
+        },
+        {
+          "id": "c-setup-06",
+          "name": "等待某人或某事，时间在准备里过去",
+          "isEnding": false
+        },
+        {
+          "id": "c-setup-07",
+          "name": "接手一件旧物或一桩旧事，先动手收拾",
+          "isEnding": false
+        },
+        {
+          "id": "c-setup-08",
+          "name": "安顿下来的第一个晚上，一盏灯、一顿简单的饭",
+          "isEnding": false
+        },
+        {
+          "id": "c-setup-09",
+          "name": "与邻居、街坊的初次照面，客气而生分",
+          "isEnding": false
+        },
+        {
+          "id": "c-setup-10",
+          "name": "一段路程的启程，离开的门在身后关上",
+          "isEnding": false
+        }
+      ]
+    },
+    {
+      "id": "relation",
+      "name": "关系深化",
+      "directions": [
+        {
+          "id": "c-relation-01",
+          "name": "两个人一起做一件事，从生疏到合拍",
+          "isEnding": false
+        },
+        {
+          "id": "c-relation-02",
+          "name": "一件小物件的往来，成了两人之间的暗号",
+          "isEnding": false
+        },
+        {
+          "id": "c-relation-03",
+          "name": "一方的一次让步，被另一方默默记下",
+          "isEnding": false
+        },
+        {
+          "id": "c-relation-04",
+          "name": "沉默的晚餐后，有人先开了口",
+          "isEnding": false
+        },
+        {
+          "id": "c-relation-05",
+          "name": "旧事被轻轻提起，又彼此放过了",
+          "isEnding": false
+        },
+        {
+          "id": "c-relation-06",
+          "name": "对方的一个习惯，被另一个人悄悄接了过去",
+          "isEnding": false
+        },
+        {
+          "id": "c-relation-07",
+          "name": "生病或失意时的一次照顾，不多话",
+          "isEnding": false
+        },
+        {
+          "id": "c-relation-08",
+          "name": "第三人带来的消息，让两人靠得更近",
+          "isEnding": false
+        },
+        {
+          "id": "c-relation-09",
+          "name": "一次共同的出门，平常得像过日子",
+          "isEnding": false
+        },
+        {
+          "id": "c-relation-10",
+          "name": "一句没头没尾的话，被真正听懂了",
+          "isEnding": false
+        }
+      ]
+    },
+    {
+      "id": "crisis",
+      "name": "危机与对抗",
+      "directions": [
+        {
+          "id": "c-crisis-01",
+          "name": "生计上出了缺口，钱成了绕不开的话题",
+          "isEnding": false
+        },
+        {
+          "id": "c-crisis-02",
+          "name": "外来的压力找上门，体面被逼到墙角",
+          "isEnding": false
+        },
+        {
+          "id": "c-crisis-03",
+          "name": "一次失败的尝试，赔上了攒下的本钱",
+          "isEnding": false
+        },
+        {
+          "id": "c-crisis-04",
+          "name": "该说的实话与该瞒的谎言在同一张桌上",
+          "isEnding": false
+        },
+        {
+          "id": "c-crisis-05",
+          "name": "两个人对同一件事各有道理，谁也不让",
+          "isEnding": false
+        },
+        {
+          "id": "c-crisis-06",
+          "name": "身体亮了红灯，日子被重新排了优先级",
+          "isEnding": false
+        },
+        {
+          "id": "c-crisis-07",
+          "name": "一条路走到一半发现走错了，回头不甘心",
+          "isEnding": false
+        },
+        {
+          "id": "c-crisis-08",
+          "name": "旧账被翻出来，连本带息地还",
+          "isEnding": false
+        },
+        {
+          "id": "c-crisis-09",
+          "name": "一走了之的念头，在某个夜里最强",
+          "isEnding": false
+        },
+        {
+          "id": "c-crisis-10",
+          "name": "撑住的那个人，第一次露出撑不住",
+          "isEnding": false
+        }
+      ]
+    },
+    {
+      "id": "reveal",
+      "name": "真相与揭示",
+      "directions": [
+        {
+          "id": "c-reveal-01",
+          "name": "一件旧物里藏着没说过的前史",
+          "isEnding": false
+        },
+        {
+          "id": "c-reveal-02",
+          "name": "旁人的一句话，让旧事换了一副面孔",
+          "isEnding": false
+        },
+        {
+          "id": "c-reveal-03",
+          "name": "一直以为的善意，原来另有来处",
+          "isEnding": false
+        },
+        {
+          "id": "c-reveal-04",
+          "name": "发现对方默默做下的一件事，晚了一步",
+          "isEnding": false
+        },
+        {
+          "id": "c-reveal-05",
+          "name": "一个承诺被发现从未打算兑现",
+          "isEnding": false
+        },
+        {
+          "id": "c-reveal-06",
+          "name": "照片、票据或记录，对上了对不上的账",
+          "isEnding": false
+        },
+        {
+          "id": "c-reveal-07",
+          "name": "离开的那个人，其实回来看过",
+          "isEnding": false
+        },
+        {
+          "id": "c-reveal-08",
+          "name": "误会澄清了，但有些话收不回来",
+          "isEnding": false
+        },
+        {
+          "id": "c-reveal-09",
+          "name": "一直避而不谈的事，被摆上了桌面",
+          "isEnding": false
+        },
+        {
+          "id": "c-reveal-10",
+          "name": "真相来自最意想不到的人",
+          "isEnding": false
+        }
+      ]
+    },
+    {
+      "id": "aftermath",
+      "name": "余波与消化",
+      "directions": [
+        {
+          "id": "c-aftermath-01",
+          "name": "风波过后各自回到日常，节奏慢了半拍",
+          "isEnding": false
+        },
+        {
+          "id": "c-aftermath-02",
+          "name": "收拾残局，一件一件物归其位",
+          "isEnding": false
+        },
+        {
+          "id": "c-aftermath-03",
+          "name": "得了一场大病似的疲惫，睡了一个长觉",
+          "isEnding": false
+        },
+        {
+          "id": "c-aftermath-04",
+          "name": "离开的人走远了，留下的人关了灯",
+          "isEnding": false
+        },
+        {
+          "id": "c-aftermath-05",
+          "name": "和好不必说破，只是多摆了一副碗筷",
+          "isEnding": false
+        },
+        {
+          "id": "c-aftermath-06",
+          "name": "错过的事过去了，路过时还是会看一眼",
+          "isEnding": false
+        },
+        {
+          "id": "c-aftermath-07",
+          "name": "冬天第一场雪，把前事都盖住了",
+          "isEnding": false
+        },
+        {
+          "id": "c-aftermath-08",
+          "name": "老屋换了主人，旧物有了新的位置",
+          "isEnding": false
+        },
+        {
+          "id": "c-aftermath-09",
+          "name": "日子照旧，只是一盏灯不再留了",
+          "isEnding": false
+        },
+        {
+          "id": "c-aftermath-10",
+          "name": "多年后回望，当年的大事成了笑谈",
+          "isEnding": false
+        }
+      ]
+    },
+    {
+      "id": "finale",
+      "name": "终章收束",
+      "directions": [
+        {
+          "id": "c-finale-01",
+          "name": "所有线索收拢，人物做出最后的选择",
+          "isEnding": true
+        },
+        {
+          "id": "c-finale-02",
+          "name": "一场告别，把该留下的留下、该带走的带走",
+          "isEnding": true
+        },
+        {
+          "id": "c-finale-03",
+          "name": "和解在无言中完成，一顿饭吃完",
+          "isEnding": true
+        },
+        {
+          "id": "c-finale-04",
+          "name": "心愿了结，一件物送到了该去的地方",
+          "isEnding": true
+        },
+        {
+          "id": "c-finale-05",
+          "name": "远行启程，身后的门最后一次关上",
+          "isEnding": true
+        },
+        {
+          "id": "c-finale-06",
+          "name": "故人归来，屋里的灯重新亮起",
+          "isEnding": true
+        },
+        {
+          "id": "c-finale-07",
+          "name": "下一代的接手，旧规矩换新用法",
+          "isEnding": true
+        },
+        {
+          "id": "c-finale-08",
+          "name": "多年心结落地，四季再换一轮",
+          "isEnding": true
+        },
+        {
+          "id": "c-finale-09",
+          "name": "真相与宽恕同时到来",
+          "isEnding": true
+        },
+        {
+          "id": "c-finale-10",
+          "name": "守到最后的人，也终于放过了自己",
+          "isEnding": true
+        }
+      ]
+    }
+  ]
+}

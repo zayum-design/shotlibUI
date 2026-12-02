@@ -22,6 +22,7 @@ export const API_ENDPOINTS = {
   SCRIPT_REVIEW: "/api/creator/script/review",
   SCRIPT_REVIEW_ASSETS: "/api/creator/script/review-assets",
   SCRIPT_REVIEW_EPISODES: "/api/creator/script/review-episodes",
+  SCRIPT_REWRITE_PROMPT: "/api/creator/script/rewrite-prompt",
 
   // 角色图像相关
   CHARACTER_AVATAR: "/api/creator/character/{id}/avatar",
@@ -67,6 +68,8 @@ export const API_ENDPOINTS = {
   AGENT_TYPES: "/api/creator/script/agent-types",
   /** 画风按素材子分类的系统提示词（头像/形象照多视图/场景/道具 四段互不干扰） */
   ART_STYLE_HINTS: "/api/creator/script/art-style-hints",
+  ART_STYLE_PROMPTS: "/api/creator/script/art-style-prompts",
+  FUSE_STYLE: "/api/creator/script/fuse-style",
   // AI 技能
   SKILLS: "/api/creator/script/skills",
   // 剧本类型

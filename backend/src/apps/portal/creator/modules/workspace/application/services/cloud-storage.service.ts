@@ -3,6 +3,7 @@ import {
   S3Client,
   PutObjectCommand,
   HeadObjectCommand,
+  GetObjectCommand,
   ListObjectsV2Command,
   DeleteObjectsCommand,
 } from '@aws-sdk/client-s3';
@@ -220,6 +221,54 @@ export class CloudStorageService {
       return buildOssPublicUrl(config, objectKey);
     }
     return '';
+  }
+
+  /**
+   * 读取单个对象的完整内容（图片裁剪同源回读用）
+   *
+   * 调用方先完成归属校验（key 必须落在用户自己的 uploads/{uid}/ 路径下），
+   * 本方法只负责按 provider 取回 buffer。
+   */
+  async getObject(
+    provider: CloudProvider,
+    prefix: string,
+    key: string,
+  ): Promise<Buffer> {
+    const objectKey = `${prefix}/${key}`;
+    if (provider === 'amazon') {
+      const config = this.configService.getS3Config();
+      if (!config || !config.enabled) throw new Error('S3 未配置');
+      const client = new S3Client({
+        region: config.region,
+        credentials: {
+          accessKeyId: config.accessKeyId,
+          secretAccessKey: config.accessKeySecret,
+        },
+        ...(config.endpoint
+          ? { endpoint: config.endpoint, forcePathStyle: true }
+          : {}),
+      });
+      const res = await client.send(
+        new GetObjectCommand({ Bucket: config.bucket, Key: objectKey }),
+      );
+      const bytes = await res.Body?.transformToByteArray();
+      if (!bytes || bytes.length === 0) throw new Error(`S3 对象为空: ${objectKey}`);
+      return Buffer.from(bytes);
+    }
+
+    const config = this.configService.getOSSConfig();
+    if (!config.enabled) throw new Error('OSS 未配置');
+    const client = new OSS({
+      region: config.region,
+      bucket: config.bucket,
+      accessKeyId: config.accessKeyId,
+      accessKeySecret: config.accessKeySecret,
+      ...(config.endpoint ? { endpoint: config.endpoint } : {}),
+    });
+    const res = await client.get(objectKey);
+    const content = res.content as Buffer;
+    if (!content || content.length === 0) throw new Error(`OSS 对象为空: ${objectKey}`);
+    return content;
   }
 
   /**

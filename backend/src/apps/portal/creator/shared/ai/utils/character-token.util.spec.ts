@@ -65,6 +65,93 @@ describe('parseCharacterTokenBody', () => {
     });
   });
 
+  it('单段且为「不适用」「未知」（非人类角色的年龄占位）→ 判为年龄，不当成形象照名（2026-12-01）', () => {
+    for (const ph of ['不适用', '未知', '年龄未知']) {
+      expect(parseCharacterTokenBody(`狐妖(${ph})`)).toEqual({ name: '狐妖', age: ph, portraitName: '' });
+    }
+    // 两段形态照常：首段年龄、末段形象照名
+    expect(parseCharacterTokenBody('狐妖(不适用,雪夜斗篷照)')).toEqual({
+      name: '狐妖',
+      age: '不适用',
+      portraitName: '雪夜斗篷照',
+    });
+    // 不以「岁」结尾、也不是占位词的单段，仍是形象照名（既有行为不变）
+    expect(parseCharacterTokenBody('程晨(常规照)')).toEqual({ name: '程晨', age: '', portraitName: '常规照' });
+  });
+
+  it('没有年龄的令牌（名后不带括号 / 只带形象照名）→ 年龄为空，还原后不出现括号段或占位词', () => {
+    // 新模板口径：清单没有年龄时省略年龄这一项
+    const refs = [
+      { id: 'c1', name: '周师傅' },
+      { id: 'c2', name: '赵一鸣' },
+    ];
+    const onlyName = convertCharacterTokens('@角色:周师傅@站在三轮车旁', refs);
+    expect(onlyName.text).toBe('【角色:@<role character-id="c1">周师傅</role>】站在三轮车旁');
+    expect(onlyName.unresolved).toEqual([]);
+    const onlyPortrait = convertCharacterTokens('@角色:赵一鸣(多视图)@站在门口', refs);
+    expect(onlyPortrait.text).toBe(
+      '【角色:@<role character-id="c2">赵一鸣</role>】（【形象照:多视图】）站在门口',
+    );
+    // 模型仍然抄了占位词时：清单外角色降级为纯文本（既有行为逐字不变；占位词在「视频提交正文」这一层由前端 stripSubjectDetails 剥掉）
+    const outside = convertCharacterTokens('@角色:打手(年龄未知)@靠在门边', refs);
+    expect(outside.text).toBe('打手（年龄未知）靠在门边');
+    expect(outside.unresolved).toEqual(['@角色:打手(年龄未知)@']);
+  });
+
+  it('只闻其声的说话者写不带形象照的令牌 ⇒ 管线干净；只写名字 ⇒ 系统补令牌、名字重复（2026-12-01 模板口径的管线前提）', () => {
+    // 串联真实链路：机位段合成 → 对白归属修正 → 令牌还原
+    const { composePromptFromBeats } = require('./beat-prompt.util') as typeof import('./beat-prompt.util');
+    const { fixDialogueSpeakers, parseScriptDialogueSpeakers } = require('./script-dialogue.util') as typeof import('./script-dialogue.util');
+    const refs = [{ id: 'c-mu', name: '穆生' }, { id: 'c-qian', name: '钱九' }];
+    const speakers = parseScriptDialogueSpeakers('钱九：「穆秀才，开门！」\n路人：「谁在家？」');
+    const run = (text: string) => {
+      const composed = composePromptFromBeats([{ camera: '近景固定', text }], 0, '', { foreground: '', background: '斑驳的土墙' });
+      const fixed = fixDialogueSpeakers(composed, speakers);
+      const conv = convertCharacterTokens(fixed.text, refs);
+      // 清单内角色的裸名会被自动关联成角色标签（replaceCharacterAndSceneMarkers 的既有行为：
+      // 先保护【…】方括号标记、再替换裸名——这里只模拟这一步，口径相同）
+      const bare = (seg: string) =>
+        refs.reduce(
+          (acc, c) =>
+            acc.replace(
+              new RegExp(`(?<!>)${c.name}(?![^<]*<\\/role>)`, 'g'),
+              `@<role character-id="${c.id}">${c.name}</role>`,
+            ),
+          seg,
+        );
+      const out = conv.text
+        .split(/(【[^】]*】)/)
+        .map((seg) => (seg.startsWith('【') ? seg : bare(seg)))
+        .join('');
+      return { out, fixed: fixed.fixed, unresolved: conv.unresolved };
+    };
+    const listener = '【场景:破屋】内，@角色:穆生(22岁,穆生-寒夜破衫照)@蹲在桌边；';
+    // 画内说话者：带形象照的完整令牌（既有口径不变）
+    const onScreen = run(`${listener}@角色:钱九(52岁,钱九-催债冬装照)@站在门口说{穆秀才，开门！}（音量大）`);
+    expect(onScreen.fixed).toBe(0);
+    expect(onScreen.out).toContain('【角色:@<role character-id="c-qian">钱九</role>】（52岁，【形象照:钱九-催债冬装照】）站在门口说{穆秀才，开门！}');
+    // 只闻其声：不带形象照的令牌 ⇒ 不补、不重复、正文里没有形象照
+    const offScreenToken = run(`${listener}门外隔着门板传来@角色:钱九@的喊声{穆秀才，开门！}（音量大）`);
+    expect(offScreenToken.fixed).toBe(0);
+    expect(offScreenToken.out).toContain('门外隔着门板传来【角色:@<role character-id="c-qian">钱九</role>】的喊声{穆秀才，开门！}');
+    // 只闻其声的钱九那一处没有形象照（画内的穆生照常带形象照）
+    expect(offScreenToken.out).not.toContain('钱九-催债冬装照');
+    expect(offScreenToken.out).toContain('【形象照:穆生-寒夜破衫照】');
+    // 只闻其声但只写名字 ⇒ 系统替它补令牌，正文里「钱九」出现两次（所以模板要求写不带形象照的令牌）
+    const offScreenBare = run(`${listener}门外隔着门板传来钱九的喊声{穆秀才，开门！}（音量大）`);
+    expect(offScreenBare.fixed).toBe(1);
+    expect(offScreenBare.out.match(/钱九/g)?.length).toBe(2);
+    // 清单外的说话者：不带年龄与形象照的令牌 ⇒ 还原成纯文本，干净
+    const outsideToken = run(`${listener}巷子里传来@角色:路人@的喊声{谁在家？}（声音远）`);
+    expect(outsideToken.fixed).toBe(0);
+    expect(outsideToken.out).toContain('巷子里传来路人的喊声{谁在家？}');
+    expect(outsideToken.unresolved).toEqual(['@角色:路人@']);
+    // 清单外的说话者只写名字 ⇒ 补的令牌被还原成纯文本，名字重复成「路人的路人」
+    const outsideBare = run(`${listener}巷子里传来路人的喊声{谁在家？}（声音远）`);
+    expect(outsideBare.fixed).toBe(1);
+    expect(outsideBare.out).toContain('路人的路人');
+  });
+
   it('形象照名里混入【形象照:】或 <portrait> 标签时剥壳取纯名', () => {
     expect(parseCharacterTokenBody('程晨(29岁,【形象照:程晨-常规照】)')).toEqual({
       name: '程晨',

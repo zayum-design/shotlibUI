@@ -12,7 +12,7 @@ import {
   Res,
   ForbiddenException,
 } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
+import { ApiTags, ApiOperation, ApiResponse, ApiQuery } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { CurrentUser } from '@core/common/decorators/current-user.decorator';
 import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
@@ -22,16 +22,17 @@ import { InjectQueue } from '@nestjs/bull';
 import {
   GenerateScriptRequest,
   GenerateScriptResponse,
+  FuseStyleRequest,
   ParseScriptRequest,
   ParseScriptResponse,
   ReviewScriptRequest,
   CompleteCharactersRequest,
   ReviewAssetsRequest,
   ReviewEpisodesRequest,
+  RewritePromptRequest,
   GenerateVoicePromptsRequest,
   HotScriptsResponse,
   AgentTypesResponse,
-  ArtStyleHintsResponse,
   SkillsResponse,
 } from '../../application/dto/script.dto';
 import { AIModelService, SCRIPT_PARSE_MAX_TOKENS } from '@/shared/ai/application/ai-model.service';
@@ -46,7 +47,7 @@ import {
 import { ModelConfigService } from '@/shared/providers/model-config.service';
 import { ModelMetadataService } from '@/shared/ai/application/model-metadata.service';
 import { PromptLoaderService } from '@/shared/ai/application/services/prompt-loader.service';
-import { MODE_CRAFT_GUIDES } from '@/shared/ai/prompt-type.registry';
+import { MODE_CRAFT_GUIDES, resolvePresetRoot } from '@/shared/ai/prompt-type.registry';
 import { CostPolicy } from '@/shared/billing/cost-policy';
 import { AiGenerationUtilsService } from '@/shared/application/services/ai-generation-utils.service';
 import { PresetService } from '@/shared/application/services/preset.service';
@@ -59,7 +60,8 @@ import * as path from 'path';
 export class ScriptsController {
   private cachedAgentTypes: any[] | null = null;
   private cachedSkills: any[] | null = null;
-  private cachedGenres: any[] | null = null;
+  /** 剧本类型缓存（2026-11-29 按预设根分键：drama / cinema / atmosphere 三套题材库互不污染） */
+  private cachedGenres: Map<string, any[]> = new Map();
   private cachedCraftGuides: Map<string, string> = new Map();
 
   constructor(
@@ -159,15 +161,22 @@ export class ScriptsController {
 
   /**
    * 从内存缓存获取剧本类型 genres（首次加载后缓存）
+   *
+   * 2026-11-29 三模式隔离：按创作模式读各自的题材库——
+   * drama → presets/drama/workflow/genres.json（存量行为逐字不变）
+   * story → presets/cinema/workflow/genres.json（电影题材）
+   * mood  → presets/atmosphere/workflow/genres.json（氛围题材）
+   * 缺省/未知模式回落 drama。
    */
-  private getGenresFromCache(): any[] {
-    if (this.cachedGenres) return this.cachedGenres;
+  private getGenresFromCache(creationMode?: string): any[] {
+    const presetRoot = resolvePresetRoot(creationMode);
+    if (this.cachedGenres.has(presetRoot)) return this.cachedGenres.get(presetRoot)!;
     const distPath = path.join(
       process.cwd(),
       'dist',
       'assets',
       'presets',
-      'drama',
+      presetRoot,
       'workflow',
       'genres.json',
     );
@@ -176,27 +185,35 @@ export class ScriptsController {
       'src',
       'assets',
       'presets',
-      'drama',
+      presetRoot,
       'workflow',
       'genres.json',
     );
     const assetsPath = fs.existsSync(distPath) ? distPath : srcPath;
     try {
       const fileContent = fs.readFileSync(assetsPath, 'utf-8');
-      this.cachedGenres = JSON.parse(fileContent);
+      const parsed = JSON.parse(fileContent);
+      this.cachedGenres.set(presetRoot, parsed);
     } catch (error) {
-      console.error('[API] 读取剧本类型文件失败:', error);
-      this.cachedGenres = [
-        {
-          id: 'urban-sweet',
-          name: '都市甜宠',
-          icon: '💕',
-          description: '高颜值男女从误会到心动的城市爱情',
-          promptGuide: '',
-        },
-      ];
+      console.error(`[API] 读取剧本类型文件失败（${presetRoot}）:`, error);
+      if (presetRoot === 'drama') {
+        // 存量兜底保持不变
+        this.cachedGenres.set(presetRoot, [
+          {
+            id: 'urban-sweet',
+            name: '都市甜宠',
+            icon: '💕',
+            description: '高颜值男女从误会到心动的城市爱情',
+            promptGuide: '',
+          },
+        ]);
+      } else {
+        // 新模式：读失败不缓存（nest watch 复制 assets 的窗口内可能读到 0 字节），下次请求重试；
+        // 也绝不拿付费短剧题材兜底（否则电影/氛围模式会注入短剧口径）
+        return [];
+      }
     }
-    return this.cachedGenres!;
+    return this.cachedGenres.get(presetRoot)!;
   }
 
   /**
@@ -638,7 +655,7 @@ export class ScriptsController {
         },
       );
       // 深度思考引导仅对推理模型的流式调用附加
-      const fullUserText = `${userText}\n${this.aiModelService.buildReviewThinkingInstruction(body.mode)}`;
+      const fullUserText = `${userText}\n${this.aiModelService.buildReviewThinkingInstruction(body.mode, body.creationMode)}`;
 
       const abortController = new AbortController();
       res.on('close', () => abortController.abort());
@@ -914,6 +931,8 @@ export class ScriptsController {
             script: body.script,
             previousCharacters: body.previousCharacters,
             styleGuide: parseStyleGuide || undefined,
+            // 画风素材要求（5 份 md 正向）：注入解析提示词，大模型把画风写入返回的提示词字段
+            styleAssets: this.stylePreset.resolveStyleAssetTexts(body.artStyle),
             // 创作模式 + 剧本类型（项目级）：注入解析提示词的剧集结构/题材指引块
             creationMode: body.creationMode,
             genre: body.genre,
@@ -921,7 +940,8 @@ export class ScriptsController {
         );
         return {
           success: true,
-          data: result,
+          // 画风确定性兜底：缺画风要求（无原文且无渲染态锚词）的字段追加 md 原文 + 附带 styleNegatives
+          data: this.stylePreset.applyStyleAssetFallback(result, body.artStyle),
         };
       }
 
@@ -991,6 +1011,8 @@ export class ScriptsController {
             body.subStyle,
             body.artStyle,
           ) || undefined,
+        // 画风素材要求（5 份 md 正向）：注入解析提示词，大模型把画风写入返回的提示词字段
+        styleAssets: this.stylePreset.resolveStyleAssetTexts(body.artStyle),
         // 创作模式 + 剧本类型（项目级）：注入解析提示词的剧集结构/题材指引块
         creationMode: body.creationMode,
         genre: body.genre,
@@ -1008,7 +1030,8 @@ export class ScriptsController {
 
     return {
       success: true,
-      data: result,
+      // 画风确定性兜底：缺画风要求（无原文且无渲染态锚词）的字段追加 md 原文 + 附带 styleNegatives
+      data: this.stylePreset.applyStyleAssetFallback(result, body.artStyle),
     };
   }
 
@@ -1059,12 +1082,14 @@ export class ScriptsController {
               body.subStyle,
               body.artStyle,
             ) || undefined,
+          // 画风素材要求（5 份 md 正向）：注入解析提示词，大模型把画风写入返回的提示词字段
+          styleAssets: this.stylePreset.resolveStyleAssetTexts(body.artStyle),
           // 创作模式 + 剧本类型（项目级）：注入解析提示词的剧集结构/题材指引块
           creationMode: body.creationMode,
           genre: body.genre,
         },
       );
-      const userText = `${body.script}\n${this.aiModelService.buildParseThinkingInstruction()}`;
+      const userText = `${body.script}\n${this.aiModelService.buildParseThinkingInstruction(body.creationMode)}`;
 
       const abortController = new AbortController();
       res.on('close', () => abortController.abort());
@@ -1108,7 +1133,14 @@ export class ScriptsController {
         `drama-parse-script-${Date.now()}`,
         'drama-parse-script',
       );
-      emit({ type: 'done', data: result });
+      // 画风确定性兜底：缺画风要求（无原文且无渲染态锚词）的字段追加 md 原文 + 附带 styleNegatives
+      emit({
+        type: 'done',
+        data: this.stylePreset.applyStyleAssetFallback(
+          result as Record<string, any>,
+          body.artStyle,
+        ),
+      });
     } catch (error: any) {
       emit({
         type: 'error',
@@ -1483,6 +1515,82 @@ export class ScriptsController {
     return { mode: 'review', report };
   }
 
+  @Post('rewrite-prompt')
+  @ApiOperation({
+    summary: 'AI 改写单条提示词',
+    description:
+      'Step3 剧本分解卡片「AI改写」：按改写要求 + 分解同源上下文' +
+      '（剧本正文/故事背景/人物关系/资产设定/同资产其他提示词/画风契约）' +
+      '改写一条提示词，返回改写后的提示词正文（纯文本），同步执行',
+  })
+  async rewritePrompt(
+    @Body() body: RewritePromptRequest,
+    @CurrentUser('id') memberId: number,
+  ) {
+    console.log(
+      `[API] POST /api/creator/script/rewrite-prompt - 模型: ${body.model}, 字段类型: ${body.kind}, 改写要求长度: ${body.requirement?.length || 0}, 原提示词长度: ${body.prompt?.length || 0}`,
+    );
+
+    if (!body.requirement?.trim()) {
+      throw new HttpException('改写要求不能为空', HttpStatus.BAD_REQUEST);
+    }
+    const VALID_KINDS = ['avatar', 'fullbody', 'voice', 'scene', 'prop', 'global', 'portrait', 'firstFrame', 'lastFrame', 'firstLastFrameVideo', 'shot'];
+    if (!VALID_KINDS.includes(body.kind)) {
+      throw new HttpException(
+        `不支持的提示词类型: ${body.kind}`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const modelId = body.model || 'deepseek';
+    // 风格三要素（step1 选择）→ 视觉风格契约，与剧本分解注入的是同一份
+    const styleGuide =
+      this.stylePreset.resolveStyleGuide(
+        body.agentType,
+        body.subStyle,
+        body.artStyle,
+      ) || undefined;
+
+    // 画风素材要求（2026-11-27 架构）：按字段类型映射素材，取该画风的对应素材 md 正向
+    // （头像带头像的、全身带多视图的、形象照带形象照的、场景带场景的、道具带道具的），
+    // 注入改写系统提示词——改写结果必须完整保留画风要点（渲染方式与色调锚点词）
+    const KIND_TO_STYLE_ASSET: Record<string, string> = {
+      avatar: 'avatar',
+      fullbody: 'views',
+      portrait: 'portrait',
+      scene: 'scene',
+      prop: 'prop',
+    };
+    const styleAssetKey = KIND_TO_STYLE_ASSET[body.kind];
+    const styleAsset = styleAssetKey
+      ? this.stylePreset.resolveStyleAssetTexts(body.artStyle)[styleAssetKey]
+      : undefined;
+
+    const prompt = await this.aiModelService.rewritePrompt(modelId, {
+      kind: body.kind,
+      prompt: body.prompt || '',
+      requirement: body.requirement.trim(),
+      context: body.context,
+      styleGuide,
+      styleAsset,
+      // 创作模式（2026-11-29 三模式隔离）：分镜 / 首尾帧类字段的改写契约随模式分化；不传按 drama
+      creationMode: body.creationMode,
+    });
+
+    // 同步轻量调用：成功后扣减积分
+    await this.deductDramaCredits(
+      memberId,
+      modelId,
+      `drama-prompt-rewrite-${Date.now()}`,
+      'drama-prompt-rewrite',
+    );
+
+    return {
+      success: true,
+      data: { prompt },
+    };
+  }
+
   @Post('review-episodes')
   @ApiOperation({
     summary: '校验/修改片段提示词',
@@ -1627,7 +1735,7 @@ export class ScriptsController {
           creationMode: body.creationMode,
         });
       // 深度思考引导仅对推理模型的流式调用附加
-      const fullUserText = `${userText}\n${this.aiModelService.buildReviewThinkingInstruction(body.mode === 'modify' ? 'episode-modify' : 'episode-review')}`;
+      const fullUserText = `${userText}\n${this.aiModelService.buildReviewThinkingInstruction(body.mode === 'modify' ? 'episode-modify' : 'episode-review', body.creationMode)}`;
 
       const abortController = new AbortController();
       res.on('close', () => abortController.abort());
@@ -1853,56 +1961,13 @@ export class ScriptsController {
     console.log('[API] GET /api/creator/script/agent-types - 获取电影风格列表');
 
     const agentTypes = this.getAgentTypesFromCache();
-    // 画风素材子分类（头像/形象照多视图/场景/道具）及其独立系统提示词
-    const artStyleCategories = this.stylePreset.getArtStyleCategories();
-
+    // 2026-11-27 架构：artStyleCategories 下发退役（画风素材提示词已迁 md，经 art-style-prompts 端点）
     return {
       success: true,
-      data: { items: agentTypes, artStyleCategories },
+      data: { items: agentTypes },
     };
   }
 
-  /**
-   * 按素材子分类派生画风的系统提示词（4 组互不干扰的独立提示词）。
-   *
-   * 用途：画风只有一段通用风格词，丢给头像/形象照多视图/场景/道具四条链路时
-   * 四类图各丢一块。本端点按子分类各派一段系统提示词：
-   * - avatar   头像：画风相关的头饰、耳饰、帽冠
-   * - portrait 形象照多视图：符合年代的服饰、鞋履、手上的饰物
-   * - scene    场景：符合年代的建筑、室内装饰、家具
-   * - prop     道具：符合年代的产物
-   *
-   * 前端与 pilot-auto-run skill 共用此端点（派生逻辑单源在后端，避免两端各写一份漂移）。
-   */
-  @Get('art-style-hints')
-  @ApiOperation({
-    summary: '获取画风按素材子分类的系统提示词',
-    description:
-      '按 agentType + artStyle 派生 4 组互不干扰的画风系统提示词（avatar/portrait/scene/prop）',
-  })
-  @ApiResponse({
-    status: 200,
-    description: '成功获取画风子分类系统提示词',
-    type: ArtStyleHintsResponse,
-  })
-  async getArtStyleHints(
-    @Query('agentType') agentType?: string,
-    @Query('artStyle') artStyle?: string,
-  ): Promise<ArtStyleHintsResponse> {
-    console.log(
-      `[API] GET /api/creator/script/art-style-hints - agentType: ${agentType || '(无)'}, artStyle: ${artStyle || '(无)'}`,
-    );
-
-    const hints = this.stylePreset.resolveArtStyleSystemPrompts(
-      agentType,
-      artStyle,
-    );
-
-    return {
-      success: true,
-      data: hints,
-    };
-  }
 
   @Get('skills')
   @ApiOperation({
@@ -1929,12 +1994,21 @@ export class ScriptsController {
   @ApiOperation({
     summary: '获取剧本类型列表',
     description:
-      '获取可用的剧本类型列表（含各类型专属创作指引），用于步骤1选择剧本类型',
+      '获取可用的剧本类型列表（含各类型专属创作指引），用于步骤1选择剧本类型。' +
+      '可选 creationMode（drama/story/mood）：按创作模式返回各自的题材库，缺省 drama',
   })
-  async getGenres() {
-    console.log('[API] GET /api/creator/script/genres - 获取剧本类型列表');
+  @ApiQuery({
+    name: 'creationMode',
+    required: false,
+    description: '创作模式（drama 付费短剧 / story 电影叙事 / mood 氛围影像），缺省 drama',
+  })
+  async getGenres(@Query('creationMode') creationMode?: string) {
+    const presetRoot = resolvePresetRoot(creationMode);
+    console.log(
+      `[API] GET /api/creator/script/genres - 获取剧本类型列表 (mode=${creationMode || 'drama'} → presets/${presetRoot})`,
+    );
 
-    const genres = this.getGenresFromCache();
+    const genres = this.getGenresFromCache(creationMode);
 
     return {
       success: true,
@@ -1945,21 +2019,80 @@ export class ScriptsController {
   @Get('development-directions')
   @ApiOperation({
     summary: '获取分集发展方向预设',
-    description: '获取短剧分集发展方向分类及选项（用于步骤1选择故事方向）',
+    description:
+      '获取分集发展方向分类及选项（用于步骤1选择故事方向）。' +
+      '可选 creationMode（drama/story/mood）：按创作模式返回各自的方向预设，缺省 drama',
   })
-  async getDevelopmentDirections() {
+  @ApiQuery({
+    name: 'creationMode',
+    required: false,
+    description: '创作模式（drama 付费短剧 / story 电影叙事 / mood 氛围影像），缺省 drama',
+  })
+  async getDevelopmentDirections(@Query('creationMode') creationMode?: string) {
+    const presetRoot = resolvePresetRoot(creationMode);
     console.log(
-      '[API] GET /api/creator/script/development-directions - 获取分集发展方向预设',
+      `[API] GET /api/creator/script/development-directions - 获取分集发展方向预设 (mode=${creationMode || 'drama'} → presets/${presetRoot})`,
     );
 
     const data = await this.presetService.readPresetFile(
-      'drama',
+      presetRoot,
       'development-directions.json',
     );
 
     return {
       success: true,
       data,
+    };
+  }
+
+  @Post('fuse-style')
+  @ApiOperation({
+    summary: '融合画风要求到提示词（2026-11-27 三层架构「融入画风」按钮）',
+    description:
+      '把对应素材的画风要求融入当前提示词：事实描述原样保留，画风要点完整落在描述对象上。' +
+      '前端「融入画风」按钮调用；融合后由前端确认写回（可撤销），后端不做任何存储。',
+  })
+  async fuseStyle(@Body() body: FuseStyleRequest) {
+    console.log(
+      `[API] POST /api/creator/script/fuse-style - 提示词 ${body.prompt.length}字 + 画风 ${body.stylePrompt.length}字`,
+    );
+    let fused = await this.aiModelService.fuseStylePrompt(
+      body.model || 'deepseek',
+      { prompt: body.prompt, stylePrompt: body.stylePrompt },
+    );
+    // 确定性兜底②（2026-11-27 三轮核查）：LLM 可能只复述原文/漏写画风——
+    // 以该画风渲染态锚词校验，缺锚词则机械追加，保证「融合后」必然带画风
+    // 原文已含该画风锚词 ⇒ 不追加（幂等；防「原文+画风」重复）
+    if (
+      body.artStyle &&
+      !this.stylePreset.hasStyleAnchor(fused, body.artStyle) &&
+      !this.stylePreset.hasStyleAnchor(body.prompt, body.artStyle)
+    ) {
+      console.warn(
+        `[API] fuse-style 融合结果缺渲染态锚词（artStyle=${body.artStyle}），已机械追加画风`,
+      );
+      fused = `${body.prompt.trim()}，${body.stylePrompt.trim()}`;
+    }
+    return { success: true, data: { fused } };
+  }
+
+  @Get('art-style-prompts')
+  @ApiOperation({
+    summary: '获取画风的分素材提示词（2026-11-27 架构）',
+    description:
+      '返回该画风 6 份素材 md（avatar/views/portrait/scene/prop/video）的正向与负向内容。' +
+      '前端用途：①提示词预览按层高亮；②构图规则/视频画风描述可编辑层的默认值；③融合按钮的画风来源。' +
+      '剧本分解在后端注入同样的 5 份（不含 video），大模型把画风写入返回的提示词字段。',
+  })
+  @ApiQuery({ name: 'artStyle', required: true, description: '画风 id' })
+  getArtStylePrompts(@Query('artStyle') artStyle: string) {
+    console.log(
+      `[API] GET /api/creator/script/art-style-prompts - 画风素材提示词: ${artStyle}`,
+    );
+    const prompts = this.stylePreset.resolveArtStylePrompts(artStyle || '');
+    return {
+      success: true,
+      data: { artStyle: artStyle || '', assets: prompts },
     };
   }
 }

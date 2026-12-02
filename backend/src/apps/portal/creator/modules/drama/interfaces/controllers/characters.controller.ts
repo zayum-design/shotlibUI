@@ -296,6 +296,8 @@ export class CharactersController {
           aspectRatio: body.aspectRatio,
           // 交付分辨率档位：异步队列载荷必须显式透传（出队重建 body 时不会自动带上）
           resolution: body.resolution,
+          // 角色设定图版式（avatar_expressions）：同样必须显式透传
+          sheetLayout: body.sheetLayout,
         },
         { jobId: randomUUID() },
       );
@@ -435,6 +437,9 @@ export class CharactersController {
           aspectRatio: body.aspectRatio,
           // 交付分辨率档位：异步队列载荷必须显式透传（出队重建 body 时不会自动带上）
           resolution: body.resolution,
+          // 设定图版式 + 参考头像（新版式重新生成的左栏头像复现来源）：必须显式透传
+          referenceAvatarUrl: body.referenceAvatarUrl,
+          sheetLayout: body.sheetLayout,
         },
         { jobId: randomUUID() },
       );
@@ -705,6 +710,8 @@ export class CharactersController {
           styleSystemPrompt: body.styleSystemPrompt,
           // 交付分辨率档位：同样必须显式透传，否则出队后 4K 档丢失、回落默认档
           resolution: body.resolution,
+          // 角色设定图版式（avatar_expressions）：同样必须显式透传
+          sheetLayout: body.sheetLayout,
         },
         { jobId: randomUUID() },
       );
@@ -755,6 +762,21 @@ export class CharactersController {
     );
 
     return result;
+  }
+
+  @Get('sheet-ref-enabled')
+  @ApiOperation({
+    summary: '获取角色设定图参考模式开关',
+    description:
+      '读取后端 env CHARACTER_SHEET_REF（默认关闭）。开启后：出图侧接受 sheetLayout=avatar_expressions' +
+      '（头像+四格表情+三视图新版式），且前端对该类设定图在全能参考/首尾帧只提交 1 张（免交头像）。',
+  })
+  @ApiResponse({ status: 200, description: '成功返回开关状态' })
+  getSheetRefEnabled() {
+    return {
+      success: true,
+      data: { enabled: this.charactersService.isCharacterSheetRefEnabled() },
+    };
   }
 
   @Get('presets/avatar')

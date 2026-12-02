@@ -12,6 +12,9 @@ import { buildGenerateSceneViewRequestBody, buildSceneFullPrompt, SCENE_VIEWS } 
 import { buildGeneratePropImageRequestBody, buildPropFullPrompt, PROP_NUM_IMAGES } from '../api/propApi';
 import { getCurrentProjectAspectRatio, filterEpisodeProps, withStyleGlobalPrompt } from '../utils/workflowUtils';
 import { resolvePurposeImageModel } from '../utils/imageModelSelection';
+import { canConsumeReferenceImage } from '@/shared/utils/imageModelCapability';
+import { characterSheetLayoutRequest } from '../utils/characterSheet';
+import { pushCharacterImageHistory } from '@/shared/utils/characterImageHistory';
 import { syncWorkflowToCloudApi } from '../api/syncApi';
 import { shouldPreview, triggerPreview, setSkipPreview, useWorkflowStore } from './workflowStore';
 import { persistWorkflowState } from './workflowStore.sync';
@@ -26,25 +29,70 @@ type GetFn = () => WorkflowState;
 export interface BatchSliceActions {
   batchGenerateAvatars: (model?: string, options?: { force?: boolean; clearDerived?: boolean }) => Promise<void>;
   batchGeneratePortraits: (model?: string, force?: boolean) => Promise<void>;
-  batchGenerateScenes: (model?: string, selectedViews?: number[]) => Promise<void>;
-  batchGenerateProps: (model?: string) => Promise<void>;
+  /** force：不补缺，全部已展示场景重新生成（覆盖正面槽位；片段数据不受影响） */
+  batchGenerateScenes: (model?: string, selectedViews?: number[], options?: { force?: boolean }) => Promise<void>;
+  /** force：不补缺，全部已展示道具重新生成（覆盖现有图；片段数据不受影响） */
+  batchGenerateProps: (model?: string, options?: { force?: boolean }) => Promise<void>;
 }
 
 export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
   /**
+   * 场景「正面槽位（下标 0）为空」判定：批量生成场景图的目标场景。
+   * 旧口径 `!scene.imageUrls?.length` 会把「只有左侧等非正面视角图」的场景误判为已生成，
+   * 正面永远是下游使用的代表图，必须按正面槽位单独判定。
+   */
+  const isSceneFrontEmpty = (s: { imageUrls?: string[]; imageAssetIds?: string[] }) =>
+    !(s.imageUrls?.[0] || s.imageAssetIds?.[0]);
+
+  /**
+   * 批量生成场景图的目标场景：默认只补「正面为空」的；force 时全部重新生成。
+   * force 用于「片段已生成后仍要批量更换场景图」——generateSceneImages 按 overwriteAssetId
+   * 覆盖写回同一槽位，分镜里的场景参考图由 renderVisualPrompt 按场景 ID 实时解析，
+   * 片段/分镜数据本身不受影响。
+   */
+  const isSceneBatchTarget = (
+    s: { imageUrls?: string[]; imageAssetIds?: string[]; isGenerating?: boolean },
+    force?: boolean,
+  ) => !s.isGenerating && (force === true || isSceneFrontEmpty(s));
+
+  /**
    * 清空指定角色的多视图和形象照（保留形象照槽位元数据，仅清 imageUrl/assetId），
    * 并软删除对应的后端 image_asset 记录。
+   *
+   * 形象照**只清当前集**的槽位：fullBodyImages 是跨集共享数组（槽位按 episodeNumber 标记所属集），
+   * 清空后只有当前集会被重新生成（batchGeneratePortraits 按集过滤）——旧口径整表清空会把
+   * 其他集的形象照一并清掉且永不恢复（多集项目下其他集的分镜参考图变空）。
+   * 判定与「重新生成」同用 isPortraitOfEpisode：未标记分集的旧数据对所有集可见，视作当前集。
+   * 多视图（multiViewImages）为项目级单份资产、不分集，维持整份清空（清空后由批量形象照立即重新生成）。
    */
   const clearDerivedImages = (characterIds: string[]) => {
     const idSet = new Set(characterIds);
     const projectId = get().currentProjectId;
     const epNum = get().currentEpisodeNumber ?? 1;
+    const isCurrentEpisodePortrait = (img: { isPortrait?: boolean; episodeNumber?: number }) =>
+      isPortraitOfEpisode(img, epNum);
+
+    // 清空会软删除 image_asset（resolve 不再返回旧图）⇒ 先把有图的旧派生图入生成历史
+    // 并复制快照（软删除后旧 assetId 无法解析，必须复制为独立新资产历史才可用）
+    for (const char of get().characters) {
+      if (!idSet.has(char.id)) continue;
+      for (const img of char.multiViewImages || []) {
+        pushCharacterImageHistory(useWorkflowStore, char.id, 'views', img, { copyWhenOverwritten: true });
+      }
+      (char.fullBodyImages || []).forEach((img, index) => {
+        if (!isCurrentEpisodePortrait(img)) return;
+        pushCharacterImageHistory(useWorkflowStore, char.id, 'portrait', img, { copyWhenOverwritten: true, slotIndex: index });
+      });
+    }
 
     // 软删除后端 image_asset（与 CharacterCard 单角色清空逻辑一致）
     if (projectId && projectId !== 'default') {
       for (const char of get().characters) {
         if (!idSet.has(char.id)) continue;
-        const images = [...(char.multiViewImages || []), ...(char.fullBodyImages || [])];
+        const images = [
+          ...(char.multiViewImages || []),
+          ...(char.fullBodyImages || []).filter(isCurrentEpisodePortrait),
+        ];
         for (const img of images) {
           if (img?.assetId) {
             projectSyncApi
@@ -61,12 +109,12 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
           ? {
               ...c,
               multiViewImages: [],
-              fullBodyImages: (c.fullBodyImages || []).map((img) => ({
-                ...img,
-                imageUrl: '',
-                assetId: '',
-                isGenerating: false,
-              })),
+              // 他集槽位（含 isPortrait=false 的旧数据全身照）原样保留，只清当前集槽位
+              fullBodyImages: (c.fullBodyImages || []).map((img) =>
+                isCurrentEpisodePortrait(img)
+                  ? { ...img, imageUrl: '', assetId: '', isGenerating: false }
+                  : img,
+              ),
             }
           : c,
       ),
@@ -103,7 +151,7 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
       for (const char of targetCharacters) {
         // 2026-10-22 起按用户要求注入 step1 风格 hint（globalPrompt 尾部并入，与单张生成同源）
         const avatarPromptWithStyle = char.avatarPrompt;
-        const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
+        const filteredGlobalPrompt = era?.globalPrompt;
 
         // 预览 body 必须与真实提交同模型（头像=文生图口径），否则预览与实际出图不一致
         const avatarModel = resolvePurposeImageModel(
@@ -116,7 +164,7 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
 
         previews.push({
           endpoint: `/api/creator/character/${char.id}/avatar`,
-          body: buildGenerateAvatarRequestBody(avatarPromptWithStyle, avatarModel, filteredGlobalPrompt, true, true, 0, undefined, undefined, get().artStylePromptHint || undefined, get().imageResolutionTier),
+          body: buildGenerateAvatarRequestBody(avatarPromptWithStyle, avatarModel, filteredGlobalPrompt, true, true, 0, undefined, undefined, undefined, get().imageResolutionTier),
         });
         taskCount++;
       }
@@ -206,10 +254,10 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
         const hasMultiView = char.multiViewImages?.[0]?.imageUrl;
         if (!hasMultiView && !char.isGeneratingViews) {
           // globalPrompt 并入 step1 风格 hint（与单张生成同源）
-          const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
+          const filteredGlobalPrompt = era?.globalPrompt;
           previews.push({
             endpoint: `/api/creator/character/${char.id}/views`,
-            body: buildGenerateCharacterViewsRequestBody(viewsModel, char.avatarImages?.[char.currentAvatarIndex || 0]?.imageUrl, filteredGlobalPrompt, char.imagePrompt || char.description || `生成角色全身照: ${char.name}`, '16:9', true, true, 0, get().artStylePromptHint || undefined, get().artStyleSystemPrompts?.portrait || undefined, get().imageResolutionTier),
+            body: buildGenerateCharacterViewsRequestBody(viewsModel, char.avatarImages?.[char.currentAvatarIndex || 0]?.imageUrl, filteredGlobalPrompt, char.imagePrompt || char.description || `生成角色全身照: ${char.name}`, '16:9', true, true, 0, undefined, undefined, get().imageResolutionTier, characterSheetLayoutRequest()),
           });
           taskCount++;
         }
@@ -230,12 +278,12 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
           }
         }
         if (emptyPortraitIndices.length > 0) {
-          const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
+          const filteredGlobalPrompt = era?.globalPrompt;
           for (const i of emptyPortraitIndices) {
             const portrait = char.fullBodyImages![i];
             previews.push({
               endpoint: `/api/creator/character/${char.id}/portrait`,
-              body: buildGenerateCharacterPortraitRequestBody({ avatarUrl: char.avatarImages?.[char.currentAvatarIndex || 0]?.imageUrl || '', portraitPrompt: portrait.prompt || '', model: portraitModel, count: 1, globalPrompt: filteredGlobalPrompt, styleHint: get().artStylePromptHint || undefined, aspectRatio: '9:16', resolution: get().imageResolutionTier, preview: true, async: true, episodeNumber: currentEpisodeNumber }),
+              body: buildGenerateCharacterPortraitRequestBody({ avatarUrl: char.avatarImages?.[char.currentAvatarIndex || 0]?.imageUrl || '', portraitPrompt: portrait.prompt || '', model: portraitModel, count: 1, globalPrompt: filteredGlobalPrompt, styleHint: undefined, aspectRatio: '16:9', resolution: get().imageResolutionTier, preview: true, async: true, episodeNumber: currentEpisodeNumber, sheetLayout: characterSheetLayoutRequest() }),
             });
           }
           taskCount += emptyPortraitIndices.length;
@@ -298,7 +346,7 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
                             if (c.id !== char.id) return c;
                             const newImages = [...(c.fullBodyImages || [])];
                             if (newImages[i]) {
-                              newImages[i] = { ...newImages[i], imageUrl: result?.imageUrl || '', assetId: result?.assetId || newImages[i]?.assetId || '', isGenerating: false };
+                              newImages[i] = { ...newImages[i], imageUrl: result?.imageUrl || '', assetId: result?.assetId || newImages[i]?.assetId || '', isGenerating: false, sheetAssetId: result?.sheetAssetId };
                             }
                             return { ...c, fullBodyImages: newImages };
                           }),
@@ -403,7 +451,7 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
       await doBatchGenerate();
     },
 
-    batchGenerateScenes: async (model?: string, selectedViews?: number[]) => {
+    batchGenerateScenes: async (model?: string, selectedViews?: number[], options?: { force?: boolean }) => {
       const state = get();
       const { scenes, activeSceneIds, era } = state;
 
@@ -428,12 +476,12 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
       }
 
       for (const scene of displayedScenes) {
-        if (!scene.imageUrls?.length && !scene.isGenerating) {
+        if (isSceneBatchTarget(scene, options?.force)) {
           // 画风素材子分类系统提示词（场景段）
           const fullPrompt = buildSceneFullPrompt(
             scene,
             get().artStylePromptHint,
-            get().artStyleSystemPrompts?.scene || undefined,
+            undefined,
           );
           const aspectRatio = get().sceneImageAspectRatio || getCurrentProjectAspectRatio();
           // 场景 = 文生图口径，预览与真实提交同模型
@@ -443,10 +491,16 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
             model,
             scene.model,
           );
+          // 参考图口径与真实提交（generateSceneImages → pickReference(0)）对齐：
+          // 「正面为空但其它视角有图」的存量场景，真实提交会拿其它视角图当参考
+          const modelSupportsReference = canConsumeReferenceImage(
+            state.imageModels.find((m) => m.id === sceneModel),
+          );
+          const previewReferenceUrl = modelSupportsReference
+            ? (scene.imageUrls || []).find((u, i) => i !== 0 && !!u)
+            : undefined;
           // 真实提交是「逐视角各 1 次请求」⇒ 预览也必须逐视角各一条，
           // 否则预览看到的请求数与真实产生/扣费的都对不上。
-          // 注：批量只处理「还没有图」的场景 ⇒ 既无参考图也无覆盖资产，
-          // 预览体与真实提交在这两处天然一致。
           for (const view of validViews) {
             previews.push({
               endpoint: '/api/creator/image-processing/generate',
@@ -454,7 +508,7 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
                 fullPrompt,
                 sceneModel,
                 view,
-                undefined,
+                previewReferenceUrl,
                 // 场景图使用场景专用风格前缀（不含人物/剧情元素），不回退 globalPrompt
                 era?.sceneStylePrompt || undefined,
                 aspectRatio,
@@ -482,7 +536,7 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
       const numImagesPerScene = validViews.length;
       let totalPrice = 0;
       for (const scene of displayedScenes) {
-        if (!scene.imageUrls?.length && !scene.isGenerating) {
+        if (isSceneBatchTarget(scene, options?.force)) {
           const sceneModelId = resolvePurposeImageModel(
             state.imageModels,
             'scene',
@@ -505,7 +559,7 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
         try {
           const tasks: Promise<void>[] = [];
           for (const scene of displayedScenes) {
-            if (!scene.imageUrls?.length && !scene.isGenerating) {
+            if (isSceneBatchTarget(scene, options?.force)) {
               tasks.push(state.generateSceneImages(scene.id, model, selectedViews).catch(() => {}));
             }
           }
@@ -531,22 +585,24 @@ export function createBatchSlice(set: SetFn, get: GetFn): BatchSliceActions {
     /**
      * 批量生成道具图（流程与 batchGenerateScenes 一致）：
      * 积分总预检 → 并发提交任务队列 → 任务面板自动打开（不弹全局 loading）
+     * options.force：全部已展示道具重新生成（覆盖现有图；generatePropImages 整体替换
+     * imageUrls/imageAssetIds，分镜里的道具参考图实时取新图，片段数据不受影响）
      */
-    batchGenerateProps: async (model?: string) => {
+    batchGenerateProps: async (model?: string, options?: { force?: boolean }) => {
       const state = get();
       // 与 batchGenerateScenes 一致：只处理当前分集活跃道具（旧数据回退按剧本匹配）
       const props = filterEpisodeProps(state.props, state.activePropIds, state.script);
 
       // 收集所有预览请求数据
       const previews: PreviewRequestData[] = [];
-      const pendingProps = props.filter((p) => !p.imageUrls?.length && !p.isGenerating);
+      const pendingProps = props.filter(
+        (p) => !p.isGenerating && (options?.force === true || !p.imageUrls?.length),
+      );
 
       for (const prop of pendingProps) {
         // 画风素材子分类系统提示词（道具段）
         const fullPrompt = buildPropFullPrompt(
           prop,
-          state.artStylePromptHint,
-          state.artStyleSystemPrompts?.prop || undefined,
         );
         const aspectRatio = state.sceneImageAspectRatio || getCurrentProjectAspectRatio();
         // 道具 = 文生图口径，预览与真实提交同模型

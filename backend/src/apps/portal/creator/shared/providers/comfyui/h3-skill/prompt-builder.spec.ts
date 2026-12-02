@@ -8,6 +8,7 @@
 import {
   buildH3SkillSystemPrompt,
   validateH3SkillOutput,
+  normalizeSkillVideoTags,
   VOICE_TIMBRE_OVERLAY_FILE,
 } from './prompt-builder';
 
@@ -119,5 +120,20 @@ describe('h3-skill 系统提示词装配', () => {
     // 规则 5/6 合并后,不得再出现「有配乐就写 1~3 句配乐描述」这种许可式表述
     expect(prompt).not.toMatch(/1~3 句只描述配器/);
     expect(prompt).toMatch(/优先于上文官方指南中该段的写法与全部范例/);
+  });
+
+  it('模板硬性规则:skill 路径不提供视频参考,[视频N] 原样保留且禁输出 <Video N>(2026-12-01)', () => {
+    const prompt = buildH3SkillSystemPrompt('REF2V', 8, '16:9', '');
+    expect(prompt).toContain('不提供视频参考');
+    expect(prompt).toContain('`[视频N]` 必须原样保留');
+    expect(prompt).toContain('严禁输出 `<Video N>` 标签');
+  });
+
+  it('视频引用归一:模型幻觉输出的 <Video N> 转回 [视频N](2026-12-01)', () => {
+    expect(normalizeSkillVideoTags('镜头延续<Video 1>,参考<Video 12>结束')).toBe(
+      '镜头延续[视频1],参考[视频12]结束',
+    );
+    expect(normalizeSkillVideoTags('无视频引用')).toBe('无视频引用');
+    expect(normalizeSkillVideoTags('')).toBe('');
   });
 });

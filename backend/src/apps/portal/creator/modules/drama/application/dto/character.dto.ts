@@ -7,7 +7,19 @@ import {
   IsBoolean,
   ValidateNested,
   IsNotEmpty,
+  IsIn,
 } from 'class-validator';
+
+/**
+ * 角色设定图版式（2026-11-27，可选）。
+ *
+ * `avatar_expressions` = 新版式人物设定图：左栏为参考头像（占左栏高度二分之一）
+ * 与 2×2 四格表情（各带中文表情名标注），右栏为正面/侧面/背面三个全身视图
+ * （脸部透明挖空透出背景）。由后端 env `CHARACTER_SHEET_REF` 总闸控制（经
+ * GET /api/creator/character/sheet-ref-enabled 下发前端）是否携带；
+ * 不传或后端无参考头像时保持经典三视图版式，提示词逐字节不变。
+ */
+export const CHARACTER_SHEET_LAYOUT_AVATAR_EXPRESSIONS = 'avatar_expressions';
 import { Type } from 'class-transformer';
 
 export class GenerateAvatarRequest {
@@ -42,6 +54,7 @@ export class GenerateAvatarRequest {
     description: '故事全局风格提示词，用于保持整体风格一致',
     required: false,
   })
+  /** 2026-11-27 退役：后端不再拼入提示词（时代词由分解写在提示词里），仅兼容保留 */
   @IsString()
   @IsOptional()
   globalPrompt?: string;
@@ -55,6 +68,16 @@ export class GenerateAvatarRequest {
       '导致头像/全身照/形象照只拿到通用模板段，出图与所选画风无关',
     required: false,
   })
+  @ApiProperty({
+    example: '正面面部特写，必须纯白背景…超高清 4K 画质…',
+    description: '构图规则骨架的项目级覆盖（三层可编辑架构第①层）：对应本素材类型的骨架全文。空/不传 = 用系统默认骨架（中性段，零画风词）；画风由剧本分解阶段写入提示词，不再由系统注入（2026-11-27 架构改造）',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  compositionPrompt?: string;
+
+  /** 2026-11-27 退役：画风已改为剧本分解时写入提示词字段，后端不再消费（仅兼容保留防旧前端 400） */
   @IsString()
   @IsOptional()
   styleHint?: string;
@@ -70,6 +93,7 @@ export class GenerateAvatarRequest {
       '不传时后端提示词逐字节不变（joinPromptParts 过滤空段）',
     required: false,
   })
+  /** 2026-11-27 退役：画风已改为剧本分解时写入提示词字段，后端不再消费（仅兼容保留） */
   @IsString()
   @IsOptional()
   styleSystemPrompt?: string;
@@ -236,6 +260,7 @@ export class GenerateViewsRequest {
     description: '故事全局风格提示词，用于保持整体风格一致',
     required: false,
   })
+  /** 2026-11-27 退役：后端不再拼入提示词（时代词由分解写在提示词里），仅兼容保留 */
   @IsString()
   @IsOptional()
   globalPrompt?: string;
@@ -249,6 +274,16 @@ export class GenerateViewsRequest {
       '导致头像/全身照/形象照只拿到通用模板段，出图与所选画风无关',
     required: false,
   })
+  @ApiProperty({
+    example: '正面面部特写，必须纯白背景…超高清 4K 画质…',
+    description: '构图规则骨架的项目级覆盖（三层可编辑架构第①层）：对应本素材类型的骨架全文。空/不传 = 用系统默认骨架（中性段，零画风词）；画风由剧本分解阶段写入提示词，不再由系统注入（2026-11-27 架构改造）',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  compositionPrompt?: string;
+
+  /** 2026-11-27 退役：画风已改为剧本分解时写入提示词字段，后端不再消费（仅兼容保留防旧前端 400） */
   @IsString()
   @IsOptional()
   styleHint?: string;
@@ -264,6 +299,7 @@ export class GenerateViewsRequest {
       '不传时后端提示词逐字节不变（joinPromptParts 过滤空段）',
     required: false,
   })
+  /** 2026-11-27 退役：画风已改为剧本分解时写入提示词字段，后端不再消费（仅兼容保留） */
   @IsString()
   @IsOptional()
   styleSystemPrompt?: string;
@@ -336,6 +372,22 @@ export class GenerateViewsRequest {
   @IsString()
   @IsOptional()
   projectId?: string;
+
+  /**
+   * 角色设定图版式（可选）：avatar_expressions = 头像+四格表情+三视图新版式。
+   * 有参考头像时生效；无参考头像（纯文生图模型）自动回退经典三视图版式。
+   */
+  @ApiProperty({
+    example: 'avatar_expressions',
+    description:
+      '角色设定图版式（可选）。avatar_expressions = 左栏头像与四格表情 + 右栏三视图（脸部透明挖空）',
+    required: false,
+    enum: [CHARACTER_SHEET_LAYOUT_AVATAR_EXPRESSIONS],
+  })
+  @IsString()
+  @IsOptional()
+  @IsIn([CHARACTER_SHEET_LAYOUT_AVATAR_EXPRESSIONS])
+  sheetLayout?: string;
 }
 
 export class GenerateViewsResponse {
@@ -357,6 +409,8 @@ export class GenerateViewsResponse {
   data: {
     fullBodyUrls: string[];
     fullBodyAssetIds?: string[];
+    /** 实际产出的设定图版式（avatar_expressions）：仅新版式生效时返回，前端据此打标记 */
+    sheetLayout?: string;
   };
 }
 
@@ -401,6 +455,7 @@ export class RegenerateViewRequest {
     description: '故事全局风格提示词，用于保持整体风格一致',
     required: false,
   })
+  /** 2026-11-27 退役：后端不再拼入提示词（时代词由分解写在提示词里），仅兼容保留 */
   @IsString()
   @IsOptional()
   globalPrompt?: string;
@@ -411,6 +466,16 @@ export class RegenerateViewRequest {
       '画风提示词（step1 选定的画风锚，纯风格词）。用于渲染方式判定（动漫/写实）与提示词置尾',
     required: false,
   })
+  @ApiProperty({
+    example: '正面面部特写，必须纯白背景…超高清 4K 画质…',
+    description: '构图规则骨架的项目级覆盖（三层可编辑架构第①层）：对应本素材类型的骨架全文。空/不传 = 用系统默认骨架（中性段，零画风词）；画风由剧本分解阶段写入提示词，不再由系统注入（2026-11-27 架构改造）',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  compositionPrompt?: string;
+
+  /** 2026-11-27 退役：画风已改为剧本分解时写入提示词字段，后端不再消费（仅兼容保留防旧前端 400） */
   @IsString()
   @IsOptional()
   styleHint?: string;
@@ -426,6 +491,7 @@ export class RegenerateViewRequest {
       '不传时后端提示词逐字节不变（joinPromptParts 过滤空段）',
     required: false,
   })
+  /** 2026-11-27 退役：画风已改为剧本分解时写入提示词字段，后端不再消费（仅兼容保留） */
   @IsString()
   @IsOptional()
   styleSystemPrompt?: string;
@@ -499,6 +565,35 @@ export class RegenerateViewRequest {
   @IsString()
   @IsOptional()
   overwriteAssetId?: string;
+
+  /**
+   * 参考头像 URL（可选，2026-11-27）：重新生成「头像+四格表情+三视图」设定图时
+   * 左栏头像需要复现参考头像；不传或模型不支持参考图时回退经典三视图版式。
+   */
+  @ApiProperty({
+    example: 'https://example.com/avatar.png',
+    description: '参考头像URL（可选）：设定图版式重新生成时左栏头像的复现来源',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  referenceAvatarUrl?: string;
+
+  /**
+   * 角色设定图版式（可选）：avatar_expressions = 头像+四格表情+三视图新版式。
+   * 携带参考头像时生效；否则自动回退经典三视图版式。
+   */
+  @ApiProperty({
+    example: 'avatar_expressions',
+    description:
+      '角色设定图版式（可选）。avatar_expressions = 左栏头像与四格表情 + 右栏三视图（脸部透明挖空）',
+    required: false,
+    enum: [CHARACTER_SHEET_LAYOUT_AVATAR_EXPRESSIONS],
+  })
+  @IsString()
+  @IsOptional()
+  @IsIn([CHARACTER_SHEET_LAYOUT_AVATAR_EXPRESSIONS])
+  sheetLayout?: string;
 }
 
 export class RegenerateViewResponse {
@@ -517,6 +612,8 @@ export class RegenerateViewResponse {
     imageUrl: string;
     imageAssetId?: string;
     index: number;
+    /** 实际产出的设定图版式（avatar_expressions）：仅新版式生效时返回，前端据此打标记 */
+    sheetLayout?: string;
   };
 }
 
@@ -542,6 +639,7 @@ export class ExpandViewRequest {
     description: '故事全局风格提示词，用于保持整体风格一致',
     required: false,
   })
+  /** 2026-11-27 退役：后端不再拼入提示词（时代词由分解写在提示词里），仅兼容保留 */
   @IsString()
   @IsOptional()
   globalPrompt?: string;
@@ -663,6 +761,7 @@ export class GenerateCharacterPortraitRequest {
     description: '故事全局风格提示词，用于保持整体风格一致',
     required: false,
   })
+  /** 2026-11-27 退役：后端不再拼入提示词（时代词由分解写在提示词里），仅兼容保留 */
   @IsString()
   @IsOptional()
   globalPrompt?: string;
@@ -676,6 +775,16 @@ export class GenerateCharacterPortraitRequest {
       '导致头像/全身照/形象照只拿到通用模板段，出图与所选画风无关',
     required: false,
   })
+  @ApiProperty({
+    example: '正面面部特写，必须纯白背景…超高清 4K 画质…',
+    description: '构图规则骨架的项目级覆盖（三层可编辑架构第①层）：对应本素材类型的骨架全文。空/不传 = 用系统默认骨架（中性段，零画风词）；画风由剧本分解阶段写入提示词，不再由系统注入（2026-11-27 架构改造）',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  compositionPrompt?: string;
+
+  /** 2026-11-27 退役：画风已改为剧本分解时写入提示词字段，后端不再消费（仅兼容保留防旧前端 400） */
   @IsString()
   @IsOptional()
   styleHint?: string;
@@ -691,6 +800,7 @@ export class GenerateCharacterPortraitRequest {
       '不传时后端提示词逐字节不变（joinPromptParts 过滤空段）',
     required: false,
   })
+  /** 2026-11-27 退役：画风已改为剧本分解时写入提示词字段，后端不再消费（仅兼容保留） */
   @IsString()
   @IsOptional()
   styleSystemPrompt?: string;
@@ -756,6 +866,22 @@ export class GenerateCharacterPortraitRequest {
   @IsString()
   @IsOptional()
   overwriteAssetId?: string;
+
+  /**
+   * 角色设定图版式（可选）：avatar_expressions = 头像+四格表情+三视图新版式。
+   * 形象照必带头像参考图，故本版式恒可用；响应回传 portraitSheetLayouts。
+   */
+  @ApiProperty({
+    example: 'avatar_expressions',
+    description:
+      '角色设定图版式（可选）。avatar_expressions = 左栏头像与四格表情 + 右栏三视图（脸部透明挖空）',
+    required: false,
+    enum: [CHARACTER_SHEET_LAYOUT_AVATAR_EXPRESSIONS],
+  })
+  @IsString()
+  @IsOptional()
+  @IsIn([CHARACTER_SHEET_LAYOUT_AVATAR_EXPRESSIONS])
+  sheetLayout?: string;
 }
 
 export class GenerateCharacterPortraitResponse {
@@ -770,6 +896,8 @@ export class GenerateCharacterPortraitResponse {
   data: {
     portraitUrls: string[];
     portraitAssetIds?: string[];
+    /** 与 portraitUrls 下标对齐的实际产出版式（avatar_expressions）：仅新版式生效时返回 */
+    portraitSheetLayouts?: string[];
   };
 
   @ApiProperty({

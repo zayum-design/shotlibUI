@@ -208,6 +208,21 @@ export async function resolveImageAssetsApi(
   );
 }
 
+/**
+ * PUT /api/creator/projects/:id/image-assets/:key/data
+ * 浅合并 image_asset 行 data（合规送审结果写 data.seedance 用）
+ */
+export async function patchImageAssetDataApi(
+  projectId: string,
+  assetKey: string,
+  patch: Record<string, any>,
+): Promise<ApiResponse<{ updated?: boolean }>> {
+  return apiRequest<{ updated?: boolean }>(
+    buildUrl('/api/creator/projects/{id}/image-assets/{key}/data', { id: projectId, key: assetKey }),
+    { method: 'PUT', body: { patch } },
+  );
+}
+
 // ============ 短剧分集 ============
 
 /** 建分集行请求体（契约 §10；来源对照 CreateDramaEpisodeRequest） */

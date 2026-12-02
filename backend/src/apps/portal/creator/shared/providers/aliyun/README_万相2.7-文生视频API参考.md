@@ -1,0 +1,758 @@
+> 来源：https://help.aliyun.com/zh/model-studio/text-to-video-api-reference
+> 抓取日期：2026-11-27（阿里云百炼官网最新快照）
+
+更新时间：
+复制 MD 格式 产品详情
+我的收藏
+万相 2.7-文生视频模型基于 文本提示词 ，生成一段流畅的视频。
+相关文档 ： 使用指南
+适用范围
+为确保调用成功，请务必保证 模型、Endpoint URL 和 API Key 均属于同一地域 。跨地域调用将会失败。
+选择模型 ：前往模型广场选择模型，并确认其所属地域。
+选择 URL ：选择对应的地域 Endpoint URL，支持 HTTP URL 或 DashScope SDK URL。
+配置 API Key ：选择地域并 获取与配置 API Key ，再 配置 API Key 到环境变量 。
+安装 SDK ：如需通过 SDK 进行调用，请 安装 DashScope SDK 。
+说明 本文的示例代码适用于 北京地域 。
+重要 阿里云百炼为华北 2（北京）、新加坡地域推出了业务空间专属域名， 能够为推理请求提供卓越的性能和更高的稳定性 ，建议迁移至新域名：
+华北 2（北京）地域：从 https://dashscope.aliyuncs.com 迁移至 https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com
+新加坡地域：从 https://dashscope-intl.aliyuncs.com 迁移至 https://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com
+其中 {WorkspaceId} 为您的业务空间 ID，可在阿里云百炼控制台的 业务空间详情 页面查看。现有域名仍可正常使用。
+HTTP 调用
+重要 此接口为 新版协议 ，仅支持 wan2.7 模型 。
+由于文生视频任务耗时较长（通常为 1-5 分钟），API 采用异步调用。整个流程包含  “创建任务 -> 轮询获取”  两个核心步骤，具体如下：
+步骤 1：创建任务获取任务 ID
+北京
+POST https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis
+新加坡
+POST https://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis
+调用时请将 {WorkspaceId} 替换为真实的 业务空间 ID 。
+说明
+创建成功后，使用接口返回的 task_id 查询结果，task_id 有效期为 24 小时。 请勿重复创建任务 ，轮询获取即可。
+新手指引请参见 Postman 。
+请求参数
+请求头（Headers）
+Content-Type string （必选）
+请求内容类型。此参数必须设置为 application/json 。
+Authorization string （必选）
+请求身份认证。接口使用阿里云百炼 API Key 进行身份认证。示例值：Bearer sk-xxxx。
+X-DashScope-Async string （必选）
+异步处理配置参数。HTTP 请求只支持异步， 必须设置为 enable 。
+重要 缺少此请求头将报错：“current user api does not support synchronous calls”。
+请求体（Request Body）
+model string （必选）
+模型名称。可选模型请参见 模型列表 。
+示例值：wan2.7-t2v、wan2.7-t2v-2026-06-12。
+input object （必选）
+输入的基本信息，如提示词等。
+属性
+prompt string （必选）
+文本提示词。用来描述生成视频中期望包含的元素和视觉特点。
+支持中英文，每个汉字/字母占一个字符，超过部分会自动截断。长度限制因模型版本而异：
+wan2.7-t2v、wan2.7-t2v-2026-06-12：不超过 5000 个字符。
+示例值：一只小猫在月光下奔跑。
+提示词的使用技巧请参见 文生视频/图生视频 Prompt 指南 。
+negative_prompt string （可选）
+反向提示词，用来描述不希望在视频画面中看到的内容，可以对视频画面进行限制。
+支持中英文，长度不超过 500 个字符，超过部分会自动截断。
+示例值：低分辨率、错误、最差质量、低质量、残缺、多余的手指、比例不良等。
+audio_url string （可选）
+音频文件 URL，模型将使用该音频生成视频。
+支持输入的格式：
+公网 URL：
+支持 HTTP 和 HTTPS 协议。
+示例值： https://help-static-aliyun-doc.aliyuncs.com/xxx.mp3 。
+临时 URL：
+支持 OSS 协议，必须通过 上传文件获取临时 URL 。
+示例值：oss://dashscope-instant/xxx/xxx.mp3。
+音频限制：
+格式：wav、mp3。
+时长：2～30s。
+文件大小：不超过 15MB。
+超限处理：若音频长度超过 duration 值（ 如 5 秒），自动截取前 5 秒，其余部分丢弃。若音频长度不足视频时长，超出音频长度部分为无声视频。例如，音频为 3 秒，视频时长为 5 秒，输出视频前 3 秒有声，后 2 秒无声。
+parameters object （可选）
+视频处理参数。如设置视频分辨率、开启 prompt 智能改写、添加水印等。
+属性
+resolution string （可选）
+重要 resolution 直接影响费用，请在调用前确认 模型价格 。
+生成视频的分辨率档位，用于控制视频的清晰度（总像素）。
+wan2.7-t2v、wan2.7-t2v-2026-06-12：可选值：720P、1080P。默认值为 1080P 。
+ratio string （可选）
+生成视频的宽高比。
+16:9 （默认值）
+9:16
+1:1
+4:3
+3:4
+不同宽高比对应的输出视频分辨率（宽高像素值）见下方表格。
+分辨率档位
+宽高比
+输出视频分辨率（宽*高）
+720P
+16:9
+1280*720
+9:16
+720*1280
+1:1
+960*960
+4:3
+1104*832
+3:4
+832*1104
+1080P
+16:9
+1920*1080
+9:16
+1080*1920
+1:1
+1440*1440
+4:3
+1648*1248
+3:4
+1248*1648
+duration integer （可选）
+重要 duration 直接影响费用，按秒计费，请在调用前确认 模型价格 。
+生成视频的时长，单位为秒。
+wan2.7-t2v、wan2.7-t2v-2026-06-12：取值为[2, 15]之间的整数。默认值为 5。
+prompt_extend boolean （可选）
+是否开启 prompt 智能改写。开启后使用大模型对输入 prompt 进行智能改写。对于较短的 prompt 生成效果提升明显，但会增加耗时。
+true ：默认值，开启智能改写。
+false ：不开启智能改写。
+watermark boolean （可选）
+是否添加水印标识，水印位于视频右下角，文案固定为“AI 生成”。
+false ：默认值，不添加水印。
+true ：添加水印。
+seed integer （可选）
+随机数种子，取值范围为 [0, 2147483647] 。
+未指定时，系统自动生成随机种子。若需提升生成结果的可复现性，建议固定 seed 值。
+请注意，由于模型生成具有概率性，即使使用相同 seed，也不能保证每次生成结果完全一致。
+多镜头叙事
+通过 prompt 自然语言控制镜头结构，无需配置 shot_type 参数，配置也不生效。
+单镜头：输入“生成单镜头视频”。
+多镜头：输入“生成多镜头视频” 或使用时间戳描述分镜（如 “第 1 个镜头[0-3 秒] 全景：雨夜的纽约街头”）
+默认：未指定时，模型根据 prompt 内容自行理解。
+curl --location 'https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis' \
+-H 'X-DashScope-Async: enable' \
+-H "Authorization: Bearer $DASHSCOPE_API_KEY" \
+-H 'Content-Type: application/json' \
+-d '{
+"model": "wan2.7-t2v-2026-06-12",
+"input": {
+"prompt": "一段紧张刺激的侦探追查故事，展现电影级叙事能力。第 1 个镜头[0-3 秒] 全景：雨夜的纽约街头，霓虹灯闪烁，一位身穿黑色风衣的侦探快步行走。 第 2 个镜头[3-6 秒] 中景：侦探进入一栋老旧建筑，雨水打湿了他的外套，门在他身后缓缓关闭。 第 3 个镜头[6-9 秒] 特写：侦探的眼神坚毅专注，远处传来警笛声，他微微皱眉思考。 第 4 个镜头[9-12 秒] 中景：侦探在昏暗走廊中小心前行，手电筒照亮前方。 第 5 个镜头[12-15 秒] 特写：侦探发现关键线索，脸上露出恍然大悟的表情。"
+},
+"parameters": {
+"resolution": "720P",
+"ratio": "16:9",
+"prompt_extend": true,
+"watermark": true,
+"duration": 15
+}
+}'
+传入音频文件
+可通过 input.audio_url 参数传入自定义音频的 URL。
+curl --location 'https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis' \
+-H 'X-DashScope-Async: enable' \
+-H "Authorization: Bearer $DASHSCOPE_API_KEY" \
+-H 'Content-Type: application/json' \
+-d '{
+"model": "wan2.7-t2v-2026-06-12",
+"input": {
+"prompt": "一幅史诗级可爱的场景。一只小巧可爱的卡通小猫将军，身穿细节精致的金色盔甲，头戴一个稍大的头盔，勇敢地站在悬崖上。他骑着一匹虽小但英勇的战马，说：”青海长云暗雪山，孤城遥望玉门关。黄沙百战穿金甲，不破楼兰终不还。“。悬崖下方，一支由老鼠组成的、数量庞大、无穷无尽的军队正带着临时制作的武器向前冲锋。这是一个戏剧性的、大规模的战斗场景，灵感来自中国古代的战争史诗。远处的雪山上空，天空乌云密布。整体氛围是“可爱”与“霸气”的搞笑和史诗般的融合。",
+"audio_url": "https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20250923/hbiayh/%E4%BB%8E%E5%86%9B%E8%A1%8C.mp3"
+},
+"parameters": {
+"resolution": "720P",
+"ratio": "16:9",
+"prompt_extend": true,
+"duration": 10
+}
+}'
+自动配音
+若不提供 input.audio_url ，模型将根据视频内容自动生成匹配的背景音乐或音效。
+curl --location 'https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis' \
+-H 'X-DashScope-Async: enable' \
+-H "Authorization: Bearer $DASHSCOPE_API_KEY" \
+-H 'Content-Type: application/json' \
+-d '{
+"model": "wan2.7-t2v-2026-06-12",
+"input": {
+"prompt": "一幅史诗级可爱的场景。一只小巧可爱的卡通小猫将军，身穿细节精致的金色盔甲，头戴一个稍大的头盔，勇敢地站在悬崖上。他骑着一匹虽小但英勇的战马，说：”青海长云暗雪山，孤城遥望玉门关。黄沙百战穿金甲，不破楼兰终不还。“。悬崖下方，一支由老鼠组成的、数量庞大、无穷无尽的军队正带着临时制作的武器向前冲锋。这是一个戏剧性的、大规模的战斗场景，灵感来自中国古代的战争史诗。远处的雪山上空，天空乌云密布。整体氛围是“可爱”与“霸气”的搞笑和史诗般的融合。"
+},
+"parameters": {
+"resolution": "720P",
+"ratio": "16:9",
+"prompt_extend": true,
+"duration": 10
+}
+}'
+使用反向提示词
+通过 negative_prompt 排除“花朵”元素，避免其出现在视频画面中。
+curl --location 'https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis' \
+-H 'X-DashScope-Async: enable' \
+-H "Authorization: Bearer $DASHSCOPE_API_KEY" \
+-H 'Content-Type: application/json' \
+-d '{
+"model": "wan2.7-t2v-2026-06-12",
+"input": {
+"prompt": "一只小猫在月光下奔跑",
+"negative_prompt": "花朵"
+},
+"parameters": {
+"resolution": "720P",
+"ratio": "16:9"
+}
+}'
+dashscope CLI
+export DASHSCOPE_API_KEY="your-api-key"
+# 将 {WorkspaceId} 替换为业务空间 ID，cn-beijing 替换为对应地域（新加坡: ap-southeast-1, 美东: us-east-1）
+export DASHSCOPE_HTTP_BASE_URL="https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1"
+dashscope video-synthesis create -m wan2.7-t2v -p "小猫在奔跑"
+重要 SDK Expert 交互式助手可按自然语言完成同样的开发与排障，见
+DashScope SDK Expert 。
+完整地域表见 Base URL 总览 。
+响应参数
+output object
+任务输出信息。
+属性
+task_id string
+任务 ID。查询有效期 24 小时。
+task_status string
+任务状态。
+枚举值
+PENDING：任务排队中
+RUNNING：任务处理中
+SUCCEEDED：任务执行成功
+FAILED：任务执行失败
+CANCELED：任务已取消
+UNKNOWN：任务不存在或状态未知
+request_id string
+请求唯一标识。可用于请求明细溯源和问题排查。
+code string
+请求失败的错误码。请求成功时不会返回此参数，详情请参见 错误码 。
+message string
+请求失败的详细信息。请求成功时不会返回此参数，详情请参见 错误码 。
+成功响应
+请保存 task_id，用于查询任务状态与结果。
+{
+"output": {
+"task_status": "PENDING",
+"task_id": "0385dc79-5ff8-4d82-bcb6-xxxxxx"
+},
+"request_id": "4909100c-7b5a-9f92-bfe5-xxxxxx"
+}
+异常响应
+创建任务失败，请参见 错误码 进行解决。
+{
+"code": "InvalidApiKey",
+"message": "No API-key provided.",
+"request_id": "7438d53d-6eb8-4596-8835-xxxxxx"
+}
+步骤 2：根据任务 ID 查询结果
+北京
+GET https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/tasks/{task_id}
+新加坡
+GET https://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com/api/v1/tasks/{task_id}
+调用时请将 {WorkspaceId} 替换为真实的 业务空间 ID 。
+说明
+轮询建议 ：视频生成过程约需数分钟，建议采用 轮询 机制，并设置合理的查询间隔（如 15 秒）来获取结果。
+任务状态流转 ：PENDING（排队中）→ RUNNING（处理中）→ SUCCEEDED（成功）/ FAILED（失败）。
+结果链接 ：任务成功后返回视频链接，有效期为 24 小时 。建议在获取链接后立即下载并转存至永久存储（如 阿里云 OSS ）。
+task_id 有效期 ： 24 小时 ，超时后将无法查询结果，接口将返回任务状态为 UNKNOWN 。
+RPS 限制 ：查询接口默认 RPS 为 20。如需更高频查询或事件通知，建议 配置异步任务回调 。
+更多操作 ：如需批量查询、取消任务等操作，请参见 管理异步任务 。
+请求参数
+请求头（Headers）
+Authorization string （必选）
+请求身份认证。接口使用阿里云百炼 API Key 进行身份认证。示例值：Bearer sk-xxxx。
+URL 路径参数（Path parameters）
+task_id string （必选）
+任务 ID。
+查询任务结果
+将 {task_id} 完整替换为上一步接口返回的 task_id 的值。 task_id 查询有效期为 24 小时，并请将 {WorkspaceId} 替换为真实的 业务空间 ID 。
+curl -X GET https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/tasks/{task_id} \
+--header "Authorization: Bearer $DASHSCOPE_API_KEY"
+响应参数
+output object
+任务输出信息。
+属性
+task_id string
+任务 ID。查询有效期 24 小时。
+task_status string
+任务状态。
+枚举值
+PENDING：任务排队中
+RUNNING：任务处理中
+SUCCEEDED：任务执行成功
+FAILED：任务执行失败
+CANCELED：任务已取消
+UNKNOWN：任务不存在或状态未知
+轮询过程中的状态流转：
+PENDING（排队中） → RUNNING（处理中）→ SUCCEEDED（成功）/ FAILED（失败）。
+初次查询状态通常为 PENDING（排队中）或 RUNNING（处理中）。
+当状态变为 SUCCEEDED 时，响应中将包含生成的视频 URL。
+若状态为 FAILED，请检查错误信息并重试。
+若状态为 CANCELED，表示任务已取消，如需继续请重新提交任务。
+若状态为 UNKNOWN，表示任务不存在或状态未知，可能在 task_id 不存在或超过 24 小时有效期后出现。
+submit_time string
+任务提交时间。格式为 YYYY-MM-DD HH:mm:ss.SSS。
+scheduled_time string
+任务执行时间。格式为 YYYY-MM-DD HH:mm:ss.SSS。
+end_time string
+任务完成时间。格式为 YYYY-MM-DD HH:mm:ss.SSS。
+video_url string
+视频 URL。仅在 task_status 为 SUCCEEDED 时返回。
+链接有效期 24 小时，可通过此 URL 下载视频。视频格式为 MP4（H.264 编码）。
+orig_prompt   string
+原始输入的 prompt，对应请求参数 prompt 。
+code string
+请求失败的错误码。请求成功时不会返回此参数，详情请参见 错误码 。
+message string
+请求失败的详细信息。请求成功时不会返回此参数，详情请参见 错误码 。
+usage object
+输出信息统计。只对成功的结果计数。
+属性
+duration   float
+输出视频的总视频时长，用于计费。
+其中， duration=output_video_duration 。
+input_video_duration   integer
+固定为 0。
+output_video_duration   integer
+输出视频的时长，单位秒。其值等同于 input.duration 的值。
+SR integer
+生成视频的分辨率档位。示例值：720。
+ratio   string
+生成视频的宽高比。示例值：16:9。
+video_count integer
+生成视频的数量。固定为 1。
+request_id string
+请求唯一标识。可用于请求明细溯源和问题排查。
+任务执行成功
+视频 URL 仅保留 24 小时，超时后会被自动清除，请及时保存生成的视频。
+{
+"request_id": "caa62a12-8841-41a6-8af2-xxxxxx",
+"output": {
+"task_id": "eff1443c-ccab-4676-aad3-xxxxxx",
+"task_status": "SUCCEEDED",
+"submit_time": "2025-09-29 14:18:52.331",
+"scheduled_time": "2025-09-29 14:18:59.290",
+"end_time": "2025-09-29 14:23:39.407",
+"orig_prompt": "一幅史诗级可爱的场景。一只小巧可爱的卡通小猫将军，身穿细节精致的金色盔甲，头戴一个稍大的头盔，勇敢地站在悬崖上。他骑着一匹虽小但英勇的战马，说：”青海长云暗雪山，孤城遥望玉门关。黄沙百战穿金甲，不破楼兰终不还。“。悬崖下方，一支由老鼠组成的、数量庞大、无穷无尽的军队正带着临时制作的武器向前冲锋。这是一个戏剧性的、大规模的战斗场景，灵感来自中国古代的战争史诗。远处的雪山上空，天空乌云密布。整体氛围是“可爱”与“霸气”的搞笑和史诗般的融合。",
+"video_url": "https://dashscope-result-sh.oss-accelerate.aliyuncs.com/xxx.mp4?Expires=xxx"
+},
+"usage": {
+"duration": 10,
+"input_video_duration": 0,
+"output_video_duration": 10,
+"video_count": 1,
+"ratio": "16:9",
+"SR": 720
+}
+}
+任务执行失败
+若任务执行失败，task_status 将置为 FAILED，并提供错误码和信息。请参见 错误码 进行解决。
+{
+"request_id": "e5d70b02-ebd3-98ce-9fe8-759d7d7b107d",
+"output": {
+"task_id": "86ecf553-d340-4e21-af6e-a0c6a421c010",
+"task_status": "FAILED",
+"code": "InvalidParameter",
+"message": "The size is not match xxxxxx"
+}
+}
+任务查询过期
+task_id 查询有效期为 24 小时，超时后将无法查询，返回以下报错信息。
+{
+"request_id": "a4de7c32-7057-9f82-8581-xxxxxx",
+"output": {
+"task_id": "502a00b1-19d9-4839-a82f-xxxxxx",
+"task_status": "UNKNOWN"
+}
+}
+DashScope SDK 调用
+SDK 的参数命名与 HTTP 接口基本一致，参数结构根据语言特性进行封装。
+由于文生视频任务耗时较长（通常为 1-5 分钟），SDK 在底层封装了 HTTP 异步调用流程，支持同步、异步两种调用方式。
+具体耗时受限于排队任务数和服务执行情况，请在获取结果时耐心等待。
+Python SDK 调用
+重要 请确保 DashScope Python SDK 版本 不低于 2.0.1 ，再运行以下代码。
+根据模型所在地域设置  region （构造 Client 时传入，各地域的 region 取值不同）:
+北京
+region="cn-beijing"
+新加坡
+region="ap-southeast-1"
+调用时请将 {WorkspaceId} 替换为真实的 业务空间 ID 。
+同步调用
+请求示例
+import dashscope
+import os
+from dashscope import DashScopeError
+# 以下为华北2（北京）地域的配置。请将 {WorkspaceId} 替换为您的百炼业务空间ID，各地域的region取值不同。
+client = dashscope.Client(
+# 若没有配置环境变量，请用百炼API Key将下行替换为：api_key="sk-xxx"
+# 各地域的API Key不同。获取API Key：https://help.aliyun.com/zh/model-studio/get-api-key
+api_key=os.getenv("DASHSCOPE_API_KEY"),
+workspace="{WorkspaceId}",
+region="cn-beijing",
+)
+def sample_sync_call_t2v():
+# generate 为一步式调用（提交任务并等待完成），返回已完成的 Job
+print('please wait...')
+try:
+# audio_url / negative_prompt 为 input 段字段，不在具名签名内，经 extra_input 透传
+job = client.videos.generate(model='wan2.7-t2v-2026-06-12',
+prompt='一幅史诗级可爱的场景。一只小巧可爱的卡通小猫将军，身穿细节精致的金色盔甲，头戴一个稍大的头盔，勇敢地站在悬崖上。他骑着一匹虽小但英勇的战马，说："青海长云暗雪山，孤城遥望玉门关。黄沙百战穿金甲，不破楼兰终不还。"。悬崖下方，一支由老鼠组成的、数量庞大、无穷无尽的军队正带着临时制作的武器向前冲锋。这是一个戏剧性的、大规模的战斗场景，灵感来自中国古代的战争史诗。远处的雪山上空，天空乌云密布。整体氛围是"可爱"与"霸气"的搞笑和史诗般的融合。',
+extra_input={'audio_url': 'https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20250923/hbiayh/%E4%BB%8E%E5%86%9B%E8%A1%8C.mp3',
+'negative_prompt': ""},
+resolution='720P',
+ratio='16:9',
+duration=10,
+prompt_extend=True,
+watermark=False,
+seed=12345)
+print(job)
+print(job.video_url)
+except DashScopeError as e:
+print(f"HTTP返回码：{e.status_code}")
+print(f"错误码：{e.code}")
+print(f"错误信息：{e.message}")
+print("请参考文档：https://help.aliyun.com/zh/model-studio/developer-reference/error-code")
+if __name__ == '__main__':
+sample_sync_call_t2v()
+响应示例
+video_url 有效期 24 小时，请及时下载视频。
+{
+"request_id": "72082605-4559-9bb7-aa5c-xxxxxx",
+"task_id": "43b954a2-3e86-4681-9443-xxxxxx",
+"status": "SUCCEEDED",
+"results": [
+{
+"video_url": "https://dashscope-a717.oss-accelerate.aliyuncs.com/xxx.mp4?Expires=xxxx"
+}
+],
+"task_metrics": {
+"TOTAL": 1,
+"SUCCEEDED": 1,
+"FAILED": 0
+},
+"usage": {
+"video_count": 1,
+"video_duration": 0,
+"video_ratio": "",
+"duration": 10,
+"input_video_duration": 0,
+"output_video_duration": 10,
+"SR": 720,
+"ratio": "16:9"
+}
+}
+异步调用
+请求示例
+import dashscope
+import os
+from dashscope import DashScopeError
+# 以下为华北2（北京）地域的配置。请将 {WorkspaceId} 替换为您的百炼业务空间ID，各地域的region取值不同。
+client = dashscope.Client(
+# 若没有配置环境变量，请用百炼API Key将下行替换为：api_key="sk-xxx"
+# 各地域的API Key不同。获取API Key：https://help.aliyun.com/zh/model-studio/get-api-key
+api_key=os.getenv("DASHSCOPE_API_KEY"),
+workspace="{WorkspaceId}",
+region="cn-beijing",
+)
+def sample_async_call_t2v():
+# call async api, will return the task information
+# you can get task status with the returned task id.
+try:
+# audio_url / negative_prompt 为 input 段字段，不在具名签名内，经 extra_input 透传
+job = client.videos.jobs.create(model='wan2.7-t2v-2026-06-12',
+prompt='一幅史诗级可爱的场景。一只小巧可爱的卡通小猫将军，身穿细节精致的金色盔甲，头戴一个稍大的头盔，勇敢地站在悬崖上。他骑着一匹虽小但英勇的战马，说："青海长云暗雪山，孤城遥望玉门关。黄沙百战穿金甲，不破楼兰终不还。"。悬崖下方，一支由老鼠组成的、数量庞大、无穷无尽的军队正带着临时制作的武器向前冲锋。这是一个戏剧性的、大规模的战斗场景，灵感来自中国古代的战争史诗。远处的雪山上空，天空乌云密布。整体氛围是"可爱"与"霸气"的搞笑和史诗般的融合。',
+extra_input={'audio_url': 'https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20250923/hbiayh/%E4%BB%8E%E5%86%9B%E8%A1%8C.mp3',
+'negative_prompt': ""},
+resolution='720P',
+ratio='16:9',
+duration=10,
+prompt_extend=True,
+watermark=False,
+seed=12345)
+print(job)
+print("task_id: %s" % job.task_id)
+except DashScopeError as e:
+print(f"HTTP返回码：{e.status_code}")
+print(f"错误码：{e.code}")
+print(f"错误信息：{e.message}")
+print("请参考文档：https://help.aliyun.com/zh/model-studio/developer-reference/error-code")
+return
+# get the task information include the task status.
+try:
+snapshot = client.videos.jobs.fetch(job.task_id)
+print(snapshot.status) # check the task status
+except DashScopeError as e:
+print(f"HTTP返回码：{e.status_code}")
+print(f"错误码：{e.code}")
+print(f"错误信息：{e.message}")
+print("请参考文档：https://help.aliyun.com/zh/model-studio/developer-reference/error-code")
+# wait the task complete, will call fetch interval, and check it's in finished status.
+# （2.0 jobs.wait 指数退避轮询，默认总预算24小时，任务 FAILED 会抛出异常）
+try:
+done = client.videos.jobs.wait(job)
+print(done)
+print(done.video_url)
+except DashScopeError as e:
+print(f"HTTP返回码：{e.status_code}")
+print(f"错误码：{e.code}")
+print(f"错误信息：{e.message}")
+print("请参考文档：https://help.aliyun.com/zh/model-studio/developer-reference/error-code")
+if __name__ == '__main__':
+sample_async_call_t2v()
+响应示例
+1、创建任务的响应示例
+{
+"request_id": "c86ff7ba-8377-917a-90ed-xxxxxx",
+"task_id": "721164c6-8619-4a35-a6d9-xxxxxx",
+"status": "PENDING"
+}
+2、查询任务结果的响应示例
+video_url 有效期 24 小时，请及时下载视频。
+{
+"request_id": "72082605-4559-9bb7-aa5c-xxxxxx",
+"task_id": "43b954a2-3e86-4681-9443-xxxxxx",
+"status": "SUCCEEDED",
+"results": [
+{
+"video_url": "https://dashscope-a717.oss-accelerate.aliyuncs.com/xxx.mp4?Expires=xxxx"
+}
+],
+"task_metrics": {
+"TOTAL": 1,
+"SUCCEEDED": 1,
+"FAILED": 0
+},
+"usage": {
+"video_count": 1,
+"video_duration": 0,
+"video_ratio": "",
+"duration": 10,
+"input_video_duration": 0,
+"output_video_duration": 10,
+"SR": 720,
+"ratio": "16:9"
+}
+}
+Java SDK 调用
+重要 请确保 DashScope Java SDK 版本 不低于 2.22.14 ，再运行以下代码。
+根据模型所在地域设置  Constants.baseHttpApiUrl :
+北京
+Constants.baseHttpApiUrl = "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1";
+新加坡
+Constants.baseHttpApiUrl = "https://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com/api/v1";
+调用时请将 {WorkspaceId} 替换为真实的 业务空间 ID 。
+同步调用
+请求示例
+// Copyright (c) Alibaba, Inc. and its affiliates.
+import com.alibaba.dashscope.aigc.videosynthesis.VideoSynthesis;
+import com.alibaba.dashscope.aigc.videosynthesis.VideoSynthesisParam;
+import com.alibaba.dashscope.aigc.videosynthesis.VideoSynthesisResult;
+import com.alibaba.dashscope.exception.ApiException;
+import com.alibaba.dashscope.exception.InputRequiredException;
+import com.alibaba.dashscope.exception.NoApiKeyException;
+import com.alibaba.dashscope.utils.JsonUtils;
+import com.alibaba.dashscope.utils.Constants;
+import java.util.HashMap;
+import java.util.Map;
+public class Text2Video {
+static {
+// 以下为北京地域url，各地域的url不同，获取url：https://help.aliyun.com/zh/model-studio/text-to-video-api-reference
+Constants.baseHttpApiUrl = "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1";
+}
+// 若没有配置环境变量，请用百炼API Key将下行替换为：api_key="sk-xxx"
+// 各地域的API Key不同。获取API Key：https://help.aliyun.com/zh/model-studio/get-api-key
+public static String apiKey = System.getenv("DASHSCOPE_API_KEY");
+/**
+* Create a video compositing task and wait for the task to complete.
+*/
+public static void text2Video() throws ApiException, NoApiKeyException, InputRequiredException {
+VideoSynthesis vs = new VideoSynthesis();
+VideoSynthesisParam param =
+VideoSynthesisParam.builder()
+.apiKey(apiKey)
+.model("wan2.7-t2v-2026-06-12")
+.prompt("一幅史诗级可爱的场景。一只小巧可爱的卡通小猫将军，身穿细节精致的金色盔甲，头戴一个稍大的头盔，勇敢地站在悬崖上。他骑着一匹虽小但英勇的战马，说：”青海长云暗雪山，孤城遥望玉门关。黄沙百战穿金甲，不破楼兰终不还。“。悬崖下方，一支由老鼠组成的、数量庞大、无穷无尽的军队正带着临时制作的武器向前冲锋。这是一个戏剧性的、大规模的战斗场景，灵感来自中国古代的战争史诗。远处的雪山上空，天空乌云密布。整体氛围是可爱与霸气的搞笑和史诗般的融合。")
+.audioUrl("https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20250923/hbiayh/%E4%BB%8E%E5%86%9B%E8%A1%8C.mp3")
+.negativePrompt("")
+.resolution("720P")
+.ratio("16:9")
+.duration(10)
+.promptExtend(true)
+.watermark(false)
+.build();
+System.out.println("please wait...");
+VideoSynthesisResult result = vs.call(param);
+System.out.println(JsonUtils.toJson(result));
+}
+public static void main(String[] args) {
+try {
+text2Video();
+} catch (ApiException | NoApiKeyException | InputRequiredException e) {
+System.out.println(e.getMessage());
+}
+System.exit(0);
+}
+}
+响应示例
+video_url 有效期 24 小时，请及时下载视频。
+{
+"request_id": "c1209113-8437-424f-a386-xxxxxx",
+"output": {
+"task_id": "966cebcd-dedc-4962-af88-xxxxxx",
+"task_status": "SUCCEEDED",
+"video_url": "https://dashscope-result-sh.oss-accelerate.aliyuncs.com/xxx.mp4?Expires=xxx",
+"orig_prompt": "一幅史诗级可爱的场景。一只小巧可爱的卡通小猫将军，身穿细节精致的金色盔甲，头戴一个稍大的头盔，勇敢地站在悬崖上。他骑着一匹虽小但英勇的战马，说："青海长云暗雪山，孤城遥望玉门关。黄沙百战穿金甲，不破楼兰终不还。"。悬崖下方，一支由老鼠组成的、数量庞大、无穷无尽的军队正带着临时制作的武器向前冲锋。这是一个戏剧性的、大规模的战斗场景，灵感来自中国古代的战争史诗。远处的雪山上空，天空乌云密布。整体氛围是"可爱"与"霸气"的搞笑和史诗般的融合。",
+"submit_time": "2026-04-16 23:13:40.553",
+"scheduled_time": "2026-04-16 23:13:49.415",
+"end_time": "2026-04-16 23:17:56.380"
+},
+"usage": {
+"video_count": 1,
+"duration": 10.0,
+"input_video_duration": 0.0,
+"output_video_duration": 10.0,
+"SR": "720"
+},
+"status_code": 200,
+"code": "",
+"message": ""
+}
+异步调用
+请求示例
+// Copyright (c) Alibaba, Inc. and its affiliates.
+import com.alibaba.dashscope.aigc.videosynthesis.VideoSynthesis;
+import com.alibaba.dashscope.aigc.videosynthesis.VideoSynthesisListResult;
+import com.alibaba.dashscope.aigc.videosynthesis.VideoSynthesisParam;
+import com.alibaba.dashscope.aigc.videosynthesis.VideoSynthesisResult;
+import com.alibaba.dashscope.exception.ApiException;
+import com.alibaba.dashscope.exception.InputRequiredException;
+import com.alibaba.dashscope.exception.NoApiKeyException;
+import com.alibaba.dashscope.task.AsyncTaskListParam;
+import com.alibaba.dashscope.utils.JsonUtils;
+import com.alibaba.dashscope.utils.Constants;
+import java.util.HashMap;
+import java.util.Map;
+public class Text2Video {
+static {
+// 以下为北京地域url，各地域的url不同，获取url：https://help.aliyun.com/zh/model-studio/text-to-video-api-reference
+Constants.baseHttpApiUrl = "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1";
+}
+// 若没有配置环境变量，请用百炼API Key将下行替换为：api_key="sk-xxx"
+// 各地域的API Key不同。获取API Key：https://help.aliyun.com/zh/model-studio/get-api-key
+public static String apiKey = System.getenv("DASHSCOPE_API_KEY");
+/**
+* Create a video compositing task and wait for the task to complete.
+*/
+public static void text2Video() throws ApiException, NoApiKeyException, InputRequiredException {
+VideoSynthesis vs = new VideoSynthesis();
+VideoSynthesisParam param =
+VideoSynthesisParam.builder()
+.apiKey(apiKey)
+.model("wan2.7-t2v-2026-06-12")
+.prompt("一幅史诗级可爱的场景。一只小巧可爱的卡通小猫将军，身穿细节精致的金色盔甲，头戴一个稍大的头盔，勇敢地站在悬崖上。他骑着一匹虽小但英勇的战马，说：”青海长云暗雪山，孤城遥望玉门关。黄沙百战穿金甲，不破楼兰终不还。“。悬崖下方，一支由老鼠组成的、数量庞大、无穷无尽的军队正带着临时制作的武器向前冲锋。这是一个戏剧性的、大规模的战斗场景，灵感来自中国古代的战争史诗。远处的雪山上空，天空乌云密布。整体氛围是可爱与霸气的搞笑和史诗般的融合。")
+.audioUrl("https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20250923/hbiayh/%E4%BB%8E%E5%86%9B%E8%A1%8C.mp3")
+.negativePrompt("")
+.resolution("720P")
+.ratio("16:9")
+.duration(10)
+.promptExtend(true)
+.watermark(false)
+.build();
+// 异步调用
+VideoSynthesisResult task = vs.asyncCall(param);
+System.out.println(JsonUtils.toJson(task));
+System.out.println("please wait...");
+//获取结果
+VideoSynthesisResult result = vs.wait(task, apiKey);
+System.out.println(JsonUtils.toJson(result));
+}
+// 获取任务列表
+public static void listTask() throws ApiException, NoApiKeyException {
+VideoSynthesis is = new VideoSynthesis();
+AsyncTaskListParam param = AsyncTaskListParam.builder().build();
+param.setApiKey(apiKey);
+VideoSynthesisListResult result = is.list(param);
+System.out.println(result);
+}
+// 获取单个任务结果
+public static void fetchTask(String taskId) throws ApiException, NoApiKeyException {
+VideoSynthesis is = new VideoSynthesis();
+// 如果已设置 DASHSCOPE_API_KEY 为环境变量，apiKey 可为空
+VideoSynthesisResult result = is.fetch(taskId, apiKey);
+System.out.println(result.getOutput());
+System.out.println(result.getUsage());
+}
+public static void main(String[] args) {
+try {
+text2Video();
+} catch (ApiException | NoApiKeyException | InputRequiredException e) {
+System.out.println(e.getMessage());
+}
+System.exit(0);
+}
+}
+响应示例
+1、创建任务的响应示例。
+{
+"request_id": "5dbf9dc5-4f4c-9605-85ea-xxxxxxxx",
+"output": {
+"task_id": "7277e20e-aa01-4709-xxxxxxxx",
+"task_status": "PENDING"
+}
+}
+2、查询任务结果的响应示例
+video_url 有效期 24 小时，请及时下载视频。
+{
+"request_id": "c1209113-8437-424f-a386-xxxxxx",
+"output": {
+"task_id": "966cebcd-dedc-4962-af88-xxxxxx",
+"task_status": "SUCCEEDED",
+"video_url": "https://dashscope-result-sh.oss-accelerate.aliyuncs.com/xxx.mp4?Expires=xxx",
+"orig_prompt": "一幅史诗级可爱的场景。一只小巧可爱的卡通小猫将军，身穿细节精致的金色盔甲，头戴一个稍大的头盔，勇敢地站在悬崖上。他骑着一匹虽小但英勇的战马，说："青海长云暗雪山，孤城遥望玉门关。黄沙百战穿金甲，不破楼兰终不还。"。悬崖下方，一支由老鼠组成的、数量庞大、无穷无尽的军队正带着临时制作的武器向前冲锋。这是一个戏剧性的、大规模的战斗场景，灵感来自中国古代的战争史诗。远处的雪山上空，天空乌云密布。整体氛围是"可爱"与"霸气"的搞笑和史诗般的融合。",
+"submit_time": "2026-04-16 23:13:40.553",
+"scheduled_time": "2026-04-16 23:13:49.415",
+"end_time": "2026-04-16 23:17:56.380"
+},
+"usage": {
+"video_count": 1,
+"duration": 10.0,
+"input_video_duration": 0.0,
+"output_video_duration": 10.0,
+"SR": "720"
+},
+"status_code": 200,
+"code": "",
+"message": ""
+}
+错误码
+如果模型调用失败并返回报错信息，请参见 错误码 进行解决。
+常见问题
+Q: 从 wan2.6 升级到 wan2.7，代码需要改哪些地方？
+A: 主要有两处变更，迁移时需调整参数：
+调整输出视频分辨率的控制方式 ：wan2.7 不再使用 size 字段，改为通过 resolution （分辨率档位）和 ratio （宽高比）两个字段组合来定义输出视频分辨率；而早期模型直接使用 size 字段。
+镜头类型字段移除 ：wan2.7 不再支持 shot_type 字段，该参数已弃用，可直接通过 prompt 来描述镜头类型；早期模型支持通过该字段控制镜头类型。
+上一篇：万相2.7-图生视频 下一篇：万相2.7-参考生视频
+该文章对您有帮助吗？
+反馈
+为什么选择阿里云
+什么是云计算 全球基础设施 技术领先 稳定可靠 安全合规 分析师报告
+大模型
+大模型服务平台 千问大模型 模型市场
+产品和定价
+全部产品 免费试用 产品动态 产品定价 配置报价器 云上成本管理
+技术内容
+技术解决方案 帮助文档 开发者社区 天池大赛 阿里云认证
+权益
+免费试用 解决方案免费试用 高校计划 推荐返现计划
+服务
+基础服务 企业增值服务 迁云服务 官网公告 健康看板 信任中心
+关注阿里云
+关注阿里云公众号或下载阿里云APP，关注云资讯，随时随地运维管控云服务
+联系我们：4008013260
+法律声明 Cookies 政策 廉正举报 安全举报 联系我们 加入我们
+友情链接
+阿里巴巴集团 淘宝网 千问AI平台 千问办公 天猫 全球速卖通 阿里巴巴国际交易市场 1688 阿里妈妈 飞猪 阿里云计算 万网 高德 UC 友盟 优酷 钉钉 支付宝 达摩院 淘宝海外 阿里云盘
+© 2009-现在 Aliyun.com 版权所有 增值电信业务经营许可证： 浙B2-20080101 域名注册服务机构许可： 浙D3-20210002
+浙公网安备 33010602009975号

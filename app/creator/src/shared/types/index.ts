@@ -18,6 +18,17 @@ export interface CharacterImage {
   groupId?: string; // 素材组ID
   // 形象照所属分集（用于按分集隔离形象照）；多视图/头像不设此字段
   episodeNumber?: number;
+  /**
+   * 该图由「头像+四格表情+三视图」设定图版式（avatar_expressions）生成时记录的资产 ID。
+   * 判定（见 workflow/utils/characterSheet.ts 的 isCharacterSheet）：开关开启且
+   * `sheetAssetId === assetId` 才视为设定图 —— 绑定资产 ID 而非布尔标记，
+   * 上传/拖拽替换后 assetId 变化 ⇒ 标记自动失效，不会把普通图误判成设定图。
+   */
+  sheetAssetId?: string;
+  // 生成历史条目专用：快照时间（进入历史数组的时刻）
+  snapshotAt?: string;
+  // 生成历史条目专用（形象照）：来源槽位在 fullBodyImages 中的下标，恢复时优先原位替换
+  historySlotIndex?: number;
 }
 
 // 多视图标签（历史命名，现对应 multiViewImages）
@@ -39,6 +50,11 @@ export interface Character {
   avatarSource?: 'generated' | 'asset' | 'upload'; // 头像来源：generated=AI生成(虚拟人物)，asset=真人资产库(真人角色)，upload=本地上传
   fullBodyImages?: CharacterImage[];  // 形象照数组（仅保存 assetId，isPortrait=true）
   multiViewImages?: CharacterImage[]; // 人物多视图数组（仅保存 assetId，isPortrait=false）
+  // 生成历史（新图替换前快照；条目仅存 assetId+元数据，imageUrl 运行时解析）。
+  // 覆盖式重生成（后端同名覆盖旧文件）会在替换前异步复制旧图为独立新资产，回写条目 assetId。
+  avatarHistory?: CharacterImage[];   // 头像生成历史（新的在前）
+  viewsHistory?: CharacterImage[];    // 人物多视图生成历史（新的在前）
+  portraitHistory?: CharacterImage[]; // 形象照生成历史（跨槽位共享，条目带 historySlotIndex）
   model: string;
   /** 头像生成模型（文生图口径）：纯提示词出图，不消费参考图 */
   avatarModel?: string;
@@ -72,6 +88,8 @@ export interface Scene {
    * 与视角语义无关，若也按槽位下标标"左侧视角"就是误导。
    */
   imageViewSlots?: number[];
+  /** 视角图（左侧/右侧/背面）生成模型：图生图口径，参照正面图生成（类比 character.portraitModel） */
+  viewModel?: string;
   isGenerating?: boolean;
   model: string;
   isNew?: boolean; // 相对于上一集是否为新增场景

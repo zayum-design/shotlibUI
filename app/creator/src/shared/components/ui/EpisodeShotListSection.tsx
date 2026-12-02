@@ -10,6 +10,10 @@ import { PROMPT_INVALIDATE_FIELDS } from '@/modules/create/drama/workflow/stores
 import { buildUniversalReferenceRequest } from '@/modules/create/drama/workflow/stores/workflowStore.episode.utils';
 import { getVideoPromptFormatter } from '@/modules/create/drama/workflow/providers/video-prompt-factory';
 import { IrDetailDialog } from '@/modules/create/drama/workflow/components/IrDetailDialog';
+import {
+  PromptAiRewriteButton,
+  buildEpisodeRewriteContext,
+} from '@/modules/create/drama/workflow/components/PromptAiRewrite';
 import { fetchEpisodeIrDetailApi, type EpisodeIrDetail } from '@/modules/create/drama/workflow/api/episodeApi';
 import { useTaskQueueStore } from '@/shared/stores/taskQueueStore';
 import { HoverImagePreview } from './HoverImagePreview';
@@ -268,8 +272,19 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
   );
 
   // 单个分镜的操作按钮
-  const renderShotActions = (shot: Shot) => (
+  const renderShotActions = (shot: Shot, index: number) => (
     <div className="flex items-center gap-1 ml-2 opacity-0 group-hover:opacity-100 transition-opacity">
+      <PromptAiRewriteButton
+        label={`分镜${index + 1} 提示词`}
+        kind="shot"
+        value={shot.prompt || ''}
+        buildContext={() => buildEpisodeRewriteContext('shot', episode, shot, index)}
+        onApply={(next) => {
+          updateEpisode(episode.id, {
+            shots: shots.map((s) => (s.id === shot.id ? { ...s, prompt: next } : s)),
+          });
+        }}
+      />
       <Button
         size="small"
         type="text"
@@ -421,7 +436,7 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
                               }}
                             />
                           </div>
-                          {renderShotActions(shot)}
+                          {renderShotActions(shot, index)}
                         </div>
                       );
                     })}
@@ -532,7 +547,7 @@ export const EpisodeShotListSection: React.FC<EpisodeShotListSectionProps> = ({
                         </div>
                       </div>
                     </div>
-                    {renderShotActions(shot)}
+                    {renderShotActions(shot, index)}
                   </div>
                 ))}
               </div>

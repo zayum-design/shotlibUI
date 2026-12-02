@@ -1,16 +1,17 @@
 import { useState, useCallback, useEffect, useMemo } from 'react';
-import { shouldPreview } from '@/modules/create/drama/workflow/stores/workflowStore';
+import { shouldPreview, useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { uploadFile } from '@/shared/utils/upload';
+import { pushCharacterImageHistory } from '@/shared/utils/characterImageHistory';
 import { resolveImageModelForMode, filterImageModelsByMode } from '@/shared/utils/imageModelCapability';
 import type { Character, ModelConfig } from '../../../types';
 import { message } from '../../../utils/message';
 
 interface UseCharacterPortraitOptions {
   character: Character;
-  generatePortrait: (characterId: string, portraitPrompt: string, model?: string, name?: string) => Promise<{ imageUrl: string; assetId?: string } | null>;
+  generatePortrait: (characterId: string, portraitPrompt: string, model?: string, name?: string) => Promise<{ imageUrl: string; assetId?: string; sheetAssetId?: string } | null>;
   updateCharacterFullBody: (id: string, index: number, data: Partial<unknown>) => void;
-  addPortraitImages: (id: string, images: { imageUrl: string; assetId?: string; prompt: string; name: string; episodeNumber?: number }[]) => void;
+  addPortraitImages: (id: string, images: { imageUrl: string; assetId?: string; prompt: string; name: string; episodeNumber?: number; sheetAssetId?: string }[]) => void;
   projectId: string;
   episodeNumber: number;
   syncToCloud: () => Promise<void>;
@@ -38,6 +39,9 @@ export function useCharacterPortrait({
   const [portraitName, setPortraitName] = useState('');
   const [generatedPortraitUrl, setGeneratedPortraitUrl] = useState<string>('');
   const [generatedPortraitAssetId, setGeneratedPortraitAssetId] = useState<string>('');
+  // 设定图标记（2026-11-27）：AI 生成的新版式形象照记录 sheetAssetId，随确认写入槽位；
+  // 上传/素材库路径不经过该 state，不会带标记
+  const [generatedPortraitSheetAssetId, setGeneratedPortraitSheetAssetId] = useState<string>('');
   const [selectedPortraitModel, setSelectedPortraitModel] = useState(character.portraitModel || character.model);
 
   // 形象照 = 图生图编辑:必须消费头像参考图,只列支持参考图的模型
@@ -104,6 +108,7 @@ export function useCharacterPortrait({
     setSelectedFiles([]);
     setGeneratedPortraitUrl('');
     setGeneratedPortraitAssetId('');
+    setGeneratedPortraitSheetAssetId('');
     setPortraitName('');
     setEditingPortraitIndex(null);
   }, [uploadPreviewUrls]);
@@ -119,6 +124,7 @@ export function useCharacterPortrait({
       if (result) {
         setGeneratedPortraitUrl(result.imageUrl);
         setGeneratedPortraitAssetId(result.assetId || '');
+        setGeneratedPortraitSheetAssetId(result.sheetAssetId || '');
       }
     } catch {
       // ignore
@@ -149,12 +155,16 @@ export function useCharacterPortrait({
           urls: results.map((r) => r.url?.slice(0, 60)),
         });
         if (editingPortraitIndex !== null && results.length === 1) {
+          // 旧槽位图入生成历史（弹窗修改替换不删除旧资产文件，直接引用）
+          pushCharacterImageHistory(useWorkflowStore, character.id, 'portrait', character.fullBodyImages?.[editingPortraitIndex], { slotIndex: editingPortraitIndex });
           updateCharacterFullBody(character.id, editingPortraitIndex, {
             assetId: results[0].assetId,
             imageUrl: results[0].url,
             prompt: portraitPrompt,
             name: portraitName || results[0].filename,
             episodeNumber,
+            // 上传图不是设定图：显式清除残留标记（assetId 已变，旧标记本就失效，这里显式归零更清晰）
+            sheetAssetId: undefined,
           });
           message.success('形象照已更新');
         } else {
@@ -196,16 +206,20 @@ export function useCharacterPortrait({
         }
 
         if (editingPortraitIndex !== null) {
+          // 旧槽位图入生成历史（弹窗修改替换不删除旧资产文件，直接引用）
+          pushCharacterImageHistory(useWorkflowStore, character.id, 'portrait', character.fullBodyImages?.[editingPortraitIndex], { slotIndex: editingPortraitIndex });
           updateCharacterFullBody(character.id, editingPortraitIndex, {
             imageUrl: portraitImageUrl,
             assetId: portraitAssetId || character.fullBodyImages?.[editingPortraitIndex]?.assetId,
             prompt: portraitPrompt,
             name: portraitName || character.fullBodyImages?.[editingPortraitIndex]?.name,
             episodeNumber,
+            // 设定图标记：AI 生成的新版式形象照才带（经典版式为 undefined，显式清除残留）
+            sheetAssetId: generatedPortraitSheetAssetId || undefined,
           });
           message.success('形象照已更新');
         } else {
-          addPortraitImages(character.id, [{ imageUrl: portraitImageUrl, assetId: portraitAssetId, prompt: portraitPrompt, name: portraitName, episodeNumber }]);
+          addPortraitImages(character.id, [{ imageUrl: portraitImageUrl, assetId: portraitAssetId, prompt: portraitPrompt, name: portraitName, episodeNumber, sheetAssetId: generatedPortraitSheetAssetId || undefined }]);
           message.success('形象照已添加');
         }
       }

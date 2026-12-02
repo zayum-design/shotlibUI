@@ -110,6 +110,9 @@ export const MobileEpisodeCard: React.FC<MobileEpisodeCardProps> = ({ episode, e
     scenes,
     videoModels,
     currentEpisodeNumber: currentEpisodeNumber ?? 1,
+    // 形象照覆盖：选图口径与装配侧同源（审的图 = 提交的图）
+    portraitOverrides: episode.portraitOverrides,
+    unfilteredCharacters: characters,
   });
   const blockedByCompliance = compliance.needsCompliance && compliance.hasUncompliant;
 

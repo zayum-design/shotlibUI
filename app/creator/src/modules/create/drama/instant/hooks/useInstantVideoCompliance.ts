@@ -5,6 +5,7 @@ import * as workflowApi from '@/modules/create/drama/workflow/api/workflowApi';
 import { saveInstantToServer } from '@/modules/create/drama/instant/utils/instantSyncUtils';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { readAnyCompliance } from '@/modules/create/drama/workflow/providers/compliance-factory';
+import { pickInstantCompliancePortrait } from '@/modules/create/drama/instant/utils/instantVideoPromptUtils';
 import { message } from '../../../../../shared/utils/message';
 
 /** 从缓存读取图片合规状态 */
@@ -83,11 +84,12 @@ export function useInstantVideoCompliance({
       for (const charId of usedCharIds) {
         const char = characters.find((c) => c.id === charId);
         if (!char) continue;
+        // 2026-11-27 合规口径升级：每角色只检查 1 张形象照（与装配侧装束参照同源：
+        // 引用形象照→fullBodyImages[0]），取消原来的头像/三类全查；无形象照角色跳过
+        const portraitImg = pickInstantCompliancePortrait(item.shots, char);
+        if (!portraitImg) continue;
         // 合规状态从 image_asset.data 缓存读取（assetId 为 image_asset UUID）
-        const hasUncompliantAvatar = (char.avatarImages || []).some((img) => img.imageUrl && !getIsCompliant(img));
-        const hasUncompliantFullBody = (char.fullBodyImages || []).some((img) => img.imageUrl && !getIsCompliant(img));
-        const hasUncompliantPortrait = (char.portraitImages || []).some((img) => img.imageUrl && !getIsCompliant(img));
-        if (hasUncompliantAvatar || hasUncompliantFullBody || hasUncompliantPortrait) {
+        if (portraitImg.imageUrl && !getIsCompliant(portraitImg)) {
           return true;
         }
       }

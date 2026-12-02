@@ -84,8 +84,6 @@ export function createPropSlice(set: SetFn, get: GetFn) {
       // 画风素材子分类系统提示词（道具段：符合年代的产物）
       const fullPrompt = buildPropFullPrompt(
         prop,
-        artStylePromptHint,
-        get().artStyleSystemPrompts?.prop || undefined,
       );
       // 道具与场景同为无人物物体：globalPrompt 对齐场景用 sceneStylePrompt（纯色调/光影/质感，禁人物），
       // 原实现传 undefined 导致道具脱离全片风格（2026-10-22 用户测试反馈）
@@ -269,8 +267,6 @@ export function createPropSlice(set: SetFn, get: GetFn) {
       // 画风素材子分类系统提示词（道具段：符合年代的产物）
       const fullPrompt = buildPropFullPrompt(
         prop,
-        artStylePromptHint,
-        get().artStyleSystemPrompts?.prop || undefined,
       );
       // 与 generatePropImages 同源：globalPrompt 用 sceneStylePrompt（无人物风格，对齐场景图）
       const propGlobalPrompt = era?.sceneStylePrompt || undefined;

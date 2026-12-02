@@ -18,7 +18,6 @@ export default function StepScenes() {
     scenes,
     era,
     artStylePromptHint,
-    artStyleSystemPrompts,
     imageModel,
     currentStep,
     setOption,
@@ -44,7 +43,7 @@ export default function StepScenes() {
     // 画风素材子分类系统提示词（场景段：符合年代的建筑/室内装饰/家具）
     setPrompt(
       scene
-        ? buildSceneFullPrompt(scene, artStylePromptHint, artStyleSystemPrompts?.scene || undefined)
+        ? buildSceneFullPrompt(scene)
         : '',
     )
     setPhase(scene?.imageUrls?.length ? 'generated' : 'before')

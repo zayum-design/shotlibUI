@@ -94,6 +94,11 @@
 |------|------|--------|
 | APIYI_API_KEY | APIyi API密钥 | - |
 
+### Sand AI (Magi 视频)
+| 变量 | 说明 | 默认值 |
+|------|------|--------|
+| SAND_API_KEY | Sand AI API密钥(platform.sand.ai) | - |
+
 ### oMLX (本地推理服务)
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
@@ -119,9 +124,14 @@
 | MINIMAXH3_IR_BACKEND | IR后端: official/skill/openh3 | official |
 | MINIMAXH3_IR_CONCURRENCY | IR服务并发数 | 5 |
 | MINIMAXH3_IR_OPENH3_URL | OpenH3 IR服务地址 | - |
-| MINIMAXH3_IR_OPENH3_TOKEN | OpenH3 IR Token | - |
+| MINIMAXH3_IR_OPENH3_TOKEN | OpenH3 Token | - |
 | MINIMAXH3_IR_OPENH3_MODE | OpenH3模式: direct/briefs | direct |
 | MINIMAXH3_IR_SKILL_MODEL | Skill IR改写模型 | kimi-k3 |
+
+## 角色设定图参考模式
+| 变量 | 说明 | 默认值 |
+|------|------|--------|
+| CHARACTER_SHEET_REF | 角色设定图开关(true/1/on)：开启后剧本分解新生成的多视图/形象照为「头像+四格表情+三视图」设定图，全能参考对该类图只提交 1 张(免交头像)；旧图/上传图仍走「头像+形象照」旧方式。前端经 GET /api/creator/character/sheet-ref-enabled 运行时读取，改后重启后端即生效(前端无需重新构建) | false |
 
 ## 日志
 | 变量 | 说明 | 默认值 |

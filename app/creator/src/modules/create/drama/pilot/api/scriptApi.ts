@@ -52,9 +52,16 @@ export interface SkillItem {
  * GET /api/creator/script/genres
  * 获取剧本类型列表（默认选第一项）
  */
-export async function getGenresApi(): Promise<ApiResponse<{ items: GenreItem[] }>> {
-  console.log('[pilot-api] GET /api/creator/script/genres');
-  return apiRequest<{ items: GenreItem[] }>(buildUrl('/api/creator/script/genres'), {
+export async function getGenresApi(
+  creationMode?: string,
+): Promise<ApiResponse<{ items: GenreItem[] }>> {
+  // 2026-11-29 三模式题材库隔离：story→电影题材库 / mood→氛围题材库；drama/缺省不追加 query（后端缺省即 drama）
+  const withMode = creationMode === 'story' || creationMode === 'mood'
+  const url = withMode
+    ? `/api/creator/script/genres?creationMode=${encodeURIComponent(creationMode)}`
+    : '/api/creator/script/genres'
+  console.log(`[pilot-api] GET /api/creator/script/genres (mode=${creationMode || 'drama'})`);
+  return apiRequest<{ items: GenreItem[] }>(buildUrl(url), {
     method: 'GET',
   });
 }
@@ -81,18 +88,6 @@ export async function getAgentTypesApi(): Promise<ApiResponse<{ items: AgentType
  *
  * 派生逻辑单源在后端（pilot 与 creator 共用此端点，避免两端各写一份拼装规则而漂移）。
  */
-export async function getArtStyleHintsApi(
-  agentType: string,
-  artStyle: string,
-): Promise<ApiResponse<Record<string, string>>> {
-  console.log(
-    `[pilot-api] GET /api/creator/script/art-style-hints - agentType: ${agentType}, artStyle: ${artStyle}`,
-  );
-  return apiRequest<Record<string, string>>(
-    buildUrl('/api/creator/script/art-style-hints', { agentType, artStyle }),
-    { method: 'GET' },
-  );
-}
 
 /**
  * GET /api/creator/script/skills

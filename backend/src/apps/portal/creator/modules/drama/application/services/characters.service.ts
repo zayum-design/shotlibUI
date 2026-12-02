@@ -1,6 +1,5 @@
 import { Injectable } from '@nestjs/common';
 import type { Request } from 'express';
-import { IMAGE_USER_PRIORITY_NOTE } from '@/shared/ai/application/model-sdk.service';
 import * as fs from 'fs';
 import * as path from 'path';
 import { ImageProcessingService } from '@/shared/processing/image/image-processing.service';
@@ -17,6 +16,7 @@ import {
   ExpandViewResponse,
   GenerateCharacterPortraitRequest,
   GenerateCharacterPortraitResponse,
+  CHARACTER_SHEET_LAYOUT_AVATAR_EXPRESSIONS,
 } from '../dto/character.dto';
 import {
   ImageProcessingType,
@@ -166,6 +166,189 @@ function buildFacelessViewsNote(
   return `。${avatarNote}${faceless}。(以上服装与外观描述如有冲突，以用户描述为准)构图硬性要求（优先级最高，覆盖前文一切冲突）：单张图内从左至右并排呈现同一人物的 正面、侧面、背面 三个全身视图，三视图等高排列、间距均匀；若前文出现多套服装，三个视图统一采用第一套；严禁只生成单一视图，严禁出现两个及以上不同人物`;
 }
 
+/* ============================ 角色设定图版式（2026-11-27） ============================ */
+/**
+ * 新版式（avatar_expressions）＝「头像 + 四格表情 + 三视图」单图人物设定图：
+ * - 左栏约占画面宽度三分之一，上下等分：上格为参考头像的正面头肩特写（占左栏高度二分之一），
+ *   下格为 2×2 四宫格的四种表情头像（各带中文表情名标注）；
+ * - 右栏约占三分之二：正面/侧面/背面三个全身视图，脸部**透明挖空透出背景**
+ *   （区别于经典版式的肤色人台无脸）。
+ *
+ * 由后端 env `CHARACTER_SHEET_REF` 总闸控制（isCharacterSheetRefEnabled + 前端经
+ * sheet-ref-enabled 接口拿到开关后才携带 sheetLayout 字段）；
+ * 无参考头像（纯文生图模型）时后端自动回退经典版式，提示词逐字节不变。
+ * 前端以响应回传的 sheetLayout 为准给图片打 `sheetAssetId` 标记（参考侧按标记决定是否免交头像）。
+ */
+
+/** 四格表情固定组合（顺序：左上/右上/左下/右下）。改动须同步 subjectManifest 的表情语义与 update 文档 */
+const SHEET_EXPRESSIONS = ['微笑', '愤怒', '悲伤', '惊讶'] as const;
+
+/** 表情四宫格格位（与 SHEET_EXPRESSIONS 顺序一致） */
+const SHEET_GRID_POSITIONS = ['左上', '右上', '左下', '右下'] as const;
+
+function sheetExpressionGridText(): string {
+  return SHEET_EXPRESSIONS.map((e, i) => `${SHEET_GRID_POSITIONS[i]}「${e}」`).join('、');
+}
+
+function sheetExpressionGridTextEn(): string {
+  const en = ['smile', 'anger', 'sadness', 'surprise'];
+  return SHEET_EXPRESSIONS.map((e, i) => `「${e}」(${en[i]})`).join(', ');
+}
+
+/**
+ * 设定图版式尾注（拼在 prompt 最末，指令权重最高，与经典版式 buildFacelessViewsNote 同位）。
+ *
+ * hasAvatar 时按供应商 referenceNoteStyle 生成参考图说明：
+ * - indexed(方舟 seedream / 通义 qwen-image):「图1」序号引用
+ * - natural(Gemini/GPT/Grok 系):自然语言描述
+ */
+function buildCharacterSheetNote(
+  hasAvatar: boolean,
+  style: 'indexed' | 'natural',
+): string {
+  const useIndexed = hasAvatar && style === 'indexed';
+  const avatarNote = hasAvatar
+    ? useIndexed
+      ? '参考图说明：图1为该角色的头像。'
+      : '参考图说明：参考图为该角色的头像。'
+    : '';
+  const headSource = useIndexed ? '图1头像' : '参考头像';
+  const sameFace = useIndexed
+    ? '（与图1同一张脸、同一发型）'
+    : '（与参考头像同一张脸、同一发型）';
+  return (
+    `。${avatarNote}(以上服装与外观描述如有冲突，以用户描述为准)` +
+    '构图硬性要求（优先级最高，覆盖前文一切冲突）：单张图为左右两栏的人物设定图。' +
+    '左栏约占画面宽度三分之一，上下等分为两格：' +
+    `上格为${headSource}的正面头肩特写，五官、发型、妆容与${headSource}完全一致，表情平静，占左栏高度的二分之一；` +
+    `下格为 2×2 四宫格，四格均为同一人物的正面头部特写${sameFace}，表情依次为 ${sheetExpressionGridText()}，` +
+    '每格正下方用清晰准确的中文标注对应表情名。' +
+    '右栏约占画面宽度三分之二：同一人物从左至右并排的 正面、侧面、背面 三个全身视图，等高、通栏、间距均匀；' +
+    '这三个全身视图的脸部做挖空处理——面部区域不绘制任何五官与肤色，直接透明透出背景（与背景同色），' +
+    '仅保留发型与头部外轮廓，挖空只作用于右栏三个全身视图。' +
+    '左栏头像、四格表情与右栏三视图必须是同一人物（同一脸型、发型、体型与服装）；' +
+    '若前文出现多套服装，三个视图统一采用第一套；' +
+    '除四格表情名称外，画面内不得出现任何其他文字；' +
+    '严禁出现与参考头像不同的其他人物'
+  );
+}
+
+/**
+ * 中文模板（FULLBODY / CHARACTER_PORTRAIT 家族）的设定图版式行改写。
+ *
+ * 设计（二次核查定案）：**不改 15 段既有模板**——经典版式必须逐字节不变（开关关闭的
+ * 老调用方/instant 依赖它们）。新版式由本函数按行首锚点改写派生：
+ * - 锚点=行首前缀（生成目标/三视图组成/面部要求/一致性要求/画面规范），
+ *   对 5 种渲染风格（photo/anime2d/anime3d/anime3d_cel/painting）× 3 个家族通用；
+ * - 任一锚点缺失 ⇒ 返回 null（调用方回退经典版式），
+ *   `characters.service.sheet-layout.spec.ts` 的基线断言保证锚点漂移立即暴露。
+ */
+function rewriteChineseSheetLayout(template: string): string | null {
+  const out: string[] = [];
+  const hit = { goal: false, views: false, faceless: false, consistency: false, canvas: false };
+  for (const rawLine of template.split('\n')) {
+    const t = rawLine.trim();
+    if (t.startsWith('生成目标：')) {
+      hit.goal = true;
+      out.push(
+        t.replace(/(人物|角色形象)三视图设定图/, '人物设定图（左侧头像与四格表情＋右侧三视图）'),
+      );
+      out.push(
+        '版式要求：左栏为参考头像与 2×2 四格表情（均带五官），右栏为正面、侧面、背面三个全身视图（脸部透明挖空）。',
+      );
+      continue;
+    }
+    if (t.startsWith('三视图组成：')) {
+      hit.views = true;
+      out.push(
+        '版式组成：单张图分左右两栏。左栏约占画面宽度三分之一，上下等分为两格——' +
+          '上格为该角色头像的正面头肩特写（五官、发型、妆容与参考头像完全一致，表情平静），占左栏高度的二分之一；' +
+          `下格为 2×2 四宫格，四格均为同一人物的正面头部特写（同一张脸、同一发型），表情依次为 ${sheetExpressionGridText()}，` +
+          '每格正下方用清晰准确的中文标注对应表情名。' +
+          '右栏约占画面宽度三分之二：同一人物从左至右并排的 正面、侧面、背面 三个全身视图，等高、通栏、间距均匀。' +
+          '必须全身照，脚部/鞋履按角色设定自然呈现（允许赤脚）。',
+      );
+      continue;
+    }
+    if (t.startsWith('面部要求')) {
+      hit.faceless = true;
+      out.push(
+        '面部要求（右栏三视图脸部挖空）：右栏三个全身视图的脸部一律做挖空处理——' +
+          '面部区域不绘制任何五官与肤色，直接透明透出背景（与背景同色），仅保留发型与头部外轮廓，' +
+          '严禁在三视图上绘制具体五官；左栏头像与四格表情为正常面部，五官清晰、与参考头像保持一致。',
+      );
+      continue;
+    }
+    if (t.startsWith('一致性要求：')) {
+      hit.consistency = true;
+      out.push(
+        '一致性要求：左栏头像、四格表情与右栏三个全身视图必须是同一人物，' +
+          '体型、肤色、发型轮廓、身材比例、服装配饰必须 100% 统一，无透视畸变。',
+      );
+      continue;
+    }
+    if (t.startsWith('画面规范：')) {
+      hit.canvas = true;
+      out.push(
+        '画面规范：统一光影、比例，左栏头像表情与右栏三视图纵向对齐，纯浅灰或纯白无缝背景，' +
+          '无场景、无环境元素、除四格表情名称外无其他文字、无水印、无 UI 元素。',
+      );
+      continue;
+    }
+    out.push(rawLine);
+  }
+  if (Object.values(hit).some((v) => !v)) return null;
+  return out.join('\n');
+}
+
+/**
+ * 英文模板（REGENERATE 家族）的设定图版式段落改写。
+ * 第一段整段是版式描述（各风格仅段尾 fidelity 句不同）⇒ 抽出 fidelity 句拼到新段尾；
+ * `{{variation}}` 占位符保持原样返回，由调用方随后替换（与既有顺序一致）。
+ */
+function rewriteEnglishSheetLayout(template: string): string | null {
+  const paragraphs = template.split('\n');
+  const idx = paragraphs.findIndex((p) =>
+    p.trim().startsWith('Character reference sheet in one image'),
+  );
+  if (idx < 0) return null;
+  const fidelityMatch = paragraphs[idx].match(
+    // photo 变体为 "Autorealistic body texture and outfit fidelity preserved."，
+    // 其余为 "… body and outfit fidelity preserved." ⇒ 统一锚到 " fidelity preserved."
+    /([A-Za-z0-9][A-Za-z0-9\s-]*? fidelity preserved\.)/,
+  );
+  if (!fidelityMatch) return null;
+  paragraphs[idx] =
+    'Character reference sheet in one image, split into two columns. ' +
+    'Left column (about one third of the width, split vertically into two halves): ' +
+    'the top half is a frontal head-and-shoulders portrait reproduced from the reference headshot — ' +
+    'identical face, hairstyle and makeup, calm expression — occupying half of the left column height; ' +
+    `the bottom half is a 2x2 grid of four frontal headshots of the same character showing four expressions — ${sheetExpressionGridTextEn()} — ` +
+    'each captioned with its expression label in clear Chinese text directly beneath it. ' +
+    'Right column (about two thirds of the width): the same character arranged left-to-right as ' +
+    'front full-body view, side full-body view, back full-body view, equally spaced, aligned and spanning the full height; ' +
+    'full body views must include feet/footwear. ' +
+    'The faces of the three full-body views are CUT OUT: no facial features and no skin tone are drawn in the face area — ' +
+    'the face region is transparent, showing the background through, with only the hairstyle and head silhouette kept; ' +
+    'this cut-out applies only to the three full-body views, never to the left-column headshots. ' +
+    'Pure light-gray seamless background, no scene environment. ' +
+    'No text anywhere except the four expression labels. ' +
+    `Variation {{variation}}. ${fidelityMatch[1]}`;
+  return paragraphs.join('\n');
+}
+
+/** 与设定图左栏头像特写正面冲突的负面词（经典版式防特写用，新版式必须剔除） */
+const SHEET_NEGATIVE_DENYLIST = new Set(['close-up', 'portrait', '特写', '大头照']);
+
+function adaptNegativeForSheet(negativePrompt: string): string {
+  if (!negativePrompt) return negativePrompt;
+  return negativePrompt
+    .split(',')
+    .map((t) => t.trim())
+    .filter((t) => !!t && !SHEET_NEGATIVE_DENYLIST.has(t.toLowerCase()))
+    .join(', ');
+}
+
 @Injectable()
 export class CharactersService {
   private readonly prompts: Record<string, string>;
@@ -233,145 +416,6 @@ export class CharactersService {
     return avatarUrl ? [avatarUrl] : undefined;
   }
 
-  // ========== 生成规格构造（真实生成与请求预览共用，单一真源） ==========
-  // 预览分支此前在 controller 里独立拼 prompt/参考图，与 service 漂移：
-  // 预览面板显示的请求缺少模板文本与布局参考图。以下 spec 方法统一供
-  // generate* 与 controller 的 buildPreview 调用。
-
-  /**
-   * 渲染风格五态检测（词表与前端 withVisualStyleSuffix 的 ANIME_3D_CEL/ANIME_3D/
-   * ANIME_STYLE/PAINTING_SIGNALS 同源）。
-   * 2026-10-25 起分 2D/3D 两态：动漫风格下新增 6 个 3D 动画画风（皮克斯/梦工厂/迪士尼/
-   * 照明娱乐/国漫3D/二次元3D），其质感与 2D 赛璐璐锚定（"严禁3D渲染"）正面冲突，
-   * 必须走 _3D 平行模板段。检测顺序先 3D 后 2D——"二次元3D/3D动漫"等 hint 同时含
-   * 两类信号词，3D 优先才不被 2D 吞掉。
-   * 2026-11-14 新增三渲二子态（anime3d_cel）：条漫韩漫/Q版萌系/现代番剧类 11 个画风
-   * 升级为 3D 后，_3D 段（皮克斯级全 3D CG 渲染 + 全局光照）与目标（3D 模型基底 +
-   * 块面明暗 + 干净轮廓线的三渲二）不是一回事，需独立 _3D_CEL 模板段。
-   * 检测顺序 三渲二 → 通用 3D → 2D → 绘画："三渲二/cel-shading"两词同时命中
-   * 3D 与 cel 两张表，cel 必须最先判，否则被通用 3D 吞掉退回皮克斯级全 3D。
-   * 连带影响：anime_3dcg（hint 含"三渲二 cel-shading"）与 anime_3d_animegame
-   * （hint 含"cel-shading"）本就是三渲二渲染，改走 _3D_CEL 段属修正而非回归。
-   * 2026-10-25 修复漂移：原 2D 词表缺「漫画/动画/卡通」等，导致条漫韩漫（anime_webtoon，
-   * hint="韩漫Webtoon风格，条漫画风……"）全不命中——webtoon 不含 anime 子串、
-   * 条漫画风不含动漫——头像/多视图/形象照全部误走写实模板（用户实测出真人头像）。
-   * 检测对象为请求携带的画风锚（globalPrompt=era.globalPrompt+step1 hint）与角色提示词
-   * （剧本解析注入的画风尾缀）。基础模板（AVATAR/FULLBODY/
-   * REGENERATE/CHARACTER_PORTRAIT）为写实硬编码（毛孔/原相机质感），动漫项目若沿用，
-   * 模板开头的强写实指令会压过尾部画风 hint（2026-10-23 实测出片仿真人）。
-   */
-  private detectRenderKind(
-    ...texts: (string | undefined)[]
-  ): 'anime3d_cel' | 'anime3d' | 'anime2d' | 'painting' | 'photo' {
-    // 三渲二（cel-shading）信号：3D 模型基底 + 块面明暗 + 干净轮廓线的卡通渲染
-    const ANIME_3D_CEL_SIGNALS = [
-      '三渲二', 'cel-shading', 'cel-shaded', 'cel shading',
-    ];
-    const ANIME_3D_SIGNALS = [
-      '3d动漫', '3d动画', '3d动', '皮克斯', 'pixar', '梦工厂', 'dreamworks',
-      '迪士尼3d', '照明娱乐', 'illumination', '原神', '星穹铁道',
-      '二次元3d', '国漫3d', '三渲二', '卡通渲染', 'cel-shading', 'cel shading',
-      '3dcg', '3d cg',
-    ];
-    const ANIME_2D_SIGNALS = [
-      '动漫', '动画', '漫画', 'anime', '新海诚', '吉卜力', '宫崎骏', '京阿尼',
-      '京都动画', '扳机社', 'TRIGGER', 'MAPPA', '飞碟社', 'Ufotable',
-      '赛璐', 'Q版', '卡通', '二次元', '2D动', 'webtoon', '韩漫',
-      // 2026-10-25 补漏:7 个工作室厂牌画风的 hint 不含任何泛化信号词
-      // (骨头社/MADHOUSE/EVA/SHAFT/今敏/汤浅政明/大友克洋),此前误判 photo 走写实模板。
-      // 全部词已验证全库(158画风+87子风格)零子串误命中;'eva'裸词不加(防用户文本误命中,
-      // EVA 画风靠'庵野秀明'/'福音战士'命中)
-      '骨头社', 'bones', 'madhouse', 'shaft',
-      '今敏', '汤浅政明', '汤浅', '大友克洋', '阿基拉', 'akira',
-      '庵野秀明', '福音战士',
-    ];
-    // 绘画系信号词(2026-10-25 painting 第四态):水彩/油画/水墨/浮世绘/插画等手绘绘画质感。
-    // 刻意不含裸'绘画'——子风格 romanticism_literary hint("音乐绘画,文学气息")会误命中。
-    // 全部词已验证:subStyles 零命中,artStyles 命中清单逐个人工确认合理
-    // (含 romanticism_rose/historical_euro 的"油画质感"表述,判 painting 正是用户意图)
-    const PAINTING_SIGNALS = [
-      '水彩', '油画', '水墨', '浮世绘', '插画', '绘本', '印象派', '蜡笔',
-      '马赛克', '拜占庭', '文艺复兴', '达芬奇', '米开朗基罗',
-      '达利', '马格利特', '丙烯', '版画',
-      // '手绘':painting 视频锚定句含"手绘绘画艺术质感",锚句回流检测时命中 painting;
-      // 已验证子串安全(命中 watercolor 目标 + ghibli/sketch 被 2D 先吞,零误伤)
-      '手绘',
-    ];
-    const joined = texts.filter(Boolean).join(' ').toLowerCase();
-    // 检测顺序即优先级:三渲二 → 3D → 2D → painting → photo。
-    // 动漫分类下的 sketch/ink_wash 等含绘画词(蜡笔/水墨)的画风被 2D 先命中(设计意图:动漫系);
-    // 3D 词表先于 2D(「二次元3D/3D动漫」双命中时不被吞);三渲二先于通用 3D
-    // (「三渲二/cel-shading」双命中时不被吞成皮克斯级全 3D)
-    if (ANIME_3D_CEL_SIGNALS.some((s) => joined.includes(s.toLowerCase()))) {
-      return 'anime3d_cel';
-    }
-    if (ANIME_3D_SIGNALS.some((s) => joined.includes(s.toLowerCase()))) {
-      return 'anime3d';
-    }
-    if (ANIME_2D_SIGNALS.some((s) => joined.includes(s.toLowerCase()))) {
-      return 'anime2d';
-    }
-    if (PAINTING_SIGNALS.some((s) => joined.includes(s.toLowerCase()))) {
-      return 'painting';
-    }
-    return 'photo';
-  }
-
-  /** 广义动漫判定（2D/3D 都算），供写实锚点剥离等"非写实即动漫"的分支复用 */
-  private isAnimeStyle(...texts: (string | undefined)[]): boolean {
-    return this.detectRenderKind(...texts) !== 'photo';
-  }
-
-  /**
-   * 剥离存量解析产出中的写实锚点短语（仅在动漫项目分支调用）。
-   * 旧版 SCRIPT_PARSING「照片感锚点」无条件要求 LLM 在 avatarPrompt/imagePrompt/
-   * globalPrompt 尾部写「写实摄影质感，真实皮肤纹理，自然毛孔与光影」等固定文案，
-   * 存量角色提示词不会随模板更新自动重写；这些词与 _ANIME 模板的
-   * 「严禁写实毛孔/照片质感」直接冲突，且 IMAGE_USER_PRIORITY_NOTE 用户优先，
-   * 不剥离则模板切了也会被拉回写实（2026-10-25 用户实测）。
-   * 只精确剥离固定短语，不碰五官/服装等正常描述；写实项目（isAnimeStyle=false）零调用。
-   */
-  private stripPhotorealisticAnchors(prompt: string): string {
-    if (!prompt) return prompt;
-    const ANCHORS = [
-      // 长短语在前(优先匹配):旧解析 era.globalPrompt 常见句式"同时保持高清写实摄影质感"
-      '同时保持高清写实摄影质感', '保持高清写实摄影质感',
-      '高清写实摄影质感', '写实摄影质感', '真实皮肤纹理', '自然毛孔与光影',
-      '自然毛孔', '真实材质纹理',
-    ];
-    let out = prompt;
-    for (const a of ANCHORS) out = out.split(a).join('');
-    // 清理剥离后残留的空标点（"，，"收拢、"，。"收尾、行首/行尾孤立顿逗）
-    out = out
-      .replace(/(，|、){2,}/g, '，')
-      .replace(/，\s*。/g, '。')
-      .replace(/^[，、\s]+/, '')
-      .replace(/[，、\s]+$/, '');
-    if (out !== prompt) {
-      console.log(
-        `[CharactersService] 动漫项目剥离存量写实锚点: ${prompt.length}字 → ${out.length}字`,
-      );
-    }
-    return out;
-  }
-
-  /**
-   * 画风提示词片段（拼在**角色描述之后、提示词末尾**）。
-   *
-   * 为什么单独传 styleHint 而不是复用 globalPrompt：globalPrompt = era.globalPrompt
-   * + step1 hint，含时代/场景/氛围词（"足疗会所""长袍襦裙"），拼进纯白背景面部特写
-   * 会污染画面（2026-10-22 决策废止"拼全局词"）。但 step1 画风 hint 是**纯风格词**
-   * （MAPPA风格/三渲二/块面明暗…），不含场景与装束，正是角色图缺的那块拼图——
-   * 此前它随 globalPrompt 一起被丢弃，头像/全身照/形象照只拿到通用模板段，
-   * 出图与所选画风完全无关（2026-11-14 用户实测：选 MAPPA 出图不像 MAPPA）。
-   *
-   * 为什么必须置尾：SCRIPT_PARSING 契约规定"step1 选定的画风是全片唯一锚点，
-   * 剧本内容只提供事实、不提供画风"，但 LLM 仍在角色/道具提示词末尾附加了
-   * **上一次画风**的风格措辞（"整体呈韩漫条漫动漫画质感，线条精致，全彩高饱和"）——
-   * 画风改了它不会自动更新，且位于提示词末尾权重最高，会把出图拉回旧画风
-   * （2026-11-14 实测：选 MAPPA 三渲二，提示词已带画风仍出 2D 韩漫）。
-   * 画风片段置尾 + 显式覆盖语，使当前选定的画风成为末位与权威信号。
-   */
   /**
    * 提示词分片拼接：统一用「，」连接，去掉各片尾部的多余分隔符。
    *
@@ -393,176 +437,85 @@ export class CharactersService {
    * 于是每条角色图 prompt 的画风段前恒有一个多余的逗号（`，，风格片段`）。
    * 本次在同一行插入子分类系统提示词段，顺手把这处分隔符瑕疵修掉（语义零变化）。
    */
-  private buildStyleHintFragment(styleHint?: string): string {
-    const hint = sanitizeUserPrompt(styleHint, '画风提示词');
-    return hint
-      ? `${hint}（本句的渲染方式为准，与前文的渲染风格措辞冲突时以本句为准）`
-      : '';
-  }
 
   /**
-   * 画风素材子分类系统提示词片段（拼在**用户描述之后、画风片段之前**）。
-   *
-   * 与 styleHint 分工：
-   * - styleHint = 画风**通用**风格词（单画风语义），参与 detectRenderKind 的
-   *   渲染方式判定，且是末位权威风格锚；
-   * - styleSystemPrompt = 画风在该**素材子分类**上的着重点与硬约束
-   *   （头像→头饰耳饰帽冠／形象照多视图→年代服饰鞋履手上饰物／
-   *   场景→年代建筑室内装饰家具／道具→年代产物），不参与渲染方式判定。
-   *
-   * 空串时返回空串，joinPromptParts 会过滤掉 ⇒ 提示词逐字节不变。
+   * 取构图规则骨架（PROMPTS.md 中性段，零画风词）。
+   * 2026-11-27 架构改造：渲染态质感段退役，画风全部由剧本分解阶段写入提示词字段；
+   * 本层只剩构图规则（纯白背景/三视图/无脸/姿态），前端可传 compositionPrompt 项目级覆盖。
    */
-  private buildStyleSystemFragment(styleSystemPrompt?: string): string {
-    const text = sanitizeUserPrompt(styleSystemPrompt, '画风子分类系统提示词');
-    return text || '';
-  }
-
-  /**
-   * 剥离角色描述末尾的「风格质感尾缀」。
-   *
-   * SCRIPT_PARSING 契约规定：step1 选定的画风是全片唯一锚点，提示词字段只提供
-   * 人物/服装/场景**事实**，不提供画风。但 LLM 仍在 avatarPrompt 末尾附加了
-   * **上一次画风**的风格措辞（实证："…面部无明显疤痕、痣或胎记；整体呈韩漫条漫
-   * 动漫画质感，线条精致，全彩高饱和，柔和暖调。"）——画风改了它不会更新，
-   * 且位于提示词末尾权重最高，会把出图拉回旧画风（2026-11-14 实测：
-   * 选 MAPPA 三渲二，提示词已带画风仍出 2D 韩漫）。
-   *
-   * 触发条件极窄，避免误伤正常外观描述：
-   * - 只认「整体呈 / 整体画面呈」开头（「整体呈现…」语义不同，不匹配）
-   * - 片段必须含「质感」
-   * - 片段不得跨「；」（分号后属新段落，不是风格尾缀）
-   * - 必须位于字符串末尾
-   *
-   * 仅在 styleHint 非空（存在 step1 画风锚点）时调用；否则尾缀是唯一的风格来源，
-   * 剥了会丢风格。
-   */
-  private static readonly STYLE_TAIL_RE =
-    /([，,；;])\s*整体(?:画面)?呈(?!现)[^；;]*质感[^；;]*$/;
-
-  /**
-   * 风格词白名单（2026-11-21 复审 M3）
-   *
-   * 旧实现用 `STYLE_TAIL_RE` 的贪婪尾部 `[^；;]*$` 一刀切掉「质感」之后的**全部**内容
-   * ⇒ 同一句里跟在风格描述后面的**外观事实**被静默删除：
-   *   「…面部无明显疤痕、痣或胎记；整体呈韩漫条漫动漫画质感，线条精致，全彩高饱和」
-   *   → 剥完只剩「…面部无明显疤痕、痣或胎记；」——痣/疤痕/动作全丢（角色外观被改写）。
-   *
-   * 修法：剥之前先判「尾巴是不是**纯风格描述**」——
-   * 把「质感」之后的尾巴按 `[，,；;。]` 切成小句，**全部命中风格词白名单**才剥；
-   * 只要有一小句不含风格词（说明它写的是事实：痣/皱纹/疤痕/动作…）就**整段不剥**
-   * （宁可留旧风格尾缀，也不丢事实）。
-   */
-  private static readonly STYLE_WORD_RE =
-    /(质感|线条|描边|笔触|上色|渲染|光影|色温|色调|对比|饱和|柔光|硬光|暖调|冷调|暖色|冷色|赛璐璐|平涂|厚涂|写实|卡通|插画|漫画|动漫|胶片|颗粒|清晰|模糊|柔和|明快|暗沉|高光|阴影|精修|留白)/;
-
-  private stripStyleTail(prompt: string): string {
-    if (!prompt) return prompt;
-    const match = prompt.match(CharactersService.STYLE_TAIL_RE);
-    if (!match) return prompt;
-
-    // 取「整体呈…」之后的第一个「质感」之后的尾巴
-    const markerIdx = prompt.search(/[，,；;]\s*整体(?:画面)?呈(?!现)/);
-    const afterMarker = markerIdx >= 0 ? prompt.indexOf('质感', markerIdx) : -1;
-    if (afterMarker < 0) return prompt;
-    const tail = prompt.slice(afterMarker + '质感'.length);
-    // 尾巴里出现分号 ⇒ 「整体呈…」不是句尾的风格尾缀（与旧正则同口径）
-    if (tail.includes('；') || tail.includes(';')) return prompt;
-
-    // 尾巴按标点切小句：全部命中风格词白名单 ⇒ 判定为纯风格描述 ⇒ 可剥
-    const segments = tail
-      .split(/[，,；;。]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const isPureStyle =
-      segments.length > 0 &&
-      segments.every((s) => CharactersService.STYLE_WORD_RE.test(s));
-    if (!isPureStyle) {
-      console.log(
-        `[CharactersService] 风格尾缀含外观事实，保留不剥: ${prompt.slice(
-          afterMarker,
-          afterMarker + 60,
-        )}`,
-      );
-      return prompt;
-    }
-
-    const stripped = prompt.replace(CharactersService.STYLE_TAIL_RE, '$1');
-    if (stripped !== prompt) {
-      console.log(
-        `[CharactersService] 剥离角色描述末尾风格尾缀: ${prompt.length}字 → ${stripped.length}字`,
-      );
-    }
-    return stripped;
-  }
-
-  /**
-   * 角色图提示词尾注（模板 / 角色描述 / 画风 三者优先级，2026-11-14）。
-   *
-   * 不用共享的 IMAGE_USER_PRIORITY_NOTE（"以最后用户描述为准"）：画风片段置尾后，
-   * "最后用户描述"会指向画风句，把「模板 vs 角色描述」的优先级反转
-   * （模板明写"严禁表情描述"，而角色描述里的表情本应压过模板）。
-   * 改为显式分别声明两条优先级，语义无歧义。
-   * 注：多视图/形象照走 buildFacelessViewsNote，其尾注已显式限定
-   * "服装与外观描述如有冲突以用户描述为准"，不受画风置尾影响，无需改。
-   */
-  private static readonly CHARACTER_STYLE_PRIORITY_NOTE =
-    '（若模板描述与角色描述冲突，以角色描述为准；若前文的渲染风格措辞与画风句冲突，以画风句的渲染方式为准）';
-
-  /** 渲染风格 → 模板段后缀映射（photo 为空串即基础段） */
-  private static readonly KIND_SUFFIX: Record<string, string> = {
-    anime3d_cel: '_3D_CEL',
-    anime3d: '_3D',
-    anime2d: '_ANIME',
-    painting: '_PAINTING',
-    photo: '',
-  };
-
-  /** 按渲染风格选 PROMPTS.md 模板段：三渲二用 _3D_CEL 段、3D 用 _3D 段、2D 用 _ANIME 段、绘画用 _PAINTING 段，段缺失时逐级回退（兼容旧部署） */
-  private pickTemplate(
-    baseKey: string,
-    kind: 'anime3d_cel' | 'anime3d' | 'anime2d' | 'painting' | 'photo',
-  ): string {
-    const suffix = CharactersService.KIND_SUFFIX[kind] || '';
-    if (suffix && this.prompts[`${baseKey}${suffix}`]) {
-      return this.prompts[`${baseKey}${suffix}`];
-    }
-    // 三渲二缺 _3D_CEL 段时回退 _3D（3D 锚定优于 2D 锚定）
-    if (kind === 'anime3d_cel' && this.prompts[`${baseKey}_3D`]) {
-      return this.prompts[`${baseKey}_3D`];
-    }
-    // 3D 缺 _3D 段时回退 _ANIME（同属动漫大系，2D 锚定优于写实锚定）
-    if (kind === 'anime3d' && this.prompts[`${baseKey}_ANIME`]) {
-      return this.prompts[`${baseKey}_ANIME`];
-    }
-    // painting 缺 _PAINTING 段时不回退 _ANIME——动漫锚定句"赛璐璐平涂/非3D渲染"与绘画质感冲突，
-    // 只能回退基础段（写实），保持"代码新+资产旧"部署错位时的旧行为
+  private pickTemplate(baseKey: string): string {
     return this.prompts[baseKey] || '';
   }
 
-  /** 按渲染风格选 instant 目录形象照模板文件：三渲二用 _3D_CEL 平行文件、3D 用 _3D、2D 用 _ANIME、绘画用 _PAINTING，缺失逐级回退 */
-  private pickPortraitPrompt(
-    baseName: string,
-    kind: 'anime3d_cel' | 'anime3d' | 'anime2d' | 'painting' | 'photo',
-  ): string {
-    const existsParallel = (suffix: string) => {
-      const src = path.join(process.cwd(), 'src/assets/prompts/drama/instant', `${baseName}${suffix}.md`);
-      const dist = path.join(process.cwd(), 'dist/assets/prompts/drama/instant', `${baseName}${suffix}.md`);
-      return fs.existsSync(src) || fs.existsSync(dist);
-    };
-    const suffix = CharactersService.KIND_SUFFIX[kind] || '';
-    if (suffix && existsParallel(suffix)) {
-      return this.loadPortraitPrompt(`${baseName}${suffix}`);
-    }
-    // 三渲二缺 _3D_CEL 文件时回退 _3D；不回退 _ANIME（_ANIME 段写"严禁3D渲染质感"，
-    // 与三渲二正面冲突，命中即出 2D 平面）
-    if (kind === 'anime3d_cel' && existsParallel('_3D')) {
-      return this.loadPortraitPrompt(`${baseName}_3D`);
-    }
-    if (kind === 'anime3d' && existsParallel('_ANIME')) {
-      return this.loadPortraitPrompt(`${baseName}_ANIME`);
-    }
-    // painting 缺 _PAINTING 文件时不回退 _ANIME（锚定冲突），回退基础文件
+  /** 取 instant 目录构图规则骨架文件（已中性化，仅 CHARACTER_PORTRAIT.md 单一真源） */
+  private pickPortraitPrompt(baseName: string): string {
     return this.loadPortraitPrompt(baseName);
+  }
+
+  /* ============================ 设定图版式（2026-11-27） ============================ */
+
+  /**
+   * 角色设定图参考模式开关（后端 env：`CHARACTER_SHEET_REF`，默认关闭）。
+   *
+   * 开启后：① 出图侧接受前端请求的 `sheetLayout=avatar_expressions`（头像+四格表情+三视图新版式）；
+   * ② 前端经 `GET /api/creator/character/sheet-ref-enabled` 拿到该开关，
+   * 对新版式生成的设定图在全能参考/首尾帧只提交 1 张（面部/表情/装束取设定图不同区域，免交头像）。
+   * 关闭（默认）⇒ 经典三视图版式 + 「头像+形象照」双参考，行为与开关上线前逐字节一致。
+   * 读取 process.env 而非启动缓存：改 .env 重启后端即生效，无需重新构建前端。
+   */
+  isCharacterSheetRefEnabled(): boolean {
+    const raw = (process.env.CHARACTER_SHEET_REF ?? '').trim().toLowerCase();
+    return raw === 'true' || raw === '1' || raw === 'on';
+  }
+
+  /** 版式改写结果缓存（模板文本 → 改写产物；null=锚点缺失回退经典。模板启动时载入后不变） */
+  private sheetTemplateCache = new Map<string, string | null>();
+
+  /**
+   * 判定本次生成是否走设定图版式。
+   *
+   * 条件（全部满足）：后端 env 总闸开启（CHARACTER_SHEET_REF）、请求携带
+   * sheetLayout=avatar_expressions、确有参考头像（模型能消费参考图且传入了头像 URL）。
+   * 任一不满足 ⇒ 回退经典三视图版式（提示词与改动前逐字节一致），响应不回传版式字段。
+   */
+  private resolveSheetLayout(
+    requested: string | undefined,
+    hasReferenceImage: boolean,
+    logTag: string,
+  ): boolean {
+    if (!this.isCharacterSheetRefEnabled()) return false;
+    if (requested !== CHARACTER_SHEET_LAYOUT_AVATAR_EXPRESSIONS) return false;
+    if (!hasReferenceImage) {
+      console.log(
+        `[CharactersService] ${logTag}: 设定图版式缺参考头像（模型不支持参考图或未传头像），回退经典三视图版式`,
+      );
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * 模板 → 设定图版式改写（chinese=FULLBODY/CHARACTER_PORTRAIT 家族，english=REGENERATE 家族）。
+   * 锚点缺失时返回 null 并记错误日志——调用方必须回退经典版式且**不回传 sheetLayout**
+   * （否则前端会把一张经典三视图误标成设定图 ⇒ 参考侧免交头像 ⇒ 丢面部参考）。
+   */
+  private applySheetLayoutTemplate(
+    template: string,
+    family: 'chinese' | 'english',
+  ): string | null {
+    const cached = this.sheetTemplateCache.get(template);
+    if (cached !== undefined) return cached;
+    const rewritten =
+      family === 'chinese'
+        ? rewriteChineseSheetLayout(template)
+        : rewriteEnglishSheetLayout(template);
+    this.sheetTemplateCache.set(template, rewritten);
+    if (!rewritten) {
+      console.error(
+        `[CharactersService] 设定图版式改写失败：${family} 模板版式锚点缺失（模板可能被改动），回退经典版式`,
+      );
+    }
+    return rewritten;
   }
 
   /** 三视图生成规格 */
@@ -576,22 +529,10 @@ export class CharactersService {
     height: number;
     /** 交付分辨率档位（业务语义 2k/4k） */
     resolution?: string;
+    /** 实际生效的设定图版式：仅新版式真正生效时返回（前端据此打 sheetAssetId 标记） */
+    sheetLayout?: string;
   } {
     const modelId = body.model || this.getDefaultImageModelId();
-    // 渲染风格判定一次算好:模板段选择与写实锚点剥离共用同一信号
-    // ⚠️ styleHint（step1 画风锚点）必须参与渲染方式判定（2026-11-21 复审 M2）：
-    //   只看 globalPrompt/imagePrompt 时，globalPrompt 通道在剥离旧风格尾缀后
-    //   可能不含任何动漫信号词 ⇒ 判定回落 photo ⇒ 动漫项目出真人写实图。
-    const kind = this.detectRenderKind(
-      body.globalPrompt,
-      body.imagePrompt,
-      body.styleHint,
-    );
-    // 按厂商标准化:无负面词通道的厂商(ComfyUI/阿里云部分变体)先剔除模板内嵌负面词行
-    const basePrompt = this.stripInlineNegativeFromTemplate(
-      this.pickTemplate('FULLBODY', kind).replace('{{variation}}', '1'),
-      modelId,
-    );
     // 纯文生图厂商(ComfyUI qwen-image-t2i)消费不了参考图:同步裁剪参考图,
     // 否则 adapter 静默丢弃图、提示词却还在引用「图1」,输出不可控
     const refCapable = this.canConsumeReferenceImage(modelId);
@@ -601,35 +542,49 @@ export class CharactersService {
     if (body.referenceAvatarUrl && !refCapable) {
       console.log(`[CharactersService] 模型 ${modelId} 不支持参考图,已裁剪头像参考(纯文生图)`);
     }
-    const note = buildFacelessViewsNote(
+    const referenceNoteStyle = this.modelMetadataService.getReferenceNoteStyle(modelId);
+    // 设定图版式判定（缺参考头像 ⇒ 回退经典版式，提示词逐字节不变）
+    const sheetRequested = this.resolveSheetLayout(
+      body.sheetLayout,
       !!referenceImages,
-      this.modelMetadataService.getReferenceNoteStyle(modelId),
+      '多视图',
     );
-    // 组装顺序:模板 → 用户描述 → 参考图说明+无脸+构图硬约束尾注(末尾权重最高)
-    // 动漫项目(2D/3D)剥离存量写实锚点(旧解析写死的"写实摄影质感"尾缀与动漫模板直接冲突)
-    const styleFragment = this.buildStyleHintFragment(body.styleHint);
-    // 画风素材子分类系统提示词（头像/形象照多视图/场景/道具 各有独立的一段）
-    const styleSystemFragment = this.buildStyleSystemFragment(
-      body.styleSystemPrompt,
+    // 两层拼装（2026-11-27 架构改造）：构图规则骨架（零画风词，可被前端 compositionPrompt
+    // 项目级覆盖）+ 多视图提示词（分解时已由大模型写入多视图画风要求）。
+    // 旧架构的渲染态检测/选段与画风注入逻辑退役（见 generateAvatar 注释）。
+    // 按厂商标准化:无负面词通道的厂商(ComfyUI/阿里云部分变体)先剔除模板内嵌负面词行
+    const classicTemplate = this.stripInlineNegativeFromTemplate(
+      ((body.compositionPrompt || '').trim() || this.pickTemplate('FULLBODY')).replace(
+        '{{variation}}',
+        '1',
+      ),
+      modelId,
     );
-    // 有画风锚点时：剥离描述末尾的风格尾缀（它是上一次画风的产物，见 stripStyleTail）
-    const rawImagePrompt = styleFragment
-      ? this.stripStyleTail(sanitizeUserPrompt(body.imagePrompt, '全身照提示词'))
-      : sanitizeUserPrompt(body.imagePrompt, '全身照提示词');
-    const userImagePrompt = kind !== 'photo'
-      ? this.stripPhotorealisticAnchors(rawImagePrompt)
-      : rawImagePrompt;
+    // 版式改写失败（锚点缺失）⇒ 回退经典且不回传版式（防前端把经典图误标成设定图）
+    const sheetTemplate = sheetRequested
+      ? this.applySheetLayoutTemplate(classicTemplate, 'chinese')
+      : null;
+    const sheetActive = sheetRequested && !!sheetTemplate;
+    const basePrompt = sheetActive ? sheetTemplate! : classicTemplate;
+    // 尾注：设定图构图硬约束 / 经典无脸三视图构图硬约束（末尾权重最高）
+    const note = sheetActive
+      ? buildCharacterSheetNote(!!referenceImages, referenceNoteStyle)
+      : buildFacelessViewsNote(!!referenceImages, referenceNoteStyle);
+    // 组装顺序:构图规则骨架 → 用户描述（含分解写入的画风） → 参考图说明+无脸+构图硬约束尾注
+    const userImagePrompt = sanitizeUserPrompt(body.imagePrompt, '全身照提示词');
     const prompt = `${this.joinPromptParts(
       basePrompt,
       userImagePrompt,
-      styleSystemFragment,
-      styleFragment,
     )}${note}`;
+    const viewsNegative =
+      loadNegativePrompts().views ||
+      'blurry, low quality, deformed, ugly, extra limbs, dislocated, cropped, partial body, close-up, portrait, different outfit, inconsistent character, airbrushed skin, plastic skin, over-beautified, over-sharpened';
     return {
       prompt,
-      negativePrompt:
-        loadNegativePrompts().views ||
-        'blurry, low quality, deformed, ugly, extra limbs, dislocated, cropped, partial body, close-up, portrait, different outfit, inconsistent character, airbrushed skin, plastic skin, over-beautified, over-sharpened',
+      // 设定图左栏为头像特写：负面词中的 close-up/portrait 会与左栏打架，必须剔除
+      negativePrompt: sheetActive
+        ? adaptNegativeForSheet(viewsNegative)
+        : viewsNegative,
       referenceImages,
       aspectRatio: body.aspectRatio,
       // 尺寸信号：档位派生的宽高 + 档位本身。
@@ -638,6 +593,7 @@ export class CharactersService {
       //     ⇒ 实测多视图只出 980px（选了 4K 也形同虚设）
       //   - 火山等「按像素选档」的厂商：没有宽高 ⇒ 只能按默认 1:1 选档 ⇒ 比例也错
       ...this.deriveTierSize(body.aspectRatio, body.resolution),
+      ...(sheetActive ? { sheetLayout: CHARACTER_SHEET_LAYOUT_AVATAR_EXPRESSIONS } : {}),
     };
   }
 
@@ -660,74 +616,74 @@ export class CharactersService {
   buildRegenerateGenerationSpec(body: RegenerateViewRequest, index: number): {
     prompt: string;
     negativePrompt: string;
+    /** 参考头像（可选）：设定图版式重新生成时左栏头像的复现来源 */
+    referenceImages?: string[];
     aspectRatio?: string;
     /** 按交付档位派生的宽高（给厂商层当尺寸信号） */
     width: number;
     height: number;
     /** 交付分辨率档位（业务语义 2k/4k） */
     resolution?: string;
+    /** 实际生效的设定图版式：仅新版式真正生效时返回（前端据此打 sheetAssetId 标记） */
+    sheetLayout?: string;
   } {
     const modelId = body.model || this.getDefaultImageModelId();
-    // 渲染风格判定一次算好:模板段选择与写实锚点剥离共用同一信号
-    // ⚠️ styleHint 参与渲染方式判定（2026-11-21 复审 M2）——见 buildViewsGenerationSpec 的说明
-    const kind = this.detectRenderKind(
-      body.globalPrompt,
-      body.imagePrompt,
-      body.styleHint,
+    // 参考头像（2026-11-27）：设定图版式重新生成时左栏头像需要复现参考头像；
+    // 不传或模型不支持参考图 ⇒ 无参考 ⇒ 设定图自动回退经典版式（经典路径 referenceImages 恒为 undefined，逐字节不变）
+    const refCapable = this.canConsumeReferenceImage(modelId);
+    const referenceImages =
+      refCapable && body.referenceAvatarUrl ? [body.referenceAvatarUrl] : undefined;
+    const referenceNoteStyle = this.modelMetadataService.getReferenceNoteStyle(modelId);
+    const sheetRequested = this.resolveSheetLayout(
+      body.sheetLayout,
+      !!referenceImages,
+      '重生成全身照',
     );
+    // 两层拼装（2026-11-27 架构改造）：构图规则骨架 + 变体提示词（分解时已含画风）。
+    // 旧架构按渲染态切平行段与画风注入逻辑退役（见 generateAvatar 注释）；
+    // globalPrompt 不再拼入（新架构下它是时代/地域事实，时代词由分解写在提示词里，
+    // 防跨时代变体的装束污染——回归 2026-10-22「不拼全局词」决策）。
     // 按厂商标准化:无负面词通道的厂商(ComfyUI/阿里云部分变体)先剔除模板内嵌负面词行
-    // 动漫项目切平行段（写实"毛孔/原相机"硬约束在 2D 段换赛璐璐平涂、3D 段换卡通渲染要求）
-    const basePrompt = this.stripInlineNegativeFromTemplate(
-      this.pickTemplate('REGENERATE', kind).replace('{{variation}}', String(index + 1)),
+    const classicTemplate = this.stripInlineNegativeFromTemplate(
+      (body.compositionPrompt || '').trim() || this.pickTemplate('REGENERATE'),
       modelId,
     );
-    // 重生成场景无头像可参:纯无脸+构图硬约束
-    const note = buildFacelessViewsNote(
-      false,
-      this.modelMetadataService.getReferenceNoteStyle(modelId),
+    // 英文模板改写保留 {{variation}} 占位符，替换放在改写之后（与既有顺序一致）
+    const sheetTemplate = sheetRequested
+      ? this.applySheetLayoutTemplate(classicTemplate, 'english')
+      : null;
+    const sheetActive = sheetRequested && !!sheetTemplate;
+    const basePrompt = (sheetActive ? sheetTemplate! : classicTemplate).replace(
+      '{{variation}}',
+      String(index + 1),
     );
-    // ⚠️ 画风片段必须进重生成提示词（2026-11-21 复审 M2）：
-    //   重生成链路此前**完全没有**画风锚（既没进渲染方式判定，也没进提示词片段）
-    //   ⇒ 同一角色的「首次生成」是三渲二、「重新生成」出写实真人（一个角色两种画风）。
-    const styleFragment = this.buildStyleHintFragment(body.styleHint);
-    // 画风素材子分类系统提示词（头像/形象照多视图/场景/道具 各有独立的一段）
-    const styleSystemFragment = this.buildStyleSystemFragment(
-      body.styleSystemPrompt,
-    );
-    const rawUserImagePrompt = sanitizeUserPrompt(
+    // 尾注：设定图构图硬约束 / 经典"重生成场景无头像可参:纯无脸+构图硬约束"
+    const note = sheetActive
+      ? buildCharacterSheetNote(!!referenceImages, referenceNoteStyle)
+      : buildFacelessViewsNote(false, referenceNoteStyle);
+    const userImagePrompt = sanitizeUserPrompt(
       body.imagePrompt,
       '重新生成提示词',
     );
-    // 有画风锚点时：剥离描述末尾的风格尾缀（它是上一次画风的产物，见 stripStyleTail）
-    const userImagePrompt = styleFragment
-      ? this.stripStyleTail(rawUserImagePrompt)
-      : rawUserImagePrompt;
-    // 2026-10-22 起并入 globalPrompt（era.globalPrompt 画风词 + step1 子风格/画风 hint）：
-    // 历史决策"不拼全局词防污染纯背景"废止——现 globalPrompt 已是画风锚（含"人物动漫写实化"类词），
-    // 槽位 prompt（形象照契约）为纯服装描述，无风格词，缺此兜底则重生成出片脱离全片画风。
-    // 空串时与旧拼接逐字节等价（旧项目/instant 零影响）。
-    const globalPrompt = (body.globalPrompt || '').trim();
-    // 动漫项目(2D/3D)对拼接进 prompt 的两段都剥离存量写实锚点(检测信号在剥离前已判定完毕)
-    const safeGlobalPrompt = kind !== 'photo' ? this.stripPhotorealisticAnchors(globalPrompt) : globalPrompt;
-    const safeUserImagePrompt = kind !== 'photo'
-      ? this.stripPhotorealisticAnchors(userImagePrompt)
-      : userImagePrompt;
-    // 画风片段置尾（权重最高）：模板 → 用户描述 → globalPrompt → **画风锚** → 硬约束尾注
+    // 组装顺序:构图规则骨架 → 用户描述（含分解写入的画风） → 硬约束尾注
     const prompt = this.joinPromptParts(
       basePrompt,
-      safeGlobalPrompt,
-      safeUserImagePrompt,
-      styleSystemFragment,
-      styleFragment,
+      userImagePrompt,
     ) + note;
+    const regenNegative =
+      loadNegativePrompts().regenerateView ||
+      'blurry, low quality, deformed, ugly, extra limbs, dislocated, cropped, partial body, close-up, portrait, airbrushed skin, plastic skin, over-beautified, over-sharpened';
     return {
       prompt,
-      negativePrompt:
-        loadNegativePrompts().regenerateView ||
-        'blurry, low quality, deformed, ugly, extra limbs, dislocated, cropped, partial body, close-up, portrait, airbrushed skin, plastic skin, over-beautified, over-sharpened',
+      // 设定图左栏为头像特写：负面词中的 close-up/portrait 会与左栏打架，必须剔除
+      negativePrompt: sheetActive
+        ? adaptNegativeForSheet(regenNegative)
+        : regenNegative,
+      referenceImages,
       aspectRatio: body.aspectRatio,
       // 尺寸信号：与首次生成（多视图）同口径，否则重生成全身照也落到 540p 基准
       ...this.deriveTierSize(body.aspectRatio, body.resolution),
+      ...(sheetActive ? { sheetLayout: CHARACTER_SHEET_LAYOUT_AVATAR_EXPRESSIONS } : {}),
     };
   }
 
@@ -741,6 +697,8 @@ export class CharactersService {
     height: number;
     /** 交付分辨率档位（业务语义）：厂商按各自能力声明出图，不支持的自动降级 */
     resolution?: string;
+    /** 实际生效的设定图版式：仅新版式真正生效时返回（前端据此打 sheetAssetId 标记） */
+    sheetLayout?: string;
   } {
     const aspectRatio = body.aspectRatio || '3:4';
 
@@ -752,21 +710,10 @@ export class CharactersService {
       imageResolutionLongSide(body.resolution) ?? DEFAULT_IMAGE_LONG_SIDE;
     const { width, height } = deriveImageDimensions(aspectRatio, MAX_SIDE);
 
-    // 加载短剧角色形象图系统提示词
+    // 加载短剧角色形象图构图规则骨架（已中性化，零画风词）
     // 按厂商标准化:无负面词通道的厂商(ComfyUI/阿里云部分变体)先剔除模板内嵌负面词行
-    // 动漫项目切平行模板（写实硬约束→2D 赛璐璐 / 3D 卡通渲染质感要求）
+    // 两层拼装（2026-11-27 架构改造）：构图规则骨架（可被 compositionPrompt 覆盖）+ 形象照提示词
     const portraitModelId = body.model || this.getDefaultImageModelId();
-    // 渲染风格判定一次算好:模板文件选择与写实锚点剥离共用同一信号
-    // ⚠️ styleHint 参与渲染方式判定（2026-11-21 复审 M2）——见 buildViewsGenerationSpec 的说明
-    const kind = this.detectRenderKind(
-      body.globalPrompt,
-      body.portraitPrompt,
-      body.styleHint,
-    );
-    const systemPrompt = this.stripInlineNegativeFromTemplate(
-      this.pickPortraitPrompt('CHARACTER_PORTRAIT', kind),
-      portraitModelId,
-    );
     // 纯文生图厂商(ComfyUI qwen-image-t2i)消费不了参考图:同步裁剪参考图,
     // 否则 adapter 静默丢弃图、提示词却还在引用「图1」,输出不可控
     const refCapable = this.canConsumeReferenceImage(portraitModelId);
@@ -776,45 +723,48 @@ export class CharactersService {
     if (body.avatarUrl && !refCapable) {
       console.log(`[CharactersService] 模型 ${portraitModelId} 不支持参考图,已裁剪头像参考(纯文生图)`);
     }
-    const note = buildFacelessViewsNote(
+    const referenceNoteStyle = this.modelMetadataService.getReferenceNoteStyle(portraitModelId);
+    const sheetRequested = this.resolveSheetLayout(
+      body.sheetLayout,
       !!referenceImages,
-      this.modelMetadataService.getReferenceNoteStyle(portraitModelId),
+      '形象照',
     );
-    const styleFragment = this.buildStyleHintFragment(body.styleHint);
-    // 画风素材子分类系统提示词（头像/形象照多视图/场景/道具 各有独立的一段）
-    const styleSystemFragment = this.buildStyleSystemFragment(
-      body.styleSystemPrompt,
+    const classicSystemPrompt = this.stripInlineNegativeFromTemplate(
+      (body.compositionPrompt || '').trim() ||
+        this.pickPortraitPrompt('CHARACTER_PORTRAIT'),
+      portraitModelId,
     );
+    const sheetTemplate = sheetRequested
+      ? this.applySheetLayoutTemplate(classicSystemPrompt, 'chinese')
+      : null;
+    const sheetActive = sheetRequested && !!sheetTemplate;
+    const systemPrompt = sheetActive ? sheetTemplate! : classicSystemPrompt;
+    const note = sheetActive
+      ? buildCharacterSheetNote(!!referenceImages, referenceNoteStyle)
+      : buildFacelessViewsNote(!!referenceImages, referenceNoteStyle);
     const userPortraitPrompt = sanitizeUserPrompt(
       body.portraitPrompt,
       '形象图提示词',
     );
-    // 有画风锚点时：剥离描述末尾的风格尾缀（见 stripStyleTail）
-    const safeUserPortraitPromptBase = styleFragment
-      ? this.stripStyleTail(userPortraitPrompt)
-      : userPortraitPrompt;
-    // 与多视图(buildViewsGenerationSpec)对齐：globalPrompt 仅作 detectRenderKind 画风
-    // 检测信号(L506 不变)，不拼入最终 prompt——2026-10-22 "画风锚拼入"决策废止：
-    // 跨时代变体角色（复制出的现代角色+古装项目 era）会被时代词污染
-    // （实测"黑西装"vs"长袍襦裙"冲突、出图混乱），用户输入词即唯一事实源
-    const safeUserPortraitPrompt = kind !== 'photo'
-      ? this.stripPhotorealisticAnchors(safeUserPortraitPromptBase)
-      : safeUserPortraitPromptBase;
+    // 组装顺序:构图规则骨架 → 用户描述（含分解写入的画风） → 硬约束尾注；
+    // globalPrompt 不拼入（防跨时代变体的时代词污染，与重生成同口径）
     const prompt = `${this.joinPromptParts(
       systemPrompt,
-      safeUserPortraitPrompt,
-      styleSystemFragment,
-      styleFragment,
+      userPortraitPrompt,
     )}${note}`;
 
     return {
       prompt,
-      negativePrompt: this.loadPortraitPrompt('CHARACTER_PORTRAIT_NEGATIVE'),
+      // 设定图左栏为头像特写：负面词中的「特写/大头照」会与左栏打架，必须剔除
+      negativePrompt: sheetActive
+        ? adaptNegativeForSheet(this.loadPortraitPrompt('CHARACTER_PORTRAIT_NEGATIVE'))
+        : this.loadPortraitPrompt('CHARACTER_PORTRAIT_NEGATIVE'),
       referenceImages,
       aspectRatio,
       width,
       height,
       resolution: body.resolution,
+      ...(sheetActive ? { sheetLayout: CHARACTER_SHEET_LAYOUT_AVATAR_EXPRESSIONS } : {}),
     };
   }
 
@@ -854,46 +804,15 @@ export class CharactersService {
     }
 
     try {
-      // 动漫项目切平行段(2D→AVATAR_ANIME / 3D→AVATAR_3D)。检测信号=avatarPrompt(解析
-      // 注入的画风尾缀)+globalPrompt(era+step1 hint,前端已传)——双信号防"角色提示词未
-      // 重解析、尾缀缺失"时误走写实段。globalPrompt 仅作检测信号,仍不拼入 prompt
-      // (2026-10-22 决策不变,纯面部特写不混装束/场景词)
-      const kind = this.detectRenderKind(
-        avatarPrompt,
-        body.globalPrompt,
-        body.styleHint,
-      );
-      const systemPrompt = this.pickTemplate('AVATAR', kind);
-      // 用户输入优先：模板描述与用户的角色描述冲突时，以用户描述为准
-      // 动漫项目(2D/3D)剥离存量写实锚点:旧解析写死的"写实摄影质感/真实皮肤纹理/自然毛孔"尾缀
-      // 与动漫模板的"严禁照片质感"直接冲突,不剥离则模板切了也会被拉回写实
-      // 画风片段（纯风格词）：此前画风随 globalPrompt 被丢弃，头像只拿到通用模板段，
-      // 出的是"通用模板质感"而非所选画风（2026-11-14 用户实测）
-      const styleFragment = this.buildStyleHintFragment(body.styleHint);
-      // 画风素材子分类系统提示词（头像段：画风相关的头饰、耳饰、帽冠）
-      const styleSystemFragment = this.buildStyleSystemFragment(
-        body.styleSystemPrompt,
-      );
-      // 有画风锚点时：剥离描述末尾的风格尾缀（它是上一次画风的产物，见 stripStyleTail）
-      const avatarPromptBase = styleFragment
-        ? this.stripStyleTail(avatarPrompt)
-        : avatarPrompt;
-      const effectiveAvatarPrompt = kind !== 'photo'
-        ? this.stripPhotorealisticAnchors(avatarPromptBase)
-        : avatarPromptBase;
-      // 尾注：有画风锚点用显式三优先级版本；无画风锚点（instant/无画风项目）保持原
-      // IMAGE_USER_PRIORITY_NOTE 原文，非目标路径零改动
-      const priorityNote = styleFragment
-        ? CharactersService.CHARACTER_STYLE_PRIORITY_NOTE
-        : IMAGE_USER_PRIORITY_NOTE;
-      const finalPrompt = `${this.joinPromptParts(
-        systemPrompt,
-        effectiveAvatarPrompt,
-        styleSystemFragment,
-        styleFragment,
-      )}${priorityNote}`;
+      // 两层拼装（2026-11-27 架构改造）：构图规则骨架（零画风词，可被前端 compositionPrompt
+      // 项目级覆盖）+ 头像提示词（剧本分解时已由大模型写入头像画风要求，创作者可编辑）。
+      // 旧架构的渲染态检测/选段、画风句置尾、子分类系统提示词、剥离逻辑全部退役——
+      // 画风在提示词里是合法内容，不再剥离；系统提示词不再携带任何画风。
+      const systemPrompt =
+        (body.compositionPrompt || '').trim() || this.pickTemplate('AVATAR');
+      const finalPrompt = this.joinPromptParts(systemPrompt, avatarPrompt);
       console.log(
-        `[CharactersService] 头像生成提示词: 模板=${kind === 'anime3d_cel' ? 'AVATAR_3D_CEL' : kind === 'anime3d' ? 'AVATAR_3D' : kind === 'anime2d' ? 'AVATAR_ANIME' : kind === 'painting' ? 'AVATAR_PAINTING' : 'AVATAR'} 画风片段=${styleFragment ? `${styleFragment.length}字` : '无'} prompt=${finalPrompt}`,
+        `[CharactersService] 头像生成提示词(两层): 构图规则=${systemPrompt.length}字${body.compositionPrompt ? '(项目覆盖)' : '(系统默认)'} prompt=${finalPrompt}`,
       );
 
       // 长边按交付档位取（未传档位 ⇒ 历史口径 2048）
@@ -909,7 +828,7 @@ export class CharactersService {
             prompt: finalPrompt,
             negativePrompt:
               loadNegativePrompts().avatar ||
-              '模糊, 低质量, 变形, 丑陋, 侧面, 背影, 裁切, 遮挡, 暗光, 杂乱背景, 磨皮, 过度美颜, 塑料感皮肤, 过度锐化',
+              '模糊, 低质量, 变形, 丑陋, 侧面, 背影, 裁切, 遮挡, 暗光, 杂乱背景, 磨皮, 过度美颜, 塑料感皮肤, 过度锐化, 衣服, 服装, 衣领, 领口, 肩膀, 露肩, 半身像',
             // 交付档位：厂商按各自 model.json 能力声明出图
             // （支持 4K 的出 4K，不支持的自动降级到自身最高档）；
             // 未传档位时按历史口径出 2048²（非目标路径零改动）
@@ -1028,6 +947,8 @@ export class CharactersService {
           data: {
             fullBodyUrls: [result.images[0]],
             fullBodyAssetIds: result.assetIds?.[0] ? [result.assetIds[0]] : [],
+            // 实际产出的设定图版式：前端据此给图片打 sheetAssetId 标记（参考侧免交头像的依据）
+            ...(spec.sheetLayout ? { sheetLayout: spec.sheetLayout } : {}),
           },
         };
       } else {
@@ -1072,6 +993,8 @@ export class CharactersService {
           resolution: spec.resolution,
           width: spec.width,
           height: spec.height,
+          // 设定图版式重新生成的参考头像（经典路径恒为 undefined，请求体逐字节不变）
+          referenceImages: spec.referenceImages,
           numImages: 1,
           parameters: {
             steps: 30,
@@ -1095,6 +1018,8 @@ export class CharactersService {
             imageUrl: result.images[0],
             imageAssetId: result.assetIds?.[0],
             index: idx,
+            // 实际产出的设定图版式：前端据此给图片打 sheetAssetId 标记
+            ...(spec.sheetLayout ? { sheetLayout: spec.sheetLayout } : {}),
           },
         };
       } else {
@@ -1228,6 +1153,10 @@ export class CharactersService {
         data: {
           portraitUrls,
           portraitAssetIds,
+          // 与 portraitUrls 下标对齐的实际产出版式：前端据此打 sheetAssetId 标记
+          ...(spec.sheetLayout
+            ? { portraitSheetLayouts: portraitUrls.map(() => spec.sheetLayout as string) }
+            : {}),
         },
       };
     } catch (error: any) {

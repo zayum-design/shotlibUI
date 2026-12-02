@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { Button, Empty, Progress, Tabs, Radio, Select, Tooltip, Checkbox } from 'antd';
-import { Clapperboard, Download, Play, Copy, Film, Square, Plus, ArrowRight, Volume2, Zap } from 'lucide-react';
+import { Button, Empty, Input, Popover, Progress, Tabs, Radio, Select, Tooltip, Checkbox } from 'antd';
+import { Clapperboard, Download, Play, Copy, Film, Square, Plus, ArrowRight, Volume2, Zap, Palette } from 'lucide-react';
 import { buildUrl, getMemberTokenFromCookie } from '@/shared/config/api';
 import { motion } from 'framer-motion';
 import { useWorkflowStore, shouldPreview, triggerPreview } from '../../stores/workflowStore';
@@ -13,13 +13,15 @@ import { ModelPriceTag } from '@/shared/utils/modelPrice';
 import { getVideoResolutionOptions } from '@/shared/utils/videoResolution';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { checkEpisodeVideoCompliance } from '../../utils/videoComplianceCheck';
+import { pickCharacterCompliancePortrait } from '../../utils/compliancePortrait';
+import { resolvePortraitOverride } from '../../utils/portraitOverride';
 import { VideoComplianceDialog } from '@/shared/components/ui/VideoComplianceDialog';
 import { getComplianceHelpers } from '../../providers/compliance-factory';
 import { EpisodeDialoguePreviewButton } from '../EpisodeDialoguePreviewButton';
 import { useVoiceAnnounceStore } from '../../voice/voiceAnnounceStore';
 import { announce } from '../../voice/voiceAnnouncer';
 import { message } from '../../../../../../shared/utils/message';
-import { getEpisodeVideoUrl } from '../../utils/workflowUtils';
+import { filterCharacterPortraitsByEpisode, getEpisodeVideoUrl } from '../../utils/workflowUtils';
 import { DndContext, closestCenter, PointerSensor, useSensor, useSensors, DragOverlay } from '@dnd-kit/core';
 import type { DragStartEvent, DragEndEvent } from '@dnd-kit/core';
 import { SortableContext, horizontalListSortingStrategy, useSortable } from '@dnd-kit/sortable';
@@ -81,6 +83,10 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
     videoModel: selectedVideoModel,
     setVideoModel,
     applyVideoModelToAllEpisodes,
+    artStyleVideoPrompt,
+    setArtStyleVideoPrompt,
+    refreshArtStyleVideoPrompt,
+    artStyle,
   } = useWorkflowStore();
 
   // 按片段总时长过滤视频模型：30s 仅保留 model.json 中 duration.max >= 30 的长片段模型
@@ -363,7 +369,8 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
     }
 
     // 合规前置检查：与单条生成（EpisodeCard）同一套门禁，
-    // 防止批量路径绕过合规 dialog 直接提交未审核图片
+    // 防止批量路径绕过合规 dialog 直接提交未审核图片。
+    // 逐片段带各自的 portraitOverrides（选图口径与装配侧同源）
     const offenders = targetEpisodes.filter(
       (ep) =>
         checkEpisodeVideoCompliance({
@@ -373,6 +380,8 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
           videoModels,
           currentEpisodeNumber,
           modelOverride: batchVideoModel || undefined,
+          portraitOverrides: ep.portraitOverrides,
+          unfilteredCharacters: characters,
         }).hasUncompliant,
     );
     if (offenders.length > 0) {
@@ -461,6 +470,36 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
     prewarmH3IrItems(items, projectId, '手动批量预热');
     message.info('已发起批量 IR 预热，进度见任务面板「IR优化」条目（仅 H3 Context-IR 模型生效）');
   };
+
+  // 批量合规 dialog 的追加形象照（2026-11-27 单张口径）：各片段 portraitOverride 命中的、
+  // 且与本集第一张（内置 pick 选中）不同的形象照。保证「审的图 = 提交的图」——
+  // override 指向第 2+ 张形象照时，仅审第一张会漏审实际提交的那张。
+  const batchOverrideExtras = useMemo(() => {
+    const byUrl = new Map<string, { imageUrl: string; imageName: string; assetKey?: string }>();
+    // 内置口径每角色已选中的图（分集过滤后）
+    const pickedUrls = new Set<string>();
+    for (const c of filterCharacterPortraitsByEpisode(characters, currentEpisodeNumber ?? 1)) {
+      const img = pickCharacterCompliancePortrait(c, { currentEpisodeNumber });
+      if (img?.imageUrl) pickedUrls.add(img.imageUrl);
+    }
+    for (const ep of episodes) {
+      const overrides = ep.portraitOverrides;
+      if (!overrides || Object.keys(overrides).length === 0) continue;
+      for (const charId of Object.keys(overrides)) {
+        const hit = resolvePortraitOverride(charId, overrides, characters, currentEpisodeNumber ?? 1);
+        if (!hit?.imageUrl || pickedUrls.has(hit.imageUrl) || byUrl.has(hit.imageUrl)) continue;
+        const rawChar = characters.find((c) => c.id === charId);
+        const entry = rawChar?.fullBodyImages?.[hit.index];
+        if (!entry?.imageUrl) continue;
+        byUrl.set(hit.imageUrl, {
+          imageUrl: entry.imageUrl,
+          imageName: `${rawChar?.name || ''}·${entry.name || hit.name}（覆盖）`,
+          assetKey: entry.assetId || entry.id,
+        });
+      }
+    }
+    return [...byUrl.values()];
+  }, [episodes, characters, currentEpisodeNumber]);
 
   // 批量合规审核 dialog 的尾帧图清单：首帧参考衍生片段的尾帧作图1提交，须随 dialog 送审
   // （预截帧在 handleBatchGenerate 起始处完成，此处读到的均为已入库资产；
@@ -697,6 +736,40 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
               <div className="flex items-center gap-2 max-md:w-full max-md:flex-wrap">
                 {/* 片段对白预览：对白从各片段分镜中提取，按片段分段生成语音（复刻剧本侧） */}
                 <EpisodeDialoguePreviewButton disabled={isBatchGenerating} />
+                {/* 视频画风描述（2026-11-27 三层架构第③层）：默认值=当前画风 video.md 正向，
+                    仅提交视频时追加到镜头提示词尾部；项目级可编辑，可一键恢复默认 */}
+                <Popover
+                  trigger="click"
+                  placement="bottomRight"
+                  content={
+                    <div style={{ width: 420 }}>
+                      <div className="text-xs text-text-muted mb-1">
+                        视频画风描述（生成视频时追加到镜头提示词尾部；来源：当前画风「{artStyle || '未选择'}」的 video 默认值，可编辑）
+                      </div>
+                      <Input.TextArea
+                        value={artStyleVideoPrompt}
+                        onChange={(e) => setArtStyleVideoPrompt(e.target.value)}
+                        autoSize={{ minRows: 4, maxRows: 10 }}
+                        placeholder="当前画风的视频画风描述（选画风后自动加载）"
+                      />
+                      <Button
+                        size="small"
+                        className="mt-1"
+                        onClick={() => {
+                          // 恢复默认：清编辑标记后重拉 video.md 默认值
+                          useWorkflowStore.setState({ artStyleVideoPromptEdited: false });
+                          void useWorkflowStore.getState().refreshArtStyleVideoPrompt();
+                        }}
+                      >
+                        恢复默认
+                      </Button>
+                    </div>
+                  }
+                >
+                  <Button size="small" icon={<Palette size={12} />}>
+                    视频画风
+                  </Button>
+                </Popover>
                 <Select
                   size="small"
                   value={batchVideoModel}
@@ -882,19 +955,24 @@ export const EpisodeGenerate: React.FC<EpisodeGenerateProps> = ({ onTabChange, i
         </div>
       )}
 
-      {/* 批量合规审核 dialog：展示所有角色的头像/多视图/形象照（不按提示词过滤），
+      {/* 批量合规审核 dialog：每角色展示 1 张形象照（2026-11-27 单张口径，取消头像送审，
+          按本集过滤后的角色选图），另附各片段 portraitOverride 命中的差集形象照，
           以及各片段提示词引用的分镜参考附件图，审核完成后自动开始批量生成 */}
       <VideoComplianceDialog
         open={batchComplianceOpen}
         onClose={() => setBatchComplianceOpen(false)}
         onConfirm={handleBatchComplianceConfirm}
         onCheckComplete={handleBatchCheckComplete}
-        characters={characters.map((char) => ({
+        characters={filterCharacterPortraitsByEpisode(characters, currentEpisodeNumber ?? 1).map((char) => ({
           ...char,
           avatarImages: char.avatarImages,
           multiViewImages: char.multiViewImages,
           fullBodyImages: char.fullBodyImages,
         }))}
+        pickCharacterPortrait={(char) =>
+          pickCharacterCompliancePortrait(char, { currentEpisodeNumber })
+        }
+        additionalImages={batchOverrideExtras}
         scenes={[] /* 衍生场景尾帧图已不作为参考图提交，无需合规入库 */}
         shotPrompts={[]}
         shotRefImages={(() => {

@@ -41,26 +41,141 @@ export const DEFAULT_DRAMA_CRAFT_GUIDES = [
 export type ScriptCreationMode = 'drama' | 'story' | 'mood';
 
 /**
- * 创作模式 → 结构叠加层模板（assets/prompts 相对路径，不含 .md）。
- * 叠加层定义剧集结构/幕标题/节拍功能/开场与结尾规则，注入 SCRIPT_GENERATION 的 {{modeGuide}}。
- * 新增模式只需添加 md 文件并在此登记一行。
+ * 创作模式 → 提示词根目录（2026-11-29 三模式提示词完全隔离）。
+ * story=mood 不再共享 drama 基座+叠加层，而是各自独立的提示词集：
+ *   cinema（电影叙事）/ atmosphere（氛围影像），目录结构与 drama 同构
+ *   （workflow/ + shared/ + directives/）。
+ * 未登记的模式一律回落 drama——付费短剧路径逐字不变。
  */
-export const SCRIPT_MODE_OVERLAYS: Record<ScriptCreationMode, string> = {
-  drama: 'drama/workflow/modes/SHORT_DRAMA',
-  story: 'drama/workflow/modes/STORY',
-  mood: 'drama/workflow/modes/MOOD',
+export const CREATION_MODE_PROMPT_ROOTS: Partial<Record<ScriptCreationMode, string>> = {
+  story: 'cinema',
+  mood: 'atmosphere',
 };
 
 /**
- * 创作模式 → 片段分解叠加层模板（assets/prompts 相对路径，不含 .md）。
- * 叠加层定义片段拆分/结尾档案/对白密度/空镜政策的模式分化规则，
- * 注入 EPISODE_GENERATION 的 {{episodeModeGuide}}；与基座冲突处以叠加层为准。
- * 新增模式只需添加 md 文件并在此登记一行。
+ * 创作模式 → 预设（题材库 / 发展方向）根目录。
+ * presets/{drama|cinema|atmosphere}/ 下各有 genres.json 与 development-directions.json。
  */
-export const EPISODE_MODE_OVERLAYS: Record<ScriptCreationMode, string> = {
+export const CREATION_MODE_PRESET_ROOTS: Partial<Record<ScriptCreationMode, string>> = {
+  story: 'cinema',
+  mood: 'atmosphere',
+};
+
+/**
+ * 创作模式 → 代码内硬编码文本的外置文件根目录（cinema/directives/、atmosphere/directives/）：
+ * THINKING_GUIDES.md（按二级标题分节的深度思考自检）、EPISODE_DURATION_RULE.md（片段时长规则后缀）。
+ */
+export const CREATION_MODE_DIRECTIVE_ROOTS: Partial<Record<ScriptCreationMode, string>> = {
+  story: 'cinema',
+  mood: 'atmosphere',
+};
+
+/**
+ * 审阅 / 修改链的 mode → 深度思考自检节名（THINKING_GUIDES.md 的二级标题）。
+ * ⚠️ 必须显式映射：mode 里的 'review' / 'modify' 是**剧本**审阅 / 修改，节名却是 'script-review' /
+ * 'script-modify'——直接拿 mode 当节名会查找落空 ⇒ getModeThinkingGuide 返回 null ⇒
+ * **静默回落到付费短剧的硬编码指令**（2026-11-29 隔离守卫单测抓到）。
+ */
+export const REVIEW_THINKING_SECTIONS: Record<
+  'review' | 'modify' | 'audience-review' | 'episode-review' | 'episode-modify',
+  string
+> = {
+  review: 'script-review',
+  modify: 'script-modify',
+  'audience-review': 'script-audience-review',
+  'episode-review': 'episode-review',
+  'episode-modify': 'episode-modify',
+};
+
+/**
+ * 「AI 改写单条提示词」里**随创作模式分化**的字段类型。
+ * 这些字段的改写契约含创作口径（视线落点、表演密度、首尾帧是否必须有人物/表情），
+ * story/mood 读各自 `directives/REWRITE_RULES.md` 的同名节；其余字段类型
+ * （avatar / fullbody / voice / scene / prop / global / portrait）是生图与音色的资产契约，
+ * 三模式相同，始终用 ai-model.service.ts 里的硬编码版本。
+ */
+export const REWRITE_MODE_KINDS = ['shot', 'firstFrame', 'lastFrame', 'firstLastFrameVideo'] as const;
+const REWRITE_MODE_KIND_SET: ReadonlySet<string> = new Set<string>(REWRITE_MODE_KINDS);
+
+/** 该字段类型的 AI 改写契约是否随创作模式分化（是 ⇒ story/mood 读外置契约） */
+export function isModeRewriteKind(kind: string): boolean {
+  return REWRITE_MODE_KIND_SET.has(kind);
+}
+
+/**
+ * 三种创作模式**各有独立模板**的链路——只有这些链路参与按模式路由。
+ * 不在表里的通用件（asset-prompt-* / complete-characters / fuse-style / video-* / voice-prompts 等，
+ * 没有创作口径，三模式共用 drama/ 下的同一份）**不得被路由**：新模式目录里没有这些文件，
+ * 路由过去会静默回落到默认提示词。新增一条「按模式分化」的链路时，先在 cinema/ atmosphere/
+ * 各放一份模板，再登记到这里。
+ */
+export const MODE_ROUTED_CHAINS = [
+  'script-generation',
+  'script-parsing',
+  'script-review',
+  'script-modify',
+  'script-audience-review',
+  'episode-generation',
+  'episode-shots-regeneration',
+  'episode-synopsis-generation',
+  'episode-prompt-review',
+  'episode-prompt-modify',
+] as const;
+
+const MODE_ROUTED_CHAIN_SET: ReadonlySet<string> = new Set<string>(MODE_ROUTED_CHAINS);
+
+/**
+ * 按创作模式改写 promptType 前缀（单一路由入口）：
+ * 'drama/<链路>' + story/mood → '<新根>/<链路>'；其余情况原样返回——
+ * 缺省 / 未知模式、非 drama 前缀、以及不在 MODE_ROUTED_CHAINS 里的通用件。
+ * 调用方一律先 resolve 再 loadPromptTemplate，禁止散落手写路径替换。
+ */
+export function resolvePromptType(promptType: string, creationMode?: string): string {
+  if (!promptType.startsWith('drama/')) return promptType;
+  const root = creationMode
+    ? CREATION_MODE_PROMPT_ROOTS[creationMode as ScriptCreationMode]
+    : undefined;
+  if (!root) return promptType;
+  const chain = promptType.slice('drama/'.length);
+  if (!MODE_ROUTED_CHAIN_SET.has(chain)) return promptType;
+  return `${root}/${chain}`;
+}
+
+/** 创作模式 → 预设根目录名（presets/<root>/）；未登记模式回落 drama（存量行为） */
+export function resolvePresetRoot(creationMode?: string): 'drama' | 'cinema' | 'atmosphere' {
+  const root = creationMode
+    ? CREATION_MODE_PRESET_ROOTS[creationMode as ScriptCreationMode]
+    : undefined;
+  return (root || 'drama') as 'drama' | 'cinema' | 'atmosphere';
+}
+
+/** 预设文件路径解析：<root>/<fileName>（如 cinema/workflow/genres.json） */
+export function resolvePresetPath(fileName: string, creationMode?: string): string {
+  return `${resolvePresetRoot(creationMode)}/${fileName}`;
+}
+
+/**
+ * 剧本类型叠加层模板（assets/prompts 相对路径，不含 .md）。
+ * 2026-11-29 三模式隔离后只有 drama 保留叠加层形态（基座+叠加层）；
+ * story/mood 已整体迁入 cinema/ atmosphere/ 独立提示词集，不再有叠加层——
+ * 用 `null` **显式登记「本模式没有叠加层」**（加载时返回空串，模板 {{#if modeGuide}} 块整体移除）。
+ * ⚠️ `null` 与「未登记」是两回事：未登记的非法模式值（如前端传了脏数据）
+ * 仍按改造前的存量行为**回退 drama**，不因本次隔离而变成「没有叠加层」。
+ */
+export const SCRIPT_MODE_OVERLAYS: Record<ScriptCreationMode, string | null> = {
+  drama: 'drama/workflow/modes/SHORT_DRAMA',
+  story: null,
+  mood: null,
+};
+
+/**
+ * 片段分解叠加层模板（assets/prompts 相对路径，不含 .md）。
+ * 2026-11-29 三模式隔离后只有 drama 保留叠加层形态；story/mood 显式登记为 null（无叠加层）。
+ */
+export const EPISODE_MODE_OVERLAYS: Record<ScriptCreationMode, string | null> = {
   drama: 'drama/workflow/modes/episode/EPISODE_DRAMA',
-  story: 'drama/workflow/modes/episode/EPISODE_STORY',
-  mood: 'drama/workflow/modes/episode/EPISODE_MOOD',
+  story: null,
+  mood: null,
 };
 
 /**
@@ -68,7 +183,7 @@ export const EPISODE_MODE_OVERLAYS: Record<ScriptCreationMode, string> = {
  */
 export const MODE_CRAFT_GUIDES: Record<ScriptCreationMode, string[]> = {
   drama: DEFAULT_DRAMA_CRAFT_GUIDES,
-  story: ['short-drama-rhythm'],
+  story: [],
   mood: [],
 };
 
@@ -118,6 +233,11 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
       '剧本分解为结构化 JSON（角色/场景/时代/关系/形象照/分集纲要 + 视觉风格契约 + 创作模式剧集结构口径 + 剧本类型题材口径）',
     requiredVars: ['previousCharacters', 'styleGuide', 'modeGuide', 'genreGuide'],
   },
+  'drama/fuse-style': {
+    description:
+      '融合画风要求到提示词（2026-11-27 三层架构「融入画风」按钮）：事实描述原样保留 + 画风要点完整落在对象上',
+    requiredVars: ['stylePrompt', 'prompt'],
+  },
   'drama/script-review': {
     description: '剧本校验审阅（含 AI 味检测维度 + 剧作手艺合同同源口径 + 创作模式叠加层）',
     sharedVars: {
@@ -151,6 +271,21 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
   'drama/asset-prompt-modify': {
     description: '角色/场景资产提示词修改（JSON 输出）',
     requiredVars: ['characters', 'scenes', 'requirement'],
+  },
+  'drama/asset-prompt-rewrite': {
+    description:
+      '单条提示词 AI 改写（Step3 卡片「AI改写」按钮）：按改写要求+分解同源上下文（剧本/故事背景/角色关系/资产设定/画风契约）改写一条提示词，纯文本输出',
+    requiredVars: [
+      'kindLabel',
+      'kindRule',
+      'originalPrompt',
+      'requirement',
+      'styleGuide',
+      'assetText',
+      'eraText',
+      'relationshipsText',
+      'siblingPromptsText',
+    ],
   },
   'drama/episode-generation': {
     description:
@@ -228,6 +363,149 @@ export const PROMPT_TYPE_REGISTRY: Record<string, PromptTypeEntry> = {
   },
   'drama/character-portrait': {
     description: '即时创作：角色形象照生成提示词',
+  },
+
+  // ============ cinema / 电影叙事（原 story 模式，2026-11-29 独立提示词集） ============
+  // 结构与 drama 同构；代码层经 resolvePromptType('drama/<链路>', 'story') 路由到 cinema/<链路>。
+  // 通用件（画风契约 / 资产提示词审阅与修改 / 补全角色 / 融合画风）仍走 drama/*（无创作口径）。
+  'cinema/script-generation': {
+    description: '电影叙事·剧本生成（画面先于语言；节拍=一个可见的转变；零对白合法）',
+    sharedVars: {
+      directingCore: 'cinema/shared/DIRECTING_CORE',
+      scriptCraft: 'cinema/shared/SCRIPT_CRAFT',
+    },
+    requiredVars: ['topic'],
+  },
+  'cinema/script-parsing': {
+    description:
+      '电影叙事·剧本分解为结构化 JSON（角色增写欲望/身体与说话方式/本段弧光；场景增写光源逻辑；道具门槛放宽；thisEpisode 逐拍覆盖）',
+    requiredVars: ['previousCharacters', 'styleGuide', 'genreGuide'],
+  },
+  'cinema/script-review': {
+    description: '电影叙事·剧本审阅（剧本医生视角：人物/选择/因果/画面叙事/解释性对白；不查对白密度与钩子）',
+    sharedVars: {
+      directingCore: 'cinema/shared/DIRECTING_CORE',
+      scriptCraft: 'cinema/shared/SCRIPT_CRAFT',
+    },
+    requiredVars: ['summary', 'characterList'],
+  },
+  'cinema/script-audience-review': {
+    description: '电影叙事·观众审阅（影迷/普通观众/挑剔观众：沉浸感/可信度/出戏点/余味）',
+    requiredVars: ['summary', 'audienceList'],
+  },
+  'cinema/script-modify': {
+    description: '电影叙事·剧本修改（守住画面先于语言；不加对白不加争吵；改戏不改坏价值转变与退出状态）',
+    sharedVars: {
+      directingCore: 'cinema/shared/DIRECTING_CORE',
+      scriptCraft: 'cinema/shared/SCRIPT_CRAFT',
+    },
+    requiredVars: ['summary', 'requirement'],
+  },
+  'cinema/episode-generation': {
+    description: '电影叙事·片段分镜生成（一拍一集；先当导演再写镜头；衔接由导演决定接或切）',
+    sharedVars: {
+      directingCore: 'cinema/shared/DIRECTING_CORE',
+      shotLanguage: 'cinema/shared/SHOT_LANGUAGE',
+    },
+    requiredVars: ['script', 'characters', 'scenes', 'previousEndingState', 'eventBuckets', 'styleGuide'],
+  },
+  'cinema/episode-shots-regeneration': {
+    description: '电影叙事·单片段按新简介重新生成分镜（输出契约与整集生成同源）',
+    sharedVars: {
+      directingCore: 'cinema/shared/DIRECTING_CORE',
+      shotLanguage: 'cinema/shared/SHOT_LANGUAGE',
+    },
+    requiredVars: ['title', 'description', 'characters', 'scenes', 'props'],
+  },
+  'cinema/episode-synopsis-generation': {
+    description: '电影叙事·一句话描述 → 片段简介（画面叙事；不添台词）',
+    requiredVars: ['scenes', 'characters'],
+  },
+  'cinema/episode-prompt-review': {
+    description: '电影叙事·片段提示词审阅（覆盖/命名/对白归属/镜头设计/表演/接与切；不查台词密度）',
+    sharedVars: {
+      directingCore: 'cinema/shared/DIRECTING_CORE',
+      shotLanguage: 'cinema/shared/SHOT_LANGUAGE',
+    },
+    requiredVars: ['characters', 'episodes'],
+  },
+  'cinema/episode-prompt-modify': {
+    description: '电影叙事·片段提示词修改（JSON 输出；保留镜头决策与形象照标签）',
+    sharedVars: {
+      directingCore: 'cinema/shared/DIRECTING_CORE',
+      shotLanguage: 'cinema/shared/SHOT_LANGUAGE',
+    },
+    requiredVars: ['characters', 'episodes', 'requirement'],
+  },
+
+  // ============ atmosphere / 氛围影像（原 mood 模式，2026-11-29 独立提示词集） ============
+  'atmosphere/script-generation': {
+    description: '氛围影像·剧本生成（情绪只住在光/材质/运动/声音里；每拍有变化；意象变奏；可全片无人）',
+    sharedVars: {
+      directingCore: 'atmosphere/shared/DIRECTING_CORE',
+      scriptCraft: 'atmosphere/shared/SCRIPT_CRAFT',
+    },
+    requiredVars: ['topic'],
+  },
+  'atmosphere/script-parsing': {
+    description: '氛围影像·剧本分解为结构化 JSON（入画才算出场人物；无人时空数组；道具=核心意象）',
+    requiredVars: ['previousCharacters', 'styleGuide', 'genreGuide'],
+  },
+  'atmosphere/script-review': {
+    description: '氛围影像·剧本审阅（情绪与影像审稿人：核心情绪/曲线/每拍变化/意象/感官具体性/空词）',
+    sharedVars: {
+      directingCore: 'atmosphere/shared/DIRECTING_CORE',
+      scriptCraft: 'atmosphere/shared/SCRIPT_CRAFT',
+    },
+    requiredVars: ['summary', 'characterList'],
+  },
+  'atmosphere/script-audience-review': {
+    description: '氛围影像·观众审阅（有没有被情绪包围/愿不愿意继续看；不按叙事标准判）',
+    requiredVars: ['summary', 'audienceList'],
+  },
+  'atmosphere/script-modify': {
+    description: '氛围影像·剧本修改（不加人物不加台词不加情节；守住光与意象）',
+    sharedVars: {
+      directingCore: 'atmosphere/shared/DIRECTING_CORE',
+      scriptCraft: 'atmosphere/shared/SCRIPT_CRAFT',
+    },
+    requiredVars: ['summary', 'requirement'],
+  },
+  'atmosphere/episode-generation': {
+    description: '氛围影像·片段分镜生成（长镜优先；光的行为是内容；无人则零角色令牌）',
+    sharedVars: {
+      directingCore: 'atmosphere/shared/DIRECTING_CORE',
+      shotLanguage: 'atmosphere/shared/SHOT_LANGUAGE',
+    },
+    requiredVars: ['script', 'characters', 'scenes', 'previousEndingState', 'eventBuckets', 'styleGuide'],
+  },
+  'atmosphere/episode-shots-regeneration': {
+    description: '氛围影像·单片段按新简介重新生成分镜（输出契约与整集生成同源）',
+    sharedVars: {
+      directingCore: 'atmosphere/shared/DIRECTING_CORE',
+      shotLanguage: 'atmosphere/shared/SHOT_LANGUAGE',
+    },
+    requiredVars: ['title', 'description', 'characters', 'scenes', 'props'],
+  },
+  'atmosphere/episode-synopsis-generation': {
+    description: '氛围影像·一句话描述 → 片段简介（只写看得见听得见的；零角色时不安排人物入画）',
+    requiredVars: ['scenes', 'characters'],
+  },
+  'atmosphere/episode-prompt-review': {
+    description: '氛围影像·片段提示词审阅（光与运动/声音层次/空词/接与切；空镜长镜合法）',
+    sharedVars: {
+      directingCore: 'atmosphere/shared/DIRECTING_CORE',
+      shotLanguage: 'atmosphere/shared/SHOT_LANGUAGE',
+    },
+    requiredVars: ['characters', 'episodes'],
+  },
+  'atmosphere/episode-prompt-modify': {
+    description: '氛围影像·片段提示词修改（JSON 输出；零角色清单时画面不得出现人物）',
+    sharedVars: {
+      directingCore: 'atmosphere/shared/DIRECTING_CORE',
+      shotLanguage: 'atmosphere/shared/SHOT_LANGUAGE',
+    },
+    requiredVars: ['characters', 'episodes', 'requirement'],
   },
 
   // ============ 其他业务线（登记用途，无共享注入） ============

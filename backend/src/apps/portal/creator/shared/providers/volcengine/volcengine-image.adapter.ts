@@ -362,18 +362,17 @@ export class VolcEngineImageAdapter extends BaseAdapter {
           })
         : presets;
       const candidates = validPresets.length > 0 ? validPresets : presets;
-      // 档位 → 预设索引（2026-11-23 复审修复）：
+      // 档位 → 预设索引（2026-11-27 按厂商官方口径更新）：
       //   平台档位的语义是**长边**（1k=1024 / 2k=2048 / 4k=4096），
-      //   厂商预设的档位名与平台档位不完全对齐（seedream 的两档是「2K 档 / 4K 档」，
-      //   16:9 → 2848x1600 与 4096x2304）⇒ 按**长边就近**取：
-      //     · 有不超过档位长边的预设 → 取其中长边最高的（1:1 的 2k → 2048×2048）；
-      //     · 档位长边大于所有预设   → 取最高预设（1:1 的 4k → 3072×3072，厂商上限）；
-      //     · 档位长边小于所有预设   → 取最低预设（16:9 的 2k → 2848×1600，厂商 2K 档）。
+      //   厂商预设（seedream 5.x 在售系列）按**档位面积语义**构造
+      //   （1K≈1MP / 2K≈4MP，见 model.json resolution_note），
+      //   预设「宽」即该档真实长边 ⇒ 长边就近取：
+      //     · 16:9 1k → 1280x720（0.92MP，厂商 1K 档）；2k → 2560x1440（3.69MP，厂商 2K 档）；
+      //     · 1:1 1k → 1024x1024；2k → 2048x2048；
+      //     · 档位长边大于所有预设（如 4k）→ 取最高预设（不越过厂商 max_pixels）。
       //   未传档位 → 沿用历史口径（有 aspectRatio 取中间档，否则按像素选最近档）。
-      // ⚠️ 之前只对 4k 做了特判、1k/2k 落到历史口径 ⇒ model.json 声明的
-      //    resolutions:['1k','2k','4k'] 里 1k/2k 实际不生效（声明撒谎）。
-      // ⚠️ seedream 的 min_pixels = 3686400（≈3.7MP）⇒ 1K 档（长边 1024）在该厂商
-      //    **物理上不可交付** ⇒ model.json 已把 1k 从 resolutions 里去掉。
+      // ⚠️ 21:9 的厂商档长边（1512/3024）与业务档位长边（1024/2048）错位，
+      //    就近会命中错档 ⇒ model.json 保持单档（1k/2k 均出 3024x1296，旧口径一致）。
       const tier = normalizeImageResolutionTier(resolution);
       const tierLongSide = imageResolutionLongSide(tier);
       const index = tierLongSide

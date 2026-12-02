@@ -177,6 +177,12 @@ export class MinimaxH3IrCacheCheckItem {
   @IsArray()
   @IsString({ each: true })
   referenceImageUrls?: string[];
+
+  @ApiProperty({ description: '独立参考音频URL列表(与提交视频同口径,进IR缓存签名)', required: false })
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  referenceAudioUrls?: string[];
 }
 
 /**
@@ -243,6 +249,16 @@ export class MinimaxH3IrPreprocessRequest {
   @IsArray()
   @IsString({ each: true })
   referenceImageUrls?: string[];
+
+  @ApiProperty({
+    description: '独立参考音频URL列表(与提交视频同口径,进IR缓存签名)',
+    required: false,
+    type: [String],
+  })
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  referenceAudioUrls?: string[];
 
   @ApiProperty({
     example: 'a1b2c3d4',

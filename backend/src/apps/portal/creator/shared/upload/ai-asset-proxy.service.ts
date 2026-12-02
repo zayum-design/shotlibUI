@@ -13,6 +13,7 @@ import {
 import { ImageAssetService } from './image-asset.service';
 import { fetchAssetBuffer } from './asset-fetch.util';
 import { safeFetch } from '@core/common/utils/safe-fetch.util';
+import { maskSecretsInText } from '@/shared/core/utils/secret-mask.util';
 import { AiAssetNameAllocationEntity } from './ai-asset-name-allocation.entity';
 import { AiAssetNamingHint } from './ai-asset-naming.type';
 
@@ -133,7 +134,9 @@ export class AiAssetProxyService {
     try {
       const filename = `ai_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
 
-      this.logger.log(`[proxyUrl] 开始下载: ${remoteUrl}`);
+      // 日志里的地址凭据脱敏（2026-12-01）：托管 ComfyUI 的产物地址带 api_key，
+      // 控制台日志经 nohup 落进 .stable/backend.log 等文件；请求本身仍用原地址
+      this.logger.log(`[proxyUrl] 开始下载: ${maskSecretsInText(remoteUrl)}`);
       // 下载重试 + 超时(2026-11-20):
       // 托管 ComfyUI(算家云)/豆包 TOS 的产物地址是「短命地址」——实例回收或签名过期后
       // 立刻失效。2026-11-19 22:36~22:40 实测:同一台 ComfyUI 连续出图 20 张,
@@ -167,7 +170,7 @@ export class AiAssetProxyService {
       // 原 URL 是托管网关/图床的短命地址,后续随时可能失效(2026-11-19 实录:
       // 保留原 URL 的 7 张图当晚实例回收后全部变死链,IR 与视频链路都拉不到)。
       this.logger.error(
-        `[proxyUrl] 转存失败(已保留原始地址,该地址是短命地址,后续可能失效): ${remoteUrl} - ${error?.message}`,
+        `[proxyUrl] 转存失败(已保留原始地址,该地址是短命地址,后续可能失效): ${maskSecretsInText(remoteUrl)} - ${error?.message}`,
       );
       return remoteUrl;
     }
@@ -197,7 +200,7 @@ export class AiAssetProxyService {
         // 5xx 是网关瞬断(短命地址常见),重试有意义;4xx(404/403)重试无意义,直接返回
         if (resp.status >= 500 && attempt < attempts) {
           this.logger.warn(
-            `[proxyUrl] 下载返回 HTTP ${resp.status}(第${attempt}/${attempts}次),重试: ${remoteUrl}`,
+            `[proxyUrl] 下载返回 HTTP ${resp.status}(第${attempt}/${attempts}次),重试: ${maskSecretsInText(remoteUrl)}`,
           );
           await new Promise((r) => setTimeout(r, 1000 * attempt));
           continue;
@@ -207,7 +210,7 @@ export class AiAssetProxyService {
         lastError = e;
         if (attempt < attempts) {
           this.logger.warn(
-            `[proxyUrl] 下载失败(第${attempt}/${attempts}次,${timeoutMs}ms 超时或网络错误),重试: ${remoteUrl} - ${e?.message}`,
+            `[proxyUrl] 下载失败(第${attempt}/${attempts}次,${timeoutMs}ms 超时或网络错误),重试: ${maskSecretsInText(remoteUrl)} - ${e?.message}`,
           );
           await new Promise((r) => setTimeout(r, 1000 * attempt));
         }

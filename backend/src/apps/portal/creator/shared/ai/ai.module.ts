@@ -25,6 +25,7 @@ import { MiniMaxAdapter } from '@/shared/providers/minimaxi/minimaxi.adapter';
 import { MiniMaxVideoAdapter } from '@/shared/providers/minimaxi/minimaxi-video.adapter';
 import { SunoAdapter } from '@/shared/providers/suno/suno.adapter';
 import { H3CVideoAdapter } from '@/shared/providers/h3c/h3c-video.adapter';
+import { SandVideoAdapter } from '@/shared/providers/sand/sand-video.adapter';
 import { OmlxAdapter } from '@/shared/providers/omlx/omlx.adapter';
 import { SelfHostedAdapter } from '@/shared/providers/selfhosted/selfhosted.adapter';
 
@@ -58,6 +59,7 @@ import { SelfHostedAdapter } from '@/shared/providers/selfhosted/selfhosted.adap
     MiniMaxVideoAdapter,
     SunoAdapter,
     H3CVideoAdapter,
+    SandVideoAdapter,
     OmlxAdapter,
     SelfHostedAdapter,
   ],
@@ -87,6 +89,7 @@ import { SelfHostedAdapter } from '@/shared/providers/selfhosted/selfhosted.adap
     MiniMaxVideoAdapter,
     SunoAdapter,
     H3CVideoAdapter,
+    SandVideoAdapter,
     OmlxAdapter,
     SelfHostedAdapter,
   ],

@@ -9,6 +9,7 @@ import {
   ArrayMinSize,
   ArrayMaxSize,
   ValidateNested,
+  IsObject,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 
@@ -573,6 +574,45 @@ export class ReviewEpisodesRequest {
   projectId?: string;
 }
 
+/**
+ * 融合画风要求到提示词（2026-11-27 三层架构「融入画风」按钮）
+ */
+export class FuseStyleRequest {
+  @ApiProperty({
+    example: '中年古装男人大头照，参考车保罗面部特征，夸张拉长脸型…',
+    description: '原提示词（事实描述，融合后不删改）',
+  })
+  @IsNotEmpty()
+  @IsString()
+  prompt: string;
+
+  @ApiProperty({
+    example: '三渲二卡通渲染（cel-shading），上美影《天书奇谭》式复古国风…',
+    description: '画风要求（对应素材的画风描述，来自 GET art-style-prompts）',
+  })
+  @IsNotEmpty()
+  @IsString()
+  stylePrompt: string;
+
+  @ApiProperty({
+    example: 'deepseek',
+    description: '文本模型 id（可选，默认 deepseek）',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  model?: string;
+
+  @ApiProperty({
+    example: 'anime_liaozhai_shaw_cel',
+    description: '画风 id（可选）：提供时后端按渲染态锚词校验融合结果，缺画风则机械追加',
+    required: false,
+  })
+  @IsString()
+  @IsOptional()
+  artStyle?: string;
+}
+
 export class ParseScriptRequest {
   @ApiProperty({
     example: '第一幕\n场景：繁华都市的街道...',
@@ -890,22 +930,6 @@ export class ArtStyleCategoryItem {
 /**
  * 画风素材子分类系统提示词响应（4 组互不干扰的独立提示词）。
  */
-export class ArtStyleHintsResponse {
-  @ApiProperty({ example: true, description: '请求是否成功' })
-  success: boolean;
-
-  @ApiProperty({
-    example: {
-      avatar: '头像子类的画风落地要求：…',
-      portrait: '形象照与多视图子类的画风落地要求：…',
-      scene: '场景子类的画风落地要求：…',
-      prop: '道具子类的画风落地要求：…',
-    },
-    description: '按素材子分类派生的画风系统提示词（键为子分类 id）',
-    type: Object,
-  })
-  data: Record<string, string>;
-}
 
 // ============ AI 技能 DTO ============
 
@@ -947,4 +971,143 @@ export class SkillsResponse {
   data: {
     items: SkillItem[];
   };
+}
+
+// ============ 单条提示词 AI 改写 DTO（Step3 剧本分解卡片） ============
+
+/** 改写上下文（分解同源信息，供改写模型参照，全部可选）。
+ *  内层 era/relationships 为自由结构（不嵌套校验），字段由前端组装。 */
+export class RewritePromptContext {
+  @ApiProperty({ example: '林晚', description: '资产名称（角色/场景/道具名）', required: false })
+  @IsOptional()
+  @IsString()
+  assetName?: string;
+
+  @ApiProperty({ example: '冷艳女总裁…', description: '资产描述（角色设定/场景描述等）', required: false })
+  @IsOptional()
+  @IsString()
+  assetDescription?: string;
+
+  @ApiProperty({ example: '女', description: '角色性别（仅角色类）', required: false })
+  @IsOptional()
+  @IsString()
+  assetGender?: string;
+
+  @ApiProperty({ example: '28', description: '角色年龄（字符串化的数字或年龄段）', required: false })
+  @IsOptional()
+  @IsString()
+  assetAge?: string;
+
+  @ApiProperty({
+    example: '地点：总裁办公室顶层\n时间段：夜晚\n季节：冬\n天气：雪',
+    description: '附加属性行（场景类：地点/时间段/季节/天气，一行一条）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  assetMeta?: string;
+
+  @ApiProperty({ example: '第一幕…', description: '剧本正文（改写的剧情事实依据）', required: false })
+  @IsOptional()
+  @IsString()
+  script?: string;
+
+  @ApiProperty({
+    example: { name: '现代都市', year: '2020年代', visualStyle: '…' },
+    description: '故事背景 era（分解产出，字段结构同分解）',
+    required: false,
+    type: Object,
+  })
+  @IsOptional()
+  @IsObject()
+  era?: Record<string, any>;
+
+  @ApiProperty({
+    example: [{ fromCharacterName: '林晚', toCharacterName: '程晨', relationship: '对手', description: '…', intensity: 8 }],
+    description: '与该角色相关的人物关系列表（仅角色类传入，已按角色过滤）',
+    required: false,
+    type: [Object],
+  })
+  @IsOptional()
+  @IsArray()
+  relationships?: Array<Record<string, any>>;
+
+  @ApiProperty({
+    example: { avatarPrompt: '…' },
+    description: '同一资产的其他提示词（如改全身提示词时传入头像提示词，保证同角色外貌一致）',
+    required: false,
+    type: Object,
+  })
+  @IsOptional()
+  @IsObject()
+  siblingPrompts?: Record<string, string>;
+}
+
+/** 单条提示词 AI 改写请求 */
+export class RewritePromptRequest {
+  @ApiProperty({
+    example: '上世纪90年代28岁中国女性，瓜子脸…',
+    description: '原提示词（可为空，为空时按改写要求直接撰写）',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  prompt?: string;
+
+  @ApiProperty({
+    example: 'avatar',
+    description: '提示词字段类型：avatar=头像 / fullbody=全身 / voice=音色 / scene=场景 / prop=道具 / global=故事全局 / portrait=形象照 / firstFrame=首帧 / lastFrame=尾帧 / firstLastFrameVideo=首尾帧视频 / shot=分镜',
+    enum: ['avatar', 'fullbody', 'voice', 'scene', 'prop', 'global', 'portrait', 'firstFrame', 'lastFrame', 'firstLastFrameVideo', 'shot'],
+  })
+  @IsNotEmpty()
+  @IsString()
+  kind: 'avatar' | 'fullbody' | 'voice' | 'scene' | 'prop' | 'global' | 'portrait' | 'firstFrame' | 'lastFrame' | 'firstLastFrameVideo' | 'shot';
+
+  @ApiProperty({
+    example: '更突出成熟干练的气质，去掉微笑表情',
+    description: '改写要求（必填）',
+  })
+  @IsNotEmpty()
+  @IsString()
+  requirement: string;
+
+  @ApiProperty({ example: 'deepseek', description: '文本模型ID（默认 deepseek）', required: false })
+  @IsOptional()
+  @IsString()
+  model?: string;
+
+  @ApiProperty({ example: 'urban-romance', description: '电影风格 id（step1 选择，解析为视觉风格契约）', required: false })
+  @IsOptional()
+  @IsString()
+  agentType?: string;
+
+  @ApiProperty({ example: 'sweet', description: '子风格 id（step1 选择）', required: false })
+  @IsOptional()
+  @IsString()
+  subStyle?: string;
+
+  @ApiProperty({ example: 'cinematic', description: '画风 id（step1 选择）', required: false })
+  @IsOptional()
+  @IsString()
+  artStyle?: string;
+
+  @ApiProperty({
+    description: '分解同源上下文（剧本/故事背景/角色关系/资产设定/同资产其他提示词）',
+    required: false,
+    type: RewritePromptContext,
+  })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => RewritePromptContext)
+  context?: RewritePromptContext;
+
+  @ApiProperty({
+    example: 'story',
+    description:
+      '创作模式（drama/story/mood，可选）：分镜与首尾帧四类字段的改写契约随模式分化，缺省按 drama 处理',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  creationMode?: string;
 }

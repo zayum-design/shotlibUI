@@ -19,7 +19,7 @@ export class GenerateFrameImageRequest {
   prompt: string;
 
   @ApiProperty({
-    example: 'doubao-seedream-5-0-260128',
+    example: 'doubao-seedream-5-5-261028',
     description: '使用的图片模型',
     required: false,
   })

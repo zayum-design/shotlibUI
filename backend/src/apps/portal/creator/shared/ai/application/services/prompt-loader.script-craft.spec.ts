@@ -55,16 +55,18 @@ const SHORT_DRAMA_MD = fs.readFileSync(
   path.join(SRC_ROOT, 'workflow/modes/SHORT_DRAMA.md'),
   'utf-8',
 );
-const STORY_MD = fs.readFileSync(
-  path.join(SRC_ROOT, 'workflow/modes/STORY.md'),
+// 2026-11-29 三种创作模式的系统提示词完全隔离：
+// story（电影叙事）/ mood（氛围影像）的旧叠加层 STORY.md / MOOD.md / EPISODE_STORY.md / EPISODE_MOOD.md
+// 已删除——它们不再是「付费短剧基座 + 叠加层」，而是各自独立的提示词集（cinema/ atmosphere/）。
+// 本文件里原本针对旧叠加层的断言，改为对这两个独立提示词集的「反向守卫」：
+// 它们不得出现付费短剧的对白密度口径。
+const MODES_ROOT = path.resolve(SRC_ROOT, '..');
+const CINEMA_SCRIPT_MD = fs.readFileSync(
+  path.join(MODES_ROOT, 'cinema/workflow/SCRIPT_GENERATION.md'),
   'utf-8',
 );
-const MOOD_MD = fs.readFileSync(
-  path.join(SRC_ROOT, 'workflow/modes/MOOD.md'),
-  'utf-8',
-);
-const EPISODE_STORY_MD = fs.readFileSync(
-  path.join(SRC_ROOT, 'workflow/modes/episode/EPISODE_STORY.md'),
+const ATMOSPHERE_SCRIPT_MD = fs.readFileSync(
+  path.join(MODES_ROOT, 'atmosphere/workflow/SCRIPT_GENERATION.md'),
   'utf-8',
 );
 
@@ -228,7 +230,8 @@ describe('按创作模式严格分化（不把付费短剧的标准套到另外�
     expect(REVIEW_MD).toContain('不得用冲突戏的标准去套氛围戏');
   });
 
-  it('核查/修改/观众三条链都注入创作模式叠加层', () => {
+  it('核查/修改两条链按创作模式路由到各自的提示词集（付费短剧=叠加层；氛围影像=独立模板）', () => {
+    // 付费短剧仍是「基座 + 叠加层」形态（存量行为）
     expect(REVIEW_MD).toContain('{{modeGuide}}');
     expect(MODIFY_MD).toContain('{{modeGuide}}');
     const review = service.buildScriptReviewPrompt('deepseek', 'review', {
@@ -242,12 +245,18 @@ describe('按创作模式严格分化（不把付费短剧的标准套到另外�
       requirement: '改一下',
       creationMode: 'mood',
     } as any);
-    // 氛围情绪短片模式叠加层有「情绪」口径，与付费短剧不同
-    expect(review.systemPrompt).toContain('创作模式：氛围情绪短片');
-    expect(modify.systemPrompt).toContain('创作模式：氛围情绪短片');
+    // 氛围影像：独立的审阅 / 修改模板（2026-11-29 起，不再有叠加层）
+    expect(review.systemPrompt).toContain('氛围影像的审片人');
+    expect(review.systemPrompt).toContain('审阅立场（本片是氛围影像');
+    expect(modify.systemPrompt).toContain('氛围影像的剧本编辑');
+    expect(review.systemPrompt).not.toContain('{{');
+    expect(review.systemPrompt).not.toContain('}}');
     expect(modify.systemPrompt).not.toContain('{{');
     expect(modify.systemPrompt).not.toContain('}}');
-    // 两个模式的叠加层内容不同（证明确实按模式注入而非固定文案）
+    // 氛围影像的审阅里不得混入付费短剧的叠加层与剧作口径
+    expect(review.systemPrompt).not.toContain('创作模式：付费短剧');
+    expect(review.systemPrompt).not.toContain('场次发动机');
+    // 两个模式的审阅提示词确实不同（按模式路由而非固定文案）
     const drama = service.buildScriptReviewPrompt('deepseek', 'review', {
       script: 's',
       summary: 's',
@@ -257,8 +266,8 @@ describe('按创作模式严格分化（不把付费短剧的标准套到另外�
     expect(drama.systemPrompt).not.toBe(review.systemPrompt);
   });
 
-  it('观众审阅链按本模式契约打分，不强制黄金三秒', () => {
-    const { systemPrompt } = service.buildScriptReviewPrompt(
+  it('观众审阅链按本模式契约评价：氛围影像用独立模板（不按有没有故事来判），付费短剧不变', () => {
+    const mood = service.buildScriptReviewPrompt(
       'deepseek',
       'audience-review',
       {
@@ -267,9 +276,23 @@ describe('按创作模式严格分化（不把付费短剧的标准套到另外�
         audiences: ['都市女性'],
         creationMode: 'mood',
       } as any,
-    );
-    expect(systemPrompt).toContain('该模式不强制黄金三秒/强悬念时，不许据此判弃剧');
-    expect(systemPrompt).not.toContain('{{');
+    ).systemPrompt;
+    expect(mood).toContain('观看立场（本片是氛围影像');
+    expect(mood).not.toContain('{{');
+    expect(mood).not.toContain('}}');
+    // 付费短剧：仍是基座 + 叠加层，叠加层里的这句照旧在
+    const drama = service.buildScriptReviewPrompt(
+      'deepseek',
+      'audience-review',
+      {
+        script: '测试剧本',
+        summary: '测试梗概',
+        audiences: ['都市女性'],
+        creationMode: 'drama',
+      } as any,
+    ).systemPrompt;
+    expect(drama).toContain('该模式不强制黄金三秒/强悬念时，不许据此判弃剧');
+    expect(drama).toContain('创作模式：付费短剧');
   });
 });
 
@@ -418,26 +441,21 @@ describe('对白容量口径：剧本链与分镜链同源（防语速过快复�
     expect(systemPrompt).toContain('对白容量口径');
   });
 
-  it('付费短剧/故事短片密度红线已恢复到"第 1-4 集"的水平', () => {
+  it('付费短剧密度红线已恢复到"第 1-4 集"的水平', () => {
     // 2026-11-15 事故：密度被下调到 50-60 字/拍 ⇒ 每集总对白少 40% ⇒ 每集从 8 分钟缩到 3.5 分钟。
     // 修复口径 = 恢复旧红线（付费短剧 70-110 / 故事短片 60-90），拆段由片段层负责。
     expect(cap(SHORT_DRAMA_MD, /对抗拍[^\n]*?\*\*\d+-(\d+) 字/)).toBe(110);
-    expect(cap(STORY_MD, /冲突\/信息拍[^\n]*?\*\*\d+-(\d+) 字/)).toBe(90);
     // 基座默认口径恢复 45-70 字/拍
     expect(cap(GEN_MD, /一个节拍的对白总量为 \*\*\d+-(\d+) 字/)).toBe(70);
   });
 
-  it('每个片段（episode）的对白上限三处同源：共享底座 / 付费短剧片段层 / 故事短片片段层', () => {
+  it('每个片段（episode）的对白上限两处同源：付费短剧共享底座 / 付费短剧片段层', () => {
     // 共享底座是权威（35 字 = 2 个对白镜 × 5-7 秒 × 6 字/秒）
     const coreMax = cap(CORE_MD, /一个片段的对白总量 ≤ (\d+) 字/);
     expect(coreMax).toBeTruthy();
     // 付费短剧片段层必须用同一个数
     const dramaMax = cap(EPISODE_DRAMA_MD, /对白总量 ≤ (\d+) 字/);
     expect(dramaMax).toBe(coreMax);
-    // 故事短片的台词占比下限更低（0.6 vs 0.7）⇒ 每片段的字上限相应**收紧**（不是放宽）
-    const storyMax = cap(EPISODE_STORY_MD, /对白上限 \*\*(\d+) 字/);
-    expect(storyMax).toBeTruthy();
-    expect(storyMax).toBeLessThan(coreMax as number);
   });
 
   it('剧本层「装得下」按"会拆成几个片段"来算（不是"装不装得进一个片段"）', () => {
@@ -447,8 +465,17 @@ describe('对白容量口径：剧本链与分镜链同源（防语速过快复�
     expect(GEN_MD).toContain('不是超载');
   });
 
-  it('氛围情绪短片不设对白密度红线（模式分化反向守卫）', () => {
-    expect(MOOD_MD).not.toMatch(/对抗拍|冲突\/信息拍/);
+  it('电影叙事 / 氛围影像不设对白密度红线（模式分化反向守卫）', () => {
+    // 两种新模式的剧本模板里不得出现付费短剧的密度口径（对白拍 / 回合数 / 零对白拍配额）
+    for (const md of [CINEMA_SCRIPT_MD, ATMOSPHERE_SCRIPT_MD]) {
+      expect(md).not.toMatch(/对抗拍|冲突\/信息拍/);
+      expect(md).not.toMatch(/回合/);
+      expect(md).not.toMatch(/零对白拍不得超过/);
+    }
+    // 它们只有物理上限（单个片段 ≤ 60 字），且各自用自己的口径声明「没有下限」：
+    // 电影叙事 = 没有每拍最低对白量；氛围影像 = 默认没有对白
+    expect(CINEMA_SCRIPT_MD).toContain('没有每拍最低对白量');
+    expect(ATMOSPHERE_SCRIPT_MD).toContain('默认没有对白');
   });
 
   /**
@@ -546,11 +573,14 @@ describe('对白容量口径：剧本链与分镜链同源（防语速过快复�
       expect(turns).toBeGreaterThanOrEqual(4);
     });
 
-    it('模式层写明「默认形态 = 对白拍」，但氛围情绪短片不写（对白非必须）', () => {
+    it('付费短剧模式层写明「默认形态 = 对白拍」；电影叙事 / 氛围影像不得被强推对白拍', () => {
       expect(SHORT_DRAMA_MD).toContain('默认形态 = 对白拍');
-      expect(STORY_MD).toContain('默认形态 = 对白拍');
-      // 模式分化：氛围短片不得被强推对白拍
-      expect(MOOD_MD).not.toContain('默认形态 = 对白拍');
+      // 2026-11-29 三模式隔离：另两种模式已不是「付费短剧基座 + 叠加层」，
+      // 它们自己的剧本模板里不得出现付费短剧的对白拍形态
+      for (const md of [CINEMA_SCRIPT_MD, ATMOSPHERE_SCRIPT_MD]) {
+        expect(md).not.toContain('默认形态 = 对白拍');
+        expect(md).not.toContain('每个节拍默认是对白拍');
+      }
     });
 
     it('主模板写明「每个节拍默认是对白拍」且可数（4-6 回合）', () => {

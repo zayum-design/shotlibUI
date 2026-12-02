@@ -1,16 +1,18 @@
 import { useEffect, useRef, useState, useMemo } from 'react';
 import { Card, Input, Modal, Checkbox } from 'antd';
-import type { Character } from '@/shared/types';
+import type { Character, CharacterImage } from '@/shared/types';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { ImagePreviewModal } from './ImagePreviewModal';
 import { AvatarUploadDialog } from './AvatarUploadDialog';
+import { AvatarCropDialog } from './AvatarCropDialog';
+import { CharacterImageHistoryDialog } from './CharacterImageHistoryDialog';
 import { useCharacterPortrait } from './hooks/useCharacterPortrait';
 import { useImagePreview } from './hooks/useImagePreview';
 import { useCharacterTTSPreview } from './hooks/useCharacterTTSPreview';
 import type { UserMaterialItem } from '@/shared/api/userMaterialApi';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
 import { syncWorkflowToCloudApi } from '@/modules/create/drama/workflow/api/syncApi';
-import { uploadFile } from '@/shared/utils/upload';
+import { uploadFile, overwriteFileAtUrl } from '@/shared/utils/upload';
 import { CharacterAvatarSection } from './CharacterAvatarSection';
 import { CharacterPortraitGrid } from './CharacterPortraitGrid';
 import { CharacterFullBodySection } from './CharacterFullBodySection';
@@ -21,6 +23,9 @@ import { useResolvedImageUrls } from '@/modules/create/drama/workflow/hooks/useW
 import { buildSeedanceCompliance, type SeedanceCompliance } from '@/modules/create/drama/workflow/providers/volcengine/compliance';
 import { assetDropTarget, type DraggedProjectAsset } from '@/shared/utils/assetDragDrop';
 import { resolveImageModelForMode } from '@/shared/utils/imageModelCapability';
+import { pushCharacterImageHistory } from '@/shared/utils/characterImageHistory';
+import { PromptAiRewriteButton } from '@/modules/create/drama/workflow/components/PromptAiRewrite';
+import { FuseStyleButton } from '@/modules/create/drama/workflow/components/FuseStyleButton';
 
 interface CharacterCardProps {
   character: Character;
@@ -39,6 +44,7 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
     generatePortrait,
     addPortraitImages,
     removePortraitImage,
+    restoreCharacterHistoryImage,
     imageModels,
     ttsVoices,
     isLoadingTTSVoices,
@@ -46,6 +52,9 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
     currentProjectId,
     currentEpisodeNumber,
   } = useWorkflowStore();
+
+  // 生成历史弹窗类型（null=关闭；头像/多视图/形象照共用一个弹窗实例）
+  const [historyKind, setHistoryKind] = useState<'avatar' | 'views' | 'portrait' | null>(null);
 
   // 组件挂载时自动修复脏状态：如果之前生成失败导致 isGenerating 卡住，重置它
   useEffect(() => {
@@ -55,6 +64,73 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [character.id]);
+
+  // 旧图入生成历史（非覆盖替换：上传/拖拽/素材库替换不删除旧资产文件，直接引用旧 assetId）
+  const pushHistory = (
+    kind: 'avatar' | 'views' | 'portrait',
+    img?: { assetId?: string; imageUrl?: string; name?: string; isPortrait?: boolean; prompt?: string; model?: string; sheetAssetId?: string },
+    slotIndex?: number,
+  ) => {
+    pushCharacterImageHistory(useWorkflowStore, character.id, kind, img as any, slotIndex !== undefined ? { slotIndex } : undefined);
+  };
+
+  // 历史弹窗数据（按当前弹窗类型取对应历史数组）
+  const historyList = historyKind === 'avatar'
+    ? character.avatarHistory || []
+    : historyKind === 'views'
+      ? character.viewsHistory || []
+      : character.portraitHistory || [];
+  const historyDialogTitle = historyKind === 'avatar'
+    ? `${character.name} - 头像生成历史`
+    : historyKind === 'views'
+      ? `${character.name} - 多视图生成历史`
+      : `${character.name} - 形象照生成历史`;
+  // 当前使用中的 assetId 集合（历史条目命中时显示「当前使用」角标并不可再选）
+  const currentHistoryAssetIds = historyKind === 'avatar'
+    ? [character.avatarImages?.[character.currentAvatarIndex || 0]?.assetId].filter(Boolean) as string[]
+    : historyKind === 'views'
+      ? (character.multiViewImages || []).map((i) => i.assetId).filter(Boolean) as string[]
+      : (character.fullBodyImages || []).filter((i) => i.isPortrait !== false).map((i) => i.assetId).filter(Boolean) as string[];
+
+  // 点选历史 → 恢复为当前使用
+  const handleSelectHistory = (img: CharacterImage) => {
+    if (!historyKind) return;
+    if (historyKind === 'avatar') {
+      const hasDerived = character.multiViewImages?.some(i => i.imageUrl) || character.fullBodyImages?.some(i => i.imageUrl);
+      if (hasDerived) {
+        // 与「更换头像」同一确认口径：新头像可能导致多视图/形象照不匹配，用户选择是否清空
+        (window as any).__avatarClearChecked = false;
+        Modal.confirm({
+          title: '恢复历史头像',
+          content: (
+            <div className="space-y-2">
+              <p className="text-sm text-text-secondary">头像变更后会导致多视图和形象照与新头像不匹配，请选择处理方式：</p>
+              <Checkbox
+                className="avatar-clear-checkbox"
+                onChange={(e) => {
+                  (window as any).__avatarClearChecked = e.target.checked;
+                }}
+              >
+                清空多视图和形象照
+              </Checkbox>
+            </div>
+          ),
+          okText: '确定',
+          cancelText: '取消',
+          onOk() {
+            restoreCharacterHistoryImage(character.id, 'avatar', img, { clearDerived: !!(window as any).__avatarClearChecked });
+            message.success('已恢复历史头像');
+          },
+        });
+        return;
+      }
+      restoreCharacterHistoryImage(character.id, 'avatar', img);
+      message.success('已恢复历史头像');
+      return;
+    }
+    restoreCharacterHistoryImage(character.id, historyKind, img);
+    message.success('已恢复为当前使用');
+  };
 
   const [selectedViewsModel, setSelectedViewsModel] = useState(character.viewsModel || character.model);
 
@@ -264,6 +340,8 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
   // avatarSource 用 'generated'：资产库图片为项目内 AI 生成，角标应显示「虚拟」，
   // 用 'asset' 会被角标逻辑（asset + 无 assetType=character → 真人）误判为「真人」
   const handleDropAvatar = (asset: DraggedProjectAsset) => {
+    // 旧头像入生成历史（拖拽替换不删除旧资产文件，历史直接引用旧 assetId）
+    pushHistory('avatar', character.avatarImages?.[character.currentAvatarIndex || 0]);
     const avatarImage = { assetId: asset.assetId, imageUrl: asset.url, name: '头像', isPortrait: true };
     const hasExistingAssets = character.multiViewImages?.some(img => img.imageUrl) || character.fullBodyImages?.some(img => img.imageUrl);
     if (hasExistingAssets) {
@@ -293,6 +371,8 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
 
   // 从项目资产库拖入替换多视图（全身照）
   const handleDropMultiView = (asset: DraggedProjectAsset) => {
+    // 旧多视图入生成历史（拖拽替换不删除旧资产文件，直接引用）
+    pushHistory('views', (character.multiViewImages || [])[0]);
     updateCharacterFullBody(character.id, 0, { assetId: asset.assetId, imageUrl: asset.url, isGenerating: false, name: '人物多视图', isPortrait: false }, true);
     message.success('已从资产库替换多视图');
   };
@@ -375,11 +455,15 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
     try {
       const result = await generatePortrait(character.id, prompt, character.portraitModel, img.name || undefined, img.assetId);
       if (result) {
+        // 旧槽位图入生成历史：携带 overwriteAssetId 走覆盖写 ⇒ 复制快照（记录来源槽位）
+        pushCharacterImageHistory(useWorkflowStore, character.id, 'portrait', img, { copyWhenOverwritten: true, slotIndex: actualIndex });
         updateCharacterFullBody(character.id, actualIndex, {
           imageUrl: result.imageUrl,
           assetId: result.assetId || img.assetId,
           isGenerating: false,
           prompt,
+          // 设定图标记：以响应回传的实际版式为准（经典版式为 undefined，显式清除残留）
+          sheetAssetId: result.sheetAssetId,
         });
       } else {
         updateCharacterFullBody(character.id, actualIndex, { isGenerating: false });
@@ -392,6 +476,56 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
   // 本地上传头像 - 打开上传弹窗
   const handleOpenAvatarUpload = () => {
     setAvatarUploadDialogOpen(true);
+  };
+
+  // ===== 头像裁剪（原地址原名称覆盖 OSS 保存） =====
+  const [cropDialogOpen, setCropDialogOpen] = useState(false);
+  const [isCropping, setIsCropping] = useState(false);
+  // 裁剪版本号变更信号：仅用于触发子组件重渲染（真实版本号从 projectSyncApi 缓存读取）
+  const [cropSignal, setCropSignal] = useState(0);
+  const currentAvatarUrl = character.avatarImages?.[firstAvatarIndex]?.imageUrl;
+  const currentAvatarAssetId = character.avatarImages?.[firstAvatarIndex]?.assetId;
+  // 仅本站存储路径（/uploads/）可原地址覆盖：素材库/真人资产等外链地址不支持；
+  // gif 裁剪后 canvas 导出为静帧（会变成 jpeg 内容配 .gif 扩展名）→ 不允许裁剪
+  const canCropAvatar =
+    !!currentAvatarUrl &&
+    currentAvatarUrl.includes('/uploads/') &&
+    !currentAvatarUrl.split('?')[0].toLowerCase().endsWith('.gif');
+
+  // 裁剪确认：以原文件名（含扩展名）构造 File 覆盖上传；store 的 imageUrl 保持原样不动。
+  // 覆盖后对象地址不变 ⇒ 浏览器/CDN 会命中旧缓存，必须把裁剪版本号持久化进
+  // image_asset.data（croppedAt），展示层按它拼 ?v= 才能在刷新后仍看到新图。
+  //
+  // 返回的 Promise 在保存完成时 resolve、失败时 reject：弹窗据此保持 loading/关闭，
+  // isCropping 同步驱动头像占位的 loading（两层 loading 同起同止）。
+  // 弹窗关闭由 AvatarCropDialog 在 Promise resolve 后负责，此处不再 setCropDialogOpen(false)。
+  const handleCropConfirm = async (blob: Blob, mime: string): Promise<void> => {
+    if (!currentAvatarUrl) return;
+    setIsCropping(true);
+    try {
+      const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
+      const filename = currentAvatarUrl.split('?')[0].split('/').pop() || `avatar.${ext}`;
+      const file = new File([blob], filename, { type: mime });
+      await overwriteFileAtUrl(file, currentAvatarUrl);
+      // 持久化裁剪版本号：后端写进 image_asset.data，并自动合并进本地缓存
+      const projectId = currentProjectId;
+      if (projectId && projectId !== 'default' && currentAvatarAssetId) {
+        try {
+          await projectSyncApi.patchImageAssetData(projectId, currentAvatarAssetId, {
+            croppedAt: Date.now(),
+          });
+        } catch (e) {
+          console.error('[CharacterCard] 写入裁剪版本号失败（刷新后可能显示旧缓存图）:', e);
+        }
+      }
+      setCropSignal((v) => v + 1);
+      message.success('头像已裁剪并覆盖保存');
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '头像裁剪保存失败');
+      throw e;
+    } finally {
+      setIsCropping(false);
+    }
   };
 
   // 清空多视图和形象照图片引用：
@@ -410,8 +544,29 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
   };
 
   // 软删除角色多视图和形象照对应的后端 image_asset
-  const softDeleteCharacterImageAssets = (images: { assetId?: string; episodeNumber?: number }[]) => {
+  const softDeleteCharacterImageAssets = (images: { assetId?: string; imageUrl?: string; episodeNumber?: number; isPortrait?: boolean }[]) => {
     const projectId = currentProjectId;
+    // 清空前的派生图入生成历史：软删除后旧 assetId 无法再解析 ⇒ 必须复制快照为独立新资产
+    if (projectId && projectId !== 'default') {
+      for (const img of images) {
+        if (!img?.assetId && !img?.imageUrl) continue;
+        const isViews = img.isPortrait === false;
+        // 形象照条目按元素引用匹配原槽位下标（恢复时优先原位替换）
+        const slotIndex = isViews
+          ? undefined
+          : (character.fullBodyImages || []).findIndex((x) => x === (img as any));
+        pushCharacterImageHistory(
+          useWorkflowStore,
+          character.id,
+          isViews ? 'views' : 'portrait',
+          img as any,
+          {
+            copyWhenOverwritten: true,
+            ...(typeof slotIndex === 'number' && slotIndex >= 0 ? { slotIndex } : {}),
+          },
+        );
+      }
+    }
     if (!projectId || projectId === 'default') return;
     for (const img of images) {
       if (img?.assetId) {
@@ -455,6 +610,8 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
 
   // 头像上传确认回调
   const handleAvatarUploadConfirm = async (file: File) => {
+    // 旧头像入生成历史（上传替换不删除旧头像资产文件，直接引用）
+    pushHistory('avatar', character.avatarImages?.[character.currentAvatarIndex || 0]);
     const hasExistingAssets = character.multiViewImages?.some(img => img.imageUrl) || character.fullBodyImages?.some(img => img.imageUrl);
     if (hasExistingAssets) {
       Modal.confirm({
@@ -490,6 +647,8 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
 
   // 从真人资产中选择头像
   const handleUserMaterialSelect = async (asset: UserMaterialItem) => {
+    // 旧头像入生成历史（替换不删除旧头像资产文件，直接引用）
+    pushHistory('avatar', character.avatarImages?.[character.currentAvatarIndex || 0]);
     // 创建 image_asset 拿到 assetId，保证头像可持久化与刷新还原（修复刷新后头像丢失）
     const assetId = await ensureAvatarImageAssetId(
       asset,
@@ -561,6 +720,8 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
   });
 
   const handleCharacterAssetSelect = async (asset: UserMaterialItem) => {
+    // 旧头像入生成历史（替换不删除旧头像资产文件，直接引用）
+    pushHistory('avatar', character.avatarImages?.[character.currentAvatarIndex || 0]);
     // 创建 image_asset 拿到 assetId，保证头像可持久化与刷新还原（修复刷新后头像丢失）
     const assetId = await ensureAvatarImageAssetId(
       asset,
@@ -633,6 +794,8 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
   const handleFullbodyUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    // 旧多视图入生成历史（上传替换不删除旧资产文件，直接引用）
+    pushHistory('views', (character.multiViewImages || [])[0]);
     try {
       // 关键修复：角色全身照属于项目级资产（episode_number=0），跨集统一
       const result = await uploadFile(file, 'drama', 'fullbody', { projectId: currentProjectId, assetType: 'character_image', episodeNumber: 0 });
@@ -662,9 +825,15 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
   };
 
   const openAvatarPreview = () => {
-    const urls = character.avatarImages?.map((img) => getUrl(img.assetId) || img.imageUrl).filter((url): url is string => !!url) || [];
-    if (urls.length === 0) return;
-    openImagePreview(urls[firstAvatarIndex], `${character.name} - 头像`);
+    const avatarImg = character.avatarImages?.[firstAvatarIndex];
+    const url = avatarImg ? (getUrl(avatarImg.assetId) || avatarImg.imageUrl) : '';
+    if (!url) return;
+    // 与缩略图同口径：裁剪覆盖后地址不变，按持久化的 croppedAt 拼 ?v= 绕过旧缓存
+    const croppedAt = projectSyncApi.getCachedImageData(avatarImg?.assetId || '')?.croppedAt as number | undefined;
+    openImagePreview(
+      croppedAt ? `${url}${url.includes('?') ? '&' : '?'}v=${croppedAt}` : url,
+      `${character.name} - 头像`,
+    );
   };
 
   const openFullBodyPreview = () => {
@@ -697,12 +866,32 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
                 onGenerateAvatar={handleGenerateAvatar}
                 onOpenAvatarUpload={handleOpenAvatarUpload}
                 onAvatarPreview={openAvatarPreview}
+                onOpenHistory={() => setHistoryKind('avatar')}
+                hasHistory={(character.avatarHistory?.length ?? 0) > 0}
+                onOpenCrop={canCropAvatar ? () => setCropDialogOpen(true) : undefined}
+                isCropping={isCropping}
+                cropSignal={cropSignal}
               />
             </div>
 
             {/* 头像提示词 */}
             <div className="flex items-start gap-2 mb-3">
-              <span className="text-xs text-text-muted whitespace-nowrap mt-1.5">头像提示词</span>
+              <div className="flex flex-col items-start gap-0.5 flex-shrink-0">
+                <span className="text-xs text-text-muted whitespace-nowrap mt-1.5">头像提示词</span>
+                <PromptAiRewriteButton
+                  label="头像提示词"
+                  kind="avatar"
+                  value={character.avatarPrompt}
+                  asset={character}
+                  onApply={(next) => updateCharacter(character.id, { avatarPrompt: next })}
+                />
+                <FuseStyleButton
+                  label="头像提示词"
+                  assetType="avatar"
+                  prompt={character.avatarPrompt}
+                  onApply={(next) => updateCharacter(character.id, { avatarPrompt: next })}
+                />
+              </div>
               <Input.TextArea
                 value={character.avatarPrompt}
                 onChange={(e) => updateCharacter(character.id, { avatarPrompt: e.target.value })}
@@ -714,7 +903,22 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
 
             {/* 全身提示词 */}
             <div className="flex items-start gap-2">
-              <span className="text-xs text-text-muted whitespace-nowrap mt-1.5">全身提示词</span>
+              <div className="flex flex-col items-start gap-0.5 flex-shrink-0">
+                <span className="text-xs text-text-muted whitespace-nowrap mt-1.5">全身提示词</span>
+                <PromptAiRewriteButton
+                  label="全身提示词"
+                  kind="fullbody"
+                  value={character.imagePrompt}
+                  asset={character}
+                  onApply={(next) => updateCharacter(character.id, { imagePrompt: next })}
+                />
+                <FuseStyleButton
+                  label="全身提示词"
+                  assetType="views"
+                  prompt={character.imagePrompt}
+                  onApply={(next) => updateCharacter(character.id, { imagePrompt: next })}
+                />
+              </div>
               <Input.TextArea
                 value={character.imagePrompt}
                 onChange={(e) => updateCharacter(character.id, { imagePrompt: e.target.value })}
@@ -726,7 +930,16 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
 
             {/* 音色提示词 */}
             <div className="flex items-start gap-2 mt-3">
-              <span className="text-xs text-text-muted whitespace-nowrap mt-1.5">音色提示词</span>
+              <div className="flex flex-col items-start gap-0.5 flex-shrink-0">
+                <span className="text-xs text-text-muted whitespace-nowrap mt-1.5">音色提示词</span>
+                <PromptAiRewriteButton
+                  label="音色提示词"
+                  kind="voice"
+                  value={character.voicePrompt || ''}
+                  asset={character}
+                  onApply={(next) => updateCharacter(character.id, { voicePrompt: next })}
+                />
+              </div>
               <Input.TextArea
                 value={character.voicePrompt || ''}
                 onChange={(e) => updateCharacter(character.id, { voicePrompt: e.target.value })}
@@ -753,6 +966,8 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
               onRegenerateFullBody={handleRegenerateFullBody}
               onFullbodyUpload={handleFullbodyUpload}
               onFullBodyPreview={openFullBodyPreview}
+              onOpenHistory={() => setHistoryKind('views')}
+              hasHistory={(character.viewsHistory?.length ?? 0) > 0}
             />
             </div>
 
@@ -783,6 +998,8 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
           onRegeneratePortrait={handleRegeneratePortrait}
           onRemovePortrait={handleRemovePortrait}
           onPreviewPortrait={handlePreviewPortrait}
+          onOpenHistory={() => setHistoryKind('portrait')}
+          historyCount={character.portraitHistory?.length ?? 0}
         />
       </Card>
 
@@ -821,6 +1038,17 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
         title={previewTitle}
       />
 
+      {/* 生成历史弹窗（头像/多视图/形象照共用，点选历史恢复为当前使用） */}
+      <CharacterImageHistoryDialog
+        open={historyKind !== null}
+        title={historyDialogTitle}
+        history={historyList}
+        currentAssetIds={currentHistoryAssetIds}
+        variant={historyKind === 'avatar' ? 'flow' : 'grid'}
+        onClose={() => setHistoryKind(null)}
+        onSelect={handleSelectHistory}
+      />
+
       {/* 本地上传头像弹窗 */}
       <AvatarUploadDialog
         open={avatarUploadDialogOpen}
@@ -833,6 +1061,15 @@ export const CharacterCard: React.FC<CharacterCardProps> = ({ character }) => {
         title="选择头像图片来源"
         okText="确认"
         uploadLabel="头像"
+      />
+
+      {/* 头像裁剪弹窗（原地址原名称覆盖 OSS 保存） */}
+      <AvatarCropDialog
+        open={cropDialogOpen}
+        imageUrl={currentAvatarUrl || ''}
+        title={`裁剪头像 - ${character.name}`}
+        onClose={() => setCropDialogOpen(false)}
+        onConfirm={handleCropConfirm}
       />
 
       {/* 形象照真人资产选择弹窗（头像是真人时使用） */}

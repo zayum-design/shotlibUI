@@ -62,6 +62,8 @@ import { MinimaxH3IrService } from '@/shared/providers/comfyui/minimaxh3-ir.serv
 import type { IrImportRow } from '@/shared/providers/comfyui/minimaxh3-ir.service';
 import { PromptLoaderService } from '@/shared/ai/application/services/prompt-loader.service';
 import { StylePresetService } from '@/shared/application/services/style-preset.service';
+// 三模式提示词路由（2026-11-29）：预览链路与真实生成同源解析
+import { resolvePromptType } from '@/shared/ai/prompt-type.registry';
 
 /** uuid 字面量：片段 id / 项目 id 恒为 uuid，不是 uuid 的直接判为不属于当前会员，不必查库 */
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -414,8 +416,10 @@ export class EpisodesController {
           body.projectId,
           body.episodeNumber,
         );
+      // 三模式隔离（2026-11-29）：story→cinema / mood→atmosphere，缺省/未知仍为 drama（存量预览逐字不变）
+      const previewPromptType = resolvePromptType('drama/episode-generation', body.creationMode);
       let systemPrompt = this.textProcessingService.loadPromptTemplate(
-        'drama/episode-generation',
+        previewPromptType,
         {
           script: body.script,
           characters: charactersText,
@@ -433,7 +437,9 @@ export class EpisodesController {
           ),
           // 项目画幅（2026-11-06 画幅镜头合同）：与真实生成同源，
           // 否则预览里的分镜运镜与真实生成会不一致
+          // （2026-11-29 三模式隔离：creationMode 一并传入，TextProcessingService 据此按模式取画幅合同）
           aspectRatio: body.aspectRatio,
+          creationMode: body.creationMode,
           // 上集结尾状态 + 事件分桶（2026-11-07）：与真实生成同源，
           // 否则预览里「连续性锚点」「事件密度防火墙」两块规则整块消失
           previousEndingState,
@@ -737,7 +743,7 @@ export class EpisodesController {
         regenerationOptions,
       );
       // 深度思考引导仅对推理模型的流式调用附加（与 generate-stream 同机制）
-      const userText = `片段简介：\n${body.description}\n${this.aiModelService.buildEpisodeThinkingInstruction()}`;
+      const userText = `片段简介：\n${body.description}\n${this.aiModelService.buildEpisodeThinkingInstruction(body.creationMode)}`;
 
       const abortController = new AbortController();
       res.on('close', () => abortController.abort());
@@ -885,7 +891,7 @@ export class EpisodesController {
         },
       );
       // 深度思考引导仅对推理模型的流式调用附加
-      const userText = `剧本：\n${body.script}\n${this.aiModelService.buildEpisodeThinkingInstruction()}`;
+      const userText = `剧本：\n${body.script}\n${this.aiModelService.buildEpisodeThinkingInstruction(body.creationMode)}`;
 
       const abortController = new AbortController();
       res.on('close', () => abortController.abort());
@@ -1861,6 +1867,7 @@ export class EpisodesController {
         firstFrameUrl: it.firstFrameUrl,
         lastFrameUrl: it.lastFrameUrl,
         referenceImageUrls: it.referenceImageUrls,
+        referenceAudioUrls: it.referenceAudioUrls,
       })),
     );
     return { success: true, data: { results } };
@@ -1898,6 +1905,7 @@ export class EpisodesController {
         firstFrameUrl: body.firstFrameUrl,
         lastFrameUrl: body.lastFrameUrl,
         referenceImageUrls: body.referenceImageUrls,
+        referenceAudioUrls: body.referenceAudioUrls,
       });
       return { success: true, data: check };
     }
@@ -1910,6 +1918,7 @@ export class EpisodesController {
       firstFrameUrl: body.firstFrameUrl,
       lastFrameUrl: body.lastFrameUrl,
       referenceImageUrls: body.referenceImageUrls,
+      referenceAudioUrls: body.referenceAudioUrls,
       forceReprocess: body.reprocess === true,
     });
     return { success: true, data: { status } };

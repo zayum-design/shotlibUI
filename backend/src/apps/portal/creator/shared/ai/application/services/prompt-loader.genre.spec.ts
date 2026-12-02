@@ -119,14 +119,29 @@ describe('AIModelService 片段生成提示词注入题材指引', () => {
     expect(suspense).not.toContain('都市甜宠');
   });
 
-  it('创作模式与剧本类型同时注入时，两个块都在', () => {
+  it('story + 该模式题材库的 id → 电影叙事模板 + 电影题材指引（两个块都在，且不含付费短剧叠加层）', () => {
     const prompt = service.buildEpisodeGenerationPrompt('deepseek', {
       ...baseOptions,
       creationMode: 'story',
-      genre: 'urban-sweet',
+      genre: 'f-romance', // cinema/workflow/genres.json 里的「爱情」（三库 id 空间互不相交：付费短剧无前缀 / 电影 f- / 氛围 a-）
     } as any);
-    expect(prompt).toContain('创作模式叠加层');
-    expect(prompt).toContain(GENRE_BLOCK_TITLE);
+    expect(prompt).toContain('导演守则（电影叙事）');
+    expect(prompt).toContain('题材指引（类型专属的镜头落地）');
+    expect(prompt).toContain('观影期待'); // 电影题材指引的内容
+    expect(prompt).not.toContain('创作模式叠加层');
+    expect(prompt).not.toContain(GENRE_BLOCK_TITLE); // 付费短剧的题材块标题不得出现
+    expect(prompt).not.toContain('{{');
+  });
+
+  it('story + 付费短剧库的 id（存量项目）→ 题材块消失：不串库，也不回落付费短剧题材', () => {
+    const prompt = service.buildEpisodeGenerationPrompt('deepseek', {
+      ...baseOptions,
+      creationMode: 'story',
+      genre: 'urban-sweet', // 只存在于付费短剧题材库
+    } as any);
+    expect(prompt).toContain('导演守则（电影叙事）');
+    expect(prompt).not.toContain('题材指引（类型专属的镜头落地）');
+    expect(prompt).not.toContain('都市甜宠');
     expect(prompt).not.toContain('{{');
   });
 });
@@ -134,15 +149,41 @@ describe('AIModelService 片段生成提示词注入题材指引', () => {
 describe('AIModelService 剧本分解提示词注入创作模式 + 题材', () => {
   const baseOptions = { script: '测试剧本' };
 
-  it('带创作模式 + 题材 → 两个块都注入', () => {
+  it('drama + 题材 → 叠加层口径 + 题材指引块同时注入（付费短剧行为不变）', () => {
     const prompt = service.buildScriptParsingPrompt('deepseek', {
       ...baseOptions,
-      creationMode: 'story',
+      creationMode: 'drama',
       genre: 'urban-sweet',
     } as any);
     expect(prompt).toContain('本片创作模式（剧集结构口径');
     expect(prompt).toContain('本片剧本类型（题材口径');
     expect(prompt).toContain('都市甜宠');
+    expect(prompt).not.toContain('{{');
+  });
+
+  it('story + 电影题材库的 id → 氛围隔离后的电影叙事分解模板 + 题材块（各用各的库）', () => {
+    const prompt = service.buildScriptParsingPrompt('deepseek', {
+      ...baseOptions,
+      creationMode: 'story',
+      genre: 'f-romance',
+    } as any);
+    expect(prompt).toContain('本片创作模式：电影叙事（用于校准你产出的分集纲要）');
+    expect(prompt).toContain('本片题材指引（用户选择）');
+    expect(prompt).toContain('观影期待');
+    expect(prompt).not.toContain('本片创作模式（剧集结构口径'); // 付费短剧的叠加层块
+    expect(prompt).not.toContain('都市甜宠');
+    expect(prompt).not.toContain('{{');
+  });
+
+  it('story + 付费短剧库的 id → 题材块消失（不串库）', () => {
+    const prompt = service.buildScriptParsingPrompt('deepseek', {
+      ...baseOptions,
+      creationMode: 'story',
+      genre: 'urban-sweet',
+    } as any);
+    expect(prompt).toContain('本片创作模式：电影叙事（用于校准你产出的分集纲要）');
+    expect(prompt).not.toContain('本片题材指引（用户选择）');
+    expect(prompt).not.toContain('都市甜宠');
     expect(prompt).not.toContain('{{');
   });
 

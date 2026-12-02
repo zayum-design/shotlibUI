@@ -19,6 +19,8 @@ import { message } from '../../utils/message';
 import { useResolvedImageUrls } from '@/modules/create/drama/workflow/hooks/useWorkflowImageResolver';
 import { assetDropTarget, type DraggedProjectAsset } from '@/shared/utils/assetDragDrop';
 import { AssetDeleteButton } from './AssetDeleteButton';
+import { PromptAiRewriteButton } from '@/modules/create/drama/workflow/components/PromptAiRewrite';
+import { FuseStyleButton } from '@/modules/create/drama/workflow/components/FuseStyleButton';
 
 interface PropCardProps {
   prop: Prop;
@@ -245,7 +247,22 @@ export const PropCard: React.FC<PropCardProps> = ({ prop }) => {
 
       {/* 提示词编辑 */}
       <div className="mb-4">
-        <label className="text-xs text-text-muted mb-1 block">道具提示词</label>
+        <div className="flex items-center justify-between mb-1">
+          <label className="text-xs text-text-muted">道具提示词</label>
+          <PromptAiRewriteButton
+            label="道具提示词"
+            kind="prop"
+            value={prop.imagePrompt || ''}
+            asset={prop}
+            onApply={(next) => updateProp(prop.id, { imagePrompt: next })}
+          />
+          <FuseStyleButton
+            label="道具提示词"
+            assetType="prop"
+            prompt={prop.imagePrompt || ''}
+            onApply={(next) => updateProp(prop.id, { imagePrompt: next })}
+          />
+        </div>
         {isEditingPrompt ? (
           <Input.TextArea
             value={prop.imagePrompt}

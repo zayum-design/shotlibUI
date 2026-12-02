@@ -88,11 +88,11 @@ describe('EPISODE_GENERATION：结构优化', () => {
     expect(t).not.toContain('drama 模式按 ≥ 0.7 验算、story 模式按 ≥ 0.6 验算');
   });
 
-  it('三个模式叠加层的台词占比交叉引用与基座口径一致', () => {
+  it('付费短剧叠加层的台词占比交叉引用与基座口径一致（2026-11-29 起叠加层只剩 drama 一个）', () => {
+    // story/mood 已迁入 cinema/ atmosphere/ 独立提示词集，不再是「基座 + 叠加层」形态；
+    // 它们没有「台词占比」这种密度口径——隔离守卫见 prompt-mode-isolation.spec.ts
     for (const f of [
       'workflow/modes/episode/EPISODE_DRAMA.md',
-      'workflow/modes/episode/EPISODE_STORY.md',
-      'workflow/modes/episode/EPISODE_MOOD.md',
     ]) {
       const t = readSrc(f);
       expect(t).toContain('覆盖基座「台词占提示词 80% 默认值」');

@@ -91,6 +91,7 @@ export interface PreprocessH3IrBody {
   ratio?: string;
   firstFrameUrl?: string;
   referenceImageUrls?: string[];
+  referenceAudioUrls?: string[];
   /** 手动重新优化：跳过已有缓存，按当前完整参数强制重跑 */
   reprocess?: boolean;
   projectId?: string;

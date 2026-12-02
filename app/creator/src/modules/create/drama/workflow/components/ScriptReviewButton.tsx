@@ -39,14 +39,23 @@ export const ScriptReviewButton: React.FC<ScriptReviewButtonProps> = ({ disabled
     applyModifiedScript,
     completeMissingCharacters,
     applyCharacterRenames,
+    creationMode,
   } = useWorkflowStore();
 
   // 校验/修改剧本 dialog 状态
   const [reviewModalOpen, setReviewModalOpen] = useState(false);
   const [reviewMode, setReviewMode] = useState<'review' | 'modify' | 'audience-review'>('review');
   const [reviewRequirement, setReviewRequirement] = useState('');
-  // 观众审阅：目标受众群体
+  // 观众审阅：目标受众群体（2026-11-29 三模式隔离：打开弹窗时按创作模式预填默认三档，
+  // 与后端观众 agent 的构建口径一致——付费短剧看追看意愿 / 电影叙事看沉浸感 / 氛围影像看情绪包围）
   const [audiences, setAudiences] = useState<string[]>([]);
+  const normalizedCreationMode =
+    creationMode === 'story' || creationMode === 'mood' ? creationMode : 'drama';
+  const DEFAULT_AUDIENCES: Record<'drama' | 'story' | 'mood', string[]> = {
+    drama: ['泛大众短剧受众', '下沉市场中老年（银发族）', 'Z 世代学生党'],
+    story: ['都市职场女性', '小镇青年', 'Z 世代学生党'],
+    mood: ['都市职场女性', 'Z 世代学生党', '宝妈群体'],
+  };
   // 校验审阅报告展示
   const [reviewReport, setReviewReport] = useState<string | null>(null);
   // 当前展示的报告是否为观众审阅（弹窗标题区分）
@@ -65,6 +74,8 @@ export const ScriptReviewButton: React.FC<ScriptReviewButtonProps> = ({ disabled
     }
     setReviewMode('review');
     setReviewRequirement('');
+    // 观众审阅默认受众按创作模式预填（用户可在标签框里自由增删改）
+    setAudiences([...DEFAULT_AUDIENCES[normalizedCreationMode]]);
     setReviewModalOpen(true);
   };
 
@@ -218,7 +229,7 @@ export const ScriptReviewButton: React.FC<ScriptReviewButtonProps> = ({ disabled
           ) : reviewMode === 'audience-review' ? (
             <div className="space-y-2">
               <p className="text-sm text-text-muted">
-                选择本剧本的目标受众群体，将构建对应的观众 agent 以观众视角审阅剧本（追看意愿、爽点、弃剧风险），并汇总修改意见。
+                选择本剧本的目标受众群体，将构建对应的观众 agent 以观众视角审阅剧本（{normalizedCreationMode === 'drama' ? '追看意愿、爽点、弃剧风险' : normalizedCreationMode === 'story' ? '沉浸感、可信度、出戏点、余味' : '有没有被情绪包围、看不看得下去、余味'}），并汇总修改意见。
               </p>
               <Select
                 mode="tags"

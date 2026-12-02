@@ -11,6 +11,8 @@ import {
   readAnyCompliance,
 } from '../providers/compliance-factory';
 import { projectSyncApi } from '@/shared/services/projectSync.service';
+import { pickCharacterCompliancePortrait } from './compliancePortrait';
+import type { PortraitOverrides } from './portraitOverride';
 
 export interface EpisodeVideoComplianceResult {
   /** 当前模型是否需要合规检查（非合规模型直接放行） */
@@ -27,6 +29,10 @@ export function checkEpisodeVideoCompliance(params: {
   currentEpisodeNumber?: number;
   /** 批量生成统一模型时传入，覆盖 episode.model 参与合规判定 */
   modelOverride?: string;
+  /** 片段形象照覆盖（episode.portraitOverrides），选图口径与装配侧同源 */
+  portraitOverrides?: PortraitOverrides;
+  /** 未过滤的原始角色列表（override 解析需要，分集过滤会清空他集 URL） */
+  unfilteredCharacters?: Character[];
 }): EpisodeVideoComplianceResult {
   const {
     episode,
@@ -34,6 +40,9 @@ export function checkEpisodeVideoCompliance(params: {
     scenes,
     videoModels,
     modelOverride,
+    portraitOverrides,
+    unfilteredCharacters,
+    currentEpisodeNumber,
   } = params;
 
   const modelId = modelOverride || episode.model;
@@ -97,16 +106,21 @@ export function checkEpisodeVideoCompliance(params: {
   }
 
   // 实际用到的角色中是否有尚未完成合规入库的图片
-  // 注意：多视图/形象照已去除人脸，不再纳入合规检查，只检查头像
+  // 2026-11-27 合规口径升级：每角色只检查 1 张形象照（override→本集第一张→多视图托底，
+  // 与装配侧提交的图同源），取消原来的头像检查；无形象照/多视图的角色跳过不拦截
   const hasUncompliantVirtualChars = characters.some((c) => {
     // 真人资产库角色不需要重复入库
     if (c.avatarSource === 'asset') return false;
     const charUsed = usedCharacterIds.has(c.id) || usedCharacterNames.has(c.name);
     if (!charUsed) return false;
 
-    return (c.avatarImages || []).some(
-      (img) => img.imageUrl && !isImageCompliant(img),
-    );
+    const portraitImg = pickCharacterCompliancePortrait(c, {
+      portraitOverrides,
+      unfilteredCharacters,
+      currentEpisodeNumber,
+    });
+    if (!portraitImg) return false;
+    return !isImageCompliant(portraitImg);
   });
 
   // 衍生场景图（尾帧）已不作为参考图提交（视频1 的末帧即本片段首帧，重复引导已移除），

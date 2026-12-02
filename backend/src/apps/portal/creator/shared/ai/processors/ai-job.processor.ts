@@ -145,6 +145,8 @@ interface GenerateViewsJobData {
   aspectRatio?: string;
   /** 交付分辨率档位（业务语义 2k/4k）：异步队列载荷必须显式透传，否则出队重建 body 时丢失 */
   resolution?: string;
+  /** 角色设定图版式（avatar_expressions）：异步队列载荷必须显式透传，否则异步出图回落经典版式 */
+  sheetLayout?: string;
   memberId?: number;
   projectType?: string;
   projectId?: string;
@@ -167,6 +169,8 @@ interface GeneratePortraitJobData {
   styleSystemPrompt?: string;
   /** 交付分辨率档位（1k/2k/4k）：异步队列载荷必须显式透传，否则出队重建 body 时丢失 */
   resolution?: string;
+  /** 角色设定图版式（avatar_expressions）：异步队列载荷必须显式透传，否则异步出图回落经典版式 */
+  sheetLayout?: string;
   memberId?: number;
   projectType?: string;
   projectId?: string;
@@ -189,6 +193,10 @@ interface RegenerateViewJobData {
   aspectRatio?: string;
   /** 交付分辨率档位（业务语义 2k/4k） */
   resolution?: string;
+  /** 参考头像（设定图版式重新生成的左栏头像复现来源）：必须显式透传 */
+  referenceAvatarUrl?: string;
+  /** 角色设定图版式（avatar_expressions）：必须显式透传，否则异步出图回落经典版式 */
+  sheetLayout?: string;
   memberId?: number;
   projectType?: string;
   projectId?: string;
@@ -618,15 +626,22 @@ export class AiJobProcessor {
         styleGuide:
           this.stylePreset.resolveStyleGuide(agentType, subStyle, artStyle) ||
           undefined,
+        // 画风素材要求（5 份 md 正向）：注入解析提示词，大模型把画风写入返回的提示词字段
+        styleAssets: this.stylePreset.resolveStyleAssetTexts(artStyle),
         // 创作模式 + 剧本类型（队列透传），漏传=异步解析丢失剧集结构叠加层与题材指引块
         creationMode,
         genre,
       });
+      // 画风确定性兜底：缺画风要求（无原文且无渲染态锚词）的字段追加 md 原文 + 附带 styleNegatives
+      const withStyle = this.stylePreset.applyStyleAssetFallback(
+        result as Record<string, any>,
+        artStyle,
+      );
       const duration = Date.now() - startTime;
       this.logger.log(
         `[Job ${job.id}] parse-script completed in ${duration}ms`,
       );
-      return { success: true, data: result, duration };
+      return { success: true, data: withStyle, duration };
     } catch (error: any) {
       this.logger.error(
         `[Job ${job.id}] parse-script failed: ${error.message}`,
@@ -839,6 +854,7 @@ export class AiJobProcessor {
       imagePrompt,
       aspectRatio,
       resolution,
+      sheetLayout,
       memberId,
       projectId,
     } = job.data;
@@ -858,6 +874,7 @@ export class AiJobProcessor {
           imagePrompt,
           aspectRatio,
           resolution,
+          sheetLayout,
         },
         memberId,
         projectId,
@@ -888,6 +905,7 @@ export class AiJobProcessor {
       styleHint,
       styleSystemPrompt,
       resolution,
+      sheetLayout,
       memberId,
       projectId,
     } = job.data;
@@ -908,6 +926,7 @@ export class AiJobProcessor {
           styleHint,
           styleSystemPrompt,
           resolution,
+          sheetLayout,
         },
         memberId,
         projectId,
@@ -1002,6 +1021,8 @@ export class AiJobProcessor {
       imagePrompt,
       aspectRatio,
       resolution,
+      referenceAvatarUrl,
+      sheetLayout,
       memberId,
       projectId,
     } = job.data;
@@ -1023,6 +1044,8 @@ export class AiJobProcessor {
           imagePrompt,
           aspectRatio,
           resolution,
+          referenceAvatarUrl,
+          sheetLayout,
         },
         memberId,
         projectId,

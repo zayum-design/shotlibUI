@@ -202,12 +202,15 @@ describe('多视图 / 重生成全身照：队列载荷与出队重建 body 必�
         aspectRatio: '16:9',
         async: true,
         resolution: '4k',
+        // 角色设定图版式（2026-11-27）：载荷漏带 ⇒ 异步出图回落经典版式
+        sheetLayout: 'avatar_expressions',
       } as any,
       undefined,
     );
     expect(queue.add).toHaveBeenCalled();
     const [, payload] = queue.add.mock.calls.find((c: any[]) => c[0] === 'generate-views') || [];
     expect(payload?.resolution).toBe('4k');
+    expect(payload?.sheetLayout).toBe('avatar_expressions');
   });
 
   it('handleGenerateViews 出队重建 body 把 resolution 传给 service', async () => {
@@ -221,11 +224,13 @@ describe('多视图 / 重生成全身照：队列载荷与出队重建 body 必�
         characterId: 'char-1',
         model: 'img-model',
         resolution: '4k',
+        sheetLayout: 'avatar_expressions',
       },
     } as any);
     expect(charactersService.generateViews).toHaveBeenCalled();
     const [, body] = charactersService.generateViews.mock.calls[0];
     expect(body.resolution).toBe('4k');
+    expect(body.sheetLayout).toBe('avatar_expressions');
   });
 
   it('regenerateView 入队载荷含 resolution', async () => {
@@ -239,12 +244,17 @@ describe('多视图 / 重生成全身照：队列载荷与出队重建 body 必�
         aspectRatio: '16:9',
         async: true,
         resolution: '4k',
+        // 设定图版式 + 参考头像（2026-11-27）：载荷漏带 ⇒ 异步重生成丢左栏头像/回落经典版式
+        referenceAvatarUrl: 'https://x/a.png',
+        sheetLayout: 'avatar_expressions',
       } as any,
       undefined,
     );
     expect(queue.add).toHaveBeenCalled();
     const [, payload] = queue.add.mock.calls.find((c: any[]) => c[0] === 'regenerate-view') || [];
     expect(payload?.resolution).toBe('4k');
+    expect(payload?.referenceAvatarUrl).toBe('https://x/a.png');
+    expect(payload?.sheetLayout).toBe('avatar_expressions');
   });
 
   it('handleRegenerateView 出队重建 body 把 resolution 传给 service', async () => {
@@ -259,10 +269,58 @@ describe('多视图 / 重生成全身照：队列载荷与出队重建 body 必�
         index: '0',
         model: 'img-model',
         resolution: '4k',
+        referenceAvatarUrl: 'https://x/a.png',
+        sheetLayout: 'avatar_expressions',
       },
     } as any);
     expect(charactersService.regenerateView).toHaveBeenCalled();
     const [, , body] = charactersService.regenerateView.mock.calls[0];
     expect(body.resolution).toBe('4k');
+    expect(body.referenceAvatarUrl).toBe('https://x/a.png');
+    expect(body.sheetLayout).toBe('avatar_expressions');
+  });
+
+  it('generatePortrait 入队载荷含 resolution 与 sheetLayout', async () => {
+    const queue = makeQueue();
+    const { controller } = makeCharactersController(queue);
+    await controller.generatePortrait(
+      'char-1',
+      {
+        avatarUrl: 'https://x/a.png',
+        portraitPrompt: '形象照提示词',
+        model: 'img-model',
+        aspectRatio: '16:9',
+        async: true,
+        resolution: '4k',
+        sheetLayout: 'avatar_expressions',
+      } as any,
+      undefined,
+    );
+    expect(queue.add).toHaveBeenCalled();
+    const [, payload] = queue.add.mock.calls.find((c: any[]) => c[0] === 'generate-portrait') || [];
+    expect(payload?.resolution).toBe('4k');
+    expect(payload?.sheetLayout).toBe('avatar_expressions');
+  });
+
+  it('handleGeneratePortrait 出队重建 body 把 resolution/sheetLayout 传给 service', async () => {
+    const charactersService = {
+      generatePortrait: jest.fn().mockResolvedValue({ success: true, data: {} }),
+    };
+    const processor = makeProcessor(charactersService);
+    await processor.handleGeneratePortrait({
+      id: 'job-1',
+      data: {
+        characterId: 'char-1',
+        avatarUrl: 'https://x/a.png',
+        portraitPrompt: '形象照提示词',
+        model: 'img-model',
+        resolution: '4k',
+        sheetLayout: 'avatar_expressions',
+      },
+    } as any);
+    expect(charactersService.generatePortrait).toHaveBeenCalled();
+    const [, body] = charactersService.generatePortrait.mock.calls[0];
+    expect(body.resolution).toBe('4k');
+    expect(body.sheetLayout).toBe('avatar_expressions');
   });
 });

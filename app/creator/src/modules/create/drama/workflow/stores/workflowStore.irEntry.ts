@@ -143,6 +143,7 @@ export const irPrewarmSignature = (
     firstFrameUrl?: string;
     lastFrameUrl?: string;
     referenceImageUrls?: string[];
+    referenceAudioUrls?: string[];
   },
   irClass?: string,
 ): string => {
@@ -158,6 +159,8 @@ export const irPrewarmSignature = (
     body.firstFrameUrl || '',
     body.lastFrameUrl || '',
     (body.referenceImageUrls || []).map((u) => u || ''),
+    // 参考音频与参考图独立编号,变更多少都会影响 IR 产物(<Audio N> 定义/引用)
+    (body.referenceAudioUrls || []).map((u) => u || ''),
   ]);
 };
 

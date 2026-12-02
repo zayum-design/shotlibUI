@@ -19,7 +19,6 @@ export default function StepProps() {
     props: propList,
     era,
     artStylePromptHint,
-    artStyleSystemPrompts,
     imageModel,
     currentStep,
     setOption,
@@ -42,7 +41,7 @@ export default function StepProps() {
     // 画风素材子分类系统提示词（道具段：符合年代的产物）
     setPrompt(
       prop
-        ? buildPropFullPrompt(prop, artStylePromptHint, artStyleSystemPrompts?.prop || undefined)
+        ? buildPropFullPrompt(prop)
         : '',
     )
     setPhase(prop?.imageUrls?.length ? 'generated' : 'before')

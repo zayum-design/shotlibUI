@@ -45,6 +45,10 @@ interface CharacterFullBodySectionProps {
   onRegenerateFullBody: () => void;
   onFullbodyUpload: (e: React.ChangeEvent<HTMLInputElement>) => void;
   onFullBodyPreview: () => void;
+  /** 打开多视图生成历史弹窗 */
+  onOpenHistory?: () => void;
+  /** 是否有生成历史（无历史时按钮禁用） */
+  hasHistory?: boolean;
 }
 
 /**
@@ -63,6 +67,8 @@ export const CharacterFullBodySection: React.FC<CharacterFullBodySectionProps> =
   onRegenerateFullBody,
   onFullbodyUpload,
   onFullBodyPreview,
+  onOpenHistory,
+  hasHistory,
 }) => {
   const resolvedFullBodyUrl = useResolvedImageUrl(fullBodyImage?.assetId, fullBodyImage?.imageUrl);
   const hasFullBodyResolved = !!resolvedFullBodyUrl;
@@ -91,9 +97,10 @@ export const CharacterFullBodySection: React.FC<CharacterFullBodySectionProps> =
           </div>
         ) : hasFullBodyResolved ? (
           <>
+            {/* 合规角标：右上角「历史」标签存在时移到其左侧，避免重叠 */}
             {getIsCompliant(fullBodyImage) && (
               <Tooltip title="已通过合规检查">
-                <div className="absolute top-1 right-1 z-20 w-3 h-3 bg-cyan-500 text-white rounded-full flex items-center justify-center shadow-sm">
+                <div className={`absolute top-1 z-20 w-3 h-3 bg-cyan-500 text-white rounded-full flex items-center justify-center shadow-sm ${hasHistory ? 'right-9' : 'right-1'}`}>
                   <Check size={8} strokeWidth={4} />
                 </div>
               </Tooltip>
@@ -114,14 +121,27 @@ export const CharacterFullBodySection: React.FC<CharacterFullBodySectionProps> =
           </div>
         )}
 
-        {/* 悬浮重新生成按钮 */}
+        {/* 右上角历史入口（常显，含无图状态——清空后仍可从历史恢复）： */}
+        {hasHistory && onOpenHistory && (
+          <button
+            className="absolute top-1 right-1 z-30 px-1.5 py-0.5 bg-black/60 hover:bg-accent-primary text-white text-[10px] font-bold rounded shadow-sm transition-colors"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenHistory();
+            }}
+          >
+            历史
+          </button>
+        )}
+
+        {/* 悬浮重新生成按钮（hover 显示；原右上角让位给「历史」标签，移至左上角） */}
         {hasFullBodyResolved && !isGeneratingFullBody && (
           <button
             onClick={(e) => {
               e.stopPropagation();
               onRegenerateFullBody();
             }}
-            className="absolute top-1.5 right-1.5 w-7 h-7 rounded-full bg-black/50 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity z-10"
+            className="absolute top-1.5 left-1.5 w-7 h-7 rounded-full bg-black/50 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity z-10"
             title="重新生成"
           >
             <RefreshCw size={12} className="text-white" />

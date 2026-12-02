@@ -23,6 +23,7 @@ import { EpisodeFirstLastFrameSection } from './EpisodeFirstLastFrameSection';
 import { VideoFramePickerModal } from './VideoFramePickerModal';
 import { generateShotPrompt, renderVisualPrompt, filterCharacterPortraitsByEpisode } from '@/modules/create/drama/workflow/utils/workflowUtils';
 import { checkEpisodeVideoCompliance } from '@/modules/create/drama/workflow/utils/videoComplianceCheck';
+import { pickCharacterCompliancePortrait } from '@/modules/create/drama/workflow/utils/compliancePortrait';
 import { stripPromptToText } from '@/modules/create/drama/workflow/stores/workflowStore.episode.utils';
 import { generateEpisodeSynopsisApi } from '@/modules/create/drama/workflow/api/episodeApi';
 import { hasDerivativeFirstFrameRef, getPrevVisibleEpisode, isDerivativeVideoRefMode, isEpisodeVideoChainActive } from '@/modules/create/drama/workflow/stores/workflowStore.episode.video';
@@ -150,12 +151,18 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
       return;
     }
     setIsGeneratingSynopsis(true);
+    // 2026-11-29 三模式提示词隔离：简介模板按创作模式渲染（电影叙事不添台词 / 氛围影像只写可见可听）。
+    // 只在 story/mood 时带 creationMode 字段——付费短剧不带（后端缺省即 drama），
+    // 这样即便前端连着尚未重启的旧后端，付费短剧的「生成简介」也不会因多出字段被 400 拒掉
+    const mode = useWorkflowStore.getState().creationMode;
+    const synopsisCreationMode = mode === 'story' || mode === 'mood' ? mode : undefined;
     try {
       const response = await generateEpisodeSynopsisApi({
         model: synopsisModel,
         idea,
         scenes: synopsisSceneOptions,
         characters: synopsisCharacterOptions,
+        creationMode: synopsisCreationMode,
       });
       if (!response.success || !response.data?.synopsis) {
         throw new Error(response.message || '生成片段简介失败');
@@ -515,6 +522,9 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
         scenes: freshScenes,
         videoModels,
         currentEpisodeNumber: currentEpisodeNumber ?? 1,
+        // 形象照覆盖：选图口径与装配侧同源（审的图 = 提交的图）
+        portraitOverrides: freshEpisode.portraitOverrides,
+        unfilteredCharacters: characters,
       });
       // 仅当当前视频模型需要合规（厂商注册表判定，读厂商 model.json 的 requires_compliance）时
       // 才弹合规审查对话框；comfyUI 等自托管模型（requires_compliance=false）跳过对话框直接生成
@@ -619,9 +629,15 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
       }
     } else {
       for (const char of updatedCharacters) {
-        // 合规 dialog 只审头像（形象照/多视图已去除人脸、不送审），passThrough 仅并入头像，
-        // 形象照/多视图保持原始 URL 提交
-        for (const img of (char.avatarImages || [])) {
+        // 合规 dialog 每角色只审 1 张形象照（2026-11-27 单张口径，取消头像送审）；
+        // passThrough 并入三类图中「已有合规结果」的项（含历史已入库头像的存量利用），
+        // 未入库的图保持原始 URL 提交
+        const allImages = [
+          ...(char.avatarImages || []),
+          ...(char.multiViewImages || []),
+          ...(char.fullBodyImages || []),
+        ];
+        for (const img of allImages) {
           // 从缓存读取合规状态，取厂商合规 assetId
           const imgData = img.assetId ? projectSyncApi.getCachedImageData(img.assetId) : undefined;
           const compliance = imgData ? readAnyCompliance(imgData) : undefined;
@@ -1572,6 +1588,15 @@ export const EpisodeCard: React.FC<EpisodeCardProps> = ({ episode }) => {
               multiViewImages: char.multiViewImages,
               fullBodyImages: char.fullBodyImages,
             }))
+      }
+      // 单张形象照选图（2026-11-27 合规口径升级，取消头像送审）：
+      // 与参考装配同源（override→本集第一张→多视图托底），审的图 = 提交的图
+      pickCharacterPortrait={(char) =>
+        pickCharacterCompliancePortrait(char, {
+          portraitOverrides: episode.portraitOverrides,
+          unfilteredCharacters: characters,
+          currentEpisodeNumber: currentEpisodeNumber ?? 1,
+        })
       }
       scenes={
         episode.videoGenerationMode === 'first_last_frame'

@@ -118,7 +118,11 @@ export function createFrameSlice(set: SetFn, get: GetFn) {
         episode,
         get().imageModel,
       );
-	  const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
+	  // 首尾帧=视频链路参考帧：globalPrompt（时代事实）+ 视频画风描述（仅视频链路提交）
+	  const filteredGlobalPrompt =
+	    [era?.globalPrompt, get().artStyleVideoPrompt || undefined]
+	      .filter(Boolean)
+	      .join('，') || undefined;
 
 	  // 图生图模型必须有参考图（否则厂商侧按纯文生图处理，参考图被静默丢弃）
 	  if (!checkFrameReferenceReady(
@@ -334,7 +338,11 @@ export function createFrameSlice(set: SetFn, get: GetFn) {
         episode,
         get().imageModel,
       );
-	  const filteredGlobalPrompt = withStyleGlobalPrompt(era?.globalPrompt, [get().subStyleHint, get().artStylePromptHint]);
+	  // 首尾帧=视频链路参考帧：globalPrompt（时代事实）+ 视频画风描述（仅视频链路提交）
+	  const filteredGlobalPrompt =
+	    [era?.globalPrompt, get().artStyleVideoPrompt || undefined]
+	      .filter(Boolean)
+	      .join('，') || undefined;
 
 	  // 图生图模型必须有参考图（否则厂商侧按纯文生图处理，参考图被静默丢弃）
 	  if (!checkFrameReferenceReady(

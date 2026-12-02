@@ -1,11 +1,17 @@
 import {
   Controller,
   Post,
+  Get,
   UseInterceptors,
   UploadedFile,
   Body,
+  Query,
+  Res,
+  NotFoundException,
+  BadRequestException,
 } from '@nestjs/common';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import type { Response } from 'express';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { diskStorage, memoryStorage } from 'multer';
 import { extname } from 'path';
@@ -109,6 +115,87 @@ export class UploadController {
             : undefined,
       },
     );
+    return {
+      success: true,
+      data: result,
+    };
+  }
+
+  @Get('upload/read-image')
+  @ApiOperation({
+    summary: '按原地址同源读取图片（图片裁剪弹窗用）',
+    description:
+      '把本站存储（uploads/{uid}/ 路径）下的图片对象经后端同源返回，' +
+      '规避 OSS 公网地址跨域导致前端 canvas 导出被污染。归属校验与覆盖上传同口径。',
+  })
+  @ApiResponse({ status: 200, description: '图片二进制内容' })
+  async readImage(
+    @Query('url') originalUrl: string,
+    @CurrentUser('id') uid: number,
+    @Res() res: Response,
+  ) {
+    try {
+      const { buffer, contentType } = await this.uploadService.readAtUrl(
+        originalUrl,
+        uid,
+      );
+      res.setHeader('Content-Type', contentType);
+      // 禁缓存：覆盖上传后同一 URL 内容会变化，读图必须永远拿到最新内容
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(buffer);
+    } catch (e: any) {
+      // 归属/路径/扩展名校验失败是客户端错误（400 带具体原因），
+      // 只有对象读取失败才 404；不把校验错误吞成 404 掩盖真实原因
+      if (e instanceof BadRequestException) throw e;
+      throw new NotFoundException(e?.message || '图片不存在或读取失败');
+    }
+  }
+
+  @Post('upload/overwrite')
+  @ApiOperation({
+    summary: '按原地址原名称覆盖上传（图片裁剪保存）',
+    description:
+      '把裁剪后的图片覆盖写回原存储对象（OSS/本地同 key 覆盖），URL 与文件名保持不变。' +
+      '安全约束：仅允许覆盖当前登录用户 uploads/{uid}/ 路径下的对象，扩展名白名单校验。',
+  })
+  @UseInterceptors(
+    FileInterceptor('file', {
+      // 与 upload 端点同口径：OSS 模式走内存 buffer，本地模式落临时盘
+      storage:
+        process.env.UPLOAD_MODE === 'oss'
+          ? memoryStorage()
+          : diskStorage({
+              destination: './uploads/temp',
+              filename: (_req, file, cb) => {
+                const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
+                cb(null, `${uniqueSuffix}${extname(file.originalname)}`);
+              },
+            }),
+      limits: { fileSize: 50 * 1024 * 1024 }, // 50MB
+      fileFilter: (_req, file, cb) => {
+        const allowedMimes = [
+          'image/jpeg',
+          'image/png',
+          'image/gif',
+          'image/webp',
+        ];
+        if (allowedMimes.includes(file.mimetype)) {
+          cb(null, true);
+        } else {
+          cb(new Error(`不支持的文件类型: ${file.mimetype}`), false);
+        }
+      },
+    }),
+  )
+  async overwriteFile(
+    @UploadedFile() file: Express.Multer.File,
+    @Body('url') originalUrl: string,
+    @CurrentUser('id') uid: number,
+  ) {
+    if (!file) {
+      return { success: false, message: '请选择文件' };
+    }
+    const result = await this.uploadService.overwriteAtUrl(file, originalUrl, uid);
     return {
       success: true,
       data: result,

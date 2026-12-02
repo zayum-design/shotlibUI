@@ -48,7 +48,8 @@ non_diegetic_music: ...
 输出六段,段名与顺序固定(subject_definitions / summary / retention_analysis /
 detailed_description / overall_soundscape / non_diegetic_music),完整格式要求见附带
 Rewrite Format Guide。可见可复用内容用 `<Subject N>` 定义;参考标签
-`<Picture N>`/`<Video N>`/`<Audio N>` 的编号必须沿用任务参数中给出的编号,全程一致。
+`<Picture N>`/`<Video N>`/`<Audio N>` 的编号必须沿用任务参数中给出的编号,全程一致
+(本项目 skill 改写路径不提供视频参考,`<Video N>` 规则见硬性规则 6)。
 
 ## 硬性规则
 
@@ -77,6 +78,9 @@ Rewrite Format Guide。可见可复用内容用 `<Subject N>` 定义;参考标�
      flapping in the wind"),不得整体丢弃;
    - 情绪与氛围一律由环境音效与人声承载,不得用配乐描述代替环境音。
 6. 禁止剧情摘要式写法、禁止出现未定义/未解析的参考标签、禁止与目标时长不符的时间线。
+   本项目 skill 改写路径**不提供视频参考**:原始提示词中的 `[视频N]` 必须原样保留
+   (下游视频生成链路按该编号注入视频参考),改写结果中**严禁输出 `<Video N>` 标签**;
+   参考清单里也不会列出 `<Video N>` 编号。
 7. 必须保留用户原始提示词中的全部语义:人物、动作、情绪、对白、关键道具、画风、
    **音色(声音特征:音高/音色质感/语速/语气/口音)**,只做结构化扩写与增强,
    不得删减或改变剧情走向;用户提示词中已有的画风描述

@@ -8,6 +8,10 @@ import { resolveFrameImageModel, filterFrameImageModels } from '@/modules/create
 import { stripPromptToText } from '@/modules/create/drama/workflow/stores/workflowStore.episode.utils';
 import { useResolvedImageUrl } from '@/modules/create/drama/workflow/hooks/useWorkflowImageResolver';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
+import {
+  PromptAiRewriteButton,
+  buildEpisodeRewriteContext,
+} from '@/modules/create/drama/workflow/components/PromptAiRewrite';
 
 interface ImageModel {
   id: string;
@@ -57,6 +61,7 @@ export const EpisodeFirstLastFrameSection: React.FC<EpisodeFirstLastFrameSection
   sanitizeHtml,
 }) => {
   const currentEpisodeNumber = useWorkflowStore((state) => state.currentEpisodeNumber);
+  const updateEpisode = useWorkflowStore((state) => state.updateEpisode);
   // 道具清单：渲染首尾帧提示词里的【道具:名】标记用（2026-11-13）
   const workflowProps = useWorkflowStore((state) => state.props);
   // 全局图片模型：首尾帧模型未单独设置时的兜底（与 store 提交路径同一口径）
@@ -124,6 +129,13 @@ export const EpisodeFirstLastFrameSection: React.FC<EpisodeFirstLastFrameSection
             >
               编辑
             </Button>
+            <PromptAiRewriteButton
+              label="首帧提示词"
+              kind="firstFrame"
+              value={episode.firstFramePrompt || ''}
+              buildContext={() => buildEpisodeRewriteContext('firstFrame', episode)}
+              onApply={(next) => updateEpisode(episode.id, { firstFramePrompt: next })}
+            />
           </div>
         </div>
 
@@ -223,6 +235,13 @@ export const EpisodeFirstLastFrameSection: React.FC<EpisodeFirstLastFrameSection
             >
               编辑
             </Button>
+            <PromptAiRewriteButton
+              label="尾帧提示词"
+              kind="lastFrame"
+              value={episode.lastFramePrompt || ''}
+              buildContext={() => buildEpisodeRewriteContext('lastFrame', episode)}
+              onApply={(next) => updateEpisode(episode.id, { lastFramePrompt: next })}
+            />
           </div>
         </div>
 
@@ -304,6 +323,13 @@ export const EpisodeFirstLastFrameSection: React.FC<EpisodeFirstLastFrameSection
           >
             编辑
           </Button>
+          <PromptAiRewriteButton
+            label="首尾帧视频提示词"
+            kind="firstLastFrameVideo"
+            value={stripPromptToText(episode.firstLastFrameVideoPrompt || '')}
+            buildContext={() => buildEpisodeRewriteContext('firstLastFrameVideo', episode)}
+            onApply={(next) => updateEpisode(episode.id, { firstLastFrameVideoPrompt: next })}
+          />
         </div>
         <div
           onClick={openFirstLastFramePromptModal}

@@ -16,6 +16,7 @@ import { saveProjectData } from '../stores/workflowStore.sync.save';
 import { TEXT_MODELS } from '@/shared/types/index';
 import { useAgentTypes } from '../hooks/useAgentTypes';
 import { useGenres } from '../hooks/useGenres';
+import { getCreationModeName } from '../utils/creationModes';
 import { isAncientChinaContext } from '../utils/musicStyleGuard';
 import {
   musicDownloadUrl,
@@ -43,13 +44,6 @@ interface MusicPromptDialogProps {
   open: boolean;
   onClose: () => void;
 }
-
-/** 创作模式 id → 展示名（与 ScriptInput 的模式选择保持同一口径） */
-const CREATION_MODE_NAMES: Record<string, string> = {
-  drama: '付费短剧',
-  story: '故事短片',
-  mood: '氛围情绪短片',
-};
 
 /** 单条配乐的生成状态 */
 interface TypeState {
@@ -185,7 +179,8 @@ export const MusicPromptDialog: React.FC<MusicPromptDialogProps> = ({
   const textModels = useWorkflowStore((s) => s.textModels);
 
   const { agentTypes } = useAgentTypes();
-  const { genres } = useGenres();
+  // 2026-11-29 三模式题材库隔离：题材名按当前创作模式的题材库解析
+  const { genres } = useGenres(creationMode);
 
   /** 配乐类型目录（后端下发，前端不硬编码） */
   const [types, setTypes] = useState<MusicPromptType[]>([]);
@@ -359,7 +354,7 @@ export const MusicPromptDialog: React.FC<MusicPromptDialogProps> = ({
     const art = agent?.artStyles?.find((a) => a.id === artStyle);
     const genreItem = genres.find((g) => g.id === genre);
     return {
-      creationMode: CREATION_MODE_NAMES[creationMode] || creationMode || '未选择',
+      creationMode: getCreationModeName(creationMode),
       genre: genreItem?.name || genre || '未选择',
       agentType: agent?.name || agentType || '未选择',
       subStyle: sub?.name || subStyle || '未选择',

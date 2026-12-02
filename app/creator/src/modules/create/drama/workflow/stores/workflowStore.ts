@@ -14,7 +14,7 @@
  */
 import { create } from 'zustand';
 import { TEXT_MODELS, IMAGE_MODELS, VIDEO_MODELS } from '@/shared/types/index';
-import type { Character, Episode, Scene, Prop, Era, RelationshipNetwork, ModelConfig, AudioAsset, MusicPromptProjectState, MusicPromptItemRecord } from '@/shared/types/index';
+import type { Character, CharacterImage, Episode, Scene, Prop, Era, RelationshipNetwork, ModelConfig, AudioAsset, MusicPromptProjectState, MusicPromptItemRecord } from '@/shared/types/index';
 import { setApiPreviewEnabled, getApiPreviewEnabled } from '@/shared/stores/apiPreviewStore';
 import { persistWorkflowState } from './workflowStore.sync';
 import { isForeignMusicPrompts, resolveMusicPromptsWrite } from './workflowStore.ownership';
@@ -99,6 +99,10 @@ export interface WorkflowState {
   agentType: string;  // 智能体类型（小说类型）
   artStyle: string;   // 画风选择
   artStylePromptHint: string; // 画风的提示词
+  /** 视频画风描述（video.md 正向；仅生成视频时提交；项目级可编辑） */
+  artStyleVideoPrompt: string;
+  /** 创作者是否手动编辑过视频画风描述（编辑后 refresh 不覆盖） */
+  artStyleVideoPromptEdited: boolean;
   /**
    * 画风按**素材子分类**派生的系统提示词（4 组互不干扰的独立提示词）。
    *
@@ -115,21 +119,20 @@ export interface WorkflowState {
    * 数据源：后端 GET /api/creator/script/art-style-hints（派生逻辑单源在后端）。
    * 未就绪/拉取失败时为空对象 ⇒ 各链路退化为旧行为（不传该段，提示词逐字节不变）。
    */
-  artStyleSystemPrompts: Record<string, string>;
   /**
-   * 图片交付分辨率档位（业务语义 2k/4k）
+   * 图片交付分辨率档位（业务语义 1k/2k/4k）
    *
    * 统一口径：批量生成与**下面的单张生成**都用这一个值——
    * 用户在批量按钮前选定档位后，单张重新生成也按同档位出图。
    * 厂商侧按各自 model.json 的能力声明决定实际尺寸（支持 4K 的出 4K，
    * 不支持的自动降级到自身最高档）。
    */
-  imageResolutionTier: '2k' | '4k';
+  imageResolutionTier: '1k' | '2k' | '4k';
   subStyle: string;   // 子风格选择（step1，电影风格下的二级分类 id）
   subStyleHint: string; // 子风格的提示词（promptHint，供视频/首末帧后缀与片段分解透传）
   skills: string[];       // 技能选择
   genre: string;          // 剧本类型（对应后端 genres 预设）
-  creationMode: string;   // 创作模式：drama(付费短剧，默认) / story(故事短片) / mood(氛围情绪短片)，项目级
+  creationMode: string;   // 创作模式：drama(付费短剧，默认) / story(电影叙事) / mood(氛围影像)，项目级；三模式系统提示词完全隔离
 
   // 角色相关
   characters: Character[];
@@ -291,9 +294,12 @@ export interface WorkflowState {
    *
    * 失败或未选画风时写入空对象 ⇒ 各链路退化为旧行为（不传该段，提示词逐字节不变）。
    */
-  refreshArtStyleSystemPrompts: () => Promise<void>;
-  /** 设置图片交付分辨率档位（2k/4k）：批量与单张生成统一遵循 */
-  setImageResolutionTier: (tier: '2k' | '4k') => void;
+  /** 视频画风描述加载（art-styles/<id>/video.md 正向；仅视频生成提交，项目级可编辑） */
+  refreshArtStyleVideoPrompt: () => Promise<void>;
+  /** 编辑视频画风描述（三层可编辑架构第③层；传空串=恢复默认后重拉） */
+  setArtStyleVideoPrompt: (text: string) => void;
+  /** 设置图片交付分辨率档位（1k/2k/4k）：批量与单张生成统一遵循 */
+  setImageResolutionTier: (tier: '1k' | '2k' | '4k') => void;
   setSubStyle: (subStyle: string, promptHint?: string) => void;
   setSkills: (skills: string[]) => void;
   setGenre: (genre: string) => void;
@@ -351,9 +357,19 @@ export interface WorkflowState {
   generateAgeVariantAvatar: (characterId: string, targetAge: number, model?: string) => Promise<{ imageUrl: string; assetId?: string } | null>;
   generateCharacterViews: (characterId: string, avatarIndex?: number, model?: string) => Promise<void>;
   regenerateFullBody: (characterId: string, index: number, isMultiView?: boolean) => Promise<void>;
-  generatePortrait: (characterId: string, portraitPrompt: string, model?: string, name?: string, overwriteAssetId?: string) => Promise<{ imageUrl: string; assetId?: string } | null>;
-  addPortraitImages: (characterId: string, images: { imageUrl: string; prompt?: string; name?: string }[]) => void;
+  generatePortrait: (characterId: string, portraitPrompt: string, model?: string, name?: string, overwriteAssetId?: string) => Promise<{ imageUrl: string; assetId?: string; sheetAssetId?: string } | null>;
+  addPortraitImages: (characterId: string, images: { imageUrl: string; assetId?: string; prompt?: string; name?: string; episodeNumber?: number; sheetAssetId?: string }[]) => void;
   removePortraitImage: (characterId: string, index: number) => void;
+  /**
+   * 从生成历史恢复图片为当前使用（头像/多视图/形象照）。
+   * avatar 支持 clearDerived：同步清空多视图与形象照（与新头像不匹配时）。
+   */
+  restoreCharacterHistoryImage: (
+    characterId: string,
+    kind: 'avatar' | 'views' | 'portrait',
+    img: CharacterImage,
+    opts?: { clearDerived?: boolean },
+  ) => void;
   removeCharacter: (id: string) => void;
   /** 复制角色：只复制文字字段（不带图片/音频），名称自动加序号（丽丽→丽丽-1→丽丽-2）；返回新 id，源不存在返回 null */
   duplicateCharacter: (id: string) => string | null;
@@ -364,6 +380,23 @@ export interface WorkflowState {
   duplicateScene: (id: string) => string | null;
   regenerateSceneImage: (sceneId: string, index: number) => Promise<void>;
   generateSceneImages: (sceneId: string, model?: string, selectedViews?: number[]) => Promise<void>;
+  /**
+   * 生成单个视角场景图的**预览**（两段式第一步）：只生成并返回结果，不写回场景槽位，
+   * 由 SceneViewDialog 展示，用户确认后调 applySceneViewImage 写回。
+   * viewIndex=0（正面）走文生图口径无参考图；viewIndex>0 参照正面图（图生图口径）。
+   */
+  generateSceneViewPreview: (
+    sceneId: string,
+    viewIndex: number,
+    model?: string,
+    promptOverride?: string,
+  ) => Promise<{ imageUrl: string; assetId: string } | null>;
+  /** 确认写回：把预览/上传的图落到指定视角槽位（记录视角槽位 + 同步片段代表图 + 持久化） */
+  applySceneViewImage: (
+    sceneId: string,
+    viewIndex: number,
+    image: { imageUrl: string; assetId?: string },
+  ) => void;
   updateProp: (id: string, updates: Partial<Prop>) => void;
   addProp: (prop: Prop) => void;
   removeProp: (id: string) => void;
@@ -432,8 +465,8 @@ export interface WorkflowState {
   batchGenerateEpisodeFrames: (episodeId: string, model?: string) => Promise<void>;
   batchGenerateAvatars: (model?: string, options?: { force?: boolean; clearDerived?: boolean }) => Promise<void>;
   batchGeneratePortraits: (model?: string, force?: boolean) => Promise<void>;
-  batchGenerateScenes: (model?: string, selectedViews?: number[]) => Promise<void>;
-  batchGenerateProps: (model?: string) => Promise<void>;
+  batchGenerateScenes: (model?: string, selectedViews?: number[], options?: { force?: boolean }) => Promise<void>;
+  batchGenerateProps: (model?: string, options?: { force?: boolean }) => Promise<void>;
   setCurrentStep: (step: number) => void;
   loadModels: () => Promise<void>;
   /** 清空 store 数据（项目切换/退出时调用，只清除分集级和显示字段，保留项目级配置） */
@@ -471,7 +504,7 @@ export interface WorkflowState {
  */
 function stripSubjectFromEpisodes(
   episodes: Episode[] | undefined,
-  kind: 'scene' | 'prop',
+  kind: 'char' | 'scene' | 'prop',
   targetId: string,
 ): Episode[] | null {
   if (!Array.isArray(episodes) || episodes.length === 0 || !targetId) return null;
@@ -531,8 +564,9 @@ export const useWorkflowStore = create<WorkflowState>()(
     agentType: 'realism', // 默认写实主义
     artStyle: '', // 画风，默认空，会在第1步自动设置
     artStylePromptHint: '', // 画风的提示词
-    artStyleSystemPrompts: {}, // 画风素材子分类系统提示词（未拉取时为空 ⇒ 各链路退化旧行为）
-    imageResolutionTier: '4k', // 图片交付分辨率档位（默认 4K）
+    artStyleVideoPrompt: '', // 视频画风描述（video.md 正向；仅生成视频时提交）
+    artStyleVideoPromptEdited: false,
+    imageResolutionTier: '1k', // 图片交付分辨率档位（默认 1K，出图最快最省）
     subStyle: '', // 子风格，默认空，会在第1步自动设置
     subStyleHint: '', // 子风格的提示词
     skills: ['character', 'scene', 'dialogue', 'plot'], // 默认技能
@@ -602,7 +636,9 @@ export const useWorkflowStore = create<WorkflowState>()(
 
     setAgentType: (agentType) => set({ agentType }),
 
-    setArtStyle: (artStyle, promptHint) => set({ artStyle, artStylePromptHint: promptHint || '' }),
+    // 换画风时清编辑标记：否则 refreshArtStyleVideoPrompt 被 edited 阻止，视频画风停留旧画风内容
+    setArtStyle: (artStyle, promptHint) =>
+      set({ artStyle, artStylePromptHint: promptHint || '', artStyleVideoPromptEdited: false }),
 
     /**
      * 拉取画风素材子分类系统提示词（4 组互不干扰的独立提示词）。
@@ -614,30 +650,29 @@ export const useWorkflowStore = create<WorkflowState>()(
      *
      * 失败/未选画风 ⇒ 写入空对象，各链路退化为旧行为（不传该段）。
      */
-    refreshArtStyleSystemPrompts: async () => {
-      const { agentType, artStyle } = get();
-      if (!agentType || !artStyle) {
-        set({ artStyleSystemPrompts: {} });
+    refreshArtStyleVideoPrompt: async () => {
+      const { artStyle, artStyleVideoPromptEdited } = get();
+      if (!artStyle) {
+        set({ artStyleVideoPrompt: '' });
         return;
       }
+      // 创作者已手动编辑过 ⇒ 不覆盖（三层可编辑架构：项目级字段归创作者所有）
+      if (artStyleVideoPromptEdited) return;
       try {
-        // 动态引入：scriptApi 依赖 workflowStore，静态引入会形成循环依赖
-        const { getArtStyleHintsApi } = await import('../api/scriptApi');
-        const res = await getArtStyleHintsApi(agentType, artStyle);
-        const hints = (res?.success && res.data) || {};
-        set({ artStyleSystemPrompts: hints });
+        const { fetchArtStylePromptsApi } = await import('../api/scriptApi');
+        const res = await fetchArtStylePromptsApi(artStyle);
+        const positive = (res?.success && res.data?.assets?.video?.positive) || '';
+        set({ artStyleVideoPrompt: positive });
         console.log(
-          `[WorkflowStore] 画风素材子分类系统提示词已更新: agentType=${agentType} artStyle=${artStyle} → ` +
-            Object.entries(hints)
-              .map(([k, v]) => `${k}=${(v as string).length}字`)
-              .join(' '),
+          `[WorkflowStore] 视频画风描述已加载: artStyle=${artStyle} → ${positive.length}字`,
         );
       } catch (e) {
-        console.warn('[WorkflowStore] 画风素材子分类系统提示词拉取失败，退化为旧行为:', e);
-        set({ artStyleSystemPrompts: {} });
+        console.warn('[WorkflowStore] 视频画风描述拉取失败:', e);
       }
     },
-    setImageResolutionTier: (tier: '2k' | '4k') => set({ imageResolutionTier: tier }),
+    setArtStyleVideoPrompt: (text: string) =>
+      set({ artStyleVideoPrompt: text, artStyleVideoPromptEdited: true }),
+    setImageResolutionTier: (tier: '1k' | '2k' | '4k') => set({ imageResolutionTier: tier }),
     setSubStyle: (subStyle, promptHint) => set({ subStyle, subStyleHint: promptHint || '' }),
 
     setSkills: (skills) => set({ skills }),
@@ -748,6 +783,19 @@ export const useWorkflowStore = create<WorkflowState>()(
         activeCharacterIds: state.activeCharacterIds.filter((cid) => cid !== id),
       }));
 
+      // 主体清单里的该角色条目一并清掉（否则清单面板留下无参考图的幽灵条目）
+      const nextEpisodes = stripSubjectFromEpisodes(get().episodes, 'char', id);
+      if (nextEpisodes) set({ episodes: nextEpisodes });
+
+      // 本地缓存落盘：否则刷新页面后角色会从缓存复活（删除等于没做）
+      persistAssetsToLocal(get());
+
+      // ⚠️ 必须更新保存守卫的基准快照：守卫按「角色数骤降 ≥N% 判定为数据被清空」
+      //   （workflowSaveGuard.validateSave → BLOCKED）而**阻止整次保存**。
+      //   用户主动删角色就是合法的下降，不更新基准 ⇒ 删除永远存不进服务端
+      //   （刷新后角色复活）。与 removeScene/removeProp 同口径。
+      saveGuard.recordSnapshot(get());
+
       // 同步删除后端资产行
       const projectId = get().currentProjectId;
       if (projectId && projectId !== 'default') {
@@ -755,6 +803,7 @@ export const useWorkflowStore = create<WorkflowState>()(
           console.error(`[workflowStore] 删除角色资产失败: ${id}`, e);
         });
       }
+      console.log(`[workflowStore] 已删除角色: ${id}`);
     },
 
     updateScene: (id, updates) => {

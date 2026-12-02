@@ -13,6 +13,7 @@ import { shouldPreview, triggerPreview, persistWorkflowState, saveToServer, noti
 import type { WorkflowState } from './workflowStore';
 import { message } from '../../../../../shared/utils/message';
 import { saveGuard } from '../utils/workflowSaveGuard';
+import { buildFirstEpisodeUserPrompt, buildSequelUserPrompt } from '../utils/continuationPrompt';
 import { useLoadingStore } from '@/shared/stores/useLoadingStore';
 
 /**
@@ -381,35 +382,22 @@ generateScript: async (subStyle?: string, artStyle?: string, regenerateSummary?:
       ? `\n\n【本集故事梗概】\n${summary.trim()}\n请严格依据以上本集故事梗概生成剧本正文，梗概中的关键情节点必须在剧本中一一对应呈现。`
       : '';
 
-    actualTopic = `【重要：本集是续集，不是第一集】你必须基于上一集故事梗概继续创作下一集，绝对禁止重新创作独立的第一集或从头开始的故事。
-
-请根据以下主题创作下一集剧本，要求与上一集剧情紧密衔接、逻辑连贯地发展。
-
-【故事主题/方向】
-${topic}${currentSummarySection}
-
-【故事背景设定】
-${eraText}
-${prevSummarySection}${prevPlotSection}${prevAssetsSection}${prevCharactersSection}
-
-创作要求：
-1. 本集是上一集的直接延续，剧情必须自然衔接、连贯发展；上一集逐片段概述中的关键事件、人物状态变化、伏笔都必须视为已发生的事实，禁止与之矛盾
-2. **开头接续（最高优先级）**：本集第一个片段节拍必须从上一集**最后一个片段概述所描述的结尾画面**自然接续——同一场景时人物的位置、姿势、手中道具、情绪落点必须与上集结尾完全一致；若换场或时间跳跃，必须用一句过渡描述交代（如"次日清晨""半小时后"），禁止无过渡跳变
-3. 保持已有角色的性格设定和关系一致性；上一集出现的形象照、场景和道具在本集中出现时，**必须原样使用【上一集已有资产】清单中的名称**（含角色名前缀，一字不差）；角色在本集需要新造型时，按形象照命名规则以「角色名-时间场景装」新建，不得改写清单中已有的名称。**唯一例外**：角色因剧情时间跨度长大/变老（见第 8 条）时，带年龄段的旧形象照名不再适用，必须按新年龄段新建形象照
-4. 可以根据主题方向引入新角色或新场景来推动剧情
-5. 延续上一集的悬念或冲突，并适当展开新的情节线
-6. 剧本格式与上一集保持一致
-7. 故事背景设定（时代、地点、社会环境、文化特征等）必须与上一集完全一致
-8. **角色年龄随剧情时间同步增长（时间跨度铁律，高于资产复用规则）**：若【故事主题/方向】中明确了时间跨度（如「13年后」「十年后」「三个月后」），【上一集角色清单】中所有角色的年龄必须按该跨度同步增长，并在「人物关系」的角色年龄与「剧本正文」中按新年龄写作——**禁止仍按上一集年龄写作**。正文开头必须写时间过渡描述与可见的时间锚点（季节/光线/人物状态变化），长大的角色必须写出可见的成长变化（身高、体型、面容、着装气质）；跨年龄分桶时（童年≤12 / 少年13-17 / 青年18-35 / 中年36-59 / 晚年≥60）形象照应体现新年龄段，禁止让已成年的角色顶着童年形象出镜`;
+    // 2026-11-29 三模式提示词完全隔离：续集的衔接要求（导语 + 创作要求）按创作模式分流——
+    // 付费短剧文案与改造前逐字一致；电影叙事 / 氛围影像各有口径。见 utils/continuationPrompt.ts
+    actualTopic = buildSequelUserPrompt({
+      topic,
+      eraText,
+      currentSummarySection,
+      prevSummarySection,
+      prevPlotSection,
+      prevAssetsSection,
+      prevCharactersSection,
+      creationMode: get().creationMode,
+    });
   } else if (!shouldRegenerateSummary && summary.trim()) {
     // 第1集基于当前故事梗概重新生成剧本
-    actualTopic = `【故事梗概】
-${summary.trim()}
-
-【创作主题/方向】
-${topic}
-
-请基于以上故事梗概和主题创作第1集短剧剧本。故事梗概是对本集核心剧情的概述，剧本应完整呈现梗概中的关键情节点，并按输出格式创作。`;
+    // 2026-11-29 三模式提示词完全隔离：首集导语按创作模式分流（付费短剧文案逐字不变）
+    actualTopic = buildFirstEpisodeUserPrompt({ summary, topic, creationMode: get().creationMode });
   }
 
   const doGenerate = async () => {

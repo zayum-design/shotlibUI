@@ -283,6 +283,10 @@ export class AliyunVideoAdapter extends BaseAdapter {
     const isHappyHorse = variantSupports?.modelFamily === 'happyhorse';
     const isHappyHorseI2V = isHappyHorse && supportsFirstFrame;
     const isHappyHorseR2V = isHappyHorse && supportsReferenceImage;
+    // wan3.0 全能参考（All-in-One）：有 media 输入时仍需写入 media 数组（自动路由任务类型）
+    const supportsMultimodal = variantSupports?.multimodal === true;
+    // wan3.0 音频参考格式：音频作为独立 media 项（type=reference_audio），而非 reference_voice 绑定字段
+    const audioAsMedia = variantSupports?.audio_as_media === true;
 
     // 构建 input
     const requestInput: Record<string, any> = {};
@@ -358,7 +362,12 @@ export class AliyunVideoAdapter extends BaseAdapter {
       }
     }
     if (input.referenceAudioUrls?.length) {
-      if (supportsReferenceVoice) {
+      if (audioAsMedia) {
+        // wan3.0 全模态参考：音频作为独立 media 项（reference_audio，官方上限 5 段）
+        for (const url of input.referenceAudioUrls.slice(0, 5)) {
+          media.push({ type: 'reference_audio', url });
+        }
+      } else if (supportsReferenceVoice) {
         // 通过 reference_voice 绑定到对应 media 项上
         // 若 referenceAudioMap 未提供或匹配失败，将第一个音频作为 fallback 绑定到首个 reference_image/reference_video
         const unboundAudioUrls = input.referenceAudioUrls.filter(
@@ -399,7 +408,7 @@ export class AliyunVideoAdapter extends BaseAdapter {
       media.push(...truncated);
     }
 
-    if (media.length > 0 && !supportsTextToVideo) {
+    if (media.length > 0 && (!supportsTextToVideo || supportsMultimodal)) {
       requestInput.media = media;
     }
 
@@ -414,8 +423,8 @@ export class AliyunVideoAdapter extends BaseAdapter {
       );
     }
 
-    // 音频URL（t2v）
-    if (supportsTextToVideo && input.referenceAudioUrls?.length) {
+    // 音频URL（t2v）：wan3.0（audio_as_media）官方无 audio_url 参数，音频已作为 reference_audio media 项传入
+    if (supportsTextToVideo && !audioAsMedia && input.referenceAudioUrls?.length) {
       requestInput.audio_url = input.referenceAudioUrls[0];
     }
 
@@ -425,11 +434,22 @@ export class AliyunVideoAdapter extends BaseAdapter {
 
     // resolution / size
     // 阿里云要求 resolution 为大写 '720P' / '1080P'，前端视频统一传小写 '720p'，需归一化
+    // 支持档位从 variant.supports.supported_resolutions 读取（如 wan3.0 含 480P），
+    // 未声明时保持原默认 ['720P','1080P']，旧模型行为不变
+    const supportedResolutions: string[] = Array.isArray(
+      variantSupports?.supported_resolutions,
+    )
+      ? (variantSupports.supported_resolutions as string[]).map((r) =>
+          String(r).toUpperCase(),
+        )
+      : ['720P', '1080P'];
     const rawResolution = (params.resolution || '720P') as string;
     const normalizedResolution = rawResolution.toUpperCase();
-    requestParams.resolution = ['720P', '1080P'].includes(normalizedResolution)
+    requestParams.resolution = supportedResolutions.includes(
+      normalizedResolution,
+    )
       ? normalizedResolution
-      : '720P';
+      : supportedResolutions[0];
 
     if (params.ratio) {
       requestParams.ratio = params.ratio;
@@ -442,6 +462,11 @@ export class AliyunVideoAdapter extends BaseAdapter {
     }
     requestParams.watermark =
       params.watermark !== undefined ? Boolean(params.watermark) : false;
+
+    // wan3.0 有声视频开关（官方 audio 参数默认 true：原生输出台词/BGM/音效）
+    if (variantSupports?.audio_switch && params.generateAudio !== undefined) {
+      requestParams.audio = Boolean(params.generateAudio);
+    }
 
     if (params.seed !== undefined) requestParams.seed = params.seed;
 

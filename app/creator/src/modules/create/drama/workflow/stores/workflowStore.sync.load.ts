@@ -161,6 +161,12 @@ export async function hydrateCharacterImages(projectId: string, characters: any[
     for (const img of char.fullBodyImages || []) {
       if (img?.assetId) assetIds.add(img.assetId);
     }
+    // 生成历史条目同样按 assetId 还原显示 URL
+    for (const key of ['avatarHistory', 'viewsHistory', 'portraitHistory'] as const) {
+      for (const img of char[key] || []) {
+        if (img?.assetId) assetIds.add(img.assetId);
+      }
+    }
   }
 
   if (assetIds.size === 0) return characters;
@@ -188,6 +194,9 @@ export async function hydrateCharacterImages(projectId: string, characters: any[
         avatarImages: (char.avatarImages || []).map(fillUrl),
         multiViewImages: (char.multiViewImages || []).map(fillUrl),
         fullBodyImages: (char.fullBodyImages || []).map(fillUrl),
+        avatarHistory: (char.avatarHistory || []).map(fillUrl),
+        viewsHistory: (char.viewsHistory || []).map(fillUrl),
+        portraitHistory: (char.portraitHistory || []).map(fillUrl),
       };
     });
   } catch (e) {

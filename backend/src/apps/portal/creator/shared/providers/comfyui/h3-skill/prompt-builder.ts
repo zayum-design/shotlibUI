@@ -18,7 +18,7 @@ export type H3SkillMode = 'T2V' | 'FL2V' | 'REF2V';
  * 角色音色保留护栏(本项目补充规则,非官方原文)。
  *
  * 官方 REF2V 指南把 `<Subject N>` 定义为「可复用的可见内容」,音色只在其余位置有槽位
- * (① `<Audio N>` 音频参考 —— H3 r2v 无音频输入口;② detailed_description 里说话人首次出现)。
+ * (① `<Audio N>` 音频参考 —— 仅片段挂了独立参考音频时可用;② detailed_description 里说话人首次出现)。
  * 实测(skill 后端 292 条真实改写):音色在 subject_definitions 里只有 170 条保留(58%),
  * 其余被降级挪进说话镜头;该片段没有台词的角色,音色在最终提示词里彻底消失。
  * 该护栏把音色钉回「身份定义」层,仅作用于 **skill 改写路径**(direct 路径有自己的语义护栏)。
@@ -95,6 +95,18 @@ export function buildH3SkillSystemPrompt(
  * 口径不对称,导致 REF2V(生产主力模式,r2v 参考生视频)的音频段**缺失也不会被拦**。
  * 官方 REF2V 指南明确要求六段(含音频两段),此处补齐。
  */
+/**
+ * skill 改写输出里的视频引用归一(本项目口径:skill 改写路径不提供视频参考)。
+ *
+ * 模型若把输入里的 `[视频N]` 幻觉改写成官方 `<Video N>`,归一回 `[视频N]` ——
+ * 既避开质量门「输出含 <Video N> 幻觉引用(未附视频)」的确定性失败重试
+ * (2 次×最长 5 分钟,即用户感知的「IR优化时间特别长」),又保留视频编号供
+ * 下游 ComfyUI 适配器在提交时转成 `<Video N>` 注入 ref_videos。
+ */
+export function normalizeSkillVideoTags(text: string): string {
+  return (text || '').replace(/<Video\s*(\d+)>/g, '[视频$1]');
+}
+
 export function validateH3SkillOutput(mode: H3SkillMode, text: string): string | null {
   const t = (text || '').trim();
   if (!t) return '改写结果为空';

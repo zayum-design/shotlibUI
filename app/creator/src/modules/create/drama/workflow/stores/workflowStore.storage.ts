@@ -23,7 +23,7 @@ import type { WorkflowState } from './workflowStore';
  * 3. loadWorkflowFromCache 从项目级 key 中读取 characters/scenes（隐含约定）
  */
 export const PROJECT_DATA_FIELDS = [
-  'agentType', 'artStyle', 'artStylePromptHint', 'subStyle', 'subStyleHint', 'skills', 'genre', 'creationMode',
+  'agentType', 'artStyle', 'artStylePromptHint', 'artStyleVideoPrompt', 'artStyleVideoPromptEdited', 'subStyle', 'subStyleHint', 'skills', 'genre', 'creationMode',
   'textModel', 'imageModel', 'videoModel', 'episodeMaxDuration', 'audioAssets', 'musicPrompts',
   'sceneModel', 'eraModel', 'voiceModel',
   'era', 'relationshipNetwork',

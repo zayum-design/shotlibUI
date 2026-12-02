@@ -10,12 +10,14 @@
  *   - workflowUtils.ts filterCharacterPortraitsByEpisode (L893-926)
  *
  * 裁剪原则:
- *   - 合规链路(Seedance 厂商 asset:// 替换)整体裁剪:pilot 只用公网 URL,
- *     replaceUrlWithAssetId 恒为恒等函数(原样返回)。
+ *   - 合规链路的 asset:// 替换在提交层完成(pilot/video/compliance.ts 自动送审后替换),
+ *     本装配层保持公网 URL、replaceUrlWithAssetId 恒为恒等函数(原样返回)。
  *   - 依赖 workflowStore get() 的全局状态(currentEpisodeNumber / props /
  *     episodeMaxDuration / styleHints)全部改为显式参数传入。
  *   - 厂商 formatter(仅 volcengine 注册)改为可选注入参数,缺省走 creator 同款
  *     「参考锁定块 + 内联 [图N]」兜底路径。
+ *   - 2026-11-27 单张参考口径:角色不再单独提交头像,面部/装束/发型统一由
+ *     单张形象照(或多视图托底)承担(与 workflow 设定图模式对齐)。
  *
  * 纯函数、无副作用(仅 console 日志),可单测。
  */
@@ -64,7 +66,7 @@ export interface UniversalReferenceParams {
   /** 可选:厂商视频提示词 formatter(仅 volcengine 在 creator 注册;pilot 默认不注入) */
   getFormatter?: (provider: string) => VideoPromptFormatter | undefined;
   /**
-   * 创作模式(项目级):决定 episode 级对白容量上限(付费短剧 60 / 故事短片 50)。
+   * 创作模式(项目级):episode 级对白容量上限按模式取(2026-11-29 三模式统一为物理上限 60)。
    * 缺省按基座默认(60)判定。
    */
   creationMode?: string;
@@ -174,57 +176,18 @@ export function withVideoPromptSuffix(prompt: string): string {
   return clean ? `${clean}，${VIDEO_PROMPT_SUFFIX}` : VIDEO_PROMPT_SUFFIX;
 }
 
-// ========== 画风信号词与锚定句(与后端 detectRenderKind 同源) ==========
-// 来源:workflowStore.episode.utils.ts:81-150
-const ANIME_3D_CEL_STYLE_SIGNALS = [
-  '三渲二', 'cel-shading', 'cel-shaded', 'Cel-Shading', 'cel shading', 'Cel Shading',
-];
 
-const ANIME_3D_STYLE_SIGNALS = [
-  '3d动漫', '3D动漫', '3d动画', '3D动画', '3d动', '3D动',
-  '皮克斯', 'pixar', 'Pixar', '梦工厂', 'dreamworks', 'Dreamworks', 'DreamWorks',
-  '迪士尼3d', '迪士尼3D', '照明娱乐', 'illumination', 'Illumination',
-  '原神', '星穹铁道', '二次元3d', '二次元3D', '国漫3d', '国漫3D',
-  '三渲二', '卡通渲染', 'cel-shading', 'cel shading', 'Cel-Shading',
-  '3dcg', '3dCG', '3D CG', '3d cg',
-];
 
-const ANIME_STYLE_SIGNALS = [
-  '动漫', '动画', '漫画', 'anime', 'Anime', 'ANIME',
-  '新海诚', '吉卜力', '宫崎骏', '京阿尼', '京都动画', '扳机社', 'TRIGGER',
-  'MAPPA', '飞碟社', 'Ufotable', '赛璐', 'Q版', '卡通', '二次元', '韩漫',
-  'webtoon', 'Webtoon', 'WEBTOON', '2d动', '2D动',
-  '骨头社', 'BONES', 'bones', 'MADHOUSE', 'madhouse',
-  'SHAFT', 'shaft', '今敏', '汤浅政明', '汤浅',
-  '大友克洋', '阿基拉', 'AKIRA', 'akira', '庵野秀明', '福音战士',
-];
 
-const PAINTING_STYLE_SIGNALS = [
-  '水彩', '油画', '水墨', '浮世绘', '插画', '绘本', '印象派', '蜡笔',
-  '马赛克', '拜占庭', '文艺复兴', '达芬奇', '米开朗基罗',
-  '达利', '马格利特', '丙烯', '版画',
-  '手绘',
-];
 
-const ANIME_VIDEO_ANCHOR =
-  '画面为2D动漫赛璐璐平涂上色，清晰线条描边，人物与场景严格保持参考图的动漫画风，非3D渲染，非真人实拍质感';
 
-const ANIME_3D_VIDEO_ANCHOR =
-  '画面为3D渲染动画电影质感，三维角色造型圆润饱满，卡通渲染材质细腻，人物与场景严格保持参考图的3D动漫画风，非真人实拍，非写实仿真人';
 
-// 三渲二锚定句(2026-11-14):通用 3D 句锚「3D渲染动画电影质感」(皮克斯级全 3D CG),
-// 会把块面明暗的三渲二稀释成全 3D;本句锚「3D模型基底 + 块面明暗 + 干净轮廓线」。
-const ANIME_3D_CEL_VIDEO_ANCHOR =
-  '画面为3D卡通渲染（三渲二）质感，3D模型基底加块面明暗，干净轮廓线，柔和体积阴影，人物与场景严格保持参考图的3D动漫画风，非真人实拍，非写实仿真人，非2D平面插画';
 
-const PAINTING_VIDEO_ANCHOR =
-  '画面为手绘绘画艺术质感，保留笔触与颜料肌理的手绘质感，人物与场景严格保持参考图的绘画画风，非真人实拍，非照片写实质感';
 
 /**
- * 为视频/首末帧提示词追加 step1 选择的视觉风格提示词(子风格 hint + 画风 hint)。
- * 四态互斥检测顺序:3D 动漫 → 2D 动漫 → 手绘绘画 → 写实(无锚,仅拼 hint)。
- * 幂等:hint 已包含在 prompt 中即跳过;全部 hint 为空时原样返回。
- * 来源:workflowStore.episode.utils.ts:152-190
+ * 为视频/首末帧提示词追加视频画风描述(2026-11-27 架构第③层)。
+ * 幂等:已包含在 prompt 中即跳过;全部为空时原样返回。
+ * 来源:workflowStore.episode.utils.ts（同源改造）
  */
 export function withVisualStyleSuffix(
   prompt: string,
@@ -238,19 +201,9 @@ export function withVisualStyleSuffix(
   const missing = parts.filter((p) => !prompt.includes(p));
   if (missing.length === 0) return prompt;
   const joined = missing.join('，');
-  const anchor = ANIME_3D_CEL_STYLE_SIGNALS.some((s) => joined.includes(s))
-    ? ANIME_3D_CEL_VIDEO_ANCHOR
-    : ANIME_3D_STYLE_SIGNALS.some((s) => joined.includes(s))
-      ? ANIME_3D_VIDEO_ANCHOR
-      : ANIME_STYLE_SIGNALS.some((s) => joined.includes(s))
-        ? ANIME_VIDEO_ANCHOR
-        : PAINTING_STYLE_SIGNALS.some((s) => joined.includes(s))
-          ? PAINTING_VIDEO_ANCHOR
-          : '';
-  const styleText =
-    anchor && !prompt.includes(anchor)
-      ? `${joined}，${anchor}`
-      : joined;
+  // 2026-11-27 架构：hints 即「视频画风描述」（video.md 正向），渲染态锚词已内置，
+  // 运行时四态判定与锚定句选择退役——hints 原样追加即可。
+  const styleText = joined;
   return `${prompt}，${styleText}`;
 }
 
@@ -745,7 +698,8 @@ export function buildActingPrefix(characters?: any[], _episode?: any): string {
  *      H3 context_ir 模型走 derivativeFirstFrames 后置字段,其他厂商旧契约尾帧置顶图1)
  *   2. 分镜首帧(shot.useReferenceAsFirstFrame && shot.referenceImageUrl)
  *   3. 分镜附件图(!<ref>)
- *   4. 角色(头像 avatarImages[0] + 形象照 fullBodyImages[0] 回退多视图 + @<portrait> 标签)
+ *   4. 角色(单张形象照 fullBodyImages[0] 回退多视图 + @<portrait> 标签;
+ *      2026-11-27 单张口径,不再提交头像 avatarImages)
  *   5. 场景 imageUrls[0](非衍生) + videoPrompt 兜底扫描
  *   6. 衍生上一视频 referenceVideos[0]
  *   7. 参考音频(referenceAudios + url→url Map)
@@ -793,8 +747,8 @@ export function buildUniversalReference(
   const charIdToAudioNum = new Map<string, number>();
   const charIdToPortraitCostumeUrl = new Map<string, string>();
   const charIdToPortraitImageNum = new Map<string, number>();
-  // 角色→本片使用形象照的年龄变体(如 70):把面部参考图切换到同年龄头像变体
-  const charIdToAgeVariant = new Map<string, number>();
+  // 角色 addCharImages 已处理标记(单张口径下不再以头像收集为防重锚点)
+  const charIdToCharDone = new Set<string>();
   const sceneIdToImageNum = new Map<string, number>();
   const referenceAudios: string[] = [];
   const referenceAudioMap: Record<string, string> = {};
@@ -855,28 +809,13 @@ export function buildUniversalReference(
   const resolveCharImageUrl = (_char: any, url: string): string => url;
   const resolveSceneImageUrl = (_scene: Scene, url: string): string => url;
 
-  // 从形象照名称提取年龄变体标记(如「张远-70岁病中照」→ 70)
-  const extractAgeVariant = (name?: string): number | undefined => {
-    const m = name?.match(/(\d+)\s*岁/);
-    return m ? parseInt(m[1], 10) : undefined;
-  };
-
   const addCharImages = (charId: string) => {
-    if (charIdToFaceImageNum.has(charId)) return;
+    if (charIdToCharDone.has(charId)) return;
     const char = characters.find((c) => c.id === charId);
     if (!char) return;
-    // 年龄匹配:本片若使用年龄变体形象照(名称含"N岁"),面部参考图必须切换到
-    // 同年龄的头像变体;否则用主头像(avatarImages[0])
-    const allAvatars = char.avatarImages || [];
-    let faceImage = allAvatars[0]?.imageUrl || '';
-    const ageVariant = charIdToAgeVariant.get(charId);
-    if (ageVariant !== undefined) {
-      const variantAvatar = allAvatars.find((a) => a.ageVariant === ageVariant && a.imageUrl);
-      if (variantAvatar?.imageUrl) faceImage = variantAvatar.imageUrl;
-    }
-    const faceImageUrl = resolveCharImageUrl(char, faceImage);
-    if (faceImageUrl) { const imgNum = addImageUrl(faceImageUrl); charIdToFaceImageNum.set(charId, imgNum); }
-
+    charIdToCharDone.add(charId);
+    // 2026-11-27 单张参考口径(与 workflow 设定图模式对齐):不再单独提交头像,
+    // 面部/装束参考统一由单张形象照(或多视图托底)承担,合规送审口径同步单张化。
     // 装束参照(形象照优先,多视图兜底)——与 prompt 是否标注 @<portrait> 无关,
     // 每个片段的出场角色都必须带装束参照,否则只有首片段有形象照、后续片段服装漂移
     const portraits = (char.fullBodyImages || []).filter((img) => !!img.imageUrl);
@@ -886,9 +825,6 @@ export function buildUniversalReference(
       const imgNum = addImageUrl(defaultPortraitUrl);
       charIdToPortraitCostumeUrl.set(charId, defaultPortraitUrl);
       charIdToPortraitImageNum.set(charId, imgNum);
-      // 默认形象照同样可能是年龄变体,记录供头像匹配
-      const ageVariant = extractAgeVariant(portraits[0].name);
-      if (ageVariant !== undefined) charIdToAgeVariant.set(charId, ageVariant);
     } else if (portraits.length === 0 && !hasExplicitPortrait) {
       // 多视图托底作装束参照:优先 right/back 单视图;无 viewType 的复合三视图 sheet
       // 同样是合法装束参照(旧判断只认 right/back,复合 sheet 永远落空,装束参照静默缺失)
@@ -1010,14 +946,6 @@ export function buildUniversalReference(
           charIdToPortraitCostumeUrl.set(charId, finalPortraitUrl);
           const imgNum = addImageUrl(finalPortraitUrl);
           charIdToPortraitImageNum.set(charId, imgNum);
-          // 记录本片使用的形象照年龄变体(供 addCharImages 切换同年龄头像参考);
-          // 多视图托底无年龄语义,跳过
-          if (!isMultiViewTag) {
-            const portraitName = char?.fullBodyImages?.[portraitIdx]?.name
-              || unfilteredCharacters?.find((c) => c.id === charId)?.fullBodyImages?.[portraitIdx]?.name;
-            const ageVariant = extractAgeVariant(portraitName);
-            if (ageVariant !== undefined) charIdToAgeVariant.set(charId, ageVariant);
-          }
         }
       }
     });
@@ -1033,7 +961,7 @@ export function buildUniversalReference(
       }
       const sortedChars = [...characters].sort((a, b) => b.name.length - a.name.length);
       for (const char of sortedChars) {
-        if (charIdToFaceImageNum.has(char.id) || charIdToCostumeImageNum.has(char.id)) continue;
+        if (charIdToCharDone.has(char.id)) continue;
         const escapedName = char.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         if (new RegExp(`@${escapedName}(?![^<]*>)`, 'g').test(shot.prompt)) { addCharImages(char.id); }
       }
@@ -1190,7 +1118,7 @@ export function buildUniversalReference(
       .replace(/[@#]<scene>([^<]*)<img[^>]*><\/scene>/g, (_match: any, name: string) => { const scene = scenes.find((s) => s.name === name.trim()); const imgNum = scene ? sceneIdToImageNum.get(scene.id) : undefined; return imgNum ? `[图${imgNum}]${name.trim()}` : name.trim(); })
       .replace(/[@#]<scene>([^<]*)<\/scene>/g, (_match: any, name: string) => { const scene = scenes.find((s) => s.name === name.trim()); const imgNum = scene ? sceneIdToImageNum.get(scene.id) : undefined; return imgNum ? `[图${imgNum}]${name.trim()}` : name.trim(); });
 
-    const charEntries = characters.filter((c) => charIdToFaceImageNum.has(c.id) || charIdToCostumeImageNum.has(c.id)).map((c) => ({ charId: c.id, name: c.name })).sort((a, b) => b.name.length - a.name.length);
+    const charEntries = characters.filter((c) => charIdToCharDone.has(c.id)).map((c) => ({ charId: c.id, name: c.name })).sort((a, b) => b.name.length - a.name.length);
     for (const entry of charEntries) { processedPrompt = processedPrompt.replace(new RegExp(`@${entry.name}(?:（([^）]*)）)?`, 'g'), (_match: any, parenContent: string) => buildCharRef(entry.charId, entry.name, parenContent)); }
     const sceneEntries = scenes.filter((s) => sceneIdToImageNum.has(s.id)).map((s) => ({ name: s.name, imgNum: sceneIdToImageNum.get(s.id)! })).sort((a, b) => b.name.length - a.name.length);
     for (const entry of sceneEntries) { processedPrompt = processedPrompt.replace(new RegExp(`[@#]${entry.name}`, 'g'), `[图${entry.imgNum}]${entry.name}`); }
@@ -1322,8 +1250,14 @@ export function buildUniversalReference(
     if (genderLabel) line += `（${genderLabel}）`;
     line += '：';
     const parts: string[] = [];
-    if (faceNum) parts.push(`专属面部五官长相全程锁定完美复刻 [图${faceNum}]，绝对不能改动`);
+    if (faceNum) {
+      // 旧头像路径(单张口径下 charIdToFaceImageNum 恒空,保留以兼容注入 formatter 的形态)
+      parts.push(`专属面部五官长相全程锁定完美复刻 [图${faceNum}]，绝对不能改动`);
+    }
     if (portraitNum) {
+      // 2026-11-27 单张参考口径:面部/装束/发型三句全部指向同一张形象照
+      // (与 workflow 设定图前置提示词形态一致,不再单独提交头像)
+      parts.push(`专属面部五官长相全程锁定完美复刻 [图${portraitNum}]，绝对不能改动`);
       parts.push(`穿衣穿搭造型、装束样式严格遵守 [图${portraitNum}]`);
       parts.push(`角色发型完全参考 [图${portraitNum}]，全程保持一致不得改动`);
     }

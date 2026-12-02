@@ -17,8 +17,13 @@ import {
   normalizeAndCheckH3Audio,
 } from './h3-output-quality';
 import {
+  H3_MAX_REF_AUDIOS,
+  normalizeAudioReferenceTags,
+} from './h3-audio-refs';
+import {
   buildH3SkillSystemPrompt,
   validateH3SkillOutput,
+  normalizeSkillVideoTags,
   VOICE_TIMBRE_OVERLAY_FILE,
   H3SkillMode,
 } from './h3-skill/prompt-builder';
@@ -140,6 +145,11 @@ export interface MinimaxH3IrRawInput {
   firstFrameUrl?: string;
   lastFrameUrl?: string;
   referenceImageUrls?: string[];
+  /**
+   * 独立参考音频(r2v 的 ref_audios):IR 只把 URL 作为缓存签名维度,
+   * 音频本体不进文本 IR 模型;提示词里的 [音频N] 由 assemble 转成 <Audio N>。
+   */
+  referenceAudioUrls?: string[];
   /** fl2v 首帧兜底(对应 adapter 的 input.imageUrl) */
   imageUrl?: string;
   /** 手动重新优化:跳过缓存/旧任务续查强制重跑;仍保留同片段 inflight 单飞 */
@@ -153,7 +163,9 @@ export interface MinimaxH3IrInputs {
   duration: number;
   imageUrls: string[];
   imageRoles: string[];
-  /** 参考媒体签名:换首/尾帧/参考图同样视为失效(与 prompt 修改同等语义) */
+  /** 独立参考音频 URL(仅 r2v;用于缓存签名与 skill 参考清单) */
+  audioUrls: string[];
+  /** 参考媒体签名:换首/尾帧/参考图/参考音频同样视为失效(与 prompt 修改同等语义) */
   imagesSig: string;
 }
 
@@ -511,16 +523,32 @@ export function assembleMinimaxH3IrInputs(opts: {
   firstFrameUrl?: string;
   lastFrameUrl?: string;
   referenceImageUrls?: string[];
+  referenceAudioUrls?: string[];
   imageUrl?: string;
 }): MinimaxH3IrInputs {
   // 1) prompt 由调用方先经 appendVideoPromptDirectives(反AI后缀,指纹防重幂等)处理;
   //    本纯函数只做确定性转换,便于单测与双端复用。
   let prompt = (opts.prompt || '').trim();
   // 2) 标签转换(与适配器一致;<Video N>/<Picture N> 幂等;[图N] 与 [图片N] 都是生产形态)
+  //    独立参考音频只走 r2v(adapter 也只在 r2v 模板注入 ref_audios),上限与官方节点一致。
+  const audioUrls = opts.isR2v
+    ? (opts.referenceAudioUrls || []).filter(Boolean).slice(0, H3_MAX_REF_AUDIOS)
+    : [];
   if (opts.isR2v) {
-    prompt = prompt
-      .replace(/\[视频(\d+)\]/g, '<Video $1>')
-      .replace(/\[图片?(\d+)\]/g, '<Picture $1>');
+    // skill 后端改写模型只处理文本、不提供视频参考(视频由 ComfyUI 适配器在 IR
+    // 返回后按 <Video N> 注入 ref_videos)。若在 IR 输入里把 [视频N] 转成 <Video N>,
+    // skill 会按官方 REF2V 指南保留该引用,而质量门 h3-output-quality 无条件拒收
+    // <Video N>(「输出含 <Video N> 幻觉引用(未附视频)」) → 确定性失败重试2次白跑
+    // (每次最长5分钟,即用户感知的「IR优化时间特别长」)。
+    // 保留 [视频N] 原样:下游适配器提交时仍会转成 <Video N>,视频参考不丢。
+    // official/openh3 后端仍需视频引用寻址,保持原转换口径(非目标路径零改动)。
+    if (resolveIrBackend() !== 'skill') {
+      prompt = prompt.replace(/\[视频(\d+)\]/g, '<Video $1>');
+    }
+    prompt = prompt.replace(/\[图片?(\d+)\]/g, '<Picture $1>');
+    // [音频N] → <Audio N>,并按实际挂载数剔除越界引用——否则 IR 改写会凭空保留
+    // 一个没有音频槽位的 <Audio N>,出片时模型点名不到素材。
+    prompt = normalizeAudioReferenceTags(prompt, audioUrls.map((_, i) => i));
   }
   // 3) ratio 决策:fl2v/r2v 恒 adaptive 不传;t2v 非法值回退 16:9
   const ratioParam = (opts.ratio || '').trim();
@@ -566,10 +594,15 @@ export function assembleMinimaxH3IrInputs(opts: {
       `${resolveIrBackendProfile()}\n` +
       imageUrls
         .map((url, i) => `${url}${imageRoles[i] || ''}`)
-        .join('\n'),
+        .join('\n') +
+      // 参考音频只在真的挂了音频时入签:无音频的存量片段签名逐字节不变,
+      // 既有的 IR 缓存行不会因为本次升级整体失效(零回归)。
+      (audioUrls.length > 0
+        ? `\n${audioUrls.map((url) => `audio:${url}`).join('\n')}`
+        : ''),
     )
     .digest('hex');
-  return { prompt, ratio, duration, imageUrls, imageRoles, imagesSig };
+  return { prompt, ratio, duration, imageUrls, imageRoles, audioUrls, imagesSig };
 }
 
 /**
@@ -1049,7 +1082,7 @@ export class MinimaxH3IrService {
       `[resolveForSubmit] 入参 episode=${raw.episodeId || '(无)'} model=${raw.modelId} ` +
         `duration=${raw.duration} ratio=${raw.ratio || '(未传)'} ` +
         `firstFrame=${raw.firstFrameUrl ? '有' : '无'} lastFrame=${raw.lastFrameUrl ? '有' : '无'} ` +
-        `refImages=${raw.referenceImageUrls?.length ?? 0} imageUrl兜底=${raw.imageUrl ? '有' : '无'}`,
+        `refImages=${raw.referenceImageUrls?.length ?? 0} refAudios=${raw.referenceAudioUrls?.length ?? 0} imageUrl兜底=${raw.imageUrl ? '有' : '无'}`,
     );
     // fixes-20261024-1(v3 口径):前端已按 model.supports.context_ir 门控,衍生尾帧走
     // derivativeFirstFrames 字段不进入本入参 → IR 输入即片段基础态(预热/提交天然同源,
@@ -1057,9 +1090,10 @@ export class MinimaxH3IrService {
     const { modelId, inputs } = this.buildInputs(raw);
     this.dbg(
       `[resolveForSubmit] 组装完成 prompt=${this.preview(inputs.prompt)} ratio=${inputs.ratio || '(adaptive)'} ` +
-        `duration=${inputs.duration} imagesSig=${inputs.imagesSig.slice(0, 12)} 参考图=${inputs.imageUrls.length}张`,
+        `duration=${inputs.duration} imagesSig=${inputs.imagesSig.slice(0, 12)} 参考图=${inputs.imageUrls.length}张 参考音频=${inputs.audioUrls?.length ?? 0}条`,
     );
     inputs.imageUrls.forEach((u, i) => this.dbg(`[resolveForSubmit]   参考图[${i}] role=${inputs.imageRoles[i]} url=${u.slice(0, 80)}`));
+    (inputs.audioUrls || []).forEach((u, i) => this.dbg(`[resolveForSubmit]   参考音频[${i}] url=${u.slice(0, 80)}`));
 
     if (!raw.episodeId) {
       this.emit(
@@ -1635,6 +1669,9 @@ export class MinimaxH3IrService {
       lastFrameUrl: raw.lastFrameUrl,
       referenceImageUrls: raw.referenceImageUrls,
       imageUrl: raw.imageUrl,
+      // 与 adapter 同口径:只有 r2v 模板挂 ref_audios;首尾帧/文生视频即使请求里
+      // 带了音频也不进 IR 输入,避免生成无效 <Audio N> 引用。
+      referenceAudioUrls: isR2v ? raw.referenceAudioUrls : undefined,
     });
     const rawRefCount = (raw.referenceImageUrls || []).filter(Boolean).length;
     if (isR2v && rawRefCount > inputs.imageUrls.length) {
@@ -2113,7 +2150,8 @@ export class MinimaxH3IrService {
     episodeId?: string,
   ): Promise<string> {
     const mode = this.deriveSkillMode(inputs);
-    const refList = inputs.imageUrls
+    const audioUrls = inputs.audioUrls || [];
+    const imageRefList = inputs.imageUrls
       .map((_, i) => {
         const role = inputs.imageRoles[i] || 'reference_image';
         const roleDesc =
@@ -2125,29 +2163,38 @@ export class MinimaxH3IrService {
         return `<Picture ${i + 1}> role=${role}(${roleDesc})`;
       })
       .join('\n');
+    // 独立参考音频与图片各自独立编号(<Audio N> 不看 <Picture N> 的序号),
+    // 写进任务参数让改写模型固定标签语义:音色/音乐/音效参考只能挂在 <Audio N> 上。
+    const audioRefList = audioUrls
+      .map((_, i) => `<Audio ${i + 1}> role=reference_audio(独立参考音频)`)
+      .join('\n');
+    const refList = [imageRefList, audioRefList].filter(Boolean).join('\n');
     const systemPrompt = buildH3SkillSystemPrompt(
       mode,
       inputs.duration,
       inputs.ratio || '',
       refList,
       // 角色音色保留护栏(厂商层补充规则):官方 REF2V 指南只把音色放在「说话人首次出现」
-      // 与 `<Audio N>` 两个槽位,而 H3 r2v 无音频输入口 → 实测 292 条真实改写里音色在
+      // 与 `<Audio N>` 两个槽位,而参考音频并非每段都挂 → 实测 292 条真实改写里音色在
       // subject_definitions 只保留 58%,不开口的角色音色彻底消失。护栏追加在末尾(近因效应)。
       undefined,
       [VOICE_TIMBRE_OVERLAY_FILE],
     );
     const userMsg =
       `请把下面这段 MiniMax H3 视频片段提示词改写为符合系统提示词规范与所选模式(${mode})的最终提示词。` +
-      `只输出改写结果全文,不要任何解释。\n\n【原始提示词】\n${inputs.prompt}`;
+      // 输入侧也归一:衍生视频延长引导语「向后延续<Video 1>」会在最终提交 prompt 里,
+      // 但 skill 不提供视频参考 —— 转成 [视频1] 让模型原样保留,IR 产物再由适配器
+      // 提交时转回 <Video 1> 注入 ref_videos,避免模型幻觉输出 <Video N> 触发质量门重试
+      `只输出改写结果全文,不要任何解释。\n\n【原始提示词】\n${normalizeSkillVideoTags(inputs.prompt)}`;
     this.dbg(
       `[IR提交](skill) 模式=${mode} model=${resolveIrSkillModel()} duration=${inputs.duration} ratio=${inputs.ratio || '(adaptive)'} ` +
-        `参考=${inputs.imageUrls.length}张 systemPrompt=${systemPrompt.length}字 userMsg=${userMsg.length}字` +
+        `参考=${inputs.imageUrls.length}张 参考音频=${audioUrls.length}条 systemPrompt=${systemPrompt.length}字 userMsg=${userMsg.length}字` +
         (refList ? `\n[IR提交](skill) 参考清单:\n${refList}` : ''),
     );
     this.emit(
       'log',
       `[IR提交](skill) episode=${episodeId || '(无)'} mode=${mode} model=${resolveIrSkillModel()} ` +
-        `ratio=${inputs.ratio || '(adaptive)'} duration=${inputs.duration} 参考=${inputs.imageUrls.length}张 提示词=${inputs.prompt.length}字`,
+        `ratio=${inputs.ratio || '(adaptive)'} duration=${inputs.duration} 参考=${inputs.imageUrls.length}张 参考音频=${audioUrls.length}条 提示词=${inputs.prompt.length}字`,
     );
     const response = await this.modelSDK.process({
       modelId: resolveIrSkillModel(),
@@ -2180,6 +2227,9 @@ export class MinimaxH3IrService {
     // 音频业务口径归一(配乐段强制 N/A);环境音实质性的**报错**仍在下面的
     // inspectH3OutputQuality 里(作为最后一道门,不遮蔽台词错位等更致命错误)
     text = this.applyAudioProtocol(text, episodeId).text;
+    // skill 不提供视频参考:模型若把 [视频N] 幻觉改写成 <Video N>,归一回 [视频N],
+    // 避开质量门确定性失败重试(2次白跑),编号仍由下游适配器转成 <Video N> 注入 ref_videos
+    text = normalizeSkillVideoTags(text);
     const { dialogue } = extractOpenH3Dialogue(inputs.prompt);
     // 源文可溯口播:剧本分解偶尔把台词写成散文(如「说晚上饭局改八点」)且 dialogue 留空,
     // H3 skill 规范要求所有口播写进 <d>,模型照做后多出的 <d> 不能算「新增语音」
@@ -2189,6 +2239,7 @@ export class MinimaxH3IrService {
       text,
       dialogue,
       pictureCount: inputs.imageUrls.length,
+      audioCount: inputs.audioUrls?.length,
       groundedSpeech,
     });
     this.emit(
@@ -2822,7 +2873,8 @@ export class MinimaxH3IrService {
   /** 由 IR 输入的参考媒体角色推导 skill 改写模式(与 assemble 的角色语义一致) */
   private deriveSkillMode(inputs: MinimaxH3IrInputs): H3SkillMode {
     if (inputs.imageRoles.includes('first_frame')) return 'FL2V';
-    if (inputs.imageUrls.length > 0) return 'REF2V';
+    // 只有音频没有图片也是全参考模式(T2V 三段结构没有 <Audio N> 的定义段)。
+    if (inputs.imageUrls.length > 0 || (inputs.audioUrls || []).length > 0) return 'REF2V';
     return 'T2V';
   }
 

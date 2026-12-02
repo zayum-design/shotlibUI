@@ -132,6 +132,45 @@ export function countPropUsage(
 }
 
 /**
+ * 统计角色被引用的情况
+ *
+ * @param characterId 角色 id（判定用 character-id="id" 精确匹配；
+ *   与装配层 subjectStillUsed 的角色判据同口径——不按名字模糊匹配，
+ *   分镜正文常写短名，按名匹配会误杀）
+ */
+export function countCharacterUsage(
+  characterId: string,
+  episodes: Episode[] | undefined,
+): AssetUsage {
+  if (!characterId || !Array.isArray(episodes) || episodes.length === 0) {
+    return { ...EMPTY_USAGE };
+  }
+  const marker = `character-id="${characterId}"`;
+  let episodeCount = 0;
+  let shotCount = 0;
+
+  for (const episode of episodes) {
+    if (!episode) continue;
+    // 主体清单命中（当主体用过）
+    const inSubjects = (episode.subjects || []).some(
+      (s) => s?.kind === 'char' && s?.id === characterId,
+    );
+    let hit = inSubjects;
+    for (const shotTexts of collectShotTexts(episode)) {
+      if (shotTexts.some((t) => t.includes(marker))) {
+        hit = true;
+        shotCount += 1;
+      }
+    }
+    // 片段级文本（首尾帧/简介/videoPrompt）里的命中：算片段引用，不重复计分镜
+    if (collectEpisodeLevelTexts(episode).some((t) => t.includes(marker))) hit = true;
+    if (hit) episodeCount += 1;
+  }
+
+  return { episodeCount, shotCount };
+}
+
+/**
  * 生成一句人类可读的引用提示（无引用时返回空串）
  */
 export function describeAssetUsage(label: string, usage: AssetUsage): string {

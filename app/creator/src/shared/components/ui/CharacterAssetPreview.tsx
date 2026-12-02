@@ -34,8 +34,14 @@ export const CharacterAssetPreview: React.FC<CharacterAssetPreviewProps> = ({
   onPreview,
 }) => {
   const currentEpisodeNumber = useWorkflowStore((state) => state.currentEpisodeNumber);
+  // 与 CharacterPortraitGrid 同口径：未标记分集的旧照（episodeNumber === undefined）
+  // 仅第 1 集视为本集，第 2 集起属「复用历史形象照」，不进本集预览
   const portraitSlots = (character.fullBodyImages || [])
-    .filter((img) => img.episodeNumber === undefined || img.episodeNumber === currentEpisodeNumber);
+    .filter(
+      (img) =>
+        img.episodeNumber === currentEpisodeNumber ||
+        (img.episodeNumber === undefined && (currentEpisodeNumber ?? 1) <= 1),
+    );
   const hasAnyPortrait = portraitSlots.some((img) => img.imageUrl || img.isGenerating);
   const avatarImg = character.avatarImages?.[0];
   const multiViewImg = character.multiViewImages?.[0];

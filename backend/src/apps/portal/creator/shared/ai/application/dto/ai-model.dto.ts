@@ -56,6 +56,10 @@ export interface ScriptParsingOptions {
   /** 剧本类型 id（项目级）：注入「剧本类型指引」块（题材爽点/必备元素/节奏悬念/禁忌），
    *  影响角色场景道具的提取口径与分集纲要的题材贴合度 */
   genre?: string;
+  /** 画风素材要求（2026-11-27 架构改造）：step1 画风的 5 份素材 md 正向文本
+   *  （avatar/views/portrait/scene/prop），注入剧本解析提示词，由大模型把画风要求
+   *  直接写入返回的图片提示词字段；后端再按渲染态锚词做确定性兜底追加 */
+  styleAssets?: Record<string, string>;
 }
 
 /** 校验审阅产出的角色清单修订建议（缺失角色 + 跨桶改名） */
@@ -147,6 +151,8 @@ export interface EpisodeSynopsisOptions {
   scenes?: any[];
   /** 角色清单（名称+年龄+描述，简介中的角色名逐字取自此处） */
   characters?: any[];
+  /** 创作模式（drama/story/mood，缺省 drama）：story/mood 渲染各自模式的简介模板 */
+  creationMode?: string;
 }
 
 export interface LyricsGenerationOptions {

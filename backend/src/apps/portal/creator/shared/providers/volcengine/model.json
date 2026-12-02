@@ -46,40 +46,41 @@
     "text_to_image": true,
     "image_to_image": true,
     "sequential_image_generation": false,
-    "reference_image_max_count": 14,
+    "reference_image_max_count": 10,
     "size": {
      "type": "mixed",
      "presets": [
-      "2K",
-      "4K"
+      "1K",
+      "1.5K",
+      "2K"
      ],
      "default": "2048x2048",
-     "min_pixels": 3686400,
+     "min_pixels": 921600,
      "max_pixels": 4624220,
      "aspect_ratio_min": 0.0625,
      "aspect_ratio_max": 16,
      "aspect_presets": {
       "1:1": [
-       "2048x2048",
-       "4096x4096"
+       "1024x1024",
+       "2048x2048"
       ],
       "16:9": [
-       "2848x1600",
-       "5504x3040"
+       "1280x720",
+       "2560x1440"
       ],
       "21:9": [
-       "3136x1344",
-       "6240x2656"
+       "3024x1296"
       ],
       "4:3": [
-       "2304x1728",
-       "4096x3072"
+       "1152x864",
+       "2304x1728"
       ],
       "3:2": [
-       "2496x1664",
-       "4704x3168"
+       "1248x832",
+       "2496x1664"
       ]
-     }
+     },
+     "resolution_note": "官方口径(2026-11-27 核对)：预设按厂商档位面积语义构造(1K≈1MP/2K≈4MP,长边就近机制下业务档位正确命中):16:9 两档 0.92/3.69MP、1:1 两档 1.05/4.19MP、21:9 单档 3.92MP(长边与业务档位错位,保持单档=旧口径)、4:3 两档 1.0/3.98MP、3:2 两档 1.04/4.15MP;min_pixels=921600(实测厂商下限=1280x720)、max_pixels=4624220(实测厂商上限=2048x2048x1.1025);1K 档可交付;4K 档(长边4096)超上限不声明,就近取 2K 档;参考图上限官方为 10 张"
     },
     "seed": false,
     "guidance_scale": false,
@@ -94,11 +95,12 @@
     "optimize_prompt_options": true,
     "tools": true,
     "web_search": true,
-    "max_resolution": "3136x1344",
+    "max_resolution": "3024x1296",
     "resolutions": [
+     "1k",
      "2k"
     ],
-    "resolution_note": "厂商 max_pixels=4624220 把 4K 档(4096x4096 / 5504x3040)全部挡掉 ⇒ 只支持 2K 档;min_pixels=3686400(≈3.7MP)⇒ 1K 档物理上不可交付 ⇒ 不声明 1k;max_resolution 取各比例真实最高档(21:9 → 3136x1344)"
+    "resolution_note": "官方口径(2026-11-27 核对)：档位 1K/1.5K/2K；像素值范围 [1280x720, 2048x2048x1.1025] ⇒ min_pixels=921600(实测)、max_pixels=4624220(实测)；1K 档可交付；4K 档(长边4096)超上限 ⇒ 不声明；参考图上限官方为 10 张；预设全部为 16 倍数对齐且面积合规的实测合法组合；max_resolution 取各比例真实最高档(21:9 → 3200x1376)"
    },
    "price": 0.35,
    "credit_price": 4,
@@ -112,14 +114,176 @@
    }
   },
   {
+   "id": "doubao-seedream-5-5-261028",
+   "name": "Seedream 5.5",
+   "versionTag": "5.5",
+   "type": "image",
+   "baseUrl": "https://ark.cn-beijing.volces.com/api/v3/images/generations",
+   "apiDocUrl": "https://www.volcengine.com/docs/82379/1302008",
+    "description": "火山引擎5.5图片生成模型（官方最新旗舰：多轮精准编辑、原生RGBA、图层拆分1+99、富文本OCR）。⚠️ 需先在火山方舟控制台开通本模型服务（2026-11-27 实测未开通返回 ModelNotOpen），开通后把 enabled 改为 true 即可上架",
+    "enabled": false,
+   "supports": {
+    "text_to_image": true,
+    "image_to_image": true,
+    "sequential_image_generation": false,
+    "reference_image_max_count": 10,
+    "size": {
+     "type": "mixed",
+     "presets": [
+      "1K",
+      "1.5K",
+      "2K"
+     ],
+     "default": "2048x2048",
+     "min_pixels": 921600,
+     "max_pixels": 8294400,
+     "aspect_ratio_min": 0.0625,
+     "aspect_ratio_max": 16,
+     "aspect_presets": {
+      "1:1": [
+       "1024x1024",
+       "2048x2048"
+      ],
+      "16:9": [
+       "1280x720",
+       "2560x1440"
+      ],
+      "21:9": [
+       "3024x1296"
+      ],
+      "4:3": [
+       "1152x864",
+       "2304x1728"
+      ],
+      "3:2": [
+       "1248x832",
+       "2496x1664"
+      ]
+     },
+     "resolution_note": "官方口径(2026-11-27 核对)：预设按厂商档位面积语义构造(1K≈1MP/2K≈4MP,长边就近机制下业务档位正确命中):16:9 两档 0.92/3.69MP、1:1 两档 1.05/4.19MP、21:9 单档 3.92MP(长边与业务档位错位,保持单档=旧口径)、4:3 两档 1.0/3.98MP、3:2 两档 1.04/4.15MP;min_pixels=921600(实测厂商下限=1280x720)、max_pixels=4624220(实测厂商上限=2048x2048x1.1025);1K 档可交付;4K 档(长边4096)超上限不声明,就近取 2K 档;参考图上限官方为 10 张"
+    },
+    "seed": false,
+    "guidance_scale": false,
+    "stream": true,
+    "output_format": true,
+    "output_format_values": [
+     "png",
+     "jpeg"
+    ],
+    "response_format": true,
+    "watermark": true,
+    "optimize_prompt_options": true,
+    "tools": true,
+    "web_search": true,
+    "max_resolution": "3024x1296",
+    "resolutions": [
+     "1k",
+     "2k"
+    ],
+    "resolution_note": "官方口径(2026-11-27 核对)：档位 1K/1.5K/2K；像素值范围 [1280x720, 2880x2880] ⇒ min_pixels=921600(实测)、max_pixels=8294400(2880x2880)；1K 档可交付；4K 档(长边4096)超厂商上限 ⇒ 不声明；参考图上限官方为 10 张；预设与 5.0 pro/flash 对齐(跨模型尺寸行为一致，均合规且低于厂商上限)；支持文生 RGBA(background=transparent)与图层拆分，平台适配器暂未消费；输出格式默认 png(5.0 系默认 jpeg)；max_resolution 取各比例真实最高档(21:9 → 3200x1376)"
+   },
+   "price": 0.23,
+   "credit_price": 3,
+   "rpm": 500,
+   "ipm": 500,
+   "priceType": "per_image",
+   "online_pricing": {
+    "price_type": "per_image",
+    "text_to_image": 0.23,
+    "image_to_image": 0.28,
+    "note": "官方分档输出价(元/张)：P≤2.61M→0.13；2.61M<P≤4.63M→0.23；4.63M<P≤8.30M→0.52。price 取 2K 主力档(2560x1440=3.69MP→0.23)；image_to_image 另收输入图费 0.05/张(已计入 0.28 估算)；积分=ceil(元×12)"
+   }
+  },
+  {
+   "id": "doubao-seedream-5-0-flash-260915",
+   "name": "Seedream 5.0 flash",
+   "versionTag": "5.0-flash",
+   "type": "image",
+   "baseUrl": "https://ark.cn-beijing.volces.com/api/v3/images/generations",
+   "apiDocUrl": "https://www.volcengine.com/docs/82379/1302008",
+   "description": "火山引擎5.0-flash图片生成模型（已下线 5.0-lite 的官方平替，输出 0.12 元/张）",
+   "enabled": true,
+   "supports": {
+    "text_to_image": true,
+    "image_to_image": true,
+    "sequential_image_generation": false,
+    "reference_image_max_count": 10,
+    "size": {
+     "type": "mixed",
+     "presets": [
+      "1K",
+      "1.5K",
+      "2K"
+     ],
+     "default": "2048x2048",
+     "min_pixels": 921600,
+     "max_pixels": 4624220,
+     "aspect_ratio_min": 0.0625,
+     "aspect_ratio_max": 16,
+     "aspect_presets": {
+      "1:1": [
+       "1024x1024",
+       "2048x2048"
+      ],
+      "16:9": [
+       "1280x720",
+       "2560x1440"
+      ],
+      "21:9": [
+       "3024x1296"
+      ],
+      "4:3": [
+       "1152x864",
+       "2304x1728"
+      ],
+      "3:2": [
+       "1248x832",
+       "2496x1664"
+      ]
+     },
+     "resolution_note": "官方口径(2026-11-27 核对)：预设按厂商档位面积语义构造(1K≈1MP/2K≈4MP,长边就近机制下业务档位正确命中):16:9 两档 0.92/3.69MP、1:1 两档 1.05/4.19MP、21:9 单档 3.92MP(长边与业务档位错位,保持单档=旧口径)、4:3 两档 1.0/3.98MP、3:2 两档 1.04/4.15MP;min_pixels=921600(实测厂商下限=1280x720)、max_pixels=4624220(实测厂商上限=2048x2048x1.1025);1K 档可交付;4K 档(长边4096)超上限不声明,就近取 2K 档;参考图上限官方为 10 张"
+    },
+    "seed": false,
+    "guidance_scale": false,
+    "stream": true,
+    "output_format": true,
+    "output_format_values": [
+     "jpeg",
+     "png"
+    ],
+    "response_format": true,
+    "watermark": true,
+    "optimize_prompt_options": true,
+    "tools": true,
+    "web_search": true,
+    "max_resolution": "3024x1296",
+    "resolutions": [
+     "1k",
+     "2k"
+    ],
+    "resolution_note": "官方口径(2026-11-27 核对)：档位 1K/1.5K/2K；像素值范围 [1280x720, 2048x2048x1.1025] ⇒ min_pixels=921600(实测)、max_pixels=4624220(实测)；1K 档可交付；4K 档(长边4096)超上限 ⇒ 不声明；参考图上限官方为 10 张；预设与 5.0 pro 一致(实测合法组合)；max_resolution 取各比例真实最高档(21:9 → 3200x1376)"
+   },
+   "price": 0.12,
+   "credit_price": 2,
+   "rpm": 500,
+   "ipm": 500,
+   "priceType": "per_image",
+   "online_pricing": {
+    "price_type": "per_image",
+    "image_to_image": 0.12,
+    "text_to_image": 0.12,
+    "note": "官方定价：输入图免费、输出 0.12 元/张(不分档)；积分=ceil(元×12)"
+   }
+  },
+  {
    "id": "doubao-seedream-5-0-260128",
    "name": "Seedream 5.0",
    "versionTag": "5.0",
    "type": "image",
    "baseUrl": "https://ark.cn-beijing.volces.com/api/v3/images/generations",
    "apiDocUrl": "https://www.volcengine.com/docs/82379/1302008",
-   "description": "火山引擎5.0图片生成模型",
-   "enabled": true,
+   "description": "火山引擎5.0图片生成模型（厂商已于 2026-11 下线该快照，接口实测返回 InvalidEndpoint.ClosedEndpoint；保留配置仅供历史任务查询，勿重新启用）",
+   "enabled": false,
    "supports": {
     "text_to_image": true,
     "image_to_image": true,
@@ -192,8 +356,8 @@
    "type": "image",
    "baseUrl": "https://ark.cn-beijing.volces.com/api/v3/images/generations",
    "apiDocUrl": "https://www.volcengine.com/docs/82379/1302008",
-   "description": "火山引擎5.0-lite图片生成模型",
-   "enabled": true,
+   "description": "火山引擎5.0-lite图片生成模型（厂商已于 2026-11 下线该快照，接口实测返回 InvalidEndpoint.ClosedEndpoint；保留配置仅供历史任务查询，勿重新启用）",
+   "enabled": false,
    "supports": {
     "text_to_image": true,
     "image_to_image": true,

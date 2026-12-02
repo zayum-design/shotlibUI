@@ -2,6 +2,7 @@ import { Card, Input } from 'antd';
 import { Globe, Calendar, MapPin, Users, Sparkles } from 'lucide-react';
 import type { Era } from '../../types';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
+import { PromptAiRewriteButton } from '@/modules/create/drama/workflow/components/PromptAiRewrite';
 import { useState } from 'react';
 
 interface EraDisplayProps {
@@ -107,7 +108,16 @@ export const EraDisplay: React.FC<EraDisplayProps> = ({ era }) => {
 
       {/* 故事全局提示词 */}
       <div className="mt-4">
-        <label className="text-xs text-text-muted mb-1 block">故事全局提示词</label>
+        <div className="flex items-center justify-between mb-1">
+          <label className="text-xs text-text-muted">故事全局提示词</label>
+          <PromptAiRewriteButton
+            label="故事全局提示词"
+            kind="global"
+            value={era.globalPrompt}
+            asset={era}
+            onApply={(next) => updateEra({ globalPrompt: next })}
+          />
+        </div>
         {isEditingPrompt ? (
           <Input.TextArea
             value={era.globalPrompt}

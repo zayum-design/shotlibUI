@@ -60,6 +60,16 @@ interface VideoComplianceDialogProps {
   /** 分镜参考附件图（!<ref type="image">）：与角色/场景图一起审核；
    *  assetKey 为 image_asset 行 UUID（历史附件可能缺失，此时合规结果仅当次生效） */
   shotRefImages?: { imageUrl: string; imageName: string; assetKey?: string }[];
+  /**
+   * 角色单张形象照选图（2026-11-27 合规口径升级：每角色只送审 1 张形象照，取消头像）。
+   * 由调用方注入（workflow = override→本集第一张→多视图托底；instant = 标签/名字→第一张），
+   * 保证「审的图 = 装配侧提交的图」。未注入时用内置口径：
+   * 本集过滤后第一张有 URL 的形象照 → 多视图托底（right/back → 无 viewType）。
+   */
+  pickCharacterPortrait?: (char: ComplianceCharacter) => CharacterImage | undefined;
+  /** 追加送审图（与角色/场景并存收集，不独占模式）：批量生成时汇总各片段
+   *  portraitOverride 命中的、与本集第一张不同的形象照（保证审的图 = 提交的图） */
+  additionalImages?: { imageUrl: string; imageName: string; assetKey?: string }[];
   /** 片段ID，用于日志 */
   episodeId: string;
   /** 当前生成的片段提示词（用于过滤只用到的角色/场景图片） */
@@ -89,6 +99,23 @@ interface ImageItem {
   error?: string;
 }
 
+/**
+ * 内置单张形象照口径（调用方未注入 pickCharacterPortrait 时）：
+ * 本集过滤后第一张有 URL 的形象照 → 多视图托底（right/back → 无 viewType）。
+ * 与 workflow/utils/compliancePortrait.ts 的 ②③ 段一致（① override 需调用方注入）。
+ */
+const defaultPickCharacterPortrait = (
+  char: ComplianceCharacter,
+): CharacterImage | undefined => {
+  const portraits = (char.fullBodyImages || []).filter((img) => !!img.imageUrl);
+  if (portraits[0]) return portraits[0];
+  const mvImages = char.multiViewImages || [];
+  const costumeMv =
+    mvImages.find((i: any) => !!i?.imageUrl && (i.viewType === 'right' || i.viewType === 'back')) ||
+    mvImages.find((i: any) => !!i?.imageUrl && !i?.viewType);
+  return costumeMv?.imageUrl ? costumeMv : undefined;
+};
+
 export const VideoComplianceDialog: React.FC<VideoComplianceDialogProps> = ({
   open,
   onClose,
@@ -102,6 +129,8 @@ export const VideoComplianceDialog: React.FC<VideoComplianceDialogProps> = ({
   shotRefImages = [],
   derivativeVideo,
   requireFreshCheck = false,
+  pickCharacterPortrait,
+  additionalImages = [],
 }) => {
   const [images, setImages] = useState<ImageItem[]>([]);
   const [checking, setChecking] = useState(false);
@@ -302,14 +331,16 @@ export const VideoComplianceDialog: React.FC<VideoComplianceDialogProps> = ({
         });
       };
 
-      // 头像图片
-      if (char.avatarImages && char.avatarImages.length > 0) {
-        for (const img of char.avatarImages) {
-          pushCharImage(img, 'avatar', '头像', 'avatar');
-        }
+      // 2026-11-27 合规口径升级：每角色只送审 1 张形象照，取消原来的头像提交。
+      // 选图由调用方注入（与参考装配同源，审的图 = 提交的图）；未注入时用内置口径。
+      // （旧口径「只审头像、形象照/多视图免审」已废弃——设定图单张参考后，
+      //   形象照含人脸且是实际提交给厂商的图，必须入库才能以 asset:// 提交）
+      const pick = pickCharacterPortrait || defaultPickCharacterPortrait;
+      const portraitImg = pick(char);
+      if (portraitImg?.imageUrl) {
+        pushCharImage(portraitImg, 'fullBody', '形象照', 'portrait');
       }
-
-      // 注意：多视图/形象照已去除人脸，不再提交合规检查，只检查头像
+      // 无形象照/多视图的角色：跳过不拦截（无图可审，生成时以原始 URL 提交）
     }
 
     // 场景图： Seedance 等合规模型要求参考图必须是 assetId，场景图同样需要入库
@@ -365,8 +396,27 @@ export const VideoComplianceDialog: React.FC<VideoComplianceDialogProps> = ({
       });
     }
 
+    // 追加送审图（additionalImages）：批量生成时各片段 portraitOverride 命中的
+    // 差集形象照等，与角色/场景并存收集；assetKey 存在时从缓存读合规状态。
+    for (const extra of additionalImages) {
+      if (!extra.imageUrl) continue;
+      const imgData = extra.assetKey ? projectSyncApi.getCachedImageData(extra.assetKey) : undefined;
+      const compliance = imgData ? readAnyCompliance(imgData) : undefined;
+      const volcAssetId = requireFreshCheck ? undefined : (compliance?.assetId || assetIdMapRef.current.get(extra.imageUrl));
+      const isSuccess = !requireFreshCheck && (!!volcAssetId || !!compliance?.isCompliant);
+      items.push({
+        id: `extra-${id++}`,
+        imageUrl: extra.imageUrl,
+        imageType: 'fullBody',
+        imageName: extra.imageName || '形象照（覆盖）',
+        status: isSuccess ? 'success' : 'pending',
+        assetId: volcAssetId,
+        assetKey: extra.assetKey,
+      });
+    }
+
     return items;
-  }, [characters, scenes, shotPrompts, frameImages, imageList, shotRefImages, requireFreshCheck]);
+  }, [characters, scenes, shotPrompts, frameImages, imageList, shotRefImages, requireFreshCheck, pickCharacterPortrait, additionalImages]);
 
   // 初始化图片列表：仅在 dialog 打开瞬间（open 从 false → true）执行一次。
   // 不依赖 collectImages / fetchAigcGroup 的引用变化，否则合规检查过程中

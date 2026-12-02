@@ -9,7 +9,8 @@
  *
  * 裁剪:
  *   - first_last_frame 首尾帧模式不在 pilot M1/M5 复刻范围,只复刻 reference 装配路径。
- *   - replaceUrlWithAssetId 恒等(pilot 只用公网 URL,合规 asset:// 替换已裁剪)。
+ *   - replaceUrlWithAssetId 恒等(asset:// 替换在提交层 pilot/video/compliance.ts
+ *     自动送审后完成,本模块仍构造公网 URL 提交体)。
  *   - 衍生「视频延长」引导语判定(isDerivativeVideoRefMode)依赖 episode 字段,
  *     由调用方以布尔参数显式传入(对应 creator 的 episode.isDerivative + derivativeRefMode='video')。
  */

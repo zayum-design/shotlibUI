@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { maskSecretsDeep, maskSecretsInText } from './secret-mask.util';
 
 /** 获取上海时区的格式化时间字符串 */
 function getShanghaiTimeString(): string {
@@ -95,16 +96,27 @@ export function writeLLMLog(
     const logDir = getLogDir('llm');
     const filePath = path.join(logDir, getHourFilename());
 
+    // 凭据脱敏（2026-12-01）：托管 ComfyUI 把 api_key 放在基址查询串里，拼出来的每个请求地址
+    // （options.url、request.baseUrl）都带着它——此前原样写进 llm 与 api 两个日志目录。
+    // 只掩码「参数名=值」的值，提示词、剧本、响应的其它内容逐字不变（见 secret-mask.util.ts）。
+    // 单次脱敏结果两处日志共用，不重复遍历。
+    const safeLog = {
+      url: maskSecretsInText(options?.url || ''),
+      headers: maskSecretsDeep(options?.headers),
+      request: maskSecretsDeep(requestData),
+      response: maskSecretsDeep(responseData),
+    };
+
     // 写入 JSON 格式（包含完整请求/响应信息）
     const logEntry = {
       provider,
       modelId,
       timestamp: getShanghaiTimeString(),
-      url: options?.url,
+      url: safeLog.url,
       method: options?.method,
-      headers: options?.headers,
-      request: requestData,
-      response: responseData,
+      headers: safeLog.headers,
+      request: safeLog.request,
+      response: safeLog.response,
       duration: options?.duration,
     };
 
@@ -117,11 +129,11 @@ export function writeLLMLog(
       timestamp: getShanghaiTimeString(),
       provider,
       modelId,
-      url: options?.url,
+      url: safeLog.url,
       method: options?.method,
-      headers: options?.headers,
-      request: requestData,
-      response: responseData,
+      headers: safeLog.headers,
+      request: safeLog.request,
+      response: safeLog.response,
       duration: options?.duration,
     });
   } catch (error: any) {

@@ -1,588 +1,1150 @@
 {
- "id": "aliyun",
- "referenceNoteStyle": "indexed",
- "name": "阿里云",
- "description": "阿里云百炼图片与视频生成模型（万相、千问、Z-Image）",
- "variants": [
-  {
-   "id": "wan2.7-image-pro",
-   "name": "万相-文生图 2.7 Pro",
-   "type": "image",
-   "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
-   "apiDocUrl": "https://help.aliyun.com/zh/model-studio/wan-image-generation-and-editing-api-reference",
-   "description": "万相 2.7 Pro 文生图模型，功能最全面，支持 1K/2K/4K 分辨率、组图生成、思考模式、自定义色板，五官与色彩控制及超长文字渲染能力增强",
-   "enabled": false,
-   "async": false,
-   "supports": {
-    "text_to_image": true,
-    "image_to_image": false,
-    "negative_prompt": false,
-    "prompt_extend": false,
-    "thinking_mode": true,
-    "color_palette": true,
-    "enable_sequential": true,
-    "watermark": true,
-    "seed": true,
-    "size_preset": true,
-    "size_custom": true,
-    "max_resolution": "4096x4096",
-    "resolutions": [
-     "1k",
-     "2k",
-     "4k"
-    ]
-   },
-   "priceType": "per_image",
-   "price": 1.2,
-   "credit_price": 12,
-   "rpm": 60,
-   "ipm": 100
-  },
-  {
-   "id": "wan2.7-image",
-   "name": "万相-文生图 2.7",
-   "type": "image",
-   "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
-   "apiDocUrl": "https://help.aliyun.com/zh/model-studio/wan-image-generation-and-editing-api-reference",
-   "description": "万相 2.7 文生图模型，支持 1K/2K 分辨率与组图生成，具备思考模式与自定义色板能力",
-   "enabled": false,
-   "async": false,
-   "supports": {
-    "text_to_image": true,
-    "image_to_image": false,
-    "negative_prompt": false,
-    "prompt_extend": false,
-    "thinking_mode": true,
-    "color_palette": true,
-    "enable_sequential": true,
-    "watermark": true,
-    "seed": true,
-    "size_preset": true,
-    "size_custom": true,
-    "max_resolution": "2048x2048",
-    "resolutions": [
-     "1k",
-     "2k"
-    ]
-   },
-   "priceType": "per_image",
-   "price": 0.8,
-   "credit_price": 8,
-   "rpm": 60,
-   "ipm": 100
-  },
-  {
-   "id": "qwen-image-2.0-pro-2026-04-22",
-   "name": "千问-文生图 2.0 Pro 260422",
-   "type": "image",
-   "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
-   "apiDocUrl": "https://help.aliyun.com/zh/model-studio/text-to-image",
-   "description": "千问图像生成与编辑模型Pro系列，文字渲染、真实质感、语义遵循能力更强，支持自由设置宽高（512-2048），默认2048*2048，可输出1-6张",
-   "enabled": false,
-   "async": false,
-   "supports": {
-    "text_to_image": true,
-    "image_to_image": true,
-    "negative_prompt": true,
-    "prompt_extend": true,
-    "thinking_mode": false,
-    "color_palette": false,
-    "enable_sequential": false,
-    "watermark": true,
-    "seed": true,
-    "size_preset": false,
-    "size_custom": true,
-    "max_resolution": "2048x2048",
-    "reference_image_max_count": 3,
-    "multi_image_per_request": true,
-    "resolutions": [
-     "1k",
-     "2k"
-    ]
-   },
-   "priceType": "per_image",
-   "price": 0.5,
-   "credit_price": 5,
-   "rpm": 60,
-   "ipm": 100
-  },
-  {
-   "id": "qwen-image-2.0-pro-2026-03-03",
-   "name": "千问-文生图 2.0 Pro 260303",
-   "type": "image",
-   "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
-   "apiDocUrl": "https://help.aliyun.com/zh/model-studio/text-to-image",
-   "description": "千问图像生成与编辑模型Pro系列，文字渲染、真实质感、语义遵循能力更强，支持自由设置宽高（512-2048），默认2048*2048，可输出1-6张",
-   "enabled": false,
-   "async": false,
-   "supports": {
-    "text_to_image": true,
-    "image_to_image": true,
-    "negative_prompt": true,
-    "prompt_extend": true,
-    "thinking_mode": false,
-    "color_palette": false,
-    "enable_sequential": false,
-    "watermark": true,
-    "seed": true,
-    "size_preset": false,
-    "size_custom": true,
-    "max_resolution": "2048x2048",
-    "reference_image_max_count": 3,
-    "multi_image_per_request": true,
-    "resolutions": [
-     "1k",
-     "2k"
-    ]
-   },
-   "priceType": "per_image",
-   "price": 0.5,
-   "credit_price": 5,
-   "rpm": 60,
-   "ipm": 100
-  },
-  {
-   "id": "qwen-image-2.0-pro",
-   "name": "千问-文生图 2.0 Pro",
-   "type": "image",
-   "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
-   "apiDocUrl": "https://help.aliyun.com/zh/model-studio/text-to-image",
-   "description": "千问图像生成与编辑模型Pro系列，文字渲染、真实质感、语义遵循能力更强，支持自由设置宽高（512-2048），默认2048*2048，可输出1-6张",
-   "enabled": false,
-   "async": false,
-   "supports": {
-    "text_to_image": true,
-    "image_to_image": true,
-    "negative_prompt": true,
-    "prompt_extend": true,
-    "thinking_mode": false,
-    "color_palette": false,
-    "enable_sequential": false,
-    "watermark": true,
-    "seed": true,
-    "size_preset": false,
-    "size_custom": true,
-    "max_resolution": "2048x2048",
-    "reference_image_max_count": 3,
-    "multi_image_per_request": true,
-    "resolutions": [
-     "1k",
-     "2k"
-    ]
-   },
-   "priceType": "per_image",
-   "price": 0.5,
-   "credit_price": 5,
-   "rpm": 60,
-   "ipm": 100
-  },
-  {
-   "id": "qwen-image-2.0-2026-03-03",
-   "name": "千问-文生图 2.0 260303",
-   "type": "image",
-   "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
-   "apiDocUrl": "https://help.aliyun.com/zh/model-studio/text-to-image",
-   "description": "千问图像生成与编辑模型加速版，兼顾效果与响应速度，支持自由设置宽高（512-2048），默认2048*2048，可输出1-6张",
-   "enabled": false,
-   "async": false,
-   "supports": {
-    "text_to_image": true,
-    "image_to_image": true,
-    "negative_prompt": true,
-    "prompt_extend": true,
-    "thinking_mode": false,
-    "color_palette": false,
-    "enable_sequential": false,
-    "watermark": true,
-    "seed": true,
-    "size_preset": false,
-    "size_custom": true,
-    "max_resolution": "2048x2048",
-    "reference_image_max_count": 3,
-    "multi_image_per_request": true,
-    "resolutions": [
-     "1k",
-     "2k"
-    ]
-   },
-   "priceType": "per_image",
-   "price": 0.3,
-   "credit_price": 3,
-   "rpm": 60,
-   "ipm": 100
-  },
-  {
-   "id": "qwen-image",
-   "name": "千问-文生图 2.0",
-   "type": "image",
-   "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
-   "apiDocUrl": "https://help.aliyun.com/zh/model-studio/text-to-image",
-   "description": "千问图像生成与编辑模型加速版，兼顾效果与响应速度，支持自由设置宽高（512-2048），默认2048*2048，可输出1-6张",
-   "enabled": false,
-   "async": false,
-   "supports": {
-    "text_to_image": true,
-    "image_to_image": false,
-    "negative_prompt": true,
-    "prompt_extend": true,
-    "thinking_mode": false,
-    "color_palette": false,
-    "enable_sequential": false,
-    "watermark": true,
-    "seed": true,
-    "size_preset": false,
-    "size_custom": true,
-    "max_resolution": "2048x2048",
-    "resolutions": [
-     "1k",
-     "2k"
-    ]
-   },
-   "priceType": "per_image",
-   "price": 0.3,
-   "credit_price": 3,
-   "rpm": 60,
-   "ipm": 100
-  },
-  {
-   "id": "qwen-image",
-   "name": "千问-文生图",
-   "type": "image",
-   "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
-   "apiDocUrl": "https://help.aliyun.com/zh/model-studio/text-to-image",
-   "description": "千问图像生成与编辑模型加速版，兼顾效果与响应速度，支持自由设置宽高（512-2048），默认2048*2048，可输出1-6张",
-   "enabled": false,
-   "async": false,
-   "supports": {
-    "text_to_image": true,
-    "image_to_image": false,
-    "negative_prompt": true,
-    "prompt_extend": true,
-    "thinking_mode": false,
-    "color_palette": false,
-    "enable_sequential": false,
-    "watermark": true,
-    "seed": true,
-    "size_preset": false,
-    "size_custom": true,
-    "max_resolution": "2048x2048",
-    "resolutions": [
-     "1k",
-     "2k"
-    ]
-   },
-   "priceType": "per_image",
-   "price": 0.3,
-   "credit_price": 3,
-   "rpm": 60,
-   "ipm": 100
-  },
-  {
-   "id": "wan2.7-i2v-2026-04-25",
-   "name": "wan2.7 i2v 260425",
-   "type": "video",
-   "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
-   "apiDocUrl": "https://help.aliyun.com/zh/model-studio/developer-reference/wanx-video-generation-api",
-   "description": "阿里云万相图生视频模型，支持首帧生视频、首尾帧生视频、视频续写三大任务，支持全能参考输入（文本/图像/音频/视频）",
-   "enabled": false,
-   "async": true,
-   "taskQueryUrl": "https://dashscope.aliyuncs.com/api/v1",
-   "taskQueryPath": "/tasks/{taskId}",
-   "supports": {
-    "text_to_video": false,
-    "first_frame": true,
-    "last_frame": true,
-    "driving_audio": true,
-    "first_clip": true,
-    "reference_image": false,
-    "reference_video": false,
-    "reference_voice": false,
-    "resolution": true,
-    "duration": true,
-    "prompt_extend": true,
-    "watermark": true,
-    "seed": true,
-    "negative_prompt": true
-   },
-   "duration": {
-    "min": 2,
-    "max": 15,
-    "default": 5,
-    "allowAuto": false
-   },
-   "price": 0.55,
-   "credit_price": 6,
-   "rpm": 100,
-   "concurrent_limit": 5,
-   "priceType": "per_second"
-  },
-  {
-   "id": "wan2.7-r2v",
-   "name": "wan2.7 r2v",
-   "type": "video",
-   "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
-   "apiDocUrl": "https://help.aliyun.com/zh/model-studio/developer-reference/wanx-video-generation-api",
-   "description": "阿里云万相参考生视频模型，支持全能参考参考输入（图像/视频/音色），可生成单角色表演或多角色互动视频",
-   "enabled": false,
-   "async": true,
-   "taskQueryUrl": "https://dashscope.aliyuncs.com/api/v1",
-   "taskQueryPath": "/tasks/{taskId}",
-   "supports": {
-    "text_to_video": false,
-    "reference_image": true,
-    "reference_video": true,
-    "reference_voice": true,
-    "first_frame": true,
-    "resolution": true,
-    "ratio": true,
-    "duration": true,
-    "prompt_extend": true,
-    "watermark": true,
-    "seed": true,
-    "negative_prompt": true,
-    "media_max_count": 5
-   },
-   "duration": {
-    "min": 2,
-    "max": 15,
-    "default": 5,
-    "allowAuto": false
-   },
-   "price": 0.55,
-   "credit_price": 6,
-   "rpm": 100,
-   "concurrent_limit": 5,
-   "priceType": "per_second"
-  },
-  {
-   "id": "wan2.7-t2v-2026-04-25",
-   "name": "wan2.7 t2v 260425",
-   "type": "video",
-   "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
-   "apiDocUrl": "https://help.aliyun.com/zh/model-studio/developer-reference/wanx-video-generation-api",
-   "description": "阿里云万相文生视频模型，基于文本提示词生成流畅视频，支持多镜头叙事和自定义音频",
-   "enabled": false,
-   "async": true,
-   "taskQueryUrl": "https://dashscope.aliyuncs.com/api/v1",
-   "taskQueryPath": "/tasks/{taskId}",
-   "supports": {
-    "text_to_video": true,
-    "audio_url": true,
-    "reference_image": false,
-    "reference_video": false,
-    "reference_voice": false,
-    "first_frame": false,
-    "last_frame": false,
-    "driving_audio": false,
-    "first_clip": false,
-    "resolution": true,
-    "ratio": true,
-    "duration": true,
-    "prompt_extend": true,
-    "watermark": true,
-    "seed": true,
-    "negative_prompt": true
-   },
-   "duration": {
-    "min": 2,
-    "max": 15,
-    "default": 5,
-    "allowAuto": false
-   },
-   "price": 0.55,
-   "credit_price": 6,
-   "rpm": 100,
-   "concurrent_limit": 5,
-   "priceType": "per_second"
-  },
-  {
-   "id": "happyhorse-1.0-i2v",
-   "name": "HappyHorse i2v",
-   "type": "video",
-   "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
-   "apiDocUrl": "https://help.aliyun.com/zh/model-studio/happyhorse-i2v-api",
-   "description": "HappyHorse图生视频模型，基于首帧图片通过文本引导生成物理真实、运动流畅的视频",
-   "enabled": false,
-   "async": true,
-   "taskQueryUrl": "https://dashscope.aliyuncs.com/api/v1",
-   "taskQueryPath": "/tasks/{taskId}",
-   "supports": {
-    "modelFamily": "happyhorse",
-    "text_to_video": false,
-    "first_frame": true,
-    "last_frame": false,
-    "reference_image": false,
-    "reference_video": false,
-    "reference_voice": false,
-    "resolution": true,
-    "duration": true,
-    "watermark": true,
-    "seed": true,
-    "negative_prompt": false,
-    "prompt_extend": false
-   },
-   "duration": {
-    "min": 3,
-    "max": 15,
-    "default": 5,
-    "allowAuto": false
-   },
-   "price": 0.95,
-   "credit_price": 9,
-   "rpm": 100,
-   "concurrent_limit": 5,
-   "priceType": "per_second"
-  },
-  {
-   "id": "happyhorse-1.0-r2v",
-   "name": "HappyHorse1.0 r2v",
-   "type": "video",
-   "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
-   "apiDocUrl": "https://help.aliyun.com/zh/model-studio/happyhorse-r2v-api",
-   "description": "HappyHorse参考生视频模型，支持多张参考图像通过文本提示词将主体角色融合生成流畅视频",
-   "enabled": false,
-   "async": true,
-   "taskQueryUrl": "https://dashscope.aliyuncs.com/api/v1",
-   "taskQueryPath": "/tasks/{taskId}",
-   "supports": {
-    "modelFamily": "happyhorse",
-    "text_to_video": false,
-    "first_frame": false,
-    "reference_image": true,
-    "reference_image_max_count": 9,
-    "reference_video": false,
-    "reference_voice": false,
-    "resolution": true,
-    "ratio": true,
-    "duration": true,
-    "watermark": true,
-    "seed": true,
-    "negative_prompt": false,
-    "prompt_extend": false
-   },
-   "duration": {
-    "min": 3,
-    "max": 15,
-    "default": 5,
-    "allowAuto": false
-   },
-   "price": 0.95,
-   "credit_price": 9,
-   "rpm": 100,
-   "concurrent_limit": 5,
-   "priceType": "per_second"
-  },
-  {
-   "id": "happyhorse-1.1-r2v",
-   "name": "HappyHorse1.1 r2v",
-   "type": "video",
-   "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
-   "apiDocUrl": "https://help.aliyun.com/zh/model-studio/happyhorse-r2v-api",
-   "description": "HappyHorse参考生视频模型，支持多张参考图像通过文本提示词将主体角色融合生成流畅视频",
-   "enabled": false,
-   "async": true,
-   "taskQueryUrl": "https://dashscope.aliyuncs.com/api/v1",
-   "taskQueryPath": "/tasks/{taskId}",
-   "supports": {
-    "modelFamily": "happyhorse",
-    "text_to_video": false,
-    "first_frame": false,
-    "reference_image": true,
-    "reference_image_max_count": 9,
-    "reference_video": false,
-    "reference_voice": false,
-    "resolution": true,
-    "ratio": true,
-    "duration": true,
-    "watermark": true,
-    "seed": true,
-    "negative_prompt": false,
-    "prompt_extend": false
-   },
-   "duration": {
-    "min": 3,
-    "max": 15,
-    "default": 5,
-    "allowAuto": false
-   },
-   "price": 0.95,
-   "credit_price": 9,
-   "rpm": 100,
-   "concurrent_limit": 5,
-   "priceType": "per_second"
-  },
-  {
-   "id": "qwen-image-3.0-pro",
-   "name": "千问-文生图 3.0 Pro",
-   "type": "image",
-   "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
-   "apiDocUrl": "https://help.aliyun.com/zh/model-studio/text-to-image",
-   "description": "Qwen-Image 3.0 Pro:内容丰实(4.5k token 输入、图中图密集信息排版,报纸/分镜/菜单/试卷等复杂版面一次生成);细节真实(10px 小字、微表情、毛孔、发丝,逼近真实摄影质感);知识厚实(12 国语言、多种字体原生渲染,网页/游戏/直播界面仿真)。1K 生成 0.25 元/张,2K 生成 0.5 元/张,图片输入 0.02 元/张",
-   "enabled": false,
-   "async": false,
-   "supports": {
-    "text_to_image": true,
-    "image_to_image": true,
-    "negative_prompt": true,
-    "prompt_extend": true,
-    "thinking_mode": false,
-    "color_palette": false,
-    "enable_sequential": false,
-    "watermark": true,
-    "seed": true,
-    "size_preset": false,
-    "size_custom": true,
-    "max_resolution": "2048x2048",
-    "reference_image_max_count": 3,
-    "multi_image_per_request": true,
-    "resolutions": [
-     "1k",
-     "2k"
-    ]
-   },
-   "priceType": "per_image",
-   "price": 0.5,
-   "credit_price": 5,
-   "rpm": 60,
-   "ipm": 100
-  },
-  {
-   "id": "qwen-image-3.0",
-   "name": "千问-文生图 3.0",
-   "type": "image",
-   "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
-   "apiDocUrl": "https://help.aliyun.com/zh/model-studio/text-to-image",
-   "description": "Qwen-Image 3.0:指令理解清晰(4.5k token 输入,复杂图文指令一次生成到位);文字渲染稳定(10px 小字、12 国语言、20+ 字体清晰可辨);批量产出趁手(海报/网页/界面日常任务批量生成,成本更优)。1K/2K 生成均 0.18 元/张,图片输入 0.02 元/张",
-   "enabled": false,
-   "async": false,
-   "supports": {
-    "text_to_image": true,
-    "image_to_image": true,
-    "negative_prompt": true,
-    "prompt_extend": true,
-    "thinking_mode": false,
-    "color_palette": false,
-    "enable_sequential": false,
-    "watermark": true,
-    "seed": true,
-    "size_preset": false,
-    "size_custom": true,
-    "max_resolution": "2048x2048",
-    "reference_image_max_count": 3,
-    "multi_image_per_request": true,
-    "resolutions": [
-     "1k",
-     "2k"
-    ]
-   },
-   "priceType": "per_image",
-   "price": 0.18,
-   "credit_price": 2,
-   "rpm": 60,
-   "ipm": 100
+  "id": "aliyun",
+  "referenceNoteStyle": "indexed",
+  "name": "阿里云",
+  "description": "阿里云百炼图片与视频生成模型（万相 3.0/2.7、千问 Qwen-Image 3.0/2.1/2.0、Z-Image、HappyHorse 1.1/1.0）",
+  "variants": [
+    {
+      "id": "wan2.7-image-pro",
+      "name": "万相-文生图 2.7 Pro",
+      "type": "image",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/wan-image-generation-and-editing-api-reference",
+      "description": "万相 2.7 图像生成与编辑专业版：文生图（非组图）支持 4K 输出，支持文生图/文生组图/图生组图/图像编辑/多图参考，思考模式、自定义色板与组图生成（组图模式最高 2K）。官网现价 0.50 元/张",
+      "enabled": true,
+      "async": false,
+      "supports": {
+        "text_to_image": true,
+        "image_to_image": false,
+        "negative_prompt": false,
+        "prompt_extend": false,
+        "thinking_mode": true,
+        "color_palette": true,
+        "enable_sequential": true,
+        "watermark": true,
+        "seed": true,
+        "size_preset": true,
+        "size_custom": true,
+        "max_resolution": "4096x4096",
+        "resolutions": [
+          "1k",
+          "2k",
+          "4k"
+        ]
+      },
+      "priceType": "per_image",
+      "price": 0.5,
+      "credit_price": 5,
+      "rpm": 60,
+      "ipm": 100
+    },
+    {
+      "id": "wan2.7-image",
+      "name": "万相-文生图 2.7",
+      "type": "image",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/wan-image-generation-and-editing-api-reference",
+      "description": "万相 2.7 图像生成与编辑标准版：生成速度更快，支持文生图/组图/图像编辑，思考模式与自定义色板，1K/2K 输出。官网现价 0.20 元/张",
+      "enabled": true,
+      "async": false,
+      "supports": {
+        "text_to_image": true,
+        "image_to_image": false,
+        "negative_prompt": false,
+        "prompt_extend": false,
+        "thinking_mode": true,
+        "color_palette": true,
+        "enable_sequential": true,
+        "watermark": true,
+        "seed": true,
+        "size_preset": true,
+        "size_custom": true,
+        "max_resolution": "2048x2048",
+        "resolutions": [
+          "1k",
+          "2k"
+        ]
+      },
+      "priceType": "per_image",
+      "price": 0.2,
+      "credit_price": 2,
+      "rpm": 60,
+      "ipm": 100
+    },
+    {
+      "id": "qwen-image-2.0-pro-2026-04-22",
+      "name": "千问-文生图 2.0 Pro 260422",
+      "type": "image",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/text-to-image",
+      "description": "千问图像生成与编辑模型Pro系列，文字渲染、真实质感、语义遵循能力更强，支持自由设置宽高（512-2048），默认2048*2048，可输出1-6张",
+      "enabled": true,
+      "async": false,
+      "supports": {
+        "text_to_image": true,
+        "image_to_image": true,
+        "negative_prompt": true,
+        "prompt_extend": true,
+        "thinking_mode": false,
+        "color_palette": false,
+        "enable_sequential": false,
+        "watermark": true,
+        "seed": true,
+        "size_preset": false,
+        "size_custom": true,
+        "max_resolution": "2048x2048",
+        "reference_image_max_count": 3,
+        "multi_image_per_request": true,
+        "resolutions": [
+          "1k",
+          "2k"
+        ]
+      },
+      "priceType": "per_image",
+      "price": 0.5,
+      "credit_price": 5,
+      "rpm": 60,
+      "ipm": 100
+    },
+    {
+      "id": "qwen-image-2.0-pro-2026-03-03",
+      "name": "千问-文生图 2.0 Pro 260303",
+      "type": "image",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/text-to-image",
+      "description": "千问图像生成与编辑模型Pro系列，文字渲染、真实质感、语义遵循能力更强，支持自由设置宽高（512-2048），默认2048*2048，可输出1-6张",
+      "enabled": true,
+      "async": false,
+      "supports": {
+        "text_to_image": true,
+        "image_to_image": true,
+        "negative_prompt": true,
+        "prompt_extend": true,
+        "thinking_mode": false,
+        "color_palette": false,
+        "enable_sequential": false,
+        "watermark": true,
+        "seed": true,
+        "size_preset": false,
+        "size_custom": true,
+        "max_resolution": "2048x2048",
+        "reference_image_max_count": 3,
+        "multi_image_per_request": true,
+        "resolutions": [
+          "1k",
+          "2k"
+        ]
+      },
+      "priceType": "per_image",
+      "price": 0.5,
+      "credit_price": 5,
+      "rpm": 60,
+      "ipm": 100
+    },
+    {
+      "id": "qwen-image-2.0-pro",
+      "name": "千问-文生图 2.0 Pro",
+      "type": "image",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/text-to-image",
+      "description": "千问图像生成与编辑模型Pro系列，文字渲染、真实质感、语义遵循能力更强，支持自由设置宽高（512-2048），默认2048*2048，可输出1-6张",
+      "enabled": true,
+      "async": false,
+      "supports": {
+        "text_to_image": true,
+        "image_to_image": true,
+        "negative_prompt": true,
+        "prompt_extend": true,
+        "thinking_mode": false,
+        "color_palette": false,
+        "enable_sequential": false,
+        "watermark": true,
+        "seed": true,
+        "size_preset": false,
+        "size_custom": true,
+        "max_resolution": "2048x2048",
+        "reference_image_max_count": 3,
+        "multi_image_per_request": true,
+        "resolutions": [
+          "1k",
+          "2k"
+        ]
+      },
+      "priceType": "per_image",
+      "price": 0.5,
+      "credit_price": 5,
+      "rpm": 60,
+      "ipm": 100
+    },
+    {
+      "id": "qwen-image-2.0-2026-03-03",
+      "name": "千问-文生图 2.0 260303",
+      "type": "image",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/text-to-image",
+      "description": "千问图像生成与编辑模型加速版，兼顾效果与响应速度，支持自由设置宽高（512-2048），默认2048*2048，可输出1-6张",
+      "enabled": true,
+      "async": false,
+      "supports": {
+        "text_to_image": true,
+        "image_to_image": true,
+        "negative_prompt": true,
+        "prompt_extend": true,
+        "thinking_mode": false,
+        "color_palette": false,
+        "enable_sequential": false,
+        "watermark": true,
+        "seed": true,
+        "size_preset": false,
+        "size_custom": true,
+        "max_resolution": "2048x2048",
+        "reference_image_max_count": 3,
+        "multi_image_per_request": true,
+        "resolutions": [
+          "1k",
+          "2k"
+        ]
+      },
+      "priceType": "per_image",
+      "price": 0.2,
+      "credit_price": 2,
+      "rpm": 60,
+      "ipm": 100
+    },
+    {
+      "id": "qwen-image",
+      "name": "千问-文生图 2.0",
+      "type": "image",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/text-to-image",
+      "description": "千问图像生成与编辑模型加速版，兼顾效果与响应速度，支持自由设置宽高（512-2048），默认2048*2048，可输出1-6张",
+      "enabled": true,
+      "async": false,
+      "supports": {
+        "text_to_image": true,
+        "image_to_image": false,
+        "negative_prompt": true,
+        "prompt_extend": true,
+        "thinking_mode": false,
+        "color_palette": false,
+        "enable_sequential": false,
+        "watermark": true,
+        "seed": true,
+        "size_preset": false,
+        "size_custom": true,
+        "max_resolution": "2048x2048",
+        "resolutions": [
+          "1k",
+          "2k"
+        ]
+      },
+      "priceType": "per_image",
+      "price": 0.2,
+      "credit_price": 2,
+      "rpm": 60,
+      "ipm": 100
+    },
+    {
+      "id": "wan2.7-i2v-2026-04-25",
+      "name": "wan2.7 i2v 260425",
+      "type": "video",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/developer-reference/wanx-video-generation-api",
+      "description": "阿里云万相图生视频模型，支持首帧生视频、首尾帧生视频、视频续写三大任务，支持全能参考输入（文本/图像/音频/视频）",
+      "enabled": true,
+      "async": true,
+      "taskQueryUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "taskQueryPath": "/tasks/{taskId}",
+      "supports": {
+        "text_to_video": false,
+        "first_frame": true,
+        "last_frame": true,
+        "driving_audio": true,
+        "first_clip": true,
+        "reference_image": false,
+        "reference_video": false,
+        "reference_voice": false,
+        "resolution": true,
+        "duration": true,
+        "prompt_extend": true,
+        "watermark": true,
+        "seed": true,
+        "negative_prompt": true,
+        "supported_resolutions": [
+          "720p",
+          "1080p"
+        ]
+      },
+      "duration": {
+        "min": 2,
+        "max": 15,
+        "default": 5,
+        "allowAuto": false
+      },
+      "price": 0.6,
+      "credit_price": 6,
+      "rpm": 100,
+      "concurrent_limit": 5,
+      "priceType": "per_second",
+      "resolution_prices": {
+        "720p": {
+          "price": 0.6,
+          "credit_price": 6
+        },
+        "1080p": {
+          "price": 1.0,
+          "credit_price": 10
+        }
+      }
+    },
+    {
+      "id": "wan2.7-r2v",
+      "name": "wan2.7 r2v",
+      "type": "video",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/developer-reference/wanx-video-generation-api",
+      "description": "阿里云万相参考生视频模型，支持全能参考参考输入（图像/视频/音色），可生成单角色表演或多角色互动视频",
+      "enabled": true,
+      "async": true,
+      "taskQueryUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "taskQueryPath": "/tasks/{taskId}",
+      "supports": {
+        "text_to_video": false,
+        "reference_image": true,
+        "reference_video": true,
+        "reference_voice": true,
+        "first_frame": true,
+        "resolution": true,
+        "ratio": true,
+        "duration": true,
+        "prompt_extend": true,
+        "watermark": true,
+        "seed": true,
+        "negative_prompt": true,
+        "media_max_count": 5,
+        "supported_resolutions": [
+          "720p",
+          "1080p"
+        ]
+      },
+      "duration": {
+        "min": 2,
+        "max": 15,
+        "default": 5,
+        "allowAuto": false
+      },
+      "price": 0.6,
+      "credit_price": 6,
+      "rpm": 100,
+      "concurrent_limit": 5,
+      "priceType": "per_second",
+      "resolution_prices": {
+        "720p": {
+          "price": 0.6,
+          "credit_price": 6
+        },
+        "1080p": {
+          "price": 1.0,
+          "credit_price": 10
+        }
+      }
+    },
+    {
+      "id": "wan2.7-r2v-2026-06-12",
+      "name": "wan2.7 r2v 260612",
+      "type": "video",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/video-to-video-api-reference",
+      "description": "万相 2.7 参考生视频最新快照（2026-06-12），支持全能参考输入（图像/视频/音色），可生成单角色表演或多角色互动视频，720P/1080P 官网价 0.6/1.0 元/秒",
+      "enabled": true,
+      "async": true,
+      "taskQueryUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "taskQueryPath": "/tasks/{taskId}",
+      "supports": {
+        "text_to_video": false,
+        "reference_image": true,
+        "reference_video": true,
+        "reference_voice": true,
+        "first_frame": true,
+        "resolution": true,
+        "ratio": true,
+        "duration": true,
+        "prompt_extend": true,
+        "watermark": true,
+        "seed": true,
+        "negative_prompt": true,
+        "media_max_count": 5,
+        "supported_resolutions": [
+          "720p",
+          "1080p"
+        ]
+      },
+      "duration": {
+        "min": 2,
+        "max": 15,
+        "default": 5,
+        "allowAuto": false
+      },
+      "price": 0.6,
+      "credit_price": 6,
+      "resolution_prices": {
+        "720p": {
+          "price": 0.6,
+          "credit_price": 6
+        },
+        "1080p": {
+          "price": 1.0,
+          "credit_price": 10
+        }
+      },
+      "rpm": 100,
+      "concurrent_limit": 5,
+      "priceType": "per_second"
+    },
+    {
+      "id": "wan2.7-t2v-2026-04-25",
+      "name": "wan2.7 t2v 260425",
+      "type": "video",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/developer-reference/wanx-video-generation-api",
+      "description": "阿里云万相文生视频模型，基于文本提示词生成流畅视频，支持多镜头叙事和自定义音频",
+      "enabled": true,
+      "async": true,
+      "taskQueryUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "taskQueryPath": "/tasks/{taskId}",
+      "supports": {
+        "text_to_video": true,
+        "audio_url": true,
+        "reference_image": false,
+        "reference_video": false,
+        "reference_voice": false,
+        "first_frame": false,
+        "last_frame": false,
+        "driving_audio": false,
+        "first_clip": false,
+        "resolution": true,
+        "ratio": true,
+        "duration": true,
+        "prompt_extend": true,
+        "watermark": true,
+        "seed": true,
+        "negative_prompt": true,
+        "supported_resolutions": [
+          "720p",
+          "1080p"
+        ]
+      },
+      "duration": {
+        "min": 2,
+        "max": 15,
+        "default": 5,
+        "allowAuto": false
+      },
+      "price": 0.6,
+      "credit_price": 6,
+      "rpm": 100,
+      "concurrent_limit": 5,
+      "priceType": "per_second",
+      "resolution_prices": {
+        "720p": {
+          "price": 0.6,
+          "credit_price": 6
+        },
+        "1080p": {
+          "price": 1.0,
+          "credit_price": 10
+        }
+      }
+    },
+    {
+      "id": "wan2.7-t2v-2026-06-12",
+      "name": "wan2.7 t2v 260612",
+      "type": "video",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/text-to-video-api-reference",
+      "description": "万相 2.7 文生视频最新快照（2026-06-12），基于文本提示词生成流畅视频，支持多镜头叙事、自定义音频与首尾帧控制，720P/1080P 官网价 0.6/1.0 元/秒",
+      "enabled": true,
+      "async": true,
+      "taskQueryUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "taskQueryPath": "/tasks/{taskId}",
+      "supports": {
+        "text_to_video": true,
+        "audio_url": true,
+        "reference_image": false,
+        "reference_video": false,
+        "reference_voice": false,
+        "first_frame": false,
+        "last_frame": false,
+        "driving_audio": false,
+        "first_clip": false,
+        "resolution": true,
+        "ratio": true,
+        "duration": true,
+        "prompt_extend": true,
+        "watermark": true,
+        "seed": true,
+        "negative_prompt": true,
+        "supported_resolutions": [
+          "720p",
+          "1080p"
+        ]
+      },
+      "duration": {
+        "min": 2,
+        "max": 15,
+        "default": 5,
+        "allowAuto": false
+      },
+      "price": 0.6,
+      "credit_price": 6,
+      "resolution_prices": {
+        "720p": {
+          "price": 0.6,
+          "credit_price": 6
+        },
+        "1080p": {
+          "price": 1.0,
+          "credit_price": 10
+        }
+      },
+      "rpm": 100,
+      "concurrent_limit": 5,
+      "priceType": "per_second"
+    },
+    {
+      "id": "wan3.0-video",
+      "name": "wan3.0 video",
+      "type": "video",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/wan3-video-generation-api-reference",
+      "description": "万相 3.0 全能视频生成模型（All-in-One）：文生视频/首帧/首尾帧/全模态参考（图≤10、视频≤5、音频≤5、文件、网页，共≤20 个素材）自动路由，最长 30 秒、30fps，原生输出台词、BGM 和音效（audio 参数默认开声），支持视频编辑与延长、智能时长（-1）、宽高比自适应（adaptive）。480P/720P/1080P 官网价 0.3/0.6/1.2 元/秒",
+      "enabled": true,
+      "async": true,
+      "taskQueryUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "taskQueryPath": "/tasks/{taskId}",
+      "supports": {
+        "text_to_video": true,
+        "multimodal": true,
+        "audio_as_media": true,
+        "audio_switch": true,
+        "first_frame": true,
+        "last_frame": true,
+        "reference_image": true,
+        "reference_video": true,
+        "reference_voice": false,
+        "resolution": true,
+        "ratio": true,
+        "duration": true,
+        "prompt_extend": true,
+        "watermark": true,
+        "seed": true,
+        "negative_prompt": false,
+        "media_max_count": 20,
+        "supported_resolutions": [
+          "480p",
+          "720p",
+          "1080p"
+        ]
+      },
+      "duration": {
+        "min": 2,
+        "max": 30,
+        "default": 5,
+        "allowAuto": true
+      },
+      "price": 0.6,
+      "credit_price": 6,
+      "resolution_prices": {
+        "480p": {
+          "price": 0.3,
+          "credit_price": 3
+        },
+        "720p": {
+          "price": 0.6,
+          "credit_price": 6
+        },
+        "1080p": {
+          "price": 1.2,
+          "credit_price": 12
+        }
+      },
+      "rpm": 100,
+      "concurrent_limit": 5,
+      "priceType": "per_second"
+    },
+    {
+      "id": "wan3.0-video-prime",
+      "name": "wan3.0 video prime",
+      "type": "video",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/wan3-video-generation-api-reference",
+      "description": "万相 3.0 全能视频生成模型（All-in-One，Prime 版，资源紧张时个别任务按标准速率计费）：文生视频/首帧/首尾帧/全模态参考（图≤10、视频≤5、音频≤5、文件、网页，共≤20 个素材）自动路由，最长 30 秒、30fps，原生输出台词、BGM 和音效（audio 参数默认开声），支持视频编辑与延长、智能时长（-1）、宽高比自适应（adaptive）。480P/720P/1080P 官网价 0.45/0.9/1.8 元/秒",
+      "enabled": true,
+      "async": true,
+      "taskQueryUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "taskQueryPath": "/tasks/{taskId}",
+      "supports": {
+        "text_to_video": true,
+        "multimodal": true,
+        "audio_as_media": true,
+        "audio_switch": true,
+        "first_frame": true,
+        "last_frame": true,
+        "reference_image": true,
+        "reference_video": true,
+        "reference_voice": false,
+        "resolution": true,
+        "ratio": true,
+        "duration": true,
+        "prompt_extend": true,
+        "watermark": true,
+        "seed": true,
+        "negative_prompt": false,
+        "media_max_count": 20,
+        "supported_resolutions": [
+          "480p",
+          "720p",
+          "1080p"
+        ]
+      },
+      "duration": {
+        "min": 2,
+        "max": 30,
+        "default": 5,
+        "allowAuto": true
+      },
+      "price": 0.9,
+      "credit_price": 9,
+      "resolution_prices": {
+        "480p": {
+          "price": 0.45,
+          "credit_price": 5
+        },
+        "720p": {
+          "price": 0.9,
+          "credit_price": 9
+        },
+        "1080p": {
+          "price": 1.8,
+          "credit_price": 18
+        }
+      },
+      "rpm": 100,
+      "concurrent_limit": 5,
+      "priceType": "per_second"
+    },
+    {
+      "id": "happyhorse-1.0-i2v",
+      "name": "HappyHorse i2v",
+      "type": "video",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/happyhorse-i2v-api",
+      "description": "HappyHorse图生视频模型，基于首帧图片通过文本引导生成物理真实、运动流畅的视频",
+      "enabled": true,
+      "async": true,
+      "taskQueryUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "taskQueryPath": "/tasks/{taskId}",
+      "supports": {
+        "modelFamily": "happyhorse",
+        "text_to_video": false,
+        "first_frame": true,
+        "last_frame": false,
+        "reference_image": false,
+        "reference_video": false,
+        "reference_voice": false,
+        "resolution": true,
+        "duration": true,
+        "watermark": true,
+        "seed": true,
+        "negative_prompt": false,
+        "prompt_extend": false,
+        "supported_resolutions": [
+          "720p",
+          "1080p"
+        ]
+      },
+      "duration": {
+        "min": 3,
+        "max": 15,
+        "default": 5,
+        "allowAuto": false
+      },
+      "price": 0.9,
+      "credit_price": 9,
+      "rpm": 100,
+      "concurrent_limit": 5,
+      "priceType": "per_second",
+      "resolution_prices": {
+        "720p": {
+          "price": 0.9,
+          "credit_price": 9
+        },
+        "1080p": {
+          "price": 1.6,
+          "credit_price": 16
+        }
+      }
+    },
+    {
+      "id": "happyhorse-1.0-r2v",
+      "name": "HappyHorse1.0 r2v",
+      "type": "video",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/happyhorse-r2v-api",
+      "description": "HappyHorse参考生视频模型，支持多张参考图像通过文本提示词将主体角色融合生成流畅视频",
+      "enabled": true,
+      "async": true,
+      "taskQueryUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "taskQueryPath": "/tasks/{taskId}",
+      "supports": {
+        "modelFamily": "happyhorse",
+        "text_to_video": false,
+        "first_frame": false,
+        "reference_image": true,
+        "reference_image_max_count": 9,
+        "reference_video": false,
+        "reference_voice": false,
+        "resolution": true,
+        "ratio": true,
+        "duration": true,
+        "watermark": true,
+        "seed": true,
+        "negative_prompt": false,
+        "prompt_extend": false,
+        "supported_resolutions": [
+          "720p",
+          "1080p"
+        ]
+      },
+      "duration": {
+        "min": 3,
+        "max": 15,
+        "default": 5,
+        "allowAuto": false
+      },
+      "price": 0.9,
+      "credit_price": 9,
+      "rpm": 100,
+      "concurrent_limit": 5,
+      "priceType": "per_second",
+      "resolution_prices": {
+        "720p": {
+          "price": 0.9,
+          "credit_price": 9
+        },
+        "1080p": {
+          "price": 1.6,
+          "credit_price": 16
+        }
+      }
+    },
+    {
+      "id": "happyhorse-1.1-r2v",
+      "name": "HappyHorse1.1 r2v",
+      "type": "video",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/happyhorse-r2v-api",
+      "description": "HappyHorse参考生视频模型，支持多张参考图像通过文本提示词将主体角色融合生成流畅视频",
+      "enabled": true,
+      "async": true,
+      "taskQueryUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "taskQueryPath": "/tasks/{taskId}",
+      "supports": {
+        "modelFamily": "happyhorse",
+        "text_to_video": false,
+        "first_frame": false,
+        "reference_image": true,
+        "reference_image_max_count": 9,
+        "reference_video": false,
+        "reference_voice": false,
+        "resolution": true,
+        "ratio": true,
+        "duration": true,
+        "watermark": true,
+        "seed": true,
+        "negative_prompt": false,
+        "prompt_extend": false,
+        "supported_resolutions": [
+          "480p",
+          "720p",
+          "1080p"
+        ]
+      },
+      "duration": {
+        "min": 3,
+        "max": 15,
+        "default": 5,
+        "allowAuto": false
+      },
+      "price": 0.9,
+      "credit_price": 9,
+      "rpm": 100,
+      "concurrent_limit": 5,
+      "priceType": "per_second",
+      "resolution_prices": {
+        "480p": {
+          "price": 0.45,
+          "credit_price": 5
+        },
+        "720p": {
+          "price": 0.9,
+          "credit_price": 9
+        },
+        "1080p": {
+          "price": 1.2,
+          "credit_price": 12
+        }
+      }
+    },
+    {
+      "id": "happyhorse-1.0-t2v",
+      "name": "HappyHorse1.0 t2v",
+      "type": "video",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/happyhorse-text-to-video-api-reference",
+      "description": "HappyHorse 文生视频模型，基于提示词生成物理真实、运动流畅的视频。720P/1080P 官网价 0.9/1.6 元/秒",
+      "enabled": true,
+      "async": true,
+      "taskQueryUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "taskQueryPath": "/tasks/{taskId}",
+      "supports": {
+        "modelFamily": "happyhorse",
+        "text_to_video": true,
+        "first_frame": false,
+        "reference_image": false,
+        "reference_video": false,
+        "reference_voice": false,
+        "last_frame": false,
+        "resolution": true,
+        "ratio": true,
+        "duration": true,
+        "watermark": true,
+        "seed": true,
+        "negative_prompt": false,
+        "prompt_extend": false,
+        "supported_resolutions": [
+          "720p",
+          "1080p"
+        ]
+      },
+      "duration": {
+        "min": 3,
+        "max": 15,
+        "default": 5,
+        "allowAuto": false
+      },
+      "price": 0.9,
+      "credit_price": 9,
+      "resolution_prices": {
+        "720p": {
+          "price": 0.9,
+          "credit_price": 9
+        },
+        "1080p": {
+          "price": 1.6,
+          "credit_price": 16
+        }
+      },
+      "rpm": 100,
+      "concurrent_limit": 5,
+      "priceType": "per_second"
+    },
+    {
+      "id": "happyhorse-1.1-t2v",
+      "name": "HappyHorse1.1 t2v",
+      "type": "video",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/happyhorse-text-to-video-api-reference",
+      "description": "HappyHorse 文生视频模型，基于提示词生成物理真实、运动流畅的视频。480P/720P/1080P 官网价 0.45/0.9/1.2 元/秒",
+      "enabled": true,
+      "async": true,
+      "taskQueryUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "taskQueryPath": "/tasks/{taskId}",
+      "supports": {
+        "modelFamily": "happyhorse",
+        "text_to_video": true,
+        "first_frame": false,
+        "reference_image": false,
+        "reference_video": false,
+        "reference_voice": false,
+        "last_frame": false,
+        "resolution": true,
+        "ratio": true,
+        "duration": true,
+        "watermark": true,
+        "seed": true,
+        "negative_prompt": false,
+        "prompt_extend": false,
+        "supported_resolutions": [
+          "480p",
+          "720p",
+          "1080p"
+        ]
+      },
+      "duration": {
+        "min": 3,
+        "max": 15,
+        "default": 5,
+        "allowAuto": false
+      },
+      "price": 0.9,
+      "credit_price": 9,
+      "resolution_prices": {
+        "480p": {
+          "price": 0.45,
+          "credit_price": 5
+        },
+        "720p": {
+          "price": 0.9,
+          "credit_price": 9
+        },
+        "1080p": {
+          "price": 1.2,
+          "credit_price": 12
+        }
+      },
+      "rpm": 100,
+      "concurrent_limit": 5,
+      "priceType": "per_second"
+    },
+    {
+      "id": "happyhorse-1.1-i2v",
+      "name": "HappyHorse1.1 i2v",
+      "type": "video",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/happyhorse-image-to-video-api-reference",
+      "description": "HappyHorse 图生视频模型，基于提示词与首帧图片生成物理真实、运动流畅的视频。480P/720P/1080P 官网价 0.45/0.9/1.2 元/秒",
+      "enabled": true,
+      "async": true,
+      "taskQueryUrl": "https://dashscope.aliyuncs.com/api/v1",
+      "taskQueryPath": "/tasks/{taskId}",
+      "supports": {
+        "modelFamily": "happyhorse",
+        "text_to_video": false,
+        "first_frame": true,
+        "last_frame": false,
+        "reference_image": false,
+        "reference_video": false,
+        "reference_voice": false,
+        "resolution": true,
+        "ratio": true,
+        "duration": true,
+        "watermark": true,
+        "seed": true,
+        "negative_prompt": false,
+        "prompt_extend": false,
+        "supported_resolutions": [
+          "480p",
+          "720p",
+          "1080p"
+        ]
+      },
+      "duration": {
+        "min": 3,
+        "max": 15,
+        "default": 5,
+        "allowAuto": false
+      },
+      "price": 0.9,
+      "credit_price": 9,
+      "resolution_prices": {
+        "480p": {
+          "price": 0.45,
+          "credit_price": 5
+        },
+        "720p": {
+          "price": 0.9,
+          "credit_price": 9
+        },
+        "1080p": {
+          "price": 1.2,
+          "credit_price": 12
+        }
+      },
+      "rpm": 100,
+      "concurrent_limit": 5,
+      "priceType": "per_second"
+    },
+    {
+      "id": "qwen-image-3.0-pro",
+      "name": "千问-文生图 3.0 Pro",
+      "type": "image",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/text-to-image",
+      "description": "Qwen-Image 3.0 Pro：旗舰效果，支持 prompt 智能改写，擅长文本渲染，能精准生成贴合物理材质的中英文；4.5k token 输入、图中图密集信息排版，报纸/分镜/菜单/试卷等复杂版面一次生成。1K 生成 0.25 元/张，2K 生成 0.5 元/张，图片输入 0.02 元/张",
+      "enabled": true,
+      "async": false,
+      "supports": {
+        "text_to_image": true,
+        "image_to_image": true,
+        "negative_prompt": true,
+        "prompt_extend": true,
+        "thinking_mode": false,
+        "color_palette": false,
+        "enable_sequential": false,
+        "watermark": true,
+        "seed": true,
+        "size_preset": false,
+        "size_custom": true,
+        "max_resolution": "2048x2048",
+        "reference_image_max_count": 3,
+        "multi_image_per_request": true,
+        "resolutions": [
+          "1k",
+          "2k"
+        ]
+      },
+      "priceType": "per_image",
+      "price": 0.5,
+      "credit_price": 5,
+      "rpm": 60,
+      "ipm": 100
+    },
+    {
+      "id": "qwen-image-3.0",
+      "name": "千问-文生图 3.0",
+      "type": "image",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/text-to-image",
+      "description": "Qwen-Image 3.0：指令理解清晰（4.5k token 输入，复杂图文指令一次生成到位）；文字渲染稳定（10px 小字、12 国语言、20+ 字体清晰可辨）；批量产出趁手（海报/网页/界面日常任务批量生成，成本更优）。1K/2K 生成均 0.18 元/张，图片输入 0.02 元/张",
+      "enabled": true,
+      "async": false,
+      "supports": {
+        "text_to_image": true,
+        "image_to_image": true,
+        "negative_prompt": true,
+        "prompt_extend": true,
+        "thinking_mode": false,
+        "color_palette": false,
+        "enable_sequential": false,
+        "watermark": true,
+        "seed": true,
+        "size_preset": false,
+        "size_custom": true,
+        "max_resolution": "2048x2048",
+        "reference_image_max_count": 3,
+        "multi_image_per_request": true,
+        "resolutions": [
+          "1k",
+          "2k"
+        ]
+      },
+      "priceType": "per_image",
+      "price": 0.18,
+      "credit_price": 2,
+      "rpm": 60,
+      "ipm": 100
+    },
+    {
+      "id": "qwen-image-2.0-pro-2026-06-22",
+      "name": "千问-文生图 2.0 Pro 260622",
+      "type": "image",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/qwen-image-generation-and-editing-api-reference",
+      "description": "千问图像 2.0 Pro 系列最新快照（2026-06-22），文字渲染、真实质感、语义遵循能力更强，支持自由设置宽高（512-2048），默认 2048*2048，可输出 1-6 张。官网现价 0.5 元/张",
+      "enabled": true,
+      "async": false,
+      "supports": {
+        "text_to_image": true,
+        "image_to_image": true,
+        "negative_prompt": false,
+        "prompt_extend": true,
+        "thinking_mode": false,
+        "color_palette": false,
+        "enable_sequential": false,
+        "watermark": true,
+        "seed": true,
+        "size_preset": false,
+        "size_custom": true,
+        "max_resolution": "2048x2048",
+        "reference_image_max_count": 10,
+        "multi_image_per_request": true,
+        "transparent_output": true,
+        "resolutions": [
+          "1k",
+          "2k"
+        ]
+      },
+      "priceType": "per_image",
+      "price": 0.5,
+      "credit_price": 5,
+      "rpm": 60,
+      "ipm": 100
+    },
+    {
+      "id": "qwen-image-2.1-pro",
+      "name": "千问-文生图 2.1 Pro",
+      "type": "image",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/qwen-image-generation-and-editing-api-reference",
+      "description": "千问图像生成与编辑 2.1 Pro：速度、效果、成本最均衡。图生图支持传入最多 10 张参考图，能根据提示词自动决定输出普通图像或带透明通道的图像。不支持 negative_prompt。官网现价 0.25 元/张（新客免费额度 10 张）",
+      "enabled": true,
+      "async": false,
+      "supports": {
+        "text_to_image": true,
+        "image_to_image": true,
+        "negative_prompt": false,
+        "prompt_extend": true,
+        "thinking_mode": false,
+        "color_palette": false,
+        "enable_sequential": false,
+        "watermark": true,
+        "seed": true,
+        "size_preset": false,
+        "size_custom": true,
+        "max_resolution": "2048x2048",
+        "reference_image_max_count": 10,
+        "multi_image_per_request": true,
+        "transparent_output": true,
+        "resolutions": [
+          "1k",
+          "2k"
+        ]
+      },
+      "priceType": "per_image",
+      "price": 0.25,
+      "credit_price": 3,
+      "rpm": 60,
+      "ipm": 100
+    },
+    {
+      "id": "qwen-image-2.1-turbo",
+      "name": "千问-文生图 2.1 Turbo",
+      "type": "image",
+      "baseUrl": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+      "apiDocUrl": "https://help.aliyun.com/zh/model-studio/qwen-image-generation-and-editing-api-reference",
+      "description": "千问图像生成与编辑 2.1 Turbo：Qwen-Image 系列中综合性价比最优。图生图支持传入最多 10 张参考图，能根据提示词自动决定输出普通图像或带透明通道的图像。不支持 negative_prompt。官网现价 0.1 元/张（新客免费额度 10 张）",
+      "enabled": true,
+      "async": false,
+      "supports": {
+        "text_to_image": true,
+        "image_to_image": true,
+        "negative_prompt": false,
+        "prompt_extend": true,
+        "thinking_mode": false,
+        "color_palette": false,
+        "enable_sequential": false,
+        "watermark": true,
+        "seed": true,
+        "size_preset": false,
+        "size_custom": true,
+        "max_resolution": "2048x2048",
+        "reference_image_max_count": 10,
+        "multi_image_per_request": true,
+        "transparent_output": true,
+        "resolutions": [
+          "1k",
+          "2k"
+        ]
+      },
+      "priceType": "per_image",
+      "price": 0.1,
+      "credit_price": 1,
+      "rpm": 60,
+      "ipm": 100
+    }
+  ],
+  "config": {
+    "apiKeyEnv": "ALIYUN_DASHSCOPE_API_KEY"
   }
- ],
- "config": {
-  "apiKeyEnv": "ALIYUN_DASHSCOPE_API_KEY"
- }
 }

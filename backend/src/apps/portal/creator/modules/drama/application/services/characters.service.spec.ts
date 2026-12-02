@@ -15,39 +15,3 @@ function makeService(): any {
   return svc;
 }
 
-describe('CharactersService · 风格尾缀剥离（M3）', () => {
-  const svc = makeService();
-
-  it('纯风格描述的尾巴照旧剥掉', () => {
-    const prompt =
-      '年轻女性，长发，红色连衣裙；整体呈韩漫条漫动漫画质感，线条精致，全彩高饱和，柔和暖调。';
-    const out = svc.stripStyleTail(prompt);
-    expect(out).not.toContain('质感');
-    expect(out).not.toContain('线条精致');
-    // 事实部分保留
-    expect(out).toContain('年轻女性');
-    expect(out).toContain('连衣裙');
-  });
-
-  it('「质感」之后是外观事实时**不剥**（宁可留旧风格尾缀，也不丢事实）', () => {
-    const prompt =
-      '年轻女性，长发；面部无明显疤痕、痣或胎记，整体呈写实质感，皮肤纹理清晰，右眼下方有一颗小痣。';
-    const out = svc.stripStyleTail(prompt);
-    // 关键：事实（疤痕/痣/胎记）必须原样保留
-    expect(out).toContain('疤痕');
-    expect(out).toContain('痣');
-    expect(out).toContain('胎记');
-    expect(out).toContain('右眼下方有一颗小痣');
-  });
-
-  it('尾巴里只要有一小句是事实就整段不剥', () => {
-    const prompt = '男性，深灰西装；整体呈赛璐璐质感，线条硬朗，他左手插在口袋里。';
-    const out = svc.stripStyleTail(prompt);
-    expect(out).toContain('左手插在口袋里');
-  });
-
-  it('没有风格尾缀时原样返回', () => {
-    const p = '年轻女性，长发，红色连衣裙，站在窗边。';
-    expect(svc.stripStyleTail(p)).toBe(p);
-  });
-});

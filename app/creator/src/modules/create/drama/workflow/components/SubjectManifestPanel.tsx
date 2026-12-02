@@ -1,6 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Modal, Tooltip } from 'antd';
-import { Edit3, RefreshCw, User, MapPin, Package, Images } from 'lucide-react';
+import { Edit3, RefreshCw, User, MapPin, Package, Images, Volume2, Square } from 'lucide-react';
+import { getMemberTokenFromCookie } from '@/shared/config/api';
 import type { Character, Episode, PortraitOverrideSpec, Scene } from '@/shared/types/index';
 import { message } from '@/shared/utils/message';
 import { useWorkflowStore } from '../stores/workflowStore';
@@ -227,7 +228,7 @@ const RefThumb: React.FC<{
   onPreviewLeave,
 }) => (
   <Tooltip
-    title={`${ROLE_LABEL[binding.role] || binding.role}参考图${clickable ? '（点击可更换）' : ''}`}
+    title={`${ROLE_LABEL[binding.role] || binding.role}参考图${binding.sheet ? '（设定图：左侧头像/表情 + 右侧三视图，本角色不再单独提交头像）' : ''}${clickable ? '（点击可更换）' : ''}`}
   >
     <div
       className={`relative flex items-center justify-center overflow-hidden cursor-zoom-in ${frameClass}`}
@@ -274,6 +275,71 @@ export const SubjectManifestPanel: React.FC<SubjectManifestPanelProps> = ({
   // 形象照选择弹窗（2026-11-13）：记录正在改哪个角色的形象照
   const [portraitTarget, setPortraitTarget] = useState<{ charId: string; charName: string } | null>(null);
 
+  /* ==================== 音色试播（2026-11-27） ====================
+   * 主体清单里的音色徽标可点击试听：确认提交的参考音频就是角色上传/选定的声音。
+   * 与提交链路同源 —— 播的正是装配层登记的 binding.displayUrl（即实际提交给厂商的那个 URL）。
+   * 同一时刻只播一个；TTS 预览端点带登录态取 blob 再播（401 时浏览器会以「不支持的源」报错），
+   * 自定义音色（OSS 公网 URL）直接播；ended/error/停止/卸载统一释放 blob。 */
+  const [playingVoiceKey, setPlayingVoiceKey] = useState<string | null>(null);
+  const voiceAudioRef = useRef<{ audio: HTMLAudioElement; objectUrl?: string } | null>(null);
+
+  /** 停止试播并释放资源 */
+  const stopPlayingVoice = () => {
+    const cur = voiceAudioRef.current;
+    if (cur) {
+      try { cur.audio.pause(); } catch { /* ignore */ }
+      if (cur.objectUrl) URL.revokeObjectURL(cur.objectUrl);
+      voiceAudioRef.current = null;
+    }
+    setPlayingVoiceKey(null);
+  };
+
+  /** 播放一个音频源（blob: 源在结束时自动释放） */
+  const playVoiceSource = (src: string, key: string) => {
+    const audio = new Audio(src);
+    const isObjectUrl = src.startsWith('blob:');
+    const cleanup = () => {
+      if (isObjectUrl) URL.revokeObjectURL(src);
+      // 只在自己仍是当前播放者时才清状态:切换音频后旧音频迟到的 ended/error 不得误清新状态
+      if (voiceAudioRef.current?.audio !== audio) return;
+      voiceAudioRef.current = null;
+      setPlayingVoiceKey(null);
+    };
+    audio.addEventListener('ended', cleanup);
+    audio.addEventListener('error', cleanup);
+    voiceAudioRef.current = { audio, objectUrl: isObjectUrl ? src : undefined };
+    setPlayingVoiceKey(key);
+    audio.play().catch(() => cleanup());
+  };
+
+  /** 点击音色徽标：播放 / 再点停止 */
+  const handlePlayVoice = (binding: RefBinding) => {
+    const key = `${binding.key}:${binding.num}`;
+    if (playingVoiceKey === key) { stopPlayingVoice(); return; }
+    stopPlayingVoice();
+    const url = binding.displayUrl || binding.submitUrl;
+    if (!url) return;
+    if (url.includes('/api/creator/tts/preview/')) {
+      // TTS 预览端点（音色库点选的平台音色）：带登录态取流
+      const token = getMemberTokenFromCookie();
+      fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} })
+        .then(async (res) => {
+          if (!res.ok) {
+            console.error('[SubjectManifestPanel] 音色取流失败:', res.status);
+            return;
+          }
+          playVoiceSource(URL.createObjectURL(await res.blob()), key);
+        })
+        .catch((err) => console.error('[SubjectManifestPanel] 音色取流异常:', err));
+    } else {
+      // 自定义音色（角色上传/资产库拖入的 OSS 公网 URL）：直接播
+      playVoiceSource(url, key);
+    }
+  };
+
+  // 卸载兜底：停掉在播音频并释放 blob
+  useEffect(() => () => stopPlayingVoice(), []);
+
   // 与提交同口径的装配结果（主体清单 + 参考图绑定 + 前置提示词）
   const manifest = useMemo(() => {
     try {
@@ -315,6 +381,12 @@ export const SubjectManifestPanel: React.FC<SubjectManifestPanelProps> = ({
   const tempSubjects = useMemo(
     () => manifest.subjects.filter((s) => s.kind === 'char' && s.isTemp),
     [manifest.subjects],
+  );
+
+  /** 已随片段提交的音色参考绑定数(角色上传/选定的声音;模型支持音频参考时装配层才收集) */
+  const audioBindingCount = useMemo(
+    () => manifest.bindings.filter((b) => b.kind === 'audio').length,
+    [manifest.bindings],
   );
 
   const grouped = useMemo(() => {
@@ -507,6 +579,7 @@ export const SubjectManifestPanel: React.FC<SubjectManifestPanelProps> = ({
           <span className="ml-2 text-[11px] font-normal text-text-muted">
             {manifest.subjects.length} 个主体 ·{' '}
             {manifest.bindings.filter((b) => b.kind === 'image').length} 张参考图
+            {audioBindingCount > 0 ? ` · ${audioBindingCount} 个音色` : ''}
           </span>
         </div>
         <div className="flex items-center gap-1">
@@ -556,8 +629,12 @@ export const SubjectManifestPanel: React.FC<SubjectManifestPanelProps> = ({
                 {group.list.map((subject, subjectIdx) => {
                   // 防御:主体数据异常时不让面板抛错(面板在页面主干上,抛错会整页白屏)
                   const refs = subject.refs || [];
-                  // 只认图片绑定(音色等音频不占缩略图位)
+                  // 只认图片绑定占缩略图位;音色是音频绑定,不占图位、以文字徽标展示
                   const imageRefs = refs.filter((r) => r.kind === 'image');
+                  // 该角色的音色参考绑定(装配层按「角色有声音 + 模型支持音频参考」收集,每角色至多一条)
+                  const voiceRef = refs.find((r) => r.kind === 'audio' && r.role === 'voice');
+                  const voiceKey = voiceRef ? `${voiceRef.key}:${voiceRef.num}` : '';
+                  const voicePlaying = playingVoiceKey !== '' && playingVoiceKey === voiceKey;
                   const mainIdx = pickMainRefIndex(subject);
                   const mainRef = mainIdx >= 0 ? imageRefs[mainIdx] : undefined;
                   // 主图之外还剩的图(面部/装束兜底):最多再显示 2 张,其余用 +N 徽标
@@ -652,6 +729,17 @@ export const SubjectManifestPanel: React.FC<SubjectManifestPanelProps> = ({
                             <span className="text-[10px] text-amber-500 shrink-0 leading-4">
                               临时
                             </span>
+                          )}
+                          {voiceRef && (
+                            <Tooltip title={`角色音色参考已随本片段提交（参考音频${voiceRef.num}，取剧本分解中该角色上传/选定的声音，厂商据此绑定说话音色）· 点击试听`}>
+                              <span
+                                className={`inline-flex items-center gap-0.5 shrink-0 leading-4 cursor-pointer ${voicePlaying ? 'text-accent-primary' : 'text-accent-primary/80 hover:text-accent-primary'}`}
+                                onClick={(e) => { e.preventDefault(); e.stopPropagation(); handlePlayVoice(voiceRef); }}
+                              >
+                                {voicePlaying ? <Square size={9} /> : <Volume2 size={10} />}
+                                音色{voiceRef.num}
+                              </span>
+                            </Tooltip>
                           )}
                         </div>
                       </div>

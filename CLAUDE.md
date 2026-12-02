@@ -13,6 +13,10 @@
 - **模拟 ComfyUI 测试厂商:`test-vendor/`**——零依赖 mock 服务器,图片/视频实时渲染
   (画面带提交提示词+生成时间+参考附件),批量/停止/占位测试不用真实 GPU。
   用法见 `test-vendor/README.md`
+- **三种创作模式的系统提示词(2026-11-29 起)互相独立,各占一个目录**:
+  `backend/src/assets/prompts/drama/`(付费短剧)/ `cinema/`(电影叙事,模式 id `story`)/
+  `atmosphere/`(氛围影像,模式 id `mood`),后两者结构同为 `workflow/`+`shared/`+`directives/`;
+  题材库与发展方向在 `backend/src/assets/presets/<同名目录>/`。
 
 ## 开发要点
 
@@ -64,6 +68,42 @@
   开了 `forbidNonWhitelisted: true`,前端多传一个后端 DTO 没声明的字段,
   会直接 400 `property xxx should not exist`,前端只能看到一句无上下文的报错。
   改任何 `api/*.ts` 的请求体前,先确认对应 `@Body() dto` 类里有该字段声明。
+- **铁律:AI 改写必须按字段类型注入对应素材画风要求(2026-11-27 起)**——`POST /api/creator/script/rewrite-prompt`
+  (前端 `PromptAiRewriteButton`)的系统提示词必须带当前项目画风的**对应素材**画风要求:
+  avatar→avatar 素材、fullbody→views 素材、portrait→portrait 素材、scene→scene 素材、prop→prop 素材,
+  controller 按 `KIND_TO_STYLE_ASSET` 映射经 `StylePresetService.resolveStyleAssetTexts(artStyle)`
+  取素材 md 正向传入 `styleAsset`,注入 `ASSET_PROMPT_REWRITE.md` 模板的画风保留块。
+  改写结果必须完整保留画风要点:**锚点词(三渲二/赛璐璐平涂/写实摄影质感/低饱和等)严禁遗漏或
+  同义替换、置于事实描述之后、禁新增其他风格词、事实描述一字不删**。
+  非图片类 kind(voice/global/firstFrame/lastFrame/firstLastFrameVideo/shot)在映射表外
+  ⇒ styleAsset 为空、模板块自动移除(不注入);**新增图片类 kind 时必须同步登记该映射表**,
+  否则新字段的改写结果会丢失画风锚点(与「头像出衣服」同源的画风漂移问题)。
+- **铁律:三种创作模式的系统提示词完全隔离,不得混用(2026-11-29 起)**——付费短剧 / 电影叙事 /
+  氛围影像各有一套独立的提示词集与题材库,**互不引用**;任何一种模式的口径(对白密度、钩子、悬念、
+  台词占比等属付费短剧;「画面先于语言」属电影叙事;「默认无对白」属氛围影像)不得出现在另两种模式的
+  模板里。改某种模式只改它自己的目录。
+  - **按模式路由只走两个入口**:模板路径用 `prompt-type.registry.ts` 的
+  `resolvePromptType('drama/<链路>', creationMode)`(只对 `MODE_ROUTED_CHAINS` 白名单生效,
+  **通用件不路由**——新目录没有资产提示词等通用文件,路由过去会静默回落默认提示词);
+  预设(题材库 / 发展方向)用 `resolvePresetRoot(creationMode)`。禁止在业务代码里散落路径替换。
+  - **随模式不同的文本一律外置**到各自 `directives/`(现有四类:深度思考自检 `THINKING_GUIDES.md`、片段时长规则 `EPISODE_DURATION_RULE.md`、AI 改写契约 `REWRITE_RULES.md`——只对分镜/首尾帧四类字段,资产类字段三模式相同仍走硬编码),不在 `ai-model.service.ts` 里写三元分支;
+  深度思考自检的节名经 `REVIEW_THINKING_SECTIONS` 显式映射(节名查不到会**静默回落**付费短剧
+  硬编码,不报错)。
+  - **付费短剧不变是硬约束**:改完跑
+  `npx jest src/apps/portal/creator/shared/ai/application/services/prompt-mode-isolation.spec.ts`
+  (渲染产物哈希基线 + 隔离 + 契约锚点 + 范文经真实后端管线回放);有意修改付费短剧提示词时才用
+  `UPDATE_DRAMA_BASELINE=1` 重新采集基线。
+  - 前端只透传可选的 `creationMode`;新增「随模式分化」的接口字段,后端 DTO 必须先声明。
+  - **给某种模式加规则,必须同时做三件事(2026-11-30 二次升级的教训)**:① 拿新规则去**对读该模式
+  已有的规则与范文**——新硬指标若连存量范文都不满足(如要求每镜写人数,而范文一处没写),模型会在
+  「照范文写」与「照自检写」之间打架;与存量规则字面冲突的(如「至少两种运动」对「一镜一种运动」)
+  要当场调和;② 能写成硬指标的才进「输出前自检」,其余只当方法;③ 同步审阅 / 修改 / 重生成 /
+  `THINKING_GUIDES` / 时长规则 / AI 改写契约 / pilot 的审阅 agent。两种模式的目录**不得出现对方
+  范文的人物与道具**(连示例都不行,守卫会查)。
+  - **借鉴外部提示词项目须先查许可证(2026-11-30 起)**——只用 MIT / Apache-2.0 / CC-BY 这类允许
+  商用与改编的来源;NC / ND / AGPL / Elastic 的仓库只看不采用文本。内容一律用自己的话重写,
+  并登记到 `backend/src/assets/prompts/THIRD_PARTY_SOURCES.md`(仓库、许可证与版权行、借鉴了什么、
+  落到哪些文件;声明必须与实际写进模板的内容一致)。该文件不是提示词,任何链路都不得加载。
 - 历史排障文档在 `updates/*.md`(2026-10-18 前的文档提到"商业版为唯一事实源",该语境已失效)
 - 修改建议先看 `updates/` 最新文档,避免重复踩坑
 - 生成链路:前端 `workflowStore.episode.video.ts` → `episodeApi.ts` → 后端 `episodes.controller.ts`

@@ -2,9 +2,13 @@
  * 素材库 API（开源版 stub，由 oss-sync 整文件替换）
  *
  * 类型导出与商业版保持一致（保证调用方编译通过），
- * 所有函数返回失败响应——开源版不包含素材库/真人资产功能，
+ * 真人资产/素材库等功能开源版不包含，返回失败响应——
  * 调用方统一按 `res.success && res.data` 判定，失败时展示 message 提示，不阻断核心流程。
+ *
+ * 例外：Seedance AIGC 合规送审（getOrCreateAigcGroup / createAigcAsset）为真实实现，
+ * 后端走厂商专属路由 /api/creator/volcengine/aigc/*（volcengine-aigc-compliance.controller）。
  */
+import { apiRequest } from '@/shared/config/api';
 
 export interface UserMaterialItem {
   id: number;
@@ -119,21 +123,27 @@ export async function deleteRealPersonAsset(
   return UNSUPPORTED;
 }
 
-/** GET /api/creator/user-materials/aigc/group */
+/** GET /api/creator/volcengine/aigc/group （获取或创建 AIGC 素材组） */
 export async function getOrCreateAigcGroup(): Promise<
   ApiResponse<{ groupId: string }>
 > {
-  return UNSUPPORTED;
+  return apiRequest("/api/creator/volcengine/aigc/group", {
+    method: "GET",
+  });
 }
 
-/** POST /api/creator/user-materials/aigc/create（仅上传到 AIGC 素材组，不入库素材库） */
+/** POST /api/creator/volcengine/aigc/create（仅上传到 AIGC 素材组，不入库素材库） */
 export async function createAigcAsset(
-  _groupId: string,
-  _imageUrl: string,
+  groupId: string,
+  imageUrl: string,
 ): Promise<
   ApiResponse<{ assetId: string; groupId: string; sourceUrl: string }>
 > {
-  return UNSUPPORTED;
+  return apiRequest("/api/creator/volcengine/aigc/create", {
+    method: "POST",
+    body: { groupId, imageUrl },
+    timeout: 300000,
+  });
 }
 
 /** POST /api/creator/user-materials */

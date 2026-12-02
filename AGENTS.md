@@ -44,12 +44,15 @@
 8. **前端新增请求字段必须同步声明 DTO（2026-11-21 起）**
    后端全局 ValidationPipe 开了 `forbidNonWhitelisted: true`，前端多传一个后端 DTO 没声明的字段会直接 400；改任何 `api/*.ts` 请求体前，先确认对应 `@Body() dto` 类里有该字段声明。
 
+9. **AI 改写必须按字段类型注入对应素材画风要求（2026-11-27 起）**
+   `POST /api/creator/script/rewrite-prompt`（前端 `PromptAiRewriteButton`）的系统提示词必须带当前项目画风的**对应素材**画风要求：avatar→avatar 素材、fullbody→views 素材、portrait→portrait 素材、scene→scene 素材、prop→prop 素材，controller 按 `KIND_TO_STYLE_ASSET` 映射经 `StylePresetService.resolveStyleAssetTexts(artStyle)` 取素材 md 正向传入 `styleAsset`，注入 `ASSET_PROMPT_REWRITE.md` 模板的画风保留块。改写结果必须完整保留画风要点：**锚点词（三渲二/赛璐璐平涂/写实摄影质感/低饱和等）严禁遗漏或同义替换、置于事实描述之后、禁新增其他风格词、事实描述一字不删**。非图片类 kind（voice/global/firstFrame/lastFrame/firstLastFrameVideo/shot）在映射表外 ⇒ styleAsset 为空、模板块自动移除；**新增图片类 kind 时必须同步登记该映射表**，否则新字段的改写结果会丢失画风锚点（与「头像出衣服」同源的画风漂移问题）。
+
 ## 运维铁律（2026-11-26 部署实践新增）
 
-9. **部署脚本禁用「ssh 双引号内嵌 nginx 配置」**
-   含 nginx 变量（`$host`/`$uri`/`$CERT_DIR`）的配置放进 `ssh_exec "..."` 会经「本地展开 → 远程展开 → heredoc 展开」三层转义，实测两类损坏（变量清空成空指令、`\"...\"` 引号丢失）。一律**本地生成配置文件 → scp 上传 → 远程只执行无变量固定命令**（deploy.sh nginx 段即此模式，复改时不得回退）。
+10. **部署脚本禁用「ssh 双引号内嵌 nginx 配置」**
+    含 nginx 变量（`$host`/`$uri`/`$CERT_DIR`）的配置放进 `ssh_exec "..."` 会经「本地展开 → 远程展开 → heredoc 展开」三层转义，实测两类损坏（变量清空成空指令、`\"...\"` 引号丢失）。一律**本地生成配置文件 → scp 上传 → 远程只执行无变量固定命令**（deploy.sh nginx 段即此模式，复改时不得回退）。
 
-10. **登录态 cookie 必须与页面同域**
+11. **登录态 cookie 必须与页面同域**
     生产为同域部署：前端 `VITE_API_BASE_URL` 必须留空（nginx 在前端域名下把 `/api` 反代到本机后端）。跨子域（api.*）种的 `member_token` cookie 页面 JS 读不到 ⇒ 登录成功后被弹回登录页。`.env.production` 由 deploy.sh 生成，禁止手工填 API 域名。
 
 ## 生成链路速查（来自 CLAUDE.md）

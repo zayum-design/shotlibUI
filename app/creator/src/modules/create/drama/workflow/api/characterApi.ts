@@ -86,6 +86,8 @@ export function buildGenerateCharacterViewsRequestBody(
   styleSystemPrompt?: string,
   /** 交付分辨率档位（业务语义 2k/4k）：厂商按能力声明出图，不支持的自动降级 */
   resolution?: string,
+  /** 角色设定图版式（avatar_expressions）：后端开关（env CHARACTER_SHEET_REF）开启时携带 */
+  sheetLayout?: string,
 ): any {
   return {
     model,
@@ -103,6 +105,8 @@ export function buildGenerateCharacterViewsRequestBody(
     styleSystemPrompt,
     // 交付分辨率档位（2k/4k）
     resolution,
+    // 角色设定图版式（后端无参考头像时自动回退经典版式，响应回传实际版式）
+    sheetLayout,
   };
 }
 
@@ -125,6 +129,10 @@ export function buildRegenerateViewRequestBody(
   styleSystemPrompt?: string,
   /** 交付分辨率档位（业务语义 2k/4k） */
   resolution?: string,
+  /** 参考头像 URL（设定图版式重新生成的左栏头像复现来源） */
+  referenceAvatarUrl?: string,
+  /** 角色设定图版式（avatar_expressions）：后端开关（env CHARACTER_SHEET_REF）开启时携带 */
+  sheetLayout?: string,
 ): any {
   return {
     index,
@@ -147,6 +155,9 @@ export function buildRegenerateViewRequestBody(
     styleSystemPrompt,
     // 交付分辨率档位（2k/4k）
     resolution,
+    // 设定图版式 + 参考头像（后端无参考头像时回退经典版式，响应回传实际版式）
+    referenceAvatarUrl,
+    sheetLayout,
   };
 }
 
@@ -242,6 +253,8 @@ export interface GenerateCharacterViewsRequest {
 export interface GenerateCharacterViewsResponse {
   fullBodyUrls: string[];  // 全身照URL（现改为1张）
   fullBodyAssetIds?: string[];
+  /** 实际产出的设定图版式（avatar_expressions）：仅新版式生效时返回，前端据此打 sheetAssetId 标记 */
+  sheetLayout?: string;
 }
 
 /**
@@ -264,12 +277,14 @@ export async function generateCharacterViewsApi(
   styleSystemPrompt?: string,
   /** 交付分辨率档位（业务语义 2k/4k） */
   resolution?: string,
+  /** 角色设定图版式（avatar_expressions）：后端开关（env CHARACTER_SHEET_REF）开启时携带 */
+  sheetLayout?: string,
 ): Promise<ApiResponse<GenerateCharacterViewsResponse>> {
   const url = buildUrl(API_ENDPOINTS.CHARACTER_VIEWS, { id: characterId });
 
   return apiRequest<ApiResponse<GenerateCharacterViewsResponse>>(url, {
     method: 'POST',
-    body: buildGenerateCharacterViewsRequestBody(model, referenceAvatarUrl, globalPrompt, imagePrompt, aspectRatio, preview, async, episodeNumber, styleHint, styleSystemPrompt, resolution),
+    body: buildGenerateCharacterViewsRequestBody(model, referenceAvatarUrl, globalPrompt, imagePrompt, aspectRatio, preview, async, episodeNumber, styleHint, styleSystemPrompt, resolution, sheetLayout),
     timeout,
   });
 }
@@ -284,6 +299,8 @@ export interface RegenerateViewResponse {
   imageUrl: string;
   imageAssetId?: string;
   index: number;
+  /** 实际产出的设定图版式（avatar_expressions）：仅新版式生效时返回，前端据此打 sheetAssetId 标记 */
+  sheetLayout?: string;
 }
 
 /**
@@ -306,6 +323,10 @@ export async function regenerateViewApi(
   styleSystemPrompt?: string,
   /** 交付分辨率档位（业务语义 2k/4k） */
   resolution?: string,
+  /** 参考头像 URL（设定图版式重新生成的左栏头像复现来源） */
+  referenceAvatarUrl?: string,
+  /** 角色设定图版式（avatar_expressions） */
+  sheetLayout?: string,
 ): Promise<ApiResponse<RegenerateViewResponse>> {
   const url = buildUrl(API_ENDPOINTS.CHARACTER_VIEW_REGENERATE, {
     characterId,
@@ -314,7 +335,7 @@ export async function regenerateViewApi(
 
   return apiRequest<ApiResponse<RegenerateViewResponse>>(url, {
     method: 'POST',
-    body: buildRegenerateViewRequestBody(index, model, globalPrompt, aspectRatio, preview, async, episodeNumber, overwriteAssetId, styleHint, imagePrompt, styleSystemPrompt, resolution),
+    body: buildRegenerateViewRequestBody(index, model, globalPrompt, aspectRatio, preview, async, episodeNumber, overwriteAssetId, styleHint, imagePrompt, styleSystemPrompt, resolution, referenceAvatarUrl, sheetLayout),
   });
 }
 
@@ -372,6 +393,8 @@ export interface GenerateCharacterPortraitRequest {
   async?: boolean;
   /** 重新生成时携带旧资产 ID：新图覆盖写回同一存储地址（不产生新 URL） */
   overwriteAssetId?: string;
+  /** 角色设定图版式（avatar_expressions）：后端开关（env CHARACTER_SHEET_REF）开启时携带 */
+  sheetLayout?: string;
 }
 
 export interface GenerateCharacterPortraitResponse {
@@ -379,6 +402,8 @@ export interface GenerateCharacterPortraitResponse {
   data?: {
     portraitUrls: string[];
     portraitAssetIds?: string[];
+    /** 与 portraitUrls 下标对齐的实际产出版式（avatar_expressions）：仅新版式生效时返回 */
+    portraitSheetLayouts?: string[];
   };
   message?: string;
   error?: string;

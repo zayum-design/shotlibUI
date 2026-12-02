@@ -55,6 +55,27 @@ export const SCENE_VIEWS = [
 ];
 
 /**
+ * 视角切换场景的约束句（替换 buildSceneFullPrompt 的默认约束句）。
+ *
+ * 为什么必须替换（2026-11-29 视角图提示词修正）：
+ * 默认约束句要求「不改变场景本身的结构、空间关系与物体形态」且位于提示词末位
+ * （权重最高），会直接压制「切换视角」指令 ⇒ 生成的左侧/右侧/背面与正面几乎一样。
+ * 视角图必须把「切换视角」写成**正向要求**，只锁场景内容与画风的一致性。
+ *
+ * 参考图引用写「图1」（与 body.image 数组第 1 项对应）——与后端 referenceNoteStyle=indexed
+ * 的既有口径一致（characters.service：「图1为该角色的头像」；方舟 Seedream 官方示例
+ * 「将图1的服装换为图2的服装」）。不写「参考图1」：ComfyUI 适配器按 `图\s*(\d+)`
+ * 把中文序号改写为 `<Picture N>`，「参考图1」会变成「参考<Picture 1>」。
+ * natural 风格模型（Gemini 系）把「图1」理解为第 1 张输入图，同样成立。
+ * 视角细节描述统一放在末位指令（buildGenerateSceneViewRequestBody），此处不重复。
+ */
+export function buildSceneViewSwitchConstraint(viewIndex: number): string {
+  const view = SCENE_VIEWS[viewIndex];
+  const name = view?.name || '';
+  return `纯场景画面,无人物,无角色,空镜头,环境特写。本图为图1所示场景的「${name}视角」，仅观察视角不同，场景内容、陈设、材质、画风、光照与色调必须与图1保持一致。高细节密度，材质与光影细节清晰锐利，纹理精细自然`;
+}
+
+/**
  * 构建场景完整提示词：imagePrompt + 画风子分类系统提示词 + 纯场景后缀 + 画风提示词。
  * scene slice（regenerateSceneImage / generateSceneImages）与 batch slice（batchGenerateScenes）共用，
  * 保证批量预览 prompt 与单张提交 prompt 一致。
@@ -63,11 +84,14 @@ export const SCENE_VIEWS = [
  *   插在**纯场景约束句之前**——约束句里"画风仅作为整体色调/光影/质感参考，不改变结构"
  *   是针对"画风表现手法"说的，而子分类段要求的是"年代与陈设的准确性"（结构性事实），
  *   若放在约束句之后会被那句降级说明否定。
+ * @param constraintOverride 约束句替换（视角图生成专用，见 buildSceneViewSwitchConstraint）；
+ *   不传/为空时使用默认约束句，既有调用方行为逐字节不变。
  */
 export function buildSceneFullPrompt(
   scene: { imagePrompt?: string },
   artStylePromptHint?: string,
   styleSystemPrompt?: string,
+  constraintOverride?: string,
 ): string {
   // 画风置尾（2026-11-14）：画风片段若夹在"画风仅作为整体色调/光影/质感参考"这句
   // 降级说明之前，模型会把画风当"参考"而非渲染方式（3D/2D 不生效）。
@@ -75,7 +99,7 @@ export function buildSceneFullPrompt(
   // ⚠️ 画质描述必须与**档位无关**：实际分辨率由厂商按 model.json 的 supports.max_resolution
   //    降级（不支持 4K 的模型出 1K/2K）⇒ 提示词里写死"4K"会与实际交付不符。
   //    公共提示词不写死具体分辨率档位，只描述画质观感。
-  const constraint = `纯场景画面,无人物,无角色,空镜头,环境特写。画风仅作为整体色调/光影/质感参考，不改变场景本身的结构、空间关系与物体形态，严禁出现融化的时钟、漂浮的物体、不可能几何等艺术家标志性符号。高细节密度，材质与光影细节清晰锐利，纹理精细自然`;
+  const constraint = (constraintOverride || '').trim() || `纯场景画面,无人物,无角色,空镜头,环境特写。画风仅作为整体色调/光影/质感参考，不改变场景本身的结构、空间关系与物体形态，严禁出现融化的时钟、漂浮的物体、不可能几何等艺术家标志性符号。高细节密度，材质与光影细节清晰锐利，纹理精细自然`;
   const base = scene.imagePrompt || '';
   const sys = (styleSystemPrompt || '').trim();
   const withSys = sys ? `${base ? `${base},` : ''}${sys},${constraint}` : `${base ? `${base},` : ''}${constraint}`;
@@ -148,7 +172,16 @@ export function buildGenerateSceneViewRequestBody(
 ): any {
   const view = SCENE_VIEWS[viewIndex];
   const basePrompt = globalPrompt ? `${globalPrompt}，${prompt}` : prompt;
-  const viewPrompt = `【${view?.name ?? ''}视角】${view?.description ?? ''}。${referenceImageUrl ? '必须严格保持与参考图片一致的场景元素、风格、光照、色调。' : ''}\n\n${basePrompt}`;
+  // 视角切换指令（2026-11-29 提示词修正）：
+  // - 仅「非正面 + 带参考图」时启用。旧写法视角指令在最前，而 basePrompt 末位的约束句
+  //   「不改变场景本身的结构、空间关系与物体形态」权重最高，直接压制视角切换
+  //   ⇒ 生成的左侧/右侧/背面与正面几乎一样。
+  // - 新写法：视角指令**置尾**（末位权重最高）+ 显式最高优先级声明 +
+  //   参考图一致性描述（锁内容、只换视角）。正面与无参考图场景保持原格式逐字节不变。
+  const isViewSwitch = viewIndex > 0 && !!referenceImageUrl;
+  const viewPrompt = isViewSwitch
+    ? `${basePrompt}，【视角切换指令（最高优先级，覆盖前文任何"保持不变、不改变"类描述）】图1是同一场景的正面视角，请生成同一场景的「${view?.name ?? ''}视角」图：${view?.description ?? ''}。场景中的建筑、陈设、物体、材质、画风、光照方向与色调必须与图1保持一致，不得增删或改动任何场景元素；仅将观察视角切换到${view?.name ?? ''}方向观看该场景。`
+    : `【${view?.name ?? ''}视角】${view?.description ?? ''}。${referenceImageUrl ? '图1为同一场景的另一视角，必须严格保持与图1一致的场景元素、风格、光照、色调。' : ''}\n\n${basePrompt}`;
   return {
     modelId: model,
     type: 'generation',

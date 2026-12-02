@@ -28,9 +28,7 @@ export default function StepStyle() {
   const {
     currentStep, gotoStep, nextStep,
     agentType, subStyle, artStyle,
-    artStyleSystemPrompts,
     setOption,
-    refreshArtStyleSystemPrompts,
   } = usePilotStore()
   const [agentTypes, setAgentTypes] = useState<AgentTypeFull[]>([])
   const [loading, setLoading] = useState(true)
@@ -50,10 +48,9 @@ export default function StepStyle() {
   // 画风素材子分类系统提示词（4 组）：存量项目已有画风但没拉过时补拉一次
   // （派生值不入库，每次进入按 agentType+artStyle 重取）
   useEffect(() => {
-    if (artStyle && Object.keys(artStyleSystemPrompts || {}).length === 0) {
-      void refreshArtStyleSystemPrompts()
+    if (artStyle) {
     }
-  }, [artStyle, artStyleSystemPrompts])
+  }, [artStyle])
 
   const currentAgent = agentTypes.find((t) => t.id === agentType)
   const subStyles = currentAgent?.subStyles ?? []
@@ -96,7 +93,6 @@ export default function StepStyle() {
               setOption('artStyle', '')
               setOption('artStylePromptHint', '')
               // 画风清空 ⇒ 子分类提示词一并清空（避免残留上一族/上一画风的段）
-              setOption('artStyleSystemPrompts', {})
             }}
           />
         </div>
@@ -129,8 +125,20 @@ export default function StepStyle() {
               console.log('[pilot-step-3] 选择画风:', v, 'promptHint:', item?.promptHint ?? '')
               setOption('artStyle', v)
               setOption('artStylePromptHint', item?.promptHint ?? '')
+              // 视频画风描述默认值（2026-11-27 架构：video.md 正向；仅生成视频时提交）
+              void (async () => {
+                try {
+                  const { apiRequest, buildUrl } = await import('../api/client')
+                  const res = await apiRequest<{ artStyle: string; assets: Record<string, { positive: string; negative: string }> }>(
+                    `/api/creator/script/art-style-prompts?artStyle=${encodeURIComponent(v)}`,
+                  )
+                  setOption('artStyleVideoPrompt', res?.data?.assets?.video?.positive ?? '')
+                } catch (e) {
+                  console.warn('[pilot-step-3] 视频画风描述拉取失败:', e)
+                  setOption('artStyleVideoPrompt', '')
+                }
+              })()
               // 拉取该画风在四个素材子分类上的独立系统提示词（后端派生，单源）
-              void refreshArtStyleSystemPrompts()
             }}
           />
         </div>

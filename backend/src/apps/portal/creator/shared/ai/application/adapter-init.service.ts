@@ -13,6 +13,7 @@ import { MiniMaxAdapter } from '@/shared/providers/minimaxi/minimaxi.adapter';
 import { MiniMaxVideoAdapter } from '@/shared/providers/minimaxi/minimaxi-video.adapter';
 import { SunoAdapter } from '@/shared/providers/suno/suno.adapter';
 import { H3CVideoAdapter } from '@/shared/providers/h3c/h3c-video.adapter';
+import { SandVideoAdapter } from '@/shared/providers/sand/sand-video.adapter';
 import { OmlxAdapter } from '@/shared/providers/omlx/omlx.adapter';
 import { SelfHostedAdapter } from '@/shared/providers/selfhosted/selfhosted.adapter';
 import { MinimaxH3IrService } from '@/shared/providers/comfyui/minimaxh3-ir.service';
@@ -41,6 +42,7 @@ export class AdapterInitService implements OnModuleInit {
     private readonly miniMaxVideoAdapter: MiniMaxVideoAdapter,
     private readonly sunoAdapter: SunoAdapter,
     private readonly h3cVideoAdapter: H3CVideoAdapter,
+    private readonly sandVideoAdapter: SandVideoAdapter,
     private readonly omlxAdapter: OmlxAdapter,
     private readonly selfHostedAdapter: SelfHostedAdapter,
     private readonly minimaxH3Ir: MinimaxH3IrService,
@@ -63,6 +65,7 @@ export class AdapterInitService implements OnModuleInit {
       this.miniMaxVideoAdapter,
       this.sunoAdapter,
       this.h3cVideoAdapter,
+      this.sandVideoAdapter,
       this.omlxAdapter,
       this.selfHostedAdapter,
     ];

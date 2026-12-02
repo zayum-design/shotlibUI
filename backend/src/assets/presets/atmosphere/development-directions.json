@@ -1,0 +1,341 @@
+{
+  "version": "1.0.0",
+  "categories": [
+    {
+      "id": "light-time",
+      "name": "光线与时刻",
+      "directions": [
+        {
+          "id": "a-light-01",
+          "name": "从黎明前的青黑等到日出把第一道光送上窗台",
+          "isEnding": false
+        },
+        {
+          "id": "a-light-02",
+          "name": "午后的一束光慢慢挪过整个房间，最后停在某件物上",
+          "isEnding": false
+        },
+        {
+          "id": "a-light-03",
+          "name": "黄昏收尽，蓝调时刻降临，屋里的灯一盏盏亮起",
+          "isEnding": false
+        },
+        {
+          "id": "a-light-04",
+          "name": "雨天整天铅灰，雨隙里漏下一束短促的光",
+          "isEnding": false
+        },
+        {
+          "id": "a-light-05",
+          "name": "夜晚只剩一盏灯，照着它周围的一小块",
+          "isEnding": false
+        },
+        {
+          "id": "a-light-06",
+          "name": "月光、水面与窗影，夜没有声音",
+          "isEnding": false
+        },
+        {
+          "id": "a-light-07",
+          "name": "天光由暖转冷，一场天气正在酝酿",
+          "isEnding": false
+        },
+        {
+          "id": "a-light-08",
+          "name": "风暴过后放晴，湿的一切开始反光",
+          "isEnding": false
+        },
+        {
+          "id": "a-light-09",
+          "name": "从一盏烛火或炉火的光，看整个暗下去的房间",
+          "isEnding": false
+        },
+        {
+          "id": "a-light-10",
+          "name": "天亮了，昨夜的一切被晨光重新看过一遍",
+          "isEnding": false
+        }
+      ]
+    },
+    {
+      "id": "repeat-variation",
+      "name": "重复与变奏",
+      "directions": [
+        {
+          "id": "a-repeat-01",
+          "name": "同一件日常的事（生火、浇花、擦窗）再做一遍，节奏慢了下来",
+          "isEnding": false
+        },
+        {
+          "id": "a-repeat-02",
+          "name": "同一个位置再看一次，景象已经不同",
+          "isEnding": false
+        },
+        {
+          "id": "a-repeat-03",
+          "name": "同一只碗、同一把壶，换了一副光景",
+          "isEnding": false
+        },
+        {
+          "id": "a-repeat-04",
+          "name": "潮水再一次涨上来，抹平了上一次留下的",
+          "isEnding": false
+        },
+        {
+          "id": "a-repeat-05",
+          "name": "窗上的霜或水汽，第二天换了一种纹样",
+          "isEnding": false
+        },
+        {
+          "id": "a-repeat-06",
+          "name": "一样的声音又在远处响了一次，近处静得更深",
+          "isEnding": false
+        },
+        {
+          "id": "a-repeat-07",
+          "name": "老地方的灯还亮着，看灯的角度换了",
+          "isEnding": false
+        },
+        {
+          "id": "a-repeat-08",
+          "name": "同一双手，做一件更旧的事",
+          "isEnding": false
+        },
+        {
+          "id": "a-repeat-09",
+          "name": "季节回到原点，一些东西没有回来",
+          "isEnding": false
+        },
+        {
+          "id": "a-repeat-10",
+          "name": "最后一次重复，然后停住",
+          "isEnding": false
+        }
+      ]
+    },
+    {
+      "id": "interruption",
+      "name": "介入与打断",
+      "directions": [
+        {
+          "id": "a-interrupt-01",
+          "name": "一阵风闯进来，掀动了安静的一切",
+          "isEnding": false
+        },
+        {
+          "id": "a-interrupt-02",
+          "name": "远处的一场雨正在赶来，先是风和气味",
+          "isEnding": false
+        },
+        {
+          "id": "a-interrupt-03",
+          "name": "陌生的声音（车、广播、鸟群）短暂地打破了静",
+          "isEnding": false
+        },
+        {
+          "id": "a-interrupt-04",
+          "name": "一只猫、一只鸟或一阵虫鸣自顾自地路过",
+          "isEnding": false
+        },
+        {
+          "id": "a-interrupt-05",
+          "name": "有人来过又走了，只留下痕迹（门、脚印、挪动的物）",
+          "isEnding": false
+        },
+        {
+          "id": "a-interrupt-06",
+          "name": "一件物失手落下，之后静得更久",
+          "isEnding": false
+        },
+        {
+          "id": "a-interrupt-07",
+          "name": "停电或停水，日常被按了暂停",
+          "isEnding": false
+        },
+        {
+          "id": "a-interrupt-08",
+          "name": "巷子深处的动静，画外比画内更近",
+          "isEnding": false
+        },
+        {
+          "id": "a-interrupt-09",
+          "name": "收摊、散场、放学——热闹像潮水一样退去",
+          "isEnding": false
+        },
+        {
+          "id": "a-interrupt-10",
+          "name": "第一场雪毫无预告地落下来",
+          "isEnding": false
+        }
+      ]
+    },
+    {
+      "id": "season-weather",
+      "name": "季节与天气",
+      "directions": [
+        {
+          "id": "a-season-01",
+          "name": "春天先从水的声音开始",
+          "isEnding": false
+        },
+        {
+          "id": "a-season-02",
+          "name": "盛夏的午后，蝉声把时间拉长",
+          "isEnding": false
+        },
+        {
+          "id": "a-season-03",
+          "name": "秋天把颜色一层层收走",
+          "isEnding": false
+        },
+        {
+          "id": "a-season-04",
+          "name": "初雪落下，声音被吸走",
+          "isEnding": false
+        },
+        {
+          "id": "a-season-05",
+          "name": "化雪的日子，一切开始滴水",
+          "isEnding": false
+        },
+        {
+          "id": "a-season-06",
+          "name": "梅雨季，湿渗透了每个表面",
+          "isEnding": false
+        },
+        {
+          "id": "a-season-07",
+          "name": "台风外围，云走得很快",
+          "isEnding": false
+        },
+        {
+          "id": "a-season-08",
+          "name": "大雾的早晨，轮廓都软了",
+          "isEnding": false
+        },
+        {
+          "id": "a-season-09",
+          "name": "干冷晴朗的冬日，影子最硬",
+          "isEnding": false
+        },
+        {
+          "id": "a-season-10",
+          "name": "换季的那几天，光的角度不对了",
+          "isEnding": false
+        }
+      ]
+    },
+    {
+      "id": "departure",
+      "name": "离场与余韵",
+      "directions": [
+        {
+          "id": "a-depart-01",
+          "name": "热闹散尽后，灯还亮了一会儿",
+          "isEnding": false
+        },
+        {
+          "id": "a-depart-02",
+          "name": "人走后的房间，物的秩序还在",
+          "isEnding": false
+        },
+        {
+          "id": "a-depart-03",
+          "name": "末班车开走，站台交给夜",
+          "isEnding": false
+        },
+        {
+          "id": "a-depart-04",
+          "name": "水退了，滩涂留下一片平",
+          "isEnding": false
+        },
+        {
+          "id": "a-depart-05",
+          "name": "火慢慢熄下去，灰烬塌落",
+          "isEnding": false
+        },
+        {
+          "id": "a-depart-06",
+          "name": "晾着的东西被一一收进屋",
+          "isEnding": false
+        },
+        {
+          "id": "a-depart-07",
+          "name": "夜最深的时候，城市只剩零星几扇窗",
+          "isEnding": false
+        },
+        {
+          "id": "a-depart-08",
+          "name": "雨停了，檐下还在滴",
+          "isEnding": false
+        },
+        {
+          "id": "a-depart-09",
+          "name": "季节收拾完自己的最后一件行李",
+          "isEnding": false
+        },
+        {
+          "id": "a-depart-10",
+          "name": "灯灭了，月光接管了房间",
+          "isEnding": false
+        }
+      ]
+    },
+    {
+      "id": "finale",
+      "name": "终章收束",
+      "directions": [
+        {
+          "id": "a-finale-01",
+          "name": "核心意象走完它最后的状态，光停住",
+          "isEnding": true
+        },
+        {
+          "id": "a-finale-02",
+          "name": "一场完整的昼夜轮回，回到清晨的光",
+          "isEnding": true
+        },
+        {
+          "id": "a-finale-03",
+          "name": "四季走满一轮，最初的那道光回来了",
+          "isEnding": true
+        },
+        {
+          "id": "a-finale-04",
+          "name": "窗上的霜化尽，只留水痕",
+          "isEnding": true
+        },
+        {
+          "id": "a-finale-05",
+          "name": "炉火烧成灰，屋子彻底安静",
+          "isEnding": true
+        },
+        {
+          "id": "a-finale-06",
+          "name": "潮水退到最远，滩涂映出整片天",
+          "isEnding": true
+        },
+        {
+          "id": "a-finale-07",
+          "name": "雪停之后的第一束阳光",
+          "isEnding": true
+        },
+        {
+          "id": "a-finale-08",
+          "name": "最后一盏灯熄灭，夜色合拢",
+          "isEnding": true
+        },
+        {
+          "id": "a-finale-09",
+          "name": "收拾停当的空屋，门带上",
+          "isEnding": true
+        },
+        {
+          "id": "a-finale-10",
+          "name": "声渐止，只剩一处极远的声音",
+          "isEnding": true
+        }
+      ]
+    }
+  ]
+}

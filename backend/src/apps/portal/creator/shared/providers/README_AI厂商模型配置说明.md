@@ -224,16 +224,23 @@ this.handleBusinessError(rawData);
 | `MiniMax-M2.7-highspeed` | MiniMax M2.7 极速版 | text |
 
 ### 火山引擎（即梦）
-| 变体 ID | 名称 | 类型 |
-|---------|------|------|
-| `doubao-seed-2-0-lite-260215` | 豆包对话2-0-lite | text |
-| `doubao-seedream-4-0-250828` | 即梦-4.0 | image |
-| `doubao-seedream-4-5-251128` | 即梦-4.5 | image |
-| `doubao-seedream-5-0-260128` | 即梦-5.0-lite | image |
-| `doubao-seedance-1-5-pro-251215` | 即梦-Seedance 1.5 pro | video |
-| `doubao-seedance-2-5-260628` | 即梦-Seedance 2.5 | video |
-| `doubao-seedance-2-0-260128` | 即梦-Seedance 2.0 | video |
-| `doubao-seedance-2-0-fast-260128` | 即梦-Seedance 2.0 fast | video |
+| 变体 ID | 名称 | 类型 | 状态 |
+|---------|------|------|------|
+| `doubao-seed-evolving` | 豆包 Seed Evolving | text | 在售 |
+| `doubao-seed-2-1-pro-260628` | 豆包对话 2.1 pro | text | 在售 |
+| `doubao-seedream-5-0-pro-260628` | 即梦-5.0-pro | image | 在售（默认图片模型） |
+| `doubao-seedream-5-5-261028` | 即梦-5.5（官方最新旗舰） | image | 在售 |
+| `doubao-seedream-5-0-flash-260915` | 即梦-5.0-flash | image | 在售（5.0-lite 官方平替，0.12 元/张） |
+| `doubao-seedream-5-0-260128` | 即梦-5.0 | image | **已下线**（2026-11，厂商下线快照） |
+| `doubao-seedream-5-0-lite-260128` | 即梦-5.0-lite | image | **已下线**（2026-11，厂商下线快照） |
+| `doubao-seedance-2-5-260628` | 即梦-Seedance 2.5 | video | 在售 |
+| `doubao-seedance-2-0-260128` | 即梦-Seedance 2.0 | video | 在售 |
+| `doubao-seedance-2-0-fast-260128` | 即梦-Seedance 2.0 fast | video | 在售 |
+| `doubao-seedance-2-0-mini-260615` | 即梦-Seedance 2.0 mini | video | 在售 |
+
+> 图片模型像素值合法区间（厂商实测）：面积 ∈ [921600, 4624220]（pro/flash）、
+> [921600, 8294400]（5.5）；快照版本可能被厂商定期下线，下线后接口返回
+> `InvalidEndpoint.ClosedEndpoint`，应在 model.json 停用并切换新快照。
 
 ### Moonshot（月之暗面）
 | 变体 ID | 名称 | 类型 |

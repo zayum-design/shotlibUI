@@ -29,7 +29,7 @@ export interface MemberEnvKeyMeta {
   description?: string;
 }
 
-/** 会员可自备的 28 个键(分组顺序即面板展示顺序) */
+/** 会员可自备的 29 个键(分组顺序即面板展示顺序) */
 export const MEMBER_ENV_KEYS: MemberEnvKeyMeta[] = [
   // ---- 文本生成 Key ----
   {
@@ -116,6 +116,13 @@ export const MEMBER_ENV_KEYS: MemberEnvKeyMeta[] = [
     group: '图片与视频',
     type: 'text',
     description: '未填写则 APIyi 图片模型不可用',
+  },
+  {
+    key: 'SAND_API_KEY',
+    label: 'Sand AI API Key',
+    group: '图片与视频',
+    type: 'text',
+    description: '未填写则 Sand AI (Magi) 视频模型不可用',
   },
   // ---- 语音与音乐 Key ----
   {

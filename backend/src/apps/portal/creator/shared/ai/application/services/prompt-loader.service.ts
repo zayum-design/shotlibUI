@@ -6,6 +6,10 @@ import {
   SCRIPT_MODE_OVERLAYS,
   EPISODE_MODE_OVERLAYS,
   CREATIVE_TYPE_OVERLAYS,
+  CREATION_MODE_DIRECTIVE_ROOTS,
+  CREATION_MODE_PROMPT_ROOTS,
+  isModeRewriteKind,
+  resolvePresetPath,
 } from '../../prompt-type.registry';
 
 /**
@@ -28,9 +32,6 @@ export class PromptLoaderService {
    * 文件一变 → 指纹变 → 缓存失效 → 下一次调用直接重读，**不需要重启进程**。
    */
   private promptCache: Map<string, { content: string; fingerprint: string }> = new Map();
-
-  // 缓存剧本类型预设（genres.json）：同样按指纹失效（原来进程生命周期内永不变）
-  private cachedGenres: { list: any[]; fingerprint: string } | null = null;
 
   /**
    * 计算一组依赖文件的指纹（mtime 组合）。
@@ -217,11 +218,16 @@ export class PromptLoaderService {
    *                提示词行为退化为改动前，绝不注入错误画幅的规则）；
    *                给了但未收录 → 抽「通用」节（保守写法）
    */
-  loadAspectRatioGuide(ratio?: string): string {
+  loadAspectRatioGuide(ratio?: string, creationMode?: string): string {
     if (!ratio) return '';
     const normalized = this.normalizeAspectRatio(ratio);
     if (!normalized) return '';
-    const content = this.loadSharedTemplate('drama/shared/ASPECT_RATIO_GUIDE');
+    const relRoot = creationMode
+      ? (CREATION_MODE_PROMPT_ROOTS as Record<string, string | undefined>)[creationMode]
+      : undefined;
+    const content = this.loadSharedTemplate(
+      `${relRoot || 'drama'}/shared/ASPECT_RATIO_GUIDE`,
+    );
     if (!content) return '';
 
     // 按 `## 画幅：<ratio>` 分节；取命中节（到下一节标题为止）
@@ -298,51 +304,133 @@ export class PromptLoaderService {
   }
 
   /**
-   * 加载剧本创作模式叠加层（modes/{drama|story|mood}）。
-   * 未知模式回退到 drama（付费短剧），保证存量行为不变。
+   * 加载剧本创作模式叠加层。
+   * 2026-11-29 三模式隔离：story/mood 已迁入 cinema/ atmosphere/ 独立提示词集，
+   * 不再有叠加层——未登记模式返回空串（模板 {{#if modeGuide}} 块整体移除）；
+   * 缺省仍回退 drama（付费短剧存量行为不变）。
    */
   loadScriptModeOverlay(mode?: string): string {
     const key = (mode || 'drama') as keyof typeof SCRIPT_MODE_OVERLAYS;
-    const rel = SCRIPT_MODE_OVERLAYS[key] ?? SCRIPT_MODE_OVERLAYS.drama;
-    return this.loadSharedTemplate(rel);
+    const own = SCRIPT_MODE_OVERLAYS[key];
+    if (own === null) {
+      // 显式登记为「无叠加层」（story/mood：已是独立提示词集）
+      console.log(
+        `[PromptRouter] mode=${mode} 使用独立提示词集，无剧本侧叠加层，modeGuide 为空`,
+      );
+      return '';
+    }
+    // drama，或未登记的非法模式值——保持改造前「未知回退 drama」的存量行为
+    return this.loadSharedTemplate(own ?? SCRIPT_MODE_OVERLAYS.drama);
   }
 
   /**
-   * 加载片段分解（剧本→episodes/shots）的创作模式叠加层
-   * （drama/workflow/modes/episode/EPISODE_{DRAMA|STORY|MOOD}）。
-   * 未知类型/缺省回退到 drama（付费短剧），供 episode-generation 注入 {{episodeModeGuide}}。
+   * 加载片段分解（剧本→episodes/shots）的创作模式叠加层。
+   * 2026-11-29 三模式隔离后 story/mood 无叠加层（显式登记为 null）；未登记的非法模式值仍回退 drama（存量行为不变）。
    */
   loadEpisodeModeOverlay(mode?: string): string {
     const key = (mode || 'drama') as keyof typeof EPISODE_MODE_OVERLAYS;
-    const rel = EPISODE_MODE_OVERLAYS[key] ?? EPISODE_MODE_OVERLAYS.drama;
-    return this.loadSharedTemplate(rel);
+    const own = EPISODE_MODE_OVERLAYS[key];
+    if (own === null) {
+      console.log(
+        `[PromptRouter] mode=${mode} 使用独立提示词集，无片段侧叠加层，episodeModeGuide 为空`,
+      );
+      return '';
+    }
+    return this.loadSharedTemplate(own ?? EPISODE_MODE_OVERLAYS.drama);
   }
 
   /**
-   * 加载剧本类型（题材）专属指引（genres.json 中该题材的 promptGuide）。
-   *
-   * 与 loadEpisodeModeOverlay 同款用法：调用方只传 id，解析在本方法内完成，
-   * 返回值注入模板 `{{genreGuide}}`；缺省/未命中返回空串 → 模板 `{{#if}}` 块整体移除
-   * （存量项目行为逐字不变）。
+   * 读取外置的模式化指令文件（cinema/directives/、atmosphere/directives/）：
+   * - THINKING_GUIDES.md：按二级标题分节的深度思考自检（getModeThinkingGuide 抽节）
+   * - EPISODE_DURATION_RULE.md：片段时长规则后缀（getModeDurationRule 渲染）
+   * - REWRITE_RULES.md：按字段类型分节的「AI 改写」契约（getModeRewriteRule 抽节）
+   * 未登记模式（含缺省/未知）返回 null——调用方走原有硬编码文本，付费短剧路径逐字不变。
+   */
+  loadModeDirectiveFile(creationMode: string | undefined, fileName: string): string | null {
+    const root = creationMode
+      ? (CREATION_MODE_DIRECTIVE_ROOTS as Record<string, string | undefined>)[creationMode]
+      : undefined;
+    if (!root) return null;
+    const rel = `${root}/directives/${fileName.replace(/\.md$/, '')}`;
+    const content = this.loadSharedTemplate(rel);
+    return content || null;
+  }
+
+  /** 从按二级标题分节的指令文件里抽出某一节的正文（去掉标题行本身）；文件或节缺失返回 null */
+  private extractGuideSection(file: string | null, heading: string): string | null {
+    if (!file) return null;
+    const re = new RegExp(`^## ${heading}\\s*$`, 'm');
+    const m = re.exec(file);
+    if (!m) return null;
+    const lineEnd = file.indexOf('\n', m.index);
+    const rest = lineEnd >= 0 ? file.slice(lineEnd + 1) : '';
+    const next = rest.search(/^## \S+\s*$/m);
+    const body = (next >= 0 ? rest.slice(0, next) : rest).trim();
+    return body || null;
+  }
+
+  /**
+   * 按链路抽取深度思考自检节（外置版）：
+   * 返回该二级标题下的正文（去掉标题行本身）；文件或节缺失返回 null（调用方回退硬编码）。
+   * 返回值以一个换行开头——与硬编码版本（join('\n') 以空串起头）形状一致，
+   * 调用方用 `${前文}\n${指令}` 拼接后两者都得到「前文 / 空行 / 指令」。
+   */
+  getModeThinkingGuide(creationMode: string | undefined, section: string): string | null {
+    const file = this.loadModeDirectiveFile(creationMode, 'THINKING_GUIDES.md');
+    const body = this.extractGuideSection(file, section);
+    return body ? `\n${body}` : null;
+  }
+
+  /**
+   * 取某字段类型的「AI 改写」契约（外置版，按二级标题 = kind 分节）。
+   * 只有随模式分化的字段类型才查外置（见 REWRITE_MODE_KINDS）；其余字段类型返回 null，
+   * 调用方用硬编码的资产契约（三模式相同）。story/mood 有外置文件但缺该节时同样返回 null。
+   */
+  getModeRewriteRule(creationMode: string | undefined, kind: string): string | null {
+    if (!isModeRewriteKind(kind)) return null;
+    const file = this.loadModeDirectiveFile(creationMode, 'REWRITE_RULES.md');
+    return this.extractGuideSection(file, kind);
+  }
+
+  /**
+   * 渲染模式化片段时长规则（外置版）：
+   * 替换 {{maxTotal}} / {{maxShot}} 占位；文件缺失返回 null（调用方回退硬编码）。
+   * 返回值以两个换行开头、结尾不留换行——与硬编码版本的形状一致：
+   * 它是整条提示词的**结尾后缀**，主模板渲染完后紧接其后，
+   * 前导空行不能依赖模板文件末尾恰好有换行（否则「【本次生成的片段时长规则…】」会粘在道具清单的最后一行上）。
+   */
+  getModeDurationRule(creationMode: string | undefined, maxTotal: number): string | null {
+    const file = this.loadModeDirectiveFile(creationMode, 'EPISODE_DURATION_RULE.md');
+    if (!file) return null;
+    const rendered = file
+      .replace(/\{\{\s*maxTotal\s*\}\}/g, String(maxTotal))
+      .replace(/\{\{\s*maxShot\s*\}\}/g, maxTotal >= 30 ? '10' : '8');
+    return `\n\n${rendered.trim()}`;
+  }
+
+  /**
+   * 加载剧本类型（题材）专属指引。
+   * 2026-11-29 三模式隔离：story/mood → presets/{cinema|atmosphere}/workflow/genres.json，
+   * 其余（含缺省/未知）仍读 presets/drama/workflow/genres.json（存量行为不变）。
+   * 与 loadEpisodeModeOverlay 同款用法：返回值注入模板 `{{genreGuide}}`；缺省/未命中返回空串。
    *
    * ⚠ 路径优先级：**dist 优先、src 回退**（与 StylePresetService / scripts.controller
-   * 的 getGenresFromCache 同一策略）→ 改 genres.json 后必须 rebuild 才生效，
-   * 与「主模板 src 优先、重启即生效」的规则相反，改 presets 时务必记住。
+   * 的 getGenresFromCache 同一策略）→ 改 genres.json 后必须 rebuild 才生效。
    */
-  loadGenreGuide(genreId?: string): string {
+  loadGenreGuide(genreId?: string, creationMode?: string): string {
     if (!genreId) return '';
-    const genres = this.getGenresFromCache();
+    const genres = this.getGenresFromCache(creationMode);
     const hit = genres.find((g: any) => g?.id === genreId);
     if (!hit) {
       console.warn(
-        `[PromptLoaderService] 未找到剧本类型 id=${genreId}，genreGuide 返回空（题材块整块移除）`,
+        `[PromptLoaderService] 未找到剧本类型 id=${genreId}（mode=${creationMode || 'drama'}），genreGuide 返回空（题材块整块移除）`,
       );
       return '';
     }
     const guide = String(hit.promptGuide || '');
     if (!guide) {
       console.warn(
-        `[PromptLoaderService] 剧本类型 id=${genreId} 的 promptGuide 为空，genreGuide 返回空`,
+        `[PromptLoaderService] 剧本类型 id=${genreId} 的 promptGuide 为空（mode=${creationMode || 'drama'}），genreGuide 返回空`,
       );
       return '';
     }
@@ -350,51 +438,52 @@ export class PromptLoaderService {
     // 导致大段模板被静默吞掉 → 这里把花括号中和掉（题材文本本不该含模板语法）
     const safe = guide.replace(/\{\{/g, '｛｛').replace(/\}\}/g, '｝｝');
     console.log(
-      `[PromptLoaderService] genreGuide 解析完成: genre=${genreId} → ${safe.length}字`,
+      `[PromptLoaderService] genreGuide 解析完成: genre=${genreId} mode=${creationMode || 'drama'} → ${safe.length}字`,
     );
     return safe;
   }
 
   /**
-   * 从内存缓存获取剧本类型 genres（首次加载后缓存，dist 优先、src 回退）
+   * 从内存缓存获取剧本类型 genres（按模式选择预设文件；首次加载后缓存，dist 优先、src 回退）。
+   * 缓存键含模式根，三套预设互不污染。
    */
-  private getGenresFromCache(): any[] {
-    const distPath = path.join(
-      process.cwd(),
-      'dist',
-      'assets',
-      'presets',
-      'drama',
-      'workflow',
-      'genres.json',
-    );
-    const srcPath = path.join(
-      process.cwd(),
-      'src',
-      'assets',
-      'presets',
-      'drama',
-      'workflow',
-      'genres.json',
-    );
+  private getGenresFromCache(creationMode?: string): any[] {
+    const rel = resolvePresetPath('workflow/genres.json', creationMode);
+    const [root, ...rest] = rel.split('/');
+    const distPath = path.join(process.cwd(), 'dist', 'assets', 'presets', root, ...rest);
+    const srcPath = path.join(process.cwd(), 'src', 'assets', 'presets', root, ...rest);
+    const cacheKey = `genres:${rel}`;
     const assetsPath = fs.existsSync(distPath) ? distPath : srcPath;
     const fingerprint = this.fingerprintOf([assetsPath]);
-    if (this.cachedGenres && this.cachedGenres.fingerprint === fingerprint) {
-      return this.cachedGenres.list;
+    const cached = this.promptCache.get(cacheKey);
+    if (cached && cached.fingerprint === fingerprint) {
+      return JSON.parse(cached.content);
     }
     let list: any[] = [];
+    let loadFailed = false;
     try {
       const fileContent = fs.readFileSync(assetsPath, 'utf-8');
       const parsed = JSON.parse(fileContent);
       list = Array.isArray(parsed) ? parsed : [];
     } catch (error) {
+      loadFailed = true;
       console.error(
-        '[PromptLoaderService] 读取剧本类型文件失败:',
+        `[PromptLoaderService] 读取剧本类型文件失败（${rel}）:`,
         error,
       );
       list = [];
     }
-    this.cachedGenres = { list, fingerprint };
+    if (loadFailed && root !== 'drama') {
+      // 电影 / 氛围题材库读失败**不缓存**：nest watch 复制 assets 的窗口内可能读到 0 字节，
+      // 缓存空数组会让该模式的题材指引在进程生命周期内一直为空（直到重启）。下一次请求重试。
+      // 付费短剧库保持改造前的行为（失败也缓存），不因本次隔离而改变。
+      return [];
+    }
+    // 存原始 JSON 文本（复用 promptCache 的 content/fingerprint 形态）
+    this.promptCache.set(cacheKey, {
+      content: JSON.stringify(list),
+      fingerprint,
+    });
     return list;
   }
 

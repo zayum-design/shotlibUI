@@ -343,6 +343,74 @@ export async function reviewAssetsApi(
   });
 }
 
+// ============ 单条提示词 AI 改写 API ============
+
+/** 改写上下文（与剧本分解同源：剧本/故事背景/角色关系/资产设定/同资产其他提示词） */
+export interface PromptRewriteContext {
+  assetName?: string;
+  assetDescription?: string;
+  /** 角色性别（仅角色类） */
+  assetGender?: string;
+  /** 角色年龄（字符串化的数字或年龄段） */
+  assetAge?: string;
+  /** 附加属性行（场景类：地点/时间段/季节/天气，一行一条） */
+  assetMeta?: string;
+  /** 剧本正文（改写的剧情事实依据） */
+  script?: string;
+  /** 故事背景 era（分解产出） */
+  era?: Record<string, unknown>;
+  /** 与该角色相关的人物关系列表（仅角色类传入，已按角色过滤） */
+  relationships?: Array<Record<string, unknown>>;
+  /** 同一资产的其他提示词（如改全身提示词时传头像提示词，保证同角色外貌一致） */
+  siblingPrompts?: Record<string, string>;
+}
+
+/**
+ * 提示词字段类型：avatar=头像 fullbody=全身 voice=音色 scene=场景 prop=道具 global=故事全局
+ * portrait=形象照 firstFrame=首帧 lastFrame=尾帧 firstLastFrameVideo=首尾帧视频 shot=分镜
+ */
+export type PromptRewriteKind =
+  | 'avatar'
+  | 'fullbody'
+  | 'voice'
+  | 'scene'
+  | 'prop'
+  | 'global'
+  | 'portrait'
+  | 'firstFrame'
+  | 'lastFrame'
+  | 'firstLastFrameVideo'
+  | 'shot';
+
+/**
+ * POST /api/creator/script/rewrite-prompt
+ * AI 改写单条提示词：按改写要求 + 分解同源上下文改写，返回改写后的提示词正文（纯文本）。
+ * body 字段必须与后端 RewritePromptRequest DTO 逐一对应（全局开了 forbidNonWhitelisted，多传即 400）
+ */
+export async function rewritePromptApi(
+  body: {
+    kind: PromptRewriteKind;
+    prompt: string;
+    requirement: string;
+    model?: string;
+    agentType?: string;
+    subStyle?: string;
+    artStyle?: string;
+    context?: PromptRewriteContext;
+    /** 创作模式（story/mood 时才传）：分镜/首尾帧类字段的改写契约随模式分化 */
+    creationMode?: string;
+  },
+): Promise<ApiResponse<{ prompt: string }>> {
+  const url = buildUrl(API_ENDPOINTS.SCRIPT_REWRITE_PROMPT);
+
+  return apiRequest<ApiResponse<{ prompt: string }>>(url, {
+    method: 'POST',
+    // 深度思考模型思考耗时可能远超默认 180s（非流式无 SSE 保活），放宽到 10 分钟（与审阅/修改链同口径）
+    timeout: 10 * 60 * 1000,
+    body,
+  });
+}
+
 // ============ 片段提示词校验/修改 API ============
 
 /** 片段提示词修改结果（仅包含需要修改的片段/分镜和字段） */
@@ -520,16 +588,21 @@ export async function getAgentTypesApi(): Promise<ApiResponse<GetAgentTypesRespo
  * 派生逻辑单源在后端（前端与 pilot-auto-run skill 共用此端点），
  * 前端不再自行拼装，避免两端各写一份规则而漂移。
  */
-export async function getArtStyleHintsApi(
-  agentType: string,
-  artStyle: string,
-): Promise<ApiResponse<Record<string, string>>> {
-  const url =
-    `${buildUrl(API_ENDPOINTS.ART_STYLE_HINTS)}` +
-    `?agentType=${encodeURIComponent(agentType)}` +
-    `&artStyle=${encodeURIComponent(artStyle)}`;
 
-  return apiRequest<ApiResponse<Record<string, string>>>(url);
+
+/**
+ * 获取画风的分素材提示词（2026-11-27 架构）：6 份素材 md（avatar/views/portrait/scene/prop/video）
+ * 的正向与负向内容。前端用于：视频画风描述默认值加载、提示词预览按层高亮、融合按钮的画风来源。
+ */
+export async function fetchArtStylePromptsApi(
+  artStyle: string,
+): Promise<ApiResponse<{ artStyle: string; assets: Record<string, { positive: string; negative: string }> }>> {
+  // 2026-11-27 二次核查修复：改用 apiRequest（带 Authorization 头）——
+  // 裸 fetch 只带 cookie 无鉴权头，member-jwt.guard 下 401 ⇒ assets 为空 ⇒「缺少画风要求」误报
+  const url =
+    `${buildUrl(API_ENDPOINTS.ART_STYLE_PROMPTS)}` +
+    `?artStyle=${encodeURIComponent(artStyle)}`;
+  return apiRequest(url);
 }
 
 // ============ 剧本类型 API ============
@@ -546,11 +619,23 @@ export interface GetGenresResponse {
 }
 
 /**
+ * 给 GET 请求追加可选的创作模式 query（三模式预设隔离，2026-11-29）。
+ * 只透传三种合法模式；缺省/未知值不追加 ⇒ 后端按 drama 处理（与未升级的后端兼容）。
+ */
+function appendCreationMode(baseUrl: string, creationMode?: string): string {
+  if (creationMode !== 'story' && creationMode !== 'mood') return baseUrl;
+  const separator = baseUrl.includes('?') ? '&' : '?';
+  return `${baseUrl}${separator}creationMode=${encodeURIComponent(creationMode)}`;
+}
+
+/**
  * GET /api/creator/script/genres
  * 获取剧本类型列表
+ * @param creationMode 创作模式（drama/story/mood）：三模式题材库完全隔离（2026-11-29）——
+ *   story→电影题材库、mood→氛围题材库；不传=drama（付费短剧 23 个题材），与后端缺省一致
  */
-export async function getGenresApi(): Promise<ApiResponse<GetGenresResponse>> {
-  const url = buildUrl(API_ENDPOINTS.SCRIPT_GENRES);
+export async function getGenresApi(creationMode?: string): Promise<ApiResponse<GetGenresResponse>> {
+  const url = appendCreationMode(buildUrl(API_ENDPOINTS.SCRIPT_GENRES), creationMode);
 
   return apiRequest<ApiResponse<GetGenresResponse>>(url);
 }
@@ -738,8 +823,31 @@ export interface GetDevelopmentDirectionsResponse {
 /**
  * GET /api/creator/script/development-directions
  * 获取分集发展方向预设
+ * @param creationMode 创作模式（drama/story/mood）：方向预设按模式隔离（2026-11-29）；不传=drama
  */
-export async function getDevelopmentDirectionsApi(): Promise<ApiResponse<GetDevelopmentDirectionsResponse>> {
-  const url = buildUrl(API_ENDPOINTS.DEVELOPMENT_DIRECTIONS);
+export async function getDevelopmentDirectionsApi(
+  creationMode?: string,
+): Promise<ApiResponse<GetDevelopmentDirectionsResponse>> {
+  const url = appendCreationMode(buildUrl(API_ENDPOINTS.DEVELOPMENT_DIRECTIONS), creationMode);
   return apiRequest<ApiResponse<GetDevelopmentDirectionsResponse>>(url);
+}
+
+
+/**
+ * 融合画风要求到提示词（2026-11-27 三层架构「融入画风」按钮）：
+ * 后端用文本模型把画风要求融入当前提示词（事实描述原样保留，画风要点落在对象上）。
+ * 后端不做存储——前端弹窗对比后由创作者确认写回（可撤销）。
+ */
+export async function fuseStyleApi(
+  prompt: string,
+  stylePrompt: string,
+  artStyle?: string,
+  model?: string,
+): Promise<ApiResponse<{ fused: string }>> {
+  // 同上：apiRequest 统一鉴权（Authorization 头）
+  const url = buildUrl(API_ENDPOINTS.FUSE_STYLE);
+  return apiRequest(url, {
+    method: 'POST',
+    body: { prompt, stylePrompt, artStyle, model },
+  });
 }

@@ -21,6 +21,7 @@ import { useEpisodeManager } from '@/modules/create/drama/workflow/hooks/useEpis
 import { useRegisterDramaTaskHandlers } from '@/modules/create/drama/workflow/hooks/useRegisterDramaTaskHandlers';
 import { useWorkflowSync } from '@/modules/create/drama/workflow/hooks/useWorkflowSync';
 import { createProjectTabGuard, type ProjectTabGuard } from '@/modules/create/drama/workflow/utils/projectTabGuard';
+import { refreshCharacterSheetFlag } from '@/modules/create/drama/workflow/utils/characterSheet';
 import { useWorkflowNavigation } from '@/modules/create/drama/workflow/hooks/useWorkflowNavigation';
 import { useWorkflowImport } from '@/modules/create/drama/workflow/hooks/useWorkflowImport';
 import { usePreviewRequest } from '@/shared/hooks/usePreviewRequest';
@@ -264,6 +265,13 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
       setStoreProjectId(projectId);
     }
   }, [projectId, storeProjectId, setStoreProjectId]);
+
+  // 拉取「角色设定图参考模式」开关（2026-11-27，后端 env CHARACTER_SHEET_REF，运行时下发）：
+  // Step3 出图是否请求新版式、Step4 装配是否免交头像都读这份缓存；
+  // 失败/未拉到按关闭处理（旧方式）。拉取失败不阻塞页面。
+  useEffect(() => {
+    void refreshCharacterSheetFlag();
+  }, []);
 
   // 同步 store 的分集号
   //
@@ -689,7 +697,7 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
         // 画风素材子分类系统提示词（头像/形象照多视图/场景/道具 4 组互不干扰的独立提示词）：
         // 载入后按当前画风补拉一次——存量项目此前只存了画风通用词，四段子分类提示词是新增的。
         // 派生在后端（GET /api/creator/script/art-style-hints），失败时 store 落空对象 ⇒ 各链路退化为旧行为。
-        void useWorkflowStore.getState().refreshArtStyleSystemPrompts();
+        void useWorkflowStore.getState().refreshArtStyleVideoPrompt();
 
         // URL step 参数控制当前显示的 panel
         const latestSearchParams = new URLSearchParams(window.location.search);

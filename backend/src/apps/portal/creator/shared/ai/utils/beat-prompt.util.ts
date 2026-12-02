@@ -67,15 +67,81 @@ function normalizeCamera(raw: unknown): string {
     .trim();
 }
 
-/** 切出末尾的易崩锚点指令 */
-function splitAnchorSuffix(base: string): { head: string; tail: string } {
-  let idx = -1;
-  for (const anchor of ANCHOR_SUFFIXES) {
-    const i = base.lastIndexOf(anchor);
-    if (i > idx) idx = i;
+/** 正则转义（camera 是模型写的中文串，按字面匹配） */
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 剥掉机位段 `text` 开头对 `camera` 的复述。
+ *
+ * 2026-12-01 实测：模型常把机位再写一遍（「中景固定，与上一镜同一机位：…」
+ * 「大特写固定，大特写固定，画面只装得下…」），而机位已由系统拼在正文最前面
+ * ⇒ 成片提示词里出现重复的机位。只剥「机位 + 分隔符」这一种开头，其余一字不动。
+ */
+function stripLeadingCamera(text: string, camera: string): string {
+  const cam = camera.trim();
+  if (!cam) return text;
+  const re = new RegExp(
+    `^${escapeRegExp(cam)}\\s*(?:[：:]|[，,；;])\\s*`,
+    'u',
+  );
+  let out = text;
+  // 模型可能连写两三遍（「大特写固定，大特写固定，画面只装得下…」）⇒ 逐层剥，最多 3 层；
+  // 再剥就空了（整段只有机位）则停手保留原样，不让这一镜变成空正文
+  for (let i = 0; i < 3; i++) {
+    const next = out.replace(re, '');
+    if (next === out || !next.trim()) break;
+    out = next;
   }
-  if (idx < 0) return { head: base, tail: '' };
-  return { head: base.slice(0, idx), tail: base.slice(idx) };
+  return out;
+}
+
+/** 「(保持) + 锚点」出现在一段文本的末尾（其后只允许标点 / 空白）；捕获组 1 = 锚点原文 */
+function anchorAtEndRegExp(): RegExp {
+  return new RegExp(
+    `\\s*[，,；;、]?\\s*(?:保持)?\\s*(${ANCHOR_SUFFIXES.map(escapeRegExp).join('|')})\\s*[。.]?\\s*$`,
+    'u',
+  );
+}
+
+/**
+ * 切出末尾的易崩锚点指令。
+ *
+ * 2026-12-01 复核修正（真实产出 + 边界探针逐条过）：
+ * ① 只按「最后一条锚点」切，会在两种情况下留下残片——模型连写两条
+ *    （「保持面部特征稳定一致，保持手部结构正常，五指分明」）⇒ 前一条被留在正文里，
+ *    最后一条锚点之前还挂着一个「保持，」；锚点前带了「保持」而白名单原文不含
+ *    （「保持两人位置关系固定，左右不互换」）⇒ head 末尾留下「保持，」。
+ *    这里从末尾反复剥离「(保持) + 锚点」与悬挂的「保持」，摘下来的锚点并入 tail（仍固定在最后）。
+ * ② 锚点不在文本末尾（写在段首或句中）时**不切**：旧实现按「最后一次出现」切，
+ *    锚点在段首时 head 为空 ⇒ 整镜正文被丢掉；锚点在句中时锚点及其后的正文被整体挪到末尾。
+ *    不在末尾的锚点就是普通正文，原样保留。
+ * ③ 正文恰好以光杆「保持」结尾（「姿势一直保持，保持面部特征稳定一致」）时不能把它当锚点前缀删掉：
+ *    只有在「剥掉后紧接另一条锚点」，或「最后那条锚点本身不以『保持』开头且还没剥过别的锚点」时才剥。
+ */
+function splitAnchorSuffix(base: string): { head: string; tail: string } {
+  const end = anchorAtEndRegExp().exec(base);
+  if (!end) return { head: base, tail: '' };
+  const last = end[1];
+  const lastStartsWithKeep = last.startsWith('保持');
+  let head = base.slice(0, end.index);
+  const extras: string[] = [];
+  const anchorTail = anchorAtEndRegExp();
+  for (;;) {
+    const t1 = head.replace(/[，。；、,.;\s]+$/, '');
+    const t2 = t1.replace(/保持$/, '').replace(/[，。；、,.;\s]+$/, '');
+    const m2 = anchorTail.exec(t2);
+    const useT2 = m2 ? t2 : !lastStartsWithKeep && extras.length === 0 ? t2 : t1;
+    const m = useT2 === t2 ? m2 : anchorTail.exec(useT2);
+    if (!m) {
+      head = useT2;
+      break;
+    }
+    extras.unshift(m[1]);
+    head = useT2.slice(0, m.index);
+  }
+  return { head, tail: [...extras, last].join('，') };
 }
 
 /** 一段机位段（归一化后） */
@@ -204,7 +270,9 @@ export function composePromptFromBeats(
     /前景\s*[:：]/.test(trimTail(s.text)),
   );
   segs.forEach((seg, i) => {
-    const text = trimTail(seg.text);
+    // 机位（第 1 段的「景别 + 运镜」、第 2 段起的具名景别）由系统拼在每段最前面；
+    // 模型把机位复述进 text 开头时只留系统拼的那一个（2026-12-01）
+    const text = trimTail(stripLeadingCamera(seg.text, seg.camera || '中景'));
     if (!text) return;
     if (i === 0) {
       // 前景贴在镜头参数之后、主体之前 → 最终正文读作「镜头N：<机位>，前景：…，<主体>」

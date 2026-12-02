@@ -141,21 +141,26 @@ export function requiredDialogueSeconds(
  */
 export const EPISODE_DIALOGUE_MAX_CHARS = 60;
 
-/** 故事短片的单片段对白上限（字）：台词占比 0.6 ⇒ 50 字（60÷6+2=12s 是付费短剧口径） */
-export const EPISODE_DIALOGUE_MAX_CHARS_STORY = 50;
-
 /**
  * 按创作模式取单片段对白上限。
  *
- * - drama（付费短剧）：60
- * - story（故事短片）：50
- * - mood（氛围情绪短片）：对白非必须，不设密度红线 ⇒ 用基座默认 60
- * - 未指定模式：基座默认 60
+ * 2026-11-29 三模式提示词完全隔离后，三种模式的单片段对白上限统一为**物理上限 60 字**
+ * （2 个对白镜 × 5-7 秒 × 6 字/秒——这是「说得多快才不念经」的物理约束，与创作模式无关）：
+ * - drama（付费短剧）：60（不变）
+ * - story（电影叙事）：60——新模式**不设对白密度下限**，剧本层每拍台词建议 ≤ 40 字、硬上限 60 字，
+ *   片段层超过 60 字拆 episode。旧的「故事短片 50 字（对应台词占比 0.6）」随旧叠加层一并作废。
+ * - mood（氛围影像）：60——默认零对白，只在偶尔有只言片语时才用得上，同样只有物理上限。
+ * - 未指定模式：60
+ *
+ * 权威出处（按模式各一份，互不混用）：
+ *   drama  → backend/src/assets/prompts/drama/shared/DIRECTING_CORE.md §「单个片段（15 秒 episode）的对白上限」
+ *   story  → backend/src/assets/prompts/cinema/shared/DIRECTING_CORE.md §「一个片段（episode）的对白上限」
+ *   mood   → backend/src/assets/prompts/atmosphere/shared/DIRECTING_CORE.md §「对白（氛围影像默认没有对白）」
  */
-export function getEpisodeDialogueMaxChars(creationMode?: string | null): number {
-  return creationMode === 'story'
-    ? EPISODE_DIALOGUE_MAX_CHARS_STORY
-    : EPISODE_DIALOGUE_MAX_CHARS;
+export function getEpisodeDialogueMaxChars(_creationMode?: string | null): number {
+  // 三模式统一为物理上限（见上方注释）；保留入参与函数是为了三个调用方签名稳定，
+  // 并让「按模式取对白上限」这件事有唯一落点——将来口径分叉时只改这里。
+  return EPISODE_DIALOGUE_MAX_CHARS;
 }
 
 export interface EpisodeCapacityCheck {
