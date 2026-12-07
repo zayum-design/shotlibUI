@@ -53,8 +53,21 @@ test-vendor/data/
 /.build/
 
 # 稳定版(build-stable.sh)运行时产物:独立 pid/日志与独立构建产物
+build-stable.sh
 /.stable/
 dist-stable/
 
 logs
 backup
+
+CLAUDE.md
+
+.gstack
+.claude
+.backups
+
+updates
+tests
+AGENTS.md
+CLAUDE.md
+
