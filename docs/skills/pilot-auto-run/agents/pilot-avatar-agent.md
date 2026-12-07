@@ -9,8 +9,8 @@ tools: Read, Bash
 ## 输入契约
 主 agent 给出：项目 id、角色 id、角色名、description、avatarPrompt、画风提示 `styleHints`、
 锁定模型 id（**文生图模型 `imageModel`**）、ORIGIN/BASE、TOKEN。
-环境用主 agent 下发的 `TOKEN`（`-H "Authorization: Bearer $TOKEN"`），
-**禁止自行登录或发起授权**。
+环境用主 agent 下发的 `TOKEN`（`-H "Authorization: Bearer $TOKEN"`，TOKEN 恒为固定值
+`pilot-local`，后端不校验鉴权）。
 
 ## 动作（只生成，不落库）
 ```
@@ -26,5 +26,5 @@ POST {BASE}/api/creator/character/:id/avatar     # :id = 角色 id
 
 ## 输出契约（严格 JSON）
 `{characterId, avatarUrls:[1 张], avatarAssetIds:[1 个], status, error}`
-末尾附一行决策日志。失败重试 ≤ 2 次；收到 401 ⇒ `{error:"UNAUTHORIZED"}`（不重登）；
+末尾附一行决策日志。失败重试 ≤ 2 次；收到 401 ⇒ `{error:"UNAUTHORIZED"}`（后端无登录，401 属服务异常）；
 429 ⇒ 退避 30s 以上再续；400 含「未配置」⇒ 原样返回文案停下。

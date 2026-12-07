@@ -115,9 +115,8 @@ POST /api/creator/character/:id/avatar
 
 1. 主 agent 汇报：每个角色的候选张数 + 候选图 URL（可直接贴 URL 让用户看），
    并给出 `{FRONTEND}/pilot/<projectId>` 直达链接（pilot 步骤 6 有投票 UI：点选即采用）。
-   ⚠️ 链接用 FRONTEND 的 host：服务在局域网另一台电脑时，写 `localhost` 用户在自己电脑上
-   点开会打到自己本机，必然「打不开」。
-   ⚠️ 用户要用**项目属主账号**登录后才能在 pilot 页面看到这个项目（登录隔离）。
+    ⚠️ 链接用 FRONTEND 的 host：服务在局域网另一台电脑时，写 `localhost` 用户在自己电脑上
+    点开会打到自己本机，必然「打不开」。
 2. **等待用户确认**（对话回复「都选好了」/「A 用第 2 张」等，或在页面点选）。
 3. 读回选定结果（**两步，缺一不可**）——用来取「用户选了第几张」：
    - ① `GET /api/creator/projects/:id/assets/list?categories=character`
@@ -290,8 +289,8 @@ POST {BASE}/api/creator/projects/:id/image-assets/resolve {asset_ids:[...]}
   ⇒ 只能重新生成；**续作模式**遇到此类资产**只上报「需重生成」**（等用户点名才重做，
   见铁律 #8），不要擅自重出用户已有资产。
 
-- ⚠️ **SaaS 专属**：会员未配 OSS（`UPLOAD_MODE` 未填）时资产落**平台本地磁盘**，URL 是 `/uploads/...`
-  相对路径——不会 24h 过期，但**模型侧拉不到**（坑 #46）；配了自己的 OSS 则落会员 bucket、长期有效。
+- ⚠️ 未配 OSS（`UPLOAD_MODE` 未填）时资产落**本地磁盘**，URL 是 `/uploads/...`
+  相对路径——不会 24h 过期，但**模型侧拉不到**（坑 #46）；配了 OSS 则长期有效。
 
 ### 步骤 7 · 场景生成（逐场景，每次 4 张候选）
 `POST /api/creator/image-processing/generate`，**嵌套 DTO**：

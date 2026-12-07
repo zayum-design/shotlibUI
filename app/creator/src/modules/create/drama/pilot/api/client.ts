@@ -6,13 +6,10 @@
  * 这里兼容「已剥 / 未剥」两种形态，统一返回 ApiResponse 形状。
  *
  * 与 creator 的 shared/config/api.ts 差异：
- * - 认证头：cookie member_token（creator 登录态，手机扫码免登票据兑换后种的跨端口 cookie）；
- *   开源版已启用全站强制登录，**没有任意非空 token 直通**这回事，取不到 cookie 就是未登录
- *   （后端返 401，前端由 PilotPage 的登录门接管）
+ * - 认证头：开源版固定 uid=1，用 pilot-local 直通兜底（无登录 cookie 依赖）
  * - 无 logStore 依赖，仅 console.log
  */
 
-import { getAuthToken } from '@/shared/config/api';
 import { resolveRequestTimeout } from '@/shared/utils/modelTimeout';
 import type { ApiResponse } from '../contracts/types';
 
@@ -22,9 +19,11 @@ export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
 // 默认请求超时时间（毫秒），与 creator 的 API_TIMEOUT 一致
 export const API_TIMEOUT = 180000;
 
-/** 认证头：cookie member_token（creator 同源）；取不到即未登录，由后端 401 兜住 */
+/** 开源版直通 token：固定本地 uid=1，无需登录 cookie */
+const PILOT_AUTH_TOKEN = 'pilot-local';
+
 function authToken(): string {
-  return getAuthToken() || '';
+  return PILOT_AUTH_TOKEN;
 }
 
 // 请求配置

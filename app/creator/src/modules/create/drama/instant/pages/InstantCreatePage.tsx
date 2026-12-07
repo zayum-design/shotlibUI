@@ -26,9 +26,7 @@ import {
 import { Button, Dropdown, Modal, Input, Select, Switch, Steps, Tooltip, Spin } from 'antd';
 import type { MenuProps } from 'antd';
 import { useSettingsStore } from '@/shared/stores/settingsStore';
-import { useAuthStore } from '@/shared/stores/authStore';
 import { useTaskQueueStore, type TaskEntry } from '@/shared/stores/taskQueueStore';
-import { LoginRequiredOverlay } from '@/shared/components/ui/LoginRequiredOverlay';
 import { syncWorkflowApi, syncWorkflowToCloudApi, exportWorkflowZipApi } from '@/modules/create/drama/workflow/api/workflowApi';
 import { saveInstantToServer } from '../utils/instantSyncUtils';
 import { LeftSidebar } from '../components/LeftSidebar';
@@ -56,7 +54,6 @@ import { InstantCreatePageModals } from '../components/InstantCreatePageModals';
 import { message } from '../../../../../shared/utils/message';
 
 export const InstantCreatePage: React.FC = () => {
-  const { isAuthenticated } = useAuthStore();
   const page = useInstantCreatePage();
 
   // 注册任务抽屉中视频任务的重试处理器
@@ -364,39 +361,6 @@ export const InstantCreatePage: React.FC = () => {
     };
   }, []);
 
-
-  if (!isAuthenticated) {
-    return (
-      <div className="h-screen bg-bg-primary flex flex-col overflow-hidden">
-        <header className="border-b border-border bg-bg-secondary/80 backdrop-blur-sm sticky top-0 z-50 h-16 flex-shrink-0 relative">
-          <div className="w-full px-6 h-full">
-            <div className="flex items-center justify-between h-full gap-4">
-              <div className="flex items-center gap-4 flex-shrink-0">
-                <Button
-                  type="text"
-                  icon={<ArrowLeft size={20} />}
-                  onClick={() => page.navigate('/create/drama')}
-                  className="text-text-secondary hover:text-text-primary"
-                >
-                  返回
-                </Button>
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-accent-primary to-accent-secondary flex items-center justify-center">
-                    <Film size={20} className="text-white" />
-                  </div>
-                  <div>
-                    <h1 className="text-lg font-semibold text-text-primary">即时创作</h1>
-                    <p className="text-xs text-text-muted">AI 即时生成短剧</p>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </header>
-        <LoginRequiredOverlay title="登录后查看" description="请先登录账号，即可查看和编辑即时创作项目" />
-      </div>
-    );
-  }
 
   return (
     <div className="h-screen bg-bg-primary flex flex-col overflow-hidden">

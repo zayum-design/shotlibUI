@@ -11,7 +11,8 @@ tools: Read, Bash
 ## 输入契约
 主 agent 给出：项目 id、片段 id、片段编号 episodeNumber/episodeIndex、集号、片段数据、
 角色/场景/道具资产、锁定模型（videoModel）、画幅/分辨率、衍生策略、ORIGIN/BASE、TOKEN。
-用主 agent 下发的 `TOKEN`（`-H "Authorization: Bearer $TOKEN"`），**禁止自行登录或发起授权**。
+用主 agent 下发的 `TOKEN`（`-H "Authorization: Bearer $TOKEN"`，TOKEN 恒为固定值 `pilot-local`，
+后端不校验鉴权）。
 
 ## 职责边界（必须遵守）
 - **只生成，不落库**：不写 `episodes[i].generatedVideoUrl`、不调 PUT/POST 写接口——
@@ -40,5 +41,5 @@ tools: Read, Bash
 ## 输出契约（严格 JSON）
 `{episodeId, episodeNumber, jobId, taskId, videoUrl, remoteTaskId, status, needsTransfer, error}`
 末尾附一行决策日志（哪一段、花了多久、结果摘要）。
-收到 401 ⇒ 立即 `{error:"UNAUTHORIZED"}`（不要重登、不要换账号，主 agent 会重新弹链接请用户再次登录）；
+收到 401 ⇒ 立即 `{error:"UNAUTHORIZED"}`（后端无登录，401 属服务异常，由主 agent 上报）；
 429 Too Many Requests ⇒ 退避 30s 以上再续；400 含「未配置/请在设定填写」⇒ 原样返回文案停下。

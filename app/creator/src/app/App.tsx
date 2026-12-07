@@ -5,22 +5,18 @@
  * - 无 projectId 时渲染创作首页（CreateEntryPage：创意视频/剧本创作 双 Tab），
  *   替代商业版聚合页 CreatePage（后者依赖 music/mv2/novel 等商业模块）
  * - 无真人验证回调（useVerificationCallback 为商业功能）
- * - 会员体系为开源版自建：全站强制登录，未登录只渲染登录页；
- *   登录后按自己的 uid 拉项目列表（后端按 member_id 过滤）
+ * - 无登录/会员管理：固定本地 uid=1，仅按 URL 决定渲染入口页或工作流页
  */
 import { ConfigProvider, theme, App as AntApp } from 'antd';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { useLocation } from 'react-router-dom';
 import { useEffect, type ReactNode } from 'react';
 import { useProjectStore } from '@/shared/stores/projectStore';
 import { WorkflowPage } from '@/modules/create/drama/workflow/pages';
 import { CreativeWorkflowPage } from '@/modules/create/creative/pages/CreativeWorkflowPage';
 import { CreateEntryPage } from '@/modules/create/entry/CreateEntryPage';
-import { MembersPage } from '@/modules/admin/MembersPage';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
 import { useThemeStore } from '@/shared/stores/themeStore';
-import { useAuthStore, setAuthNavigate } from '@/shared/stores/authStore';
 import { bindMessage } from '@/shared/utils/message';
-import { LoginPage } from '@/shared/components/LoginPage';
 import './index.css';
 import { MaintenanceOverlay } from '@/shared/components/MaintenanceOverlay';
 
@@ -73,26 +69,9 @@ function AppProviders({ children }: { children: ReactNode }) {
   );
 }
 
-/** 登录态加载中的全屏占位（避免数据方用错 userStorage 前缀取数） */
-function AuthLoadingScreen() {
-  return (
-    <div className="min-h-screen flex flex-col items-center justify-center gap-3 bg-bg-primary text-text-secondary">
-      <div className="w-8 h-8 border-2 border-accent-primary border-t-transparent rounded-full animate-spin" />
-      <p className="text-sm">正在校验登录状态…</p>
-    </div>
-  );
-}
-
 function App() {
   const { currentProjectId, setCurrentProject } = useProjectStore();
   const location = useLocation();
-  const navigate = useNavigate();
-  const { isAuthenticated, isLoading: isAuthLoading } = useAuthStore();
-
-  // 注册路由跳转函数（登录失效/主动登录时跳 /login）
-  useEffect(() => {
-    setAuthNavigate((path: string) => navigate(path));
-  }, [navigate]);
 
   // 从 pathname 解析 drama/creative workflow 的 projectId（而非 useParams，避免与 zustand 更新竞态）
   const workflowMatch = location.pathname.match(/\/create\/(drama|creative)\/workflow\/([^\/]+)/);
@@ -114,45 +93,6 @@ function App() {
   // （首页为 创意视频/剧本创作 双 Tab 入口页，/create/creative 前缀默认选中创意视频 Tab）
   const showWorkflowPage = !!paramProjectId;
   const isCreativeEntry = location.pathname.startsWith('/create/creative');
-  const isLoginRoute = location.pathname === '/login';
-  const isMembersRoute = location.pathname.startsWith('/admin/members');
-
-  // 登录态未落定：先占位，等 /api/auth/me 返回后再决定渲染哪个页面
-  // （数据加载方需在登录态确定后再用 userStorage，避免读到 sl_uguest_ 前缀）
-  if (isAuthLoading) {
-    return (
-      <AppProviders>
-        <AuthLoadingScreen />
-      </AppProviders>
-    );
-  }
-
-  // 全站强制登录：未登录只渲染登录页
-  if (!isAuthenticated) {
-    return (
-      <AppProviders>
-        <LoginPage />
-      </AppProviders>
-    );
-  }
-
-  // 登录页（已登录时 LoginPage 内部会自动跳回来源页）
-  if (isLoginRoute) {
-    return (
-      <AppProviders>
-        <LoginPage />
-      </AppProviders>
-    );
-  }
-
-  // 成员管理页（仅超级管理员；后端亦有 @Roles('super_admin') 校验）
-  if (isMembersRoute) {
-    return (
-      <AppProviders>
-        <MembersPage />
-      </AppProviders>
-    );
-  }
 
   if (!showWorkflowPage) {
     return (

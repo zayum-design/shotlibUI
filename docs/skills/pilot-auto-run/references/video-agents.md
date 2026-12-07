@@ -96,7 +96,7 @@ pilot 的视频参考装配是 1300+ 行逻辑（`contracts/videoAssembly.ts` �
 返回结构化结果；主 agent **串行收活 + 串行落库**。
 **同时在跑的 agent 上限 2~3**（GPU/ComfyUI 队列共享，见 `multi-agent.md` 的硬上限表）；
 同一片段内部仍严格串行（IR 必须等完成才提交），**并行只发生在片段之间**。
-派活模板、返回契约、401 处置见 `multi-agent.md`。
+派活模板、返回契约、401 处置（服务异常口径）见 `multi-agent.md`。
 
 对每集内每个片段（episodeIndex 从 0 计；**可见列表** = `episodes.filter(e=>!e.deleted)`，
 衍生前置与上一片段定位一律按可见列表）：
@@ -145,12 +145,12 @@ pilot 的视频参考装配是 1300+ 行逻辑（`contracts/videoAssembly.ts` �
      **禁止**用本地 prompt 签名（前端提示词+时长+画幅+参考图 URL）判断「这段跑过了」——
      两端口径不一致时前端以为跑过而跳过 ⇒ 后端判快照失效 ⇒ IR 退化成提交内串行同步执行。
      只认后端返回的 `status`。
-   - ⚠️ **IR 缓存整批失效属预期，不是故障**：IR 输入签名含口径版本号，SaaS 下还含会员的 IR 配置画像。
-     2026-11-26 SaaS 改造把版本号从 v4 升到 v5（direct 从 v6 升到 v7）⇒ **存量 IR 行全部失效**，
-     每个片段首次提交都会重跑一次 IR（每段 20~95s × 20-36 段 ≈ 8~60 分钟）。之后负面词表 / 模板 /
-     会员 IR 配置一变也会触发同样的事。⇒ 交付报告里写明「本次为 IR 全量重做」，不要当成异常反复重试。
-   - ⚠️ **SaaS 专属**：会员没在「设定」里选 IR 后端（`MINIMAXH3_IR_BACKEND`）⇒ H3 视频提交直接
-     400 `MEMBER_IR_NOT_CONFIGURED`（不再静默跳过 IR）。这是配置缺失，停下让用户去填（铁律 #22）。
+    - ⚠️ **IR 缓存整批失效属预期，不是故障**：IR 输入签名含口径版本号。
+      2026-11-26 版本号从 v4 升到 v5（direct 从 v6 升到 v7）⇒ **存量 IR 行全部失效**，
+      每个片段首次提交都会重跑一次 IR（每段 20~95s × 20-36 段 ≈ 8~60 分钟）。之后负面词表 / 模板 /
+      IR 配置一变也会触发同样的事。⇒ 交付报告里写明「本次为 IR 全量重做」，不要当成异常反复重试。
+    - ⚠️ **IR 后端未配置** ⇒ H3 视频提交直接
+      400 `MEMBER_IR_NOT_CONFIGURED`（不再静默跳过 IR）。这是配置缺失，停下上报（铁律 #22）。
    - ⚠️ **IR 质量门已加严（2026-11-21）**：`overall_soundscape` 必须写出**具体声源**，
      `Room tone.` / `Quiet ambience.` 这类占位底噪会被**拒收重采样**（每次 20~95s）；
      `non_diegetic_music` 业务口径恒为 `N/A`（本项目背景音乐由后期统一配轨，模型不生成配乐）。
@@ -183,7 +183,7 @@ pilot 的视频参考装配是 1300+ 行逻辑（`contracts/videoAssembly.ts` �
      每次修订打决策日志（修改点 + 前后摘要）；**改提示词重跑上限 2 次**。
    - **限流（429/rate_limit）/网络瞬断/5xx**：不改提示词，退避后重试；
    - **「IR 已中止」类**：视频队列联动中止，重新触发即可，不改提示词；
-   - **环境/密钥类（401/403/后端未配置）、SaaS 配置缺失类**：非 agent 可解，暂停上报用户。
+   - **环境/密钥类（后端未配置/凭证缺失）**：非 agent 可解，暂停上报用户。
    重试/修订耗尽仍失败 → **降级不阻断**：直接生成视频，交付报告标注该片段未 IR 优化。
    ⚠️ 铁律：**IR 产物（优化后提示词）禁止人工修正**——只能改输入侧提示词或换后端
    （memory: ir-output-never-hand-edit，实测越修越差、21 条修正已全量回滚）。
@@ -198,9 +198,9 @@ pilot 的视频参考装配是 1300+ 行逻辑（`contracts/videoAssembly.ts` �
      `failedReason=="__VIDEO_POLLING_PENDING__"` 是后端延迟自轮询正常协议，**不判死**继续等。
      ⚠️ job 被 `removeOnComplete`/Redis 抖动清掉 ⇒ `/queue/job/:jobId` 返 **404「任务不存在」** ⇒
      **改查 `GET /api/creator/llm-tasks/:id`**（按 id 查单条任务行，2026-11-21 新增）拿终态与产物。
-     （**403「无权访问该任务」** = 这个 job 不是当前会员提交的 ⇒ 登录账号不对，见铁律 #26。）
+      （**403「无权访问该任务」** = job id 与任务行对不上或 id 写错，见铁律 #26。）
    - 阶段2：每 10s `GET /api/creator/episode/:id/video-task/:taskId?modelId&projectId&episodeNumber&
-     episodeIndex&resolution`（≤1080 次≈3h）。这一步带归属校验：不是本人的片段 ⇒ 404「分集不存在」
+     episodeIndex&resolution`（≤1080 次≈3h）。这一步带归属校验：片段 id 不对 ⇒ 404「分集不存在」
    - `status ∈ completed/success/succeeded/done` 且有 videoUrl → 成；
      `failed` → **容错重查 5 次**（间隔 10s，ComfyUI 执行空窗误报，恢复则重置计数），仍失败才终态；
      `timeout` → 终态失败。

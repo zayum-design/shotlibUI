@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Button, Tooltip } from 'antd';
 import { X, Film, Upload, Download, Loader2, Folder, BarChart3, Combine, Music4 } from 'lucide-react';
 import { ThemeToggle } from '@/shared/components/ui/ThemeToggle';
@@ -8,9 +8,6 @@ import { EpisodeMergeGalleryDialog } from './EpisodeMergeGalleryDialog';
 import { MobileQRButton } from './MobileQRButton';
 import { MusicPromptDialog } from './MusicPromptDialog';
 import { PilotQRButton } from '@/modules/create/drama/pilot/components/PilotQRButton';
-import { UserMenu } from '@/shared/components/ui/UserMenu';
-import { useProjectEditLockStore } from '@/shared/stores/projectEditLockStore';
-import { ProjectReadOnlyBanner } from '@/shared/components/ui/ProjectReadOnlyBanner';
 
 interface WorkflowPageHeaderProps {
   projectName?: string;
@@ -44,14 +41,8 @@ export const WorkflowPageHeader: React.FC<WorkflowPageHeaderProps> = ({
   const [statsOpen, setStatsOpen] = useState(false);
   const [mergeGalleryOpen, setMergeGalleryOpen] = useState(false);
   const [musicOpen, setMusicOpen] = useState(false);
-  const editLocked = useProjectEditLockStore((s) => s.locked);
-  useEffect(() => {
-    if (projectId) void useProjectEditLockStore.getState().load(projectId);
-    else useProjectEditLockStore.getState().clear();
-  }, [projectId]);
   return (
     <>
-    <ProjectReadOnlyBanner />
     <header className="border-b border-border bg-bg-secondary/80 backdrop-blur-sm sticky top-0 z-50">
       <div className="w-full px-6 py-4 max-md:px-3 max-md:py-2">
         <div className="flex items-center justify-between">
@@ -72,11 +63,10 @@ export const WorkflowPageHeader: React.FC<WorkflowPageHeaderProps> = ({
           {/* 右侧按钮组 */}
           <div className="flex items-center gap-3 max-md:gap-1.5">
             {/* 保存状态指示器 */}
-            <Tooltip title={editLocked ? 'Skill 创作中，项目只读' : saveStatus === 'unsaved' ? '点击保存' : '点击再保存一次'}>
+            <Tooltip title={saveStatus === 'unsaved' ? '点击保存' : '点击再保存一次'}>
               {saveStatus === 'unsaved' ? (
                 <button
-                  onClick={editLocked ? undefined : onSaveClick}
-                  disabled={editLocked}
+                  onClick={onSaveClick}
                   className="flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium transition-colors bg-amber-500/10 text-amber-600 border border-amber-500/20 hover:bg-amber-500/20 cursor-pointer"
                 >
                   <div className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
@@ -84,8 +74,7 @@ export const WorkflowPageHeader: React.FC<WorkflowPageHeaderProps> = ({
                 </button>
               ) : (
                 <button
-                  onClick={editLocked ? undefined : onSaveClick}
-                  disabled={editLocked}
+                  onClick={onSaveClick}
                   className="flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium transition-colors bg-emerald-500/10 text-emerald-600 border border-emerald-500/20 hover:bg-emerald-500/20 cursor-pointer"
                 >
                   <div className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
@@ -215,9 +204,6 @@ export const WorkflowPageHeader: React.FC<WorkflowPageHeaderProps> = ({
 
             {/* pilot 全流程创作（与手机二维码并列，扫码打开 /pilot/:projectId） */}
             <PilotQRButton projectId={projectId} />
-
-            {/* 右上角「我的」/「添加会员」（紧凑模式，页头控件密集只留图标） */}
-            <UserMenu compact />
 
             {/* 关闭项目（返回项目列表，onBack 内含返回前保存逻辑） */}
             <button

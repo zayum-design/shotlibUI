@@ -61,7 +61,7 @@
 你在为短剧项目 <projectId> 执行【<角色名>】。
 环境：ORIGIN=<§0.1 自发现得到的服务根地址>   BASE=$ORIGIN   FRONTEND=$ORIGIN
       端点：<从 {ORIGIN}/.well-known/shotlib-agent.json 取到的相对路径，拼到 ORIGIN 使用>
-      TOKEN=<主 agent 经链接授权拿到的 token>   # 只用这个，禁止自行登录或发起授权
+      TOKEN=pilot-local   # 固定值（后端无登录、不校验鉴权），恒用这个，不要配置别的鉴权
       用法：每个请求都带 -H "Authorization: Bearer $TOKEN"
 模型：textModel=<文本模型 id>   imageModel=<图片模型 id（文生图）>   imageEditModel=<图片模型 id（图生图，仅形象照/多视图用）>
 输入：<该角色的 id / 名称 / description / avatarPrompt / 片段 id 与编号 …>
@@ -69,7 +69,7 @@
 只调 HTTP API，不要改任何代码，不要重启服务。**不要落库**——结果回主 agent 串行落库。
 返回：<结构化 JSON>，并附一行决策日志（做了什么、花了多久、结果摘要）。
 失败重试上限 2 次，仍失败则返回 {error: "..."}，不要静默吞掉。
-收到 401 ⇒ 立即停止并返回 {error:"UNAUTHORIZED"}（不要重登、不要换账号，由主 agent 重新弹链接请用户再次登录）；
+收到 401 ⇒ 立即停止并返回 {error:"UNAUTHORIZED"}（后端无登录，401 属服务异常，由主 agent 上报）；
 收到 429 且文案是 Too Many Requests ⇒ 退避 30s 以上再续（任务没丢）；
 收到 400 且文案含「未配置 / 尚未配置 / 请在右上角「设定」中填写」⇒ 立即停止并原样返回该文案（不要重试、不要换模型）。
 ```

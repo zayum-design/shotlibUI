@@ -45,10 +45,6 @@ import { CreatorInstantSceneEntity } from './entities/creator-instant-scene.enti
 import { CreatorInstantSceneDataEntity } from './entities/creator-instant-scene-data.entity';
 import { CreatorInstantAssetEntity } from './entities/creator-instant-asset.entity';
 import { CreatorAgreementEntity } from './entities/creator-agreement.entity';
-import { CreatorProjectEditLockEntity } from './entities/creator-project-edit-lock.entity';
-import { ProjectEditLockService } from './services/project-edit-lock.service';
-import { ProjectEditLockController } from './controllers/project-edit-lock.controller';
-import { ProjectEditLockGuard } from './guards/project-edit-lock.guard';
 
 import { UploadModule } from '@/shared/upload/upload.module';
 
@@ -78,7 +74,6 @@ import { UploadModule } from '@/shared/upload/upload.module';
       CreatorInstantSceneDataEntity,
       CreatorInstantAssetEntity,
       CreatorAgreementEntity,
-      CreatorProjectEditLockEntity,
     ]),
     UploadModule,
   ],
@@ -93,11 +88,8 @@ import { UploadModule } from '@/shared/upload/upload.module';
     ProjectAssetsController,
     ImageAssetController,
     VideoFrameController,
-    ProjectEditLockController,
   ],
   providers: [
-    ProjectEditLockService,
-    ProjectEditLockGuard,
     // Facade
     ProjectSyncService,
     // 领域 Service
@@ -116,6 +108,6 @@ import { UploadModule } from '@/shared/upload/upload.module';
     // 火山资产 API（视频入资产库，跨模块重复注册模式同 user-materials.module）
     VolcengineSeedanceAssetService,
   ],
-  exports: [ProjectSyncService, ProjectSyncCacheService, ProjectEditLockService],
+  exports: [ProjectSyncService, ProjectSyncCacheService],
 })
 export class ProjectSyncModule {}

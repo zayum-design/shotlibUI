@@ -10,8 +10,7 @@ tools: Read, Bash
 主 agent 给出：项目 id、剧本全文（或文件路径）、两份审阅意见全文（剧本审阅 + 观众审阅）、
 集号、**创作模式 `creationMode`**（`drama` 付费短剧 / `story` 电影叙事 / `mood` 氛围影像）、
 锁定模型与风格约束。环境（ORIGIN / BASE / FRONTEND / TOKEN）与主 agent 相同；
-如需读接口数据用 `-H "Authorization: Bearer $TOKEN"`。
-**禁止自行登录或发起授权**。
+如需读接口数据用 `-H "Authorization: Bearer $TOKEN"`（TOKEN 恒为固定值 `pilot-local`，后端不校验鉴权）。
 
 ## 按创作模式守住方向（2026-11-29 三种创作模式的系统提示词完全隔离——重写不得把一种模式改成另一种）
 
@@ -43,4 +42,4 @@ tools: Read, Bash
 <完整正文，不省略任何一场>
 ```
 末尾附一行决策日志：做了什么、花了多久、结果摘要。
-收到 401 ⇒ 立即停止并返回 `{error:"UNAUTHORIZED"}`；429 ⇒ 退避 30s 以上再续。
+收到 401 ⇒ 立即停止并返回 `{error:"UNAUTHORIZED"}`（后端无登录，401 属服务异常）；429 ⇒ 退避 30s 以上再续。

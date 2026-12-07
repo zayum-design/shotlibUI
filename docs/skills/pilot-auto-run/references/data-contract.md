@@ -1,10 +1,9 @@
 ## 1. 任务面板可见性协议（llm-tasks）
 
 pilot 任务面板 = creator `useTaskQueueStore` + 每次打开合并后端 `creator_llm_tasks` 表。
-你是「页面外执行者」，要让任务可见必须自己写这张表。⚠️ **这张表按会员隔离**：
-`creator_llm_tasks.user_id` = 建单时的登录会员；列表 / 单条 / 更新 / 删除都只认属主
-（用他人任务 id ⇒ 403「无权操作此任务记录」）。⇒ **必须用项目属主账号建单**，否则用户在面板里
-看不到 agent 的任务；会员被删除时其任务行会被一并清除。
+你是「页面外执行者」，要让任务可见必须自己写这张表。⚠️ 这张表按 `user_id` 归属（回退后固定为
+**uid=1**，agent 建单天然可见）；列表 / 单条 / 更新 / 删除按行校验——
+403「无权操作此任务记录」已无账号隔离语义，多半是任务 id 写错。
 
 - **提交即建单**：`POST /api/creator/llm-tasks`
   ```json
@@ -50,10 +49,10 @@ pilot 任务面板 = creator `useTaskQueueStore` + 每次打开合并后端 `cre
   `ParseIntPipe` 要数字 id）⇒ 队列 job 被 `removeOnComplete`/Redis 抖动清掉后
   `/queue/job/:jobId` 返 404 时，改查本接口拿终态与产物（步骤 12 第 6 条用得上）。
 - ✅ **兜底找回 jobId**（2026-11-26 补；断点续跑时 runner 进程被杀、jobId 丢失用）：
-  `GET /api/creator/queue/jobs-by-project/:projectId?episodeNumber=<集号>` → 本人本项目最近 50 条任务
+  `GET /api/creator/queue/jobs-by-project/:projectId?episodeNumber=<集号>` → 该项目该集最近 50 条任务
   `{jobId, name, state, timestamp, finishedOn, failedReason, result}`（按 进行中 > 排队 > 已完成 > 已失败、
   再按提交时间倒序）；片段级可用 `GET /api/creator/queue/job-by-episode/:episodeId` 直接拿该片段最新的 job。
-  两者都**只返回本人任务**，匹配不到 ⇒ 404。
+  两者都**只返回匹配条件的任务**，匹配不到 ⇒ 404。
 - ⚠️ 抽屉里的**文本任务「重试」目前是空壳**（2026-11-14 核查结论：方案已设计但**未实施**），
   不要把它当成「任务已恢复」的信号——恢复要 agent 自己重跑生成端点 + 回写终态 + 回写业务数据。
 - **已知显示口径（向用户说明，勿当故障）**：任务面板合并后端行时，会把「非本页发起的在途行」
@@ -160,7 +159,7 @@ pilot 的 14 步**没有删除动作**（只有生成），但续作模式允许
      （`【道具:名字】` / `!<ref …>名字</ref>`，兼容全角冒号）——道具 URL 会漂移，**名字才是稳定身份**；
    - 检查异常时**按「有引用」保守处理**（不许删）。
 2. **删除**：`DELETE /api/creator/projects/:id/assets/item?category=scene|prop&asset_key=<资产id>&episode_number=0`
-   → `{success:true, message:'资产已删除'}`（他人项目 ⇒ 403「无权操作此项目」）。
+   → `{success:true, message:'资产已删除'}`（403「无权操作此项目」多半是项目 id 写错）。
 3. **全池 `PUT assets/bulk` 重写**（坑 #1、#92：必须带全池，否则软删他集行；body 结构见步骤 6「全池落库」）。
    ⚠️ **必须先把被删条目从内存池里剔除再提交**：`assets/bulk` 现在**能复活软删行**
    （坑 #33）⇒ 若仍带着刚删的那条提交，行会被复活 ⇒ **删除等于没删**。
@@ -179,8 +178,8 @@ pilot 的 14 步**没有删除动作**（只有生成），但续作模式允许
 > **pilot 的 14 步里没有音乐环节**（`pilot/steps/` 无 StepMusic；`PROJECT_DATA_FIELDS` 里的
 > `audioAssets` 只用于**原样回写**）。⇒ 配乐是**可选扩展**，做完不改变 14 步的完成判定。
 
-> ⚠️ **SaaS 专属**：音乐模型同样只认会员自备配置（`SUNO_API_KEY`，或 ComfyUI 音乐所需的
-> `COMFYUI_BASE_URL`）——没填则对应音乐模型不可用，先按 §0.5.1 核对。
+> ⚠️ 音乐模型可用性看服务端配置（`SUNO_API_KEY`，或 ComfyUI 音乐所需的
+> `COMFYUI_BASE_URL`）——未配置则对应音乐模型不可用，先按 §0.5.1 核对 enabled。
 
 **A. 音乐接口（后端共 9 个路由，下表列全部 9 个；路径以 `music-processing.controller.ts` 为准）**
 

@@ -5,10 +5,10 @@
  * 确保用户A的数据不会被用户B看到/访问。
  *
  * 前缀格式: sl_u{userId}_   示例: sl_u42_project-storage
- * 未登录状态使用: sl_uguest_
+ * 开源版无登录：固定 uid=1（authStore stub 注册前也走同一默认值），前缀恒为 sl_u1_
  */
 
-let userIdResolver: (() => number | null | undefined) = () => undefined;
+let userIdResolver: (() => number | null | undefined) = () => 1;
 
 /** 注册获取当前用户 ID 的 resolver（由 authStore 在初始化时设置） */
 export function setUserIdResolver(resolver: () => number | null | undefined): void {

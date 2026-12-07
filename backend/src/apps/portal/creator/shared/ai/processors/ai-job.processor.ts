@@ -1,7 +1,6 @@
 import { Processor, Process } from '@nestjs/bull';
 import { Logger } from '@nestjs/common';
 import type { Job } from 'bull';
-import { ProcessorsInMemberEnv } from '@/shared/member-env/processors-in-member-env.decorator';
 import { AIModelService } from '../application/ai-model.service';
 import { CharactersService } from '@/modules/drama/application/services/characters.service';
 import { EpisodesService } from '@/modules/drama/application/services/episodes.service';
@@ -459,11 +458,6 @@ export const VIDEO_SUBMIT_HARD_TIMEOUT_MS = 600_000;
  */
 export const VIDEO_SUBMIT_GRACE_MS = 120_000;
 
-// 会员配置上下文(SaaS 模式,2026-11-26):全部 @Process handler 按 job.data.memberId
-// 重建会员覆盖表上下文,handler 内经 getMemberEnvValue() 读到该会员自备的
-// Key/OSS/ComfyUI/IR 配置(严格自备);非 SaaS / 无 memberId 的 job 直通零开销。
-// 必须加在类上(类定义时包装方法并复制 bull 元数据,运行时包装来不及)。
-@ProcessorsInMemberEnv()
 @Processor('creator-ai-generation')
 export class AiJobProcessor {
   private readonly logger = new Logger(AiJobProcessor.name);

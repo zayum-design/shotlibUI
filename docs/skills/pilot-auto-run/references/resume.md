@@ -1,19 +1,17 @@
 ## 3. 续作模式：打开已有项目继续创作（列项目 → 选分集 → 问下一步 → 可全部托管）
 
-本节是**续作模式**的完整入口流程。**进入前先请用户用项目属主账号完成 §0.0 链接授权与 §0.5 前置检查。**
+本节是**续作模式**的完整入口流程。**进入前先完成 §0 地址与连通性确认与 §0.5 前置检查（无登录，直接调 API）。**
 执行细节全部复用 §4 14 步、§5 分集数据契约、
 §2 装配保真、§1 任务面板——本节只定义「怎么找到项目、怎么定位分集、下一步做什么、
 要不要托管」。
 
-### 3.1 A 步 · 罗列当前登录会员名下的全部项目
+### 3.1 A 步 · 罗列全部项目（无登录，全部项目即本机数据）
 
 ```bash
 GET {BASE}/api/creator/projects?status=active&page=1&pageSize=50
 ```
 
-- ⚠️ **只列得到当前登录会员名下的项目**（服务端按 `member_id` 过滤，缓存 key 也含会员 id）。
-  会员体系上线前的存量项目全部挂在超管 `admin`（uid=1）名下 ⇒ 换成普通会员登录看到空列表是
-  **正常**的；用户说的「全部项目」如果指的是存量项目，就得先请用户用属主账号授权（§0.0）。
+- ⚠️ 后端无登录：数据固定挂在 uid=1 名下，列表即**本机全部项目**；列表为空 ⇒ 真的没有项目。
 - ⚠️ **必须翻页**：后端把 drama 项目与 instant 项目**合并后统一分页**（默认 pageSize=20，
   见 `project.service.ts getProjects`），只取第一页会漏项目。逐页取到
   累计条数 ≥ `data.total`、或本页返回空为止。query 只认 `status`（`active` / `trashed`）、
@@ -34,7 +32,7 @@ GET {BASE}/api/creator/projects?status=active&page=1&pageSize=50
 
   - 集数取项目行 `episode_count`；为 0 / 缺失时用
     `GET /api/creator/drama/episodes?project_id=<id>` 实测条数兜底（缓存字段可能滞后）。
-  - 画幅取项目行 `aspect_ratio`（⚠️ pilot 页面固定按 9:16 操作，见「启动确认」第 4 项）。
+  - 画幅取项目行 `aspect_ratio`（⚠️ pilot 页面固定按 9:16 操作，见「启动确认」第 3 项）。
 - **选中规则**：
   - 用户点名（名称 / 序号 / id 前缀）→ 直接命中；**前缀或名称多命中时列出让用户确认，不猜**；
   - 用户说「你选 / 随便 / 最新的」→ 选 `updated_at` 最新的，并报出选了哪个；
@@ -47,7 +45,7 @@ GET {BASE}/api/creator/projects?status=active&page=1&pageSize=50
   刚建的项目可能不在列表里。用户点名的项目列表里找不到时，先
   `GET /api/creator/projects/:id/data?category=drama` 直读验证——能读到就是项目存在、
   只是列表未刷新，如实告知「列表缓存未刷新但项目确实存在」，照常继续。
-  **直读返回 403「无权操作此项目」** ⇒ 该项目属于别的会员（当前授权账号不是属主）⇒ 请用户换属主账号重新授权，
+  **直读返回 403「无权操作此项目」** ⇒ 无账号隔离语义后多半是 id 写错 ⇒ 停下核对 id，
   不要试别的接口绕过；404「项目不存在」才是真的没有。
 
 ### 3.2 B 步 · 打开项目（载入项目级数据 + 继承锁定值）
@@ -61,7 +59,7 @@ GET {BASE}/api/creator/projects?status=active&page=1&pageSize=50
 | 画风预设 | `GET /api/creator/script/agent-types` | 会话内缓存一次；用于 hint 自愈（见下） |
 | 资产池 | `GET /api/creator/projects/:id/assets/list?categories=character,scene,prop` | 数组，每行 `data` 即实体 JSON，按 `data.orderIndex` 升序 |
 | 分集列表 | `GET /api/creator/drama/episodes?project_id=<id>` | 数组，含 `id/episode_number/title/status/updated_at` → 建 episodeIdMap（集号→episodeId） |
-| 模型注册表 | `GET /api/creator/models` | 按 type 分组（能力门控唯一事实源；SaaS 下只认 `enabled===true` 的） |
+| 模型注册表 | `GET /api/creator/models` | 按 type 分组（能力门控唯一事实源；只认 `enabled===true` 的） |
 
 - 资产池分类：`character`→角色（**候选全留**：avatarImages / multiViewImages / fullBodyImages
   **不裁剪**，pilot `trimCharacterImages`（`projectStore.ts`）只把 `currentAvatarIndex`
@@ -84,7 +82,7 @@ GET {BASE}/api/creator/projects?status=active&page=1&pageSize=50
   | textModel / imageModel / videoModel | `projectData.data.textModel / imageModel / videoModel` |
   | **imageEditModel**（形象照/多视图） | **项目数据里没有这个字段**（pilot 白名单共 18 项，见 §5.0）⇒ 兜底取「**图生图组第一个 `enabled` 的模型**」（`image_to_image===true` 或 `reference_image_max_count>=1`），与 creator 页面 `resolveImageModelForMode`（`shared/utils/imageModelCapability.ts`）的回退一致；**必须在报告里标为「兜底值」** |
   | creationMode / genre / agentType / subStyle / subStyleHint / artStyle / artStylePromptHint / skills / episodeMaxDuration | `projectData.data.*` 同名字段 |
-  | aspectRatio | 项目行 `aspect_ratio`（⚠️ pilot 页面固定按 9:16 操作、不读这个值，见「启动确认」第 4 项） |
+  | aspectRatio | 项目行 `aspect_ratio`（⚠️ pilot 页面固定按 9:16 操作、不读这个值，见「启动确认」第 3 项） |
   | videoResolution | 该集片段 `videoResolution`（**C 步载入分集数据后**取首个非空片段的值）；该集无片段 → 480p |
   | imageResolution（图片档位） | 项目数据里没有 ⇒ 续作时**不传**（与 pilot 页面一致）；用户明确要 4K 才传 `4k` |
   | topic / summary | 该集分集数据 `topic` / `summary` |
@@ -95,8 +93,8 @@ GET {BASE}/api/creator/projects?status=active&page=1&pageSize=50
     （哪些是继承的、哪些是兜底的），让用户能发现「这个项目原本没存模型」。
   - ⚠️ **继承的模型也要过 `enabled` 与能力位门禁**（2026-11-21 / 11-26）：老项目可能存着
     `reference_image=false` 的 fl2v 视频模型（参考图全丢）或纯文生图图片模型（形象照丢参考图）；
-    也可能存着**当前账号用不了的模型**（SaaS 下别的账号填过 Key、这个账号没填 ⇒ `enabled:false`）
-    ⇒ 继承后**立刻对照当前账号的 `GET /api/creator/models`**，
+    也可能存着**平台已不提供的模型**（厂商下线 / 未配 Key ⇒ `enabled:false`）
+    ⇒ 继承后**立刻对照 `GET /api/creator/models`**，
     不满足就**换模型并在报告里说明**（这一步属于「模型口径修正」，不是重新选型，不打断用户）。
   - ⚠️ **续作模式不做步骤 0.5 的候选选择**：五个类型一律**继承并直接锁定**（用户已在上次
     确认过；再问一遍是打扰）。继承值缺 `subStyleHint`/`artStylePromptHint` 时，
@@ -105,7 +103,7 @@ GET {BASE}/api/creator/projects?status=active&page=1&pageSize=50
     （pilot 页面载入项目时也会自愈同一份 hint——`projectStore.refreshStyleHintsFromPreset`，
     唯一真源是后端预设 `agent-types.json`；agent 侧写的是同一份口径，两边不打架。）
 - 载入完成后报一行摘要：
-  `账号 uid / 项目名 / 集数 / 资产池 角色N(有图M)/场景N(有图M)/道具N(有图M) / 继承的模型·画幅·分辨率`。
+  `项目名 / 集数 / 资产池 角色N(有图M)/场景N(有图M)/道具N(有图M) / 继承的模型·画幅·分辨率`。
 - ⚠️ **`PUT /api/creator/projects/:id/data` 是全量替换**（后端 `saveProjectData` 直接用
   载荷覆盖 `data` 列，不做字段合并）：续作时写项目数据**必须把 B 步继承到的全部字段
   一起带上**（PROJECT_DATA_FIELDS 白名单：agentType/artStyle/artStylePromptHint/subStyle/
@@ -122,7 +120,7 @@ GET {BASE}/api/creator/projects?status=active&page=1&pageSize=50
 ### 3.3 C 步 · 列出分集 + 逐集推断进度
 
 对每个分集执行 `GET /api/creator/drama/episodes/:episodeId`
-  （不存在 ⇒ 404「分集不存在」；不是本人项目 ⇒ 403「无权操作此项目」——后者说明登录账号不对）：
+  （不存在 ⇒ 404「分集不存在」；403「无权操作此项目」多半是 id 写错）：
 - 剥层后 `res.data = {episode, episodeData, scenes}`；分集创作数据在
   **`res.data.episodeData.data`**（`topic/summary/episodes[]/activeCharacterIds/
   activeSceneIds/activePropIds/composedVideoUrl/currentStep`）；
@@ -237,7 +235,7 @@ GET {BASE}/api/creator/projects?status=active&page=1&pageSize=50
 **连接信息（BASE / FRONTEND / 实际连通到的那台机器 host / 环境）** + 选中的集 +
 **锁定值清单（创作模式/剧本类型/电影风格/子风格/画风/受众/时长上限/技能，逐项标注
 「继承」还是「兜底」，续作模式还要标「hint 为补齐值」）** + 本集完成到第几步 +
-合成视频 URL + 任务统计（成功/失败/跳过）+ 未完成项与原因 + **取数账号（uid / 用户名）与 `saasMode`**。
+合成视频 URL + 任务统计（成功/失败/跳过）+ 未完成项与原因 + **服务地址与实际连通的环境**。
 
 ## 6. 断点续跑与完成判定（deriveProgress 口径）
 
@@ -248,7 +246,7 @@ pilot 载入项目时按后端数据推断进度，你重入时也按同口径�
 - step11 ⇔ 片段数组非空；step12 ⇔ composedVideoUrl 存在（或**全部未删除**片段有
   generatedVideoUrl；合成 segments 只收有 videoUrl 的行，与 pilot 口径一致）。
 **全部达标 = 任务完成**。最后输出：项目 id、/pilot/:projectId 直达链接（用 FRONTEND 拼）、
-**连接信息（BASE / FRONTEND / qr-host 的 host / 环境）、取数账号（uid / 用户名）与 `saasMode`**、
+**连接信息（BASE / FRONTEND / qr-host 的 host / 环境）**、
 **最终锁定值（五个类型 + 受众 + 时长上限 + 技能，标注哪些是用户改过的、哪些是 agent 推荐且用户未改的）**、
 合成视频 URL、任务统计（成功/失败/耗时）。
 

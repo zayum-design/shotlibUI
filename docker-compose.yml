@@ -46,7 +46,7 @@ services:
       DB_DATABASE: ${DB_DATABASE:-shotlib_oss}
       # 开源版默认自动建表(synchronize);如需关闭改 false 并自行维护表结构
       DB_SYNCHRONIZE: ${DB_SYNCHRONIZE:-true}
-      # 无登录模式:所有数据挂到该固定 member_id(需与前端 authStore stub 一致,默认 1)
+      # 无登录:固定本地用户 id,所有数据挂到该 member_id(默认 1)
       OSS_LOCAL_MEMBER_ID: ${OSS_LOCAL_MEMBER_ID:-1}
       # Redis 队列(默认关闭,AI 生成走同步调用;如需异步队列请自行扩展 compose)
       REDIS_ENABLED: ${REDIS_ENABLED:-false}

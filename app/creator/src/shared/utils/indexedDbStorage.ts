@@ -4,12 +4,12 @@
  * 用于存储大容量数据（项目资产、分集数据），替代 localStorage。
  * 容量可达几百 MB，异步操作不阻塞主线程。
  *
- * 前缀格式: sl_u{userId}_   未登录状态: sl_uguest_
+ * 前缀格式: sl_u{userId}_   开源版无登录：固定 uid=1，前缀恒为 sl_u1_
  */
 
 import { get, set, del, keys } from 'idb-keyval';
 
-let userIdResolver: (() => number | null | undefined) = () => undefined;
+let userIdResolver: (() => number | null | undefined) = () => 1;
 
 /** 注册获取当前用户 ID 的 resolver（由 authStore 在初始化时设置） */
 export function setUserIdResolverForIDB(resolver: () => number | null | undefined): void {

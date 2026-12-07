@@ -12,7 +12,6 @@ import { useProjectStore } from './projectStore';
 import { loggedFetch } from '../config/api';
 import { userStorage } from '../utils/userScopedStorage';
 import { workerSleep } from '../utils/workerTimer';
-import { useAuthStore } from './authStore';
 
 const STORAGE_KEY = 'shotlib_task_queue';
 const MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 小时后清理已完成/失败任务
@@ -1380,22 +1379,18 @@ export async function recoverAllTasks(): Promise<void> {
   return recoveryRun;
 }
 
-// store 初始化后延迟执行恢复（仅在已登录时执行，避免未登录请求 401）
+// store 初始化后延迟执行恢复
 setTimeout(() => {
-  if (useAuthStore.getState().isAuthenticated) {
-    void recoverAllTasks();
-  }
+  void recoverAllTasks();
 }, 500);
 
-/** 后端历史任务载入中守卫：init 定时器/登录监听/用户切换等多入口可能并发触发，去重防重复请求 */
+/** 后端历史任务载入中守卫：init 定时器/外部触发等多入口可能并发触发，去重防重复请求 */
 let loadingBackendTasks = false;
 /** 本会话是否已对历史任务加载失败做过一次重试（防无限重试） */
 let backendTasksRetried = false;
 
 /** 从后端加载历史任务并合并到本地（导出供外部触发，如 pilot 模块挂载/手动刷新） */
 export async function loadBackendTasks() {
-  // 未登录时直接跳过，避免产生 401 噪音
-  if (!useAuthStore.getState().isAuthenticated) return;
   if (loadingBackendTasks) return;
 
   loadingBackendTasks = true;
@@ -1473,63 +1468,9 @@ export async function loadBackendTasks() {
 }
 
 // store 初始化后延迟加载后端历史任务
-//
-// ⚠️ 不能只在 800ms 时判一次 isAuthenticated：刷新后 auth init（/api/auth/me）可能还没回来，
-// 那一次判空就**永久跳过**后端历史加载 → 任务行留在"页面刷新，任务中断"的 failed 状态，
-// 刷新后既拿不到历史、也触发不了恢复续轮询（音乐任务看起来就是"刷新即终止"）。
-// 故改为：等待登录态就绪（最多 60s）再加载，且登录态变化时立即补一次。
-async function waitAuthThenLoadBackendTasks(): Promise<void> {
-  for (let i = 0; i < 60; i++) {
-    if (useAuthStore.getState().isAuthenticated) {
-      await loadBackendTasks();
-      return;
-    }
-    await new Promise((r) => setTimeout(r, 1000));
-  }
-  console.warn('[loadBackendTasks] 等待登录态超时(60s)，跳过后端历史加载');
-}
 setTimeout(() => {
-  void waitAuthThenLoadBackendTasks();
-}, 300);
-
-// 登录态由未登录→已登录时立即补一次（不依赖上面的轮询时序）
-try {
-  useAuthStore.subscribe((state, prev) => {
-    if (state.isAuthenticated && !prev.isAuthenticated) {
-      void loadBackendTasks();
-      void recoverAllTasks();
-    }
-  });
-} catch {
-  // 老版本 zustand 无 subscribe 时忽略（上面的等待轮询已覆盖）
-}
-
-// 监听用户登录事件：登录成功后重新拉取后端历史任务（避免未登录时的 401 噪音）
-let prevAuthenticated = useAuthStore.getState().isAuthenticated;
-setInterval(() => {
-  const currentAuthenticated = useAuthStore.getState().isAuthenticated;
-  if (currentAuthenticated && !prevAuthenticated) {
-    // 从未登录变为登录，触发本地恢复与后端历史加载（历史结束后还会统一复跑）
-    void recoverAllTasks();
-    void loadBackendTasks();
-  }
-  prevAuthenticated = currentAuthenticated;
-}, 1000);
-
-// 用户 ID 就绪/切换时，按当前用户前缀重新加载本地持久化任务。
-// authStore 静态引入已在首次 loadPersistedTasks 前注册 userIdResolver；
-// 后续真实登录/换号仍在这里按 member.id 重新水合，避免读到他人任务。
-let prevScopeUserId = useAuthStore.getState().member?.id ?? null;
-setInterval(() => {
-  const uid = useAuthStore.getState().member?.id ?? null;
-  if (uid === prevScopeUserId) return;
-  prevScopeUserId = uid;
-  if (uid == null) return;
-  // 用当前用户的持久化数据覆盖内存中的任务列表（guest/旧用户数据不可信）
-  useTaskQueueStore.setState({ tasks: loadPersistedTasks() });
-  void recoverAllTasks();
   void loadBackendTasks();
-}, 1000);
+}, 300);
 
 // 便捷 hook：获取活跃任务数量
 export const useActiveTaskCount = () =>

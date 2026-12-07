@@ -1949,9 +1949,8 @@ async function saveDownloadDir(handle: any): Promise<void> {
  * 走后端代理（Content-Disposition 决定文件名 = 音乐类型名.ext），
  * 文件落在浏览器的默认下载目录。
  *
- * ⚠️ 不能用 `<a href>` 直接导航下载：后端下载接口受 MemberJwtGuard 保护，
- *   导航下载**不带 Authorization 头** → 只在 cookie 缺失/过期时才回退读 member_token
- *   → 必然 401，而且旧实现还先弹「已下载」谎报成功。
+ * ⚠️ 不用 `<a href>` 直接导航下载，统一走「fetch → blob → `<a download>`」：
+ *   失败能明确报错，不像导航下载会先弹「已下载」谎报成功。
  *   现在改成「带 token fetch → blob → `<a download>` → 立刻 revoke」，失败明确报错。
  */
 async function downloadMusic(audioUrl: string, typeName: string): Promise<void> {

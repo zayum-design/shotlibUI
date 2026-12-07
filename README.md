@@ -2,7 +2,7 @@
 
 从 [shotlib](https://shotlib.com) 商业版派生的开源版本。**2026-10-18 起已与商业版彻底分离、独立演进**，不再做 `oss-sync` 同步。
 
-- ✅ **会员登录与数据隔离**：全站强制登录，项目按会员隔离；超管可添加/禁用/删除会员；支持 agent 链接授权登录（不接触密码）
+- ✅ **无登录：固定本地用户（OSS_LOCAL_MEMBER_ID，默认 1），打开即用**
 - ✅ **三种创作模式**：付费短剧 `drama`、电影叙事 `cinema`（模式 id `story`）、氛围影像 `atmosphere`（模式 id `mood`），提示词与题材库完全隔离
 - ✅ **创意短视频**：口播/种草/剧情短片/Vlog/测评/教程，5 步工作流复用短剧链路
 - ✅ **AI 视频提示词优化（IR）**：`official` / `skill` / `openh3`（含 `direct`）三后端，缓存复用、并发闸门、详情弹窗、导出导入携带 IR
@@ -11,7 +11,7 @@
 - ✅ **异步任务体系**：Bull 队列 + 并发守卫 + 防重事实源 + 刷新/关浏览器后可恢复；产物落库可找回
 - ✅ **画风体系**：52 个画风 + 312 份素材 md（avatar/views/portrait/scene/prop/video），分解写入、三层可编辑、AI 改写保留画风锚点
 - ✅ **pilot 自动做剧**：creator 内嵌 `/pilot/:projectId`，配套 `pilot-auto-run` skill（新建/续作、多 agent 编排、近乎零人工干预）
-- ✅ **三套本地环境**：dev / build / stable 各自独立端口、数据库、Redis 库与目录，可同时运行
+- ✅ **两套本地环境**：dev / build 各自独立端口、数据库、Redis 库与目录，可同时运行
 
 > 未接入支付/订阅；积分仅作本地扣减口径，无真实计费。
 
@@ -26,7 +26,7 @@
 | 资产与画风 | 项目资产库、主体清单（角色行式/场景道具卡片）、参考图、4K 档位、画风预设与素材 md、角色图片生成历史与复用 |
 | IR 提示词优化 | 三后端可切、逐字质量门、台词锁定、参考音频、首帧进 IR 开关、IR 详情弹窗与批量预热 |
 | 任务与导出 | 悬浮任务面板、远程任务 ID、失败重试、一键清历史、导出 zip（异步三段式 + 合并成片 `merged/`）、导入转存 |
-| 会员与 SaaS | 登录/登出/改密、成员管理、`SAAS_MODE` 下会员自备 Key/OSS/ComfyUI/IR 配置、项目创作锁（423） |
+| 固定本地用户 | 无登录固定身份，数据按固定 member_id 隔离 |
 | pilot 自动做剧 | `/pilot/:projectId`：选项→剧本→审阅重写→头像确认→资产→片段→视频→合并预览；`docs/skills/pilot-auto-run/SKILL.md` 为唯一手册 |
 | ComfyUI / 自建模型 | 文生图、图生图、r2v/fl2v、首尾帧、参考生视频、4K 超分与 SageAttention 加速变体；本地 h3c / oMLX / selfhosted |
 
@@ -41,7 +41,7 @@ cp backend/.env.example .env      # 按需填写 AI 供应商 Key
 docker compose up -d --build
 ```
 
-打开 http://localhost:8080，先登录。初始超管账号来自 `OSS_ADMIN_USERNAME` / `OSS_ADMIN_PASSWORD`（示例 `admin` / `***REMOVED***`；未配置时代码兜底 `admin` / `***REMOVED***`），首次登录后请在「我的 → 修改密码」改掉。账号由超管在 `/admin/members` 添加。
+打开 http://localhost:8080 即可使用；无需登录，数据挂在固定本地用户（`OSS_LOCAL_MEMBER_ID`，默认 1）名下。
 
 服务构成：
 
@@ -53,9 +53,9 @@ docker compose up -d --build
 
 停止/清理：`docker compose down`；连数据卷一起清理：`docker compose down -v`。
 
-> 注意：`docker-compose.yml` 的 environment 仍是较早的口径，未透传 `JWT_SECRET`、`COMFYUI_BASE_URL`、`SAAS_MODE`、IR 等新变量。需要完整能力请用下面的本地脚本或 `deploy.sh`，或在 compose 中自行补全。
+> 注意：`docker-compose.yml` 的 environment 仍是较早的口径，未透传 `COMFYUI_BASE_URL`、IR 等变量。需要完整能力请用下面的本地脚本或 `deploy.sh`，或在 compose 中自行补全。
 
-## 本地开发（三套隔离环境）
+## 本地开发（两套隔离环境）
 
 一键脚本（自动装依赖、建库、拉起前后端；端口被占时强杀重启）：
 
@@ -70,19 +70,12 @@ docker compose up -d --build
 ./build.sh status / logs / stop / restart
 ```
 
-```bash
-./build-stable.sh   # 稳定演示环境：后端 :3003 前端 :5177
-./build-stable.sh sync-db   # 从 dev 库覆盖重同步（SYNC_SOURCE_DB 可换源）
-./build-stable.sh status / logs / stop / restart
-```
-
 | 环境 | 后端/前端 | 数据库 | Redis 库 | 运行目录 |
 |------|-----------|--------|----------|----------|
 | dev | 3001 / 5175 | `shotlib_local_dev` | db1 | `.dev/` |
 | build | 3002 / 5176 | `shotlib_local_build` | db2 | `.build/` |
-| stable | 3003 / 5177 | `shotlib_local_stable` | db3 | `.stable/`、`dist-stable/` |
 
-三端完全隔离、可同时运行；`build.sh` 需改代码后重新 `restart`（不会热重编）。脚本会做 PostgreSQL 集群指纹自检，避免双实例抢 5432（`SKIP_PG_CLUSTER_CHECK=1` 可跳过）。
+两端完全隔离、可同时运行；`build.sh` 需改代码后重新 `restart`（不会热重编）。脚本会做 PostgreSQL 集群指纹自检，避免双实例抢 5432（`SKIP_PG_CLUSTER_CHECK=1` 可跳过）。
 
 手动方式：
 
@@ -91,26 +84,26 @@ cd backend && npm install && npm run start:dev
 cd app/creator && npm install && VITE_API_PROXY_TARGET=http://localhost:3001 npm run dev
 ```
 
-生产部署：`./deploy.sh`（同域部署时前端 `VITE_API_BASE_URL` 必须留空，由 nginx 在前端域名下反代 `/api`，否则 cookie 跨子域读不到）。
+生产部署：`./deploy.sh`（前端 `VITE_API_BASE_URL` 必须留空，由 nginx 在前端域名下反代 `/api`）。
 
 ## 配置
 
-配置模板见 `backend/.env.example`；dev / stable 分别用 `backend/.env.development`、`backend/.env.stable`。dev 下 `.env.development` 优先于 `.env`，启动脚本进程级注入的 `PORT`/`DB_DATABASE`/`REDIS_DB` 优先级最高。
+配置模板见 `backend/.env.example`；dev 用 `backend/.env.development`。dev 下 `.env.development` 优先于 `.env`，启动脚本进程级注入的 `PORT`/`DB_DATABASE`/`REDIS_DB` 优先级最高。
 
 | 分组 | 关键变量 |
 |------|----------|
 | 系统/数据库 | `NODE_ENV`、`PORT`、`LOG_DIR`、`CORS_ALLOWED_ORIGINS`、`DB_*`、`DB_SYNCHRONIZE` |
 | 队列 | `REDIS_ENABLED`（false=同步调用）、`REDIS_HOST/PORT/PASSWORD/DB`；Bull 异步队列为图片/视频/IR/音乐主链路，本机只能有一个 worker 进程组 |
-| 会员/SaaS | `JWT_SECRET`、`JWT_EXPIRES_IN`、`OSS_ADMIN_USERNAME/PASSWORD`、`SAAS_MODE`、`SAAS_ALLOW_PRIVATE_URLS` |
+| 固定本地用户 | `OSS_LOCAL_MEMBER_ID`（默认 1，无登录固定身份）；JWT/管理员账号等不再需要 |
 | 上传/资产 | `UPLOAD_MODE`、`UPLOAD_BASE_URL`、`OSS_*`、`OSS_CUSTOM_DOMAIN`、`OSS_TRANSFER_SOURCE_ORIGINS` |
 | 创作开关 | `CREATOR_SCENE_IMAGE_ASPECT_RATIO`（留空=跟随项目）、`CHARACTER_SHEET_REF`、`SKILL_EDIT_LOCK_TTL_HOURS` |
 | ComfyUI | `COMFYUI_BASE_URL`（可带 `?api_key=`）、`CREATOR_EXTRA_MODEL_CONFIG_DIRS`、`COMFYUI_IMAGE_POLL_TIMEOUT_MIN`、`COMFYUI_H3_HD_STEPS` 等 |
 | IR | `MINIMAXH3_IR_BACKEND=official\|skill\|openh3`、`MINIMAXH3_IR_CONCURRENCY`（默认 5）、`MINIMAXH3_IR_SKILL_MODEL`、`MINIMAXH3_IR_OPENH3_URL/MODE/EFFORT`、进阶重试/内联预算参数 |
 | AI Key | `DEEPSEEK_API_KEY`、`MOONSHOT_API_KEY`、`MINIMAX_API_KEY`、`VOLCENGINE_API_KEY`/`VOLCENGINE_AK/SK`、`ALIYUN_DASHSCOPE_API_KEY`、`NANO_BANANA_API_KEY`、`APIYI_API_KEY`、`SUNO_API_KEY`、`OMLX_BASE_URL/API_KEY`、`SELFHOSTED_BASE_URL/API_KEY`、`H3C_BINARY_PATH/MODEL_DIR` |
 
-模型清单（供应商、模型 ID、计费描述、能力位）由 `backend/src/apps/portal/creator/shared/providers/<vendor>/model.json` 单一配置源驱动，新增供应商只需加目录 + 配置。`SAAS_MODE` 开启后会员个人配置（厂商 Key、OSS 六键、ComfyUI、IR 连接参数）在右上角「设定」维护，一律经 `getMemberEnvValue()` 读取，不回退 env。
+模型清单（供应商、模型 ID、计费描述、能力位）由 `backend/src/apps/portal/creator/shared/providers/<vendor>/model.json` 单一配置源驱动，新增供应商只需加目录 + 配置。所有配置（厂商 Key、OSS、ComfyUI、IR 连接参数）统一从 `process.env` 读取。
 
-生效方式：模型配置实时读；提示词模板带文件指纹自动重读；新增 `.md` 资产与后端 `.ts` 变动需重新构建/重启（stable 尤甚）。前端新增请求字段须先在后端 DTO 声明（全局 `forbidNonWhitelisted: true`）。
+生效方式：模型配置实时读；提示词模板带文件指纹自动重读；新增 `.md` 资产与后端 `.ts` 变动需重新构建/重启。前端新增请求字段须先在后端 DTO 声明（全局 `forbidNonWhitelisted: true`）。
 
 ## 生成链路与目录结构
 
@@ -120,25 +113,24 @@ cd app/creator && npm install && VITE_API_PROXY_TARGET=http://localhost:3001 npm
 ```
 backend/
   src/apps/portal/creator/
-    modules/{auth,creative,drama,mobile,workspace}/  业务模块
-    shared/{ai,member-env,model-registry,processing,providers,storage,task-history,upload,video-compose,...}/
+    modules/{creative,drama,mobile,workspace}/      业务模块
+    shared/{ai,model-registry,processing,providers,storage,task-history,upload,video-compose,...}/
     shared/providers/<vendor>/model.json + adapter + workflows/   厂商隔离
   src/assets/prompts/{drama,cinema,atmosphere,creative,music}/    三模式 + 创意 + 音乐提示词
   src/assets/presets/{drama,cinema,atmosphere}/                   题材库与发展方向
 app/creator/src/
-  modules/admin/             会员管理
   modules/create/{drama,creative,entry,generate}/
     drama/workflow/          短剧工作流与 store（含 pilot）
     drama/skill/             创作类 skill 权威副本
   shared/                    共享组件/状态/API/工具
 docs/skills/pilot-auto-run/  pilot 唯一手册与 agent 定义
 docker-compose.yml           编排入口
-dev.sh / build.sh / build-stable.sh / deploy.sh
+dev.sh / build.sh / deploy.sh
 ```
 
 ## 与商业版的关系
 
-本仓库自 2026-10-18 起与商业版彻底分离：不再同步、不再有白名单/接缝约束，**所有改动直接在本仓库完成**。会员体系、SaaS 自备配置、三种创作模式、音乐、4K、画风架构等均为开源版独立演进的结果。开发约定与铁律见 `CLAUDE.md` / `AGENTS.md`（会员配置经 `getMemberEnvValue`、厂商隔离、AI 附件转存后才入库、ComfyUI 工作流照抄官方 JSON、提示词族匹配、产物落库、前后端口径一致、请求字段同步声明 DTO）。
+本仓库自 2026-10-18 起与商业版彻底分离：不再同步、不再有白名单/接缝约束，**所有改动直接在本仓库完成**。无登录固定本地用户、三种创作模式、音乐、4K、画风架构等均为开源版独立演进的结果。开发约定与铁律见 `CLAUDE.md` / `AGENTS.md`（厂商隔离、AI 附件转存后才入库、ComfyUI 工作流照抄官方 JSON、提示词族匹配、产物落库、前后端口径一致、请求字段同步声明 DTO）。
 
 ## 更新记录
 

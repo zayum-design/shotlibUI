@@ -345,17 +345,6 @@ export async function apiRequest<T>(
         } catch { /* ignore */ }
       }
 
-      // 423 项目创作锁：Skill 正在独占编辑，派发全局事件让两端切只读并提示
-      if (response.status === 423) {
-        try {
-          window.dispatchEvent(
-            new CustomEvent('shotlib:project-edit-locked', {
-              detail: { message: errorMessage },
-            }),
-          );
-        } catch { /* ignore */ }
-      }
-
       // 503 维护模式:系统升级中,弹全屏升级遮罩(所有功能暂停),不作为普通错误抛出
       if (response.status === 503) {
         try {

@@ -1,7 +1,6 @@
 /**
  * 开源版入口
- * 与商业版的差异：无邀请码捕获；登录初始化改为轻量版
- * （GET /api/auth/me 恢复登录态 + 401 统一登出监听）
+ * 与商业版的差异：无邀请码捕获、无登录初始化（固定本地 uid=1）
  */
 import { StrictMode, useEffect } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -10,7 +9,6 @@ import '@/shared/utils/cryptoPolyfill'
 import './index.css'
 import AppRouter from './AppRouter.tsx'
 import { useThemeStore } from '@/shared/stores/themeStore'
-import { useAuthStore } from '@/shared/stores/authStore'
 
 // ========== 控制台日志开关（运行时，由 .env 的 VITE_DEBUG_LOG 控制） ==========
 // VITE_DEBUG_LOG !== 'true' 时（生产模式）静默 console.log/info/debug，
@@ -48,12 +46,6 @@ const ThemeInitializer = () => {
 
   return null;
 };
-
-// ========== 登录态初始化（会员体系） ==========
-// 1) GET /api/auth/me 恢复登录态（cookie 里的 member_token 有效则保持登录）
-// 2) 注册 401 监听：任意接口返回 401 时统一强制登出（apiRequest/loggedFetch 派发事件）
-useAuthStore.getState().startAuthWatch()
-void useAuthStore.getState().init()
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

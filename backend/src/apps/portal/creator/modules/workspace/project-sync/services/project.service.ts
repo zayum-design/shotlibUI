@@ -258,14 +258,6 @@ export class ProjectService {
     }
   }
 
-  /** 供创作锁等外部模块复用同一套项目归属校验口径 */
-  async assertProjectOwned(
-    memberId: number,
-    projectId: string,
-  ): Promise<void> {
-    await this.verifyProjectOwnership(memberId, projectId);
-  }
-
   // ========== Projects CRUD ==========
 
   async getProjects(
@@ -512,7 +504,7 @@ export class ProjectService {
   /**
    * 删除会员场景（2026-11-26）：硬删除该会员名下**全部**项目及关联数据（含回收站）。
    *
-   * 供 AuthModule.deleteMember 调用（ProjectSyncModule 已 export Facade，无循环依赖）。
+   * 经 ProjectSyncModule 导出的 Facade 调用，无循环依赖。
    * 逐项目复用既有 purge 事务（drama 级联 8 表 / instant 级联 7 表），不重建清理逻辑。
    * 不含账号维度数据（llm_tasks 无项目行 / 会员环境配置 / 偏好 / 账号行本身），
    * 由调用方清理。失败即抛：已删除的项目保持已删，调用方可据此向超管报告进度。

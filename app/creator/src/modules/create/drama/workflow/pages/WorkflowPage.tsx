@@ -35,8 +35,6 @@ import { useApiPreviewStore } from '@/shared/stores/apiPreviewStore';
 import { FileText, Film, Layers, Clapperboard, Combine, X } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 
-import { useAuthStore } from '@/shared/stores/authStore';
-import { LoginRequiredOverlay } from '@/shared/components/ui/LoginRequiredOverlay';
 import { useLoadingStore } from '@/shared/stores/useLoadingStore';
 
 const steps = [
@@ -106,7 +104,6 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
   const navigate = useNavigate();
   const params = useParams<{ projectId?: string }>();
   const { projectId: paramProjectId } = params;
-  const { isLoading: isAuthLoading, isAuthenticated } = useAuthStore();
   const [searchParams, setSearchParams] = useSearchParams();
   const setSearchParamsRef = useRef(setSearchParams);
   setSearchParamsRef.current = setSearchParams;
@@ -444,9 +441,6 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
   // 同步项目ID到全局变量，用于workflowStore存储隔离
   // 同时从 localStorage 恢复数据（本地数据为真相源，优先加载）
   useEffect(() => {
-    // 等待认证状态初始化完成，避免 userStorage 使用错误的前缀读取数据
-    if (isAuthLoading) return;
-
     const load = async () => {
       // 加载项目列表（直接访问 workflow URL 时 CreatePage 不会被渲染，需要在这里初始化）
       await initProjectStore();
@@ -771,7 +765,7 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
     useLoadingStore.getState().show({ title: '正在加载项目数据', description: '读取剧本、角色与片段信息…' });
     load().finally(() => useLoadingStore.getState().hide());
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [paramProjectId, currentProjectId, isAuthLoading]);
+  }, [paramProjectId, currentProjectId]);
 
   // 项目切换时重置所有加载状态
   useEffect(() => {
@@ -958,39 +952,6 @@ export function WorkflowPage({ stepsOverride, stepZeroComponent }: WorkflowPageP
 
   // 同步到云端
 
-
-  if (!isAuthenticated) {
-    return (
-      <div className="min-h-screen bg-bg-primary">
-        <header className="border-b border-border bg-bg-secondary/80 backdrop-blur-sm sticky top-0 z-50">
-          <div className="w-full px-6 py-4">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-accent-primary to-accent-secondary flex items-center justify-center">
-                  <Film size={20} className="text-white" />
-                </div>
-                <div>
-                  <h1 className="text-lg font-semibold text-text-primary">剧本转视频工作流</h1>
-                  <p className="text-xs text-text-muted">Script to Video Pipeline</p>
-                </div>
-              </div>
-              <div className="flex items-center gap-3">
-                <button
-                  type="button"
-                  onClick={handleBackToProjects}
-                  title="关闭项目"
-                  className="flex items-center justify-center w-9 h-9 rounded-lg text-text-secondary hover:text-text-primary hover:bg-bg-tertiary transition-colors"
-                >
-                  <X size={18} />
-                </button>
-              </div>
-            </div>
-          </div>
-        </header>
-        <LoginRequiredOverlay title="登录后查看" description="请先登录账号，即可查看和编辑短剧项目" />
-      </div>
-    );
-  }
 
   return (
     <div className="min-h-screen bg-bg-primary workflow-mobile-readable">

@@ -9,7 +9,6 @@ import {
   UseInterceptors,
   UploadedFile,
   BadRequestException,
-  UseGuards,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { diskStorage, memoryStorage } from 'multer';
@@ -21,14 +20,12 @@ import {
   ApiConsumes,
 } from '@nestjs/swagger';
 import { CurrentUser } from '@core/common/decorators/current-user.decorator';
-import { ProjectEditLockGuard } from '../guards/project-edit-lock.guard';
 import { ImageAssetService } from '@/shared/upload/image-asset.service';
 import { UploadService } from '@/shared/upload/upload.service';
 
 @ApiTags('image-assets')
 @ApiBearerAuth()
 @Controller('api/creator')
-@UseGuards(ProjectEditLockGuard)
 export class ImageAssetController {
   constructor(
     private readonly imageAssetService: ImageAssetService,

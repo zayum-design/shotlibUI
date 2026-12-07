@@ -10,7 +10,8 @@ tools: Read, Bash
 主 agent 给出：项目 id、角色 id、用户采用的头像 assetId/imageUrl、任务类型（多视图 `views` 或
 形象照 `portrait`）、画风提示、锁定模型 id（**图生图模型 `imageEditModel`**）、
 **设定图开关 `sheetRefEnabled`**（主 agent 步骤 6.7 第 0 步拉取后随派活下发）、ORIGIN/BASE、TOKEN。
-用主 agent 下发的 `TOKEN`（`-H "Authorization: Bearer $TOKEN"`），禁止自行登录或发起授权。
+用主 agent 下发的 `TOKEN`（`-H "Authorization: Bearer $TOKEN"`，TOKEN 恒为固定值
+`pilot-local`，后端不校验鉴权）。
 
 ## 动作（只生成，不落库）
 - 多视图：`POST {BASE}/api/creator/character/:id/views`，body 含采用的头像作参考图；
@@ -28,4 +29,4 @@ tools: Read, Bash
 ## 输出契约（严格 JSON）
 `{characterId, kind:"views"|"portrait", imageUrls:[], assetIds:[], sheetAssetIds?:[], status, error}`
 末尾附一行决策日志。若返回的 URL 是厂商短命签名地址，**原样回传但标记 `needsTransfer:true`**
-（转存由主 agent 统一做）；收到 401 ⇒ `{error:"UNAUTHORIZED"}`；429 ⇒ 退避 30s 以上再续。
+（转存由主 agent 统一做）；收到 401 ⇒ `{error:"UNAUTHORIZED"}`（后端无登录，401 属服务异常）；429 ⇒ 退避 30s 以上再续。

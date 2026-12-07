@@ -105,7 +105,6 @@ export function GlobalFloatingButtons() {
   const { apiPreviewEnabled, setApiPreviewEnabled } = useApiPreviewStore();
   const { position, setPosition } = usePanelPositionStore();
   const member = useAuthStore((s) => s.member);
-  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
 
   const isAdminUser = member?.id === 1;
   const showDevTools = IS_DEV || isAdminUser;
@@ -211,9 +210,9 @@ export function GlobalFloatingButtons() {
 
   return (
     <>
-      {isAuthenticated && taskButton}
+      {taskButton}
       {devToolsBox}
-      {isAuthenticated && <UserTaskPanel />}
+      <UserTaskPanel />
       {showDevTools && <LogPanel placement={position} />}
     </>
   );

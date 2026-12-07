@@ -307,9 +307,7 @@ export function musicFileExtension(audioUrl: string, fallback = 'flac'): string 
 /**
  * 带鉴权取回音频二进制（fetch → blob）
  *
- * 为什么不能直接 `<a href>` 导航下载：后端下载接口受 MemberJwtGuard 保护，
- * **只有 Authorization 头缺失时**才回退读 member_token cookie →
- * cookie 缺失/过期时必然 401（而页面毫无提示）。
+ * 为什么不用 `<a href>` 导航下载：失败时毫无提示，统一走 fetch → blob 明确报错。
  * 这里显式带 `Authorization: Bearer <token>`，并用 credentials:'include' 兜底 cookie。
  */
 export async function fetchMusicBlob(url: string): Promise<Blob> {

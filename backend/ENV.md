@@ -17,13 +17,10 @@
 | DB_DATABASE | 数据库名 | shotlib_oss |
 | DB_SYNCHRONIZE | 自动建表(开发建议true) | true |
 
-## 会员体系
+## 固定本地用户
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
-| JWT_SECRET | JWT密钥(改后需重新登录) | - |
-| JWT_EXPIRES_IN | 票据有效期(7d/12h/3600) | 7d |
-| OSS_ADMIN_USERNAME | 超级管理员用户名 | admin |
-| OSS_ADMIN_PASSWORD | 超级管理员密码 | - |
+| OSS_LOCAL_MEMBER_ID | 无登录固定本地用户 id | 1 |
 
 ## 上传/存储
 | 变量 | 说明 | 默认值 |

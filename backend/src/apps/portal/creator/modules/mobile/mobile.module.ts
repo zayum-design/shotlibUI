@@ -17,7 +17,7 @@ import {
 import { resolveJwtSecret } from '@core/auth/jwt.config';
 
 export interface MobileModuleOptions {
-  /** 会话签发实现（默认 Noop；开源版注入 OssMobileSessionIssuer，签发会员票据 + 种 cookie） */
+  /** 会话签发实现（开源版无登录，默认 Noop：票据兑换后不种任何登录态） */
   sessionIssuer?: Type<MobileSessionIssuer>;
   /** 扫码主机地址解析实现（默认 Noop 返回 null，开源版本地运行注入局域网 IP 实现） */
   hostResolver?: Type<MobileHostResolver>;
@@ -51,8 +51,7 @@ export class MobileModule {
       providers: [
         MobileTicketService,
         MobileTicketStore,
-        // 会话签发实现：显式注入优先（开源版 OssMobileSessionIssuer），
-        // 未注入时回退 Noop（不种任何登录态）
+        // 会话签发实现：开源版无登录，固定 Noop（不种任何登录态）
         {
           provide: MOBILE_SESSION_ISSUER,
           useClass: options.sessionIssuer || NoopMobileSessionIssuer,

@@ -91,12 +91,7 @@ export class LoggingInterceptor implements NestInterceptor {
     const isLLMRequest = this.isLLMRequest(originalUrl);
 
     // 清理并准备请求体
-    let sanitizedBody = this.sanitizeBody(body);
-    // 会员个人配置路径(2026-11-26):请求/响应里的 values 全掩码——
-    // 本拦截器会把完整 body/data 写进 api 日志文件,密钥绝不能明文落盘
-    if (this.isMemberEnvSettingsPath(originalUrl)) {
-      sanitizedBody = this.maskMemberEnvValues(sanitizedBody);
-    }
+    const sanitizedBody = this.sanitizeBody(body);
 
     // 记录请求日志（立即记录）
     const requestLog: RequestLogEntry = {
@@ -197,61 +192,11 @@ export class LoggingInterceptor implements NestInterceptor {
   }
 
   /** 是否为会员个人配置接口(该路径的 values 含密钥,请求/响应日志都要掩码) */
-  private isMemberEnvSettingsPath(url: string): boolean {
-    return url.includes('/api/creator/member-env/');
-  }
-
   /**
-   * 响应落日志前的敏感信息掩码(按路径分派)
-   * - 会员个人配置:values 全掩码
-   * - 认证接口(/api/auth/):token / secret 全掩码
-   *   (登录响应里的会员票据、agent 链接授权的私钥与领取到的票据,都是可直接使用的凭据)
+   * 响应落日志前的敏感信息掩码
    */
   private maskSensitiveResponse(data: any, url: string): any {
-    if (this.isMemberEnvSettingsPath(url)) {
-      return this.maskMemberEnvValues(data);
-    }
-    if (url.includes('/api/auth/')) {
-      return this.maskAuthCredentials(data);
-    }
     return data;
-  }
-
-  /**
-   * 把认证接口响应里的 token / secret 掩码(保留键名,值统一 ***)。
-   * 响应形态是 handler 的原始返回值 { success, data: { token?, secret?, ... } };
-   * 不改原对象(它还要被 ResponseInterceptor 包装后发给调用方)。
-   */
-  private maskAuthCredentials(data: any): any {
-    if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
-    const inner = data.data;
-    if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return data;
-    if (inner.token === undefined && inner.secret === undefined) return data;
-    const masked: Record<string, any> = { ...inner };
-    for (const key of ['token', 'secret']) {
-      if (masked[key] !== undefined) masked[key] = '***';
-    }
-    return { ...data, data: masked };
-  }
-
-  /**
-   * 递归把对象中名为 values 的对象字段整体掩码(保留键名,值统一 ***):
-   * 覆盖 PUT 请求体 { values } 与 GET/PUT 响应 { data: { values } } 两种形态
-   */
-  private maskMemberEnvValues(obj: any): any {
-    if (!obj || typeof obj !== 'object') return obj;
-    if (Array.isArray(obj)) return obj.map((o) => this.maskMemberEnvValues(o));
-    const clone: Record<string, any> = { ...obj };
-    if (
-      clone.values &&
-      typeof clone.values === 'object' &&
-      !Array.isArray(clone.values)
-    ) {
-      clone.values = Object.fromEntries(
-        Object.keys(clone.values).map((k) => [k, '***']),
-      );
-    }
-    return clone;
   }
 
   /**

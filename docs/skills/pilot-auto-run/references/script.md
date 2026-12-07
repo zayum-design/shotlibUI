@@ -1,10 +1,10 @@
 ### 步骤 0 · 建立项目
-1. `GET /api/creator/models` → 按 type 分组（此表同时是启动确认第 3 项的选模型依据；
+1. `GET /api/creator/models` → 按 type 分组（此表同时是启动确认第 2 项的选模型依据；
    锁定后即存为 textModel/imageModel/videoModel 三个变量，全程不再请求/更换；
    `imageEditModel` 由步骤 0.5 之后按能力位派生，同样全程不再更换）。
 2. `POST /api/creator/projects` `{id:<uuid>, name, category:"drama", type:"script", aspect_ratio:"<锁定画幅 aspectRatio>"}`
    （`id` 必填且必须是 UUID，由 agent 生成；另可选 `description?` / `cover_url?`；多传其它字段 400。
-   项目建在**当前登录会员**名下——这就是「属主」的由来）。
+    项目建在固定本地用户（uid=1）名下）。
 3. `POST /api/creator/drama/episodes` `{project_id, episode_number:1, title:"第1集"}` → 记 `episodeId`。
 4. 项目建好后**不急着往下跑**：进入**步骤 0.5**（近似候选 + 用户逐项选择 + 锁定）。
 
@@ -174,7 +174,7 @@ GET {BASE}/api/creator/projects/:id/data?category=drama
 3. 落库：剧本行 **`PUT /api/creator/projects/:id/assets`**（单行 upsert，不是 assets/bulk！）
    `{category:"script", episode_number:<该集集号>, data:{script, summary}}`
    （不传 `episode_number` 时后端对 script 类默认按第 1 集；新建模式即第 1 集，续作其它集必须显式传集号）。
-   响应是保存后的资产行；他人项目 ⇒ 403「无权操作此项目」。
+   响应是保存后的资产行；403「无权操作此项目」多半是 projectId 写错。
    ⚠️ **不要**用 `PUT assets/bulk` 存剧本：script 不在同名合并类里，bulk 每次保存都新增一行 ⇒
    同一集多行剧本，PC 端读剧本（findOne 无排序）可能取到**旧剧本**。
    随后 `PUT /api/creator/drama/episodes/:episodeId/data`（见统一分集数据契约）。

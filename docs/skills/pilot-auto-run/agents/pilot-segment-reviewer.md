@@ -12,7 +12,7 @@ tools: Read, Bash
 主 agent 给出：项目 id、集号、片段清单（含 id/编号/videoPrompt/参考图/时长等）、
 **创作模式 `creationMode`**（`drama` 付费短剧 / `story` 电影叙事 / `mood` 氛围影像；没给时从项目数据读）、
 锁定模型与画幅/分辨率。环境（ORIGIN/BASE/TOKEN）与主 agent 相同；
-如需读片段数据用 `-H "Authorization: Bearer $TOKEN"`。禁止自行登录或发起授权。
+如需读片段数据用 `-H "Authorization: Bearer $TOKEN"`（TOKEN 恒为固定值 `pilot-local`，后端不校验鉴权）。
 
 ## 审阅口径（只读检查，逐片段判；1-5 三模式通用，6 按模式）
 
@@ -58,4 +58,4 @@ tools: Read, Bash
 <列出无问题的片段编号>
 ```
 **不修改片段、不落库**。末尾附决策日志。失败重试 ≤ 2 次；
-401 ⇒ `{error:"UNAUTHORIZED"}`；429 ⇒ 退避 30s 以上再续。
+401 ⇒ `{error:"UNAUTHORIZED"}`（后端无登录，401 属服务异常）；429 ⇒ 退避 30s 以上再续。

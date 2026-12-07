@@ -19,7 +19,6 @@ import { useProjectStore } from '@/shared/stores/projectStore';
 import { useWorkflowStore } from '@/modules/create/drama/workflow/stores/workflowStore';
 import type { Project } from '@/shared/types/project';
 import { DramaProjectList } from '@/modules/create/entry/DramaProjectList';
-import { UserMenu } from '@/shared/components/ui/UserMenu';
 import { ThemeToggle } from '@/shared/components/ui/ThemeToggle';
 import {
   CreateProjectModal,
@@ -325,10 +324,9 @@ export function CreateEntryPage({
               shotlibUI
             </span>
           </button>
-          {/* 右侧：明暗主题切换 + 添加会员（仅超管）+ 我的（用户名 / 修改密码 / 注销登录） */}
+          {/* 右侧：明暗主题切换 */}
           <div className="flex items-center gap-3">
             <ThemeToggle />
-            <UserMenu />
           </div>
         </div>
       </header>

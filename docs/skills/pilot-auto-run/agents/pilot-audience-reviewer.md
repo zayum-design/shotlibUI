@@ -18,7 +18,7 @@ tools: Read, Bash
 （`GET {BASE}/api/creator/projects/:id/data?category=drama`，剥层后 `projectData.data.creationMode`）；
 读不到按 `drama`，并在报告开头注明「创作模式未知，按付费短剧评」。
 环境（ORIGIN / BASE / FRONTEND / TOKEN）与主 agent 相同；如需调接口读剧本用
-`-H "Authorization: Bearer $TOKEN"`。**禁止自行登录或发起授权**（只用主 agent 下发的 TOKEN）。
+`-H "Authorization: Bearer $TOKEN"`（TOKEN 恒为固定值 `pilot-local`，后端不校验鉴权）。
 
 ## 按创作模式的观看立场（先定模式，再只按对应那一行评价）
 
@@ -51,5 +51,5 @@ tools: Read, Bash
 <列出最打动人、最该保留的画面/台词>
 ```
 末尾附一行决策日志：做了什么、花了多久、结果摘要。
-收到 401 ⇒ 立即停止并返回 `{error:"UNAUTHORIZED"}`（不要重登、不要换账号）；
+收到 401 ⇒ 立即停止并返回 `{error:"UNAUTHORIZED"}`（后端无登录，401 属服务异常）；
 收到 429 Too Many Requests ⇒ 退避 30s 以上再续。

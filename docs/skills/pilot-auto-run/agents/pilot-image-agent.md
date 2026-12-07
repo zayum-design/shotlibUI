@@ -10,7 +10,8 @@ tools: Read, Bash
 ## 输入契约
 主 agent 给出：项目 id、对象类型（`scene` | `prop`）、对象 id、名称、description、
 生成提示词、画风提示 `styleHints`、锁定模型 id（**文生图模型 `imageModel`**）、ORIGIN/BASE、TOKEN。
-用主 agent 下发的 `TOKEN`（`-H "Authorization: Bearer $TOKEN"`），禁止自行登录或发起授权。
+用主 agent 下发的 `TOKEN`（`-H "Authorization: Bearer $TOKEN"`，TOKEN 恒为固定值
+`pilot-local`，后端不校验鉴权）。
 
 ## 动作（只生成，不落库）
 - 场景：`POST {BASE}/api/creator/scene/:id/image`（body 含提示词、模型、画风提示）；
@@ -23,5 +24,5 @@ tools: Read, Bash
 ## 输出契约（严格 JSON）
 `{kind:"scene"|"prop", objectId, imageUrl, assetId, status, needsTransfer, error}`
 末尾附一行决策日志。失败重试 ≤ 2 次；
-401 ⇒ `{error:"UNAUTHORIZED"}`（不重登）；429 ⇒ 退避 30s 以上再续；
+401 ⇒ `{error:"UNAUTHORIZED"}`（后端无登录，401 属服务异常）；429 ⇒ 退避 30s 以上再续；
 400 含「未配置/请在设定填写」⇒ 原样返回文案停下。

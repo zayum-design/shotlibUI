@@ -24,9 +24,8 @@ import {
  * 音频在跨域资产域名上，`<a download>` 的文件名会被浏览器忽略 →
  * 走后端代理（Content-Disposition 决定文件名）。
  *
- * ⚠️ 后端下载接口受 MemberJwtGuard 保护：`<a href>` 导航下载**不带 Authorization 头**
- * → 只在 cookie 缺失/过期时回退读 member_token → 必然 401 且毫无提示。
- * 因此改成「带 token fetch → blob → `<a download>` → 立刻 revoke」，失败明确报错。
+ * ⚠️ 不用 `<a href>` 导航下载：失败时毫无提示。
+ * 因此改成「fetch → blob → `<a download>` → 立刻 revoke」，失败明确报错。
  */
 async function downloadAsset(asset: {
   audioUrl?: string;
