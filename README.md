@@ -1,6 +1,6 @@
-# shotlib 开源版（剧本 → 分集 → 分镜 → AI 视频/音乐）
+# shotlib（剧本 → 分集 → 分镜 → AI 视频/音乐）
 
-从 [shotlib](https://shotlib.com) 商业版派生的开源版本。**2026-10-18 起已与商业版彻底分离、独立演进**，不再做 `oss-sync` 同步。
+shotlib 是一个独立的开源 AI 创作工具：从剧本到成片的完整链路，无登录、本地即用，模型与成本透明可算。
 
 - ✅ **无登录：固定本地用户（OSS_LOCAL_MEMBER_ID，默认 1），打开即用**
 - ✅ **三种创作模式**：付费短剧 `drama`、电影叙事 `cinema`（模式 id `story`）、氛围影像 `atmosphere`（模式 id `mood`），提示词与题材库完全隔离
@@ -249,10 +249,6 @@ docs/skills/pilot-auto-run/  pilot 唯一手册与 agent 定义
 docker-compose.yml           编排入口
 dev.sh / build.sh
 ```
-
-## 与商业版的关系
-
-本仓库自 2026-10-18 起与商业版彻底分离：不再同步、不再有白名单/接缝约束，**所有改动直接在本仓库完成**。无登录固定本地用户、三种创作模式、音乐、4K、画风架构等均为开源版独立演进的结果。
 
 ## License
 
