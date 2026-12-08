@@ -50,6 +50,13 @@ MiniMax H3 是 MiniMax 开源的「图 + 视频 + 音频」一体化生成模型
 | **H3 Video**（视频分支） | `minimax-h3-t2v` / `minimax-h3-fl2v` / `minimax-h3-r2v` | 文生视频、首尾帧、参考生视频（最多 9 张参考图 / 3 段参考视频 / 3 段参考音频）；时长 4~15 秒，480p / 720p / 1080p，支持 Context IR 提示词优化 |
 | **Pika H3 Flex**（社区后训练 LoRA） | `pika-h3-flex-r2v` / `pika-h3-flex-fl2v` 及加速/4K 变体 | 在 H3 底模上蒸馏到 6 步，一次采样同时出画面 + 立体声；1344×768 / 5 秒实测约 120~130 秒，比 H3 标准版（20 步）快一个量级 |
 
+### 实战效果与 IR 优化口径
+
+- **文戏**：对白、情绪、人物走位一类场面，自建 MiniMax H3 的效果**完全可以媲美 Seedance 2.0 等商业模型**。
+- **武戏**：武打/动作场面明显拉胯——动作「不听指令」，实际生成与提示词要求对不上；目前不建议用 H3 承担重点武戏。
+- **IR 优化**：作者实测走的是 **`skill` 后端 + DeepSeek V4 Flash**（`MINIMAXH3_IR_BACKEND=skill`、`MINIMAXH3_IR_SKILL_MODEL=deepseek-v4-flash`），文戏效果确实好很多。
+- **官方接口未测**：`official` 后端没有做过对照测试，不要据此推断官方接口的效果；上述结论仅针对自建 ComfyUI + skill IR 这条链路。
+
 ### 加速变体
 
 - `minimax-h3-r2v-accel`：ComfyUI ≥ 0.43 内置 BlockSparseAttention（sol-attn）+ comfy-kitchen INT8 attention，步数/分辨率/参考图数量与标准版完全一致，只换注意力实现。
