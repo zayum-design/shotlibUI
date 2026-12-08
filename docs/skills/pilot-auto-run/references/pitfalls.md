@@ -290,7 +290,7 @@
       片段 id 不对一律 404「分集不存在」（防枚举口径保留）；判存在看**片段数据表**
       （`creator_drama_scene_data.data->>'id'` + `member_id`），视频任务查询 / 取消另认即时创作的**项目 id**。
       ⇒ 片段必须**已落库**才过得了校验：先写分集数据、再做 IR 预热与视频轮询（手册流程本来就是这个顺序）；
-    - `GET episode/minimaxh3-ir/logs` 限超级管理员（全局日志含全部提示词）。
+    - `GET episode/minimaxh3-ir/logs` 是后端历史遗留的日志镜像接口，非通用能力，pilot 不要依赖。
 85. **已移除会员自备配置机制（2026-12 回退）**：`/api/creator/member-env/settings` 已删除，
     模型可用性只看**平台 env 配置与健康状态**（`enabled`）。旧的
     `MEMBER_TOKEN_MISSING`（缺 Key）/ `COMFYUI_NO_BASE_URL`（缺 ComfyUI 地址）/

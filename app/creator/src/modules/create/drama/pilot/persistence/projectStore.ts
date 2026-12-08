@@ -75,13 +75,12 @@ async function refreshStyleHintsFromPreset(pdata: Record<string, any>): Promise<
 
 /**
  * 本地持久化 key 裸名（按项目隔离，pilot 自管理，与 creator 的 localStorage 无耦合）。
- * 登录隔离（2026-11-26）：**不再裸读写 localStorage**——一律经下面三个辅助函数走
- * userStorage（自动注入当前用户前缀 sl_u{uid}_），否则同浏览器换账号后
- * 「当前 pilot 项目」指针串号：新用户打开 pilot 会自动连上一个用户的最近项目。
+ * 无登录直通：固定本地用户 uid=1，**不裸读写 localStorage**——一律经下面三个辅助函数走
+ * userStorage（前缀恒为 sl_u1_），与 creator 的本地存储口径保持一致。
  */
 const LS_PROJECT = 'pilot_current_project'
 
-/** 读当前用户的 pilot 会话指针（刷新恢复用；未登录回落 guest 前缀） */
+/** 读本机固定用户的 pilot 会话指针（刷新恢复用） */
 export function readPilotSession(): string | null {
   return userStorage.getItem(LS_PROJECT)
 }
