@@ -1,4 +1,6 @@
-# Core 核心基础设施层
+# Core 核心基础设施层### auth
+
+认证授权：JWT 配置（`jwt.config.ts`）供扫码票据 mobile.module 使用。
 
 ## 职责范围
 
@@ -27,11 +29,7 @@ Core 层是系统的技术底座，**完全无业务逻辑**，只提供通用�
 
 ### auth
 
-认证授权框架：
-
-| 文件 | 职责 |
-|------|------|
-| `guards/jwt-auth.guard` | JWT 认证守卫（全局通用） |
+认证授权：JWT 配置（`jwt.config.ts`）供扫码票据 mobile.module 使用。
 
 ### database
 

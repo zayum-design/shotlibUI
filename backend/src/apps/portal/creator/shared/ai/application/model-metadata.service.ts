@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
+import { getMemberEnvValue } from '@/shared/config/env-value';
 import { ModelConfigService } from '@/shared/providers/model-config.service';
 import { ModelRouterService } from './model-router.service';
 import { IModelAdapter } from '@/shared/ai/domain/types/model-adapter.type';

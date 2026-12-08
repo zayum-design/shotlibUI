@@ -10,7 +10,6 @@ Authorization: Bearer <SAND_API_KEY>
 ```
 
 Key 在 Open Platform Console（/app/keys/）创建，存于服务端 `SAND_API_KEY`；
-SaaS 模式下会员经「设定」面板自备（member-env 白名单）。
 
 ## 接口（本适配器使用）
 

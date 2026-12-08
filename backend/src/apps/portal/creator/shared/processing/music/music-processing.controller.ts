@@ -19,7 +19,7 @@ import type { Queue } from 'bull';
 import { InjectQueue } from '@nestjs/bull';
 import { randomUUID } from 'crypto';
 import { CurrentUser } from '@core/common/decorators/current-user.decorator';
-import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
+import { getMemberEnvValue } from '@/shared/config/env-value';
 import { createReadStream } from 'fs';
 import { stat } from 'fs/promises';
 import path from 'path';

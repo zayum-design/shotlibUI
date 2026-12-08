@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import { AppConfigService } from '@/shared/config/config.service';
-import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
+import { getMemberEnvValue } from '@/shared/config/env-value';
 import {
   CloudStorageService,
   CloudProvider,

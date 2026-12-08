@@ -15,11 +15,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
-import {
-  currentMemberId,
-  getMemberEnvValue,
-  isSaasMode,
-} from '@/shared/member-env/member-env.context';
+import { getMemberEnvValue } from '@/shared/config/env-value';
 import { BaseAdapter } from '@/shared/ai/domain/adapters/base.adapter';
 import { UnifiedModelRequest } from '@/shared/ai/domain/types/unified-request.type';
 import { UnifiedModelResponse } from '@/shared/ai/domain/types/unified-response.type';
@@ -596,14 +592,6 @@ export class ComfyUIVideoAdapter extends BaseAdapter {
         this.minimaxH3Ir.note(
           `[IR接入] 优化完成 用时=${Date.now() - irStartedAt}ms 优化后promptLen=${prompt.length} 预览=${prompt.replace(/\s+/g, ' ').slice(0, 100)}`,
         );
-      } else if (this.minimaxH3Ir && isSaasMode() && currentMemberId() !== null) {
-        // SaaS 严格自备(2026-11-26):会员 IR 配置缺失(未选后端/缺凭证/缺地址)时
-        // 硬报错引导填写,不再静默跳过 IR 用原始提示词——静默降级会让会员误以为
-        // 生成了优化视频。管理员部署侧缺配置(无会员上下文)仍走原有静默跳过(零回归)。
-        const hint = this.minimaxH3Ir.getMissingConfigHint();
-        if (hint) {
-          throw new ModelException(hint, 'MEMBER_IR_NOT_CONFIGURED', 400, false);
-        }
       }
     }
 

@@ -15,7 +15,7 @@ import {
 import { ApiTags, ApiOperation, ApiResponse, ApiQuery } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { CurrentUser } from '@core/common/decorators/current-user.decorator';
-import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
+import { getMemberEnvValue } from '@/shared/config/env-value';
 import { randomUUID } from 'crypto';
 import type { Queue } from 'bull';
 import { InjectQueue } from '@nestjs/bull';

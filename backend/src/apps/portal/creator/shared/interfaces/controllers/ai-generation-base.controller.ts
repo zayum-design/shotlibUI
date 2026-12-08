@@ -20,7 +20,7 @@ import * as path from 'path';
 import type { Response } from 'express';
 import { createReadStream } from 'fs';
 import { CurrentUser } from '@core/common/decorators/current-user.decorator';
-import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
+import { getMemberEnvValue } from '@/shared/config/env-value';
 import { ImageProcessingService } from '@/shared/processing/image/image-processing.service';
 import { VideoProcessingService } from '@/shared/processing/video/video-processing.service';
 import { ModelMetadataService } from '@/shared/ai/application/model-metadata.service';

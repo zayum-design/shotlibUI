@@ -14,7 +14,7 @@
 import { Injectable } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
-import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
+import { getMemberEnvValue } from '@/shared/config/env-value';
 import { BaseAdapter } from '@/shared/ai/domain/adapters/base.adapter';
 import { UnifiedModelRequest } from '@/shared/ai/domain/types/unified-request.type';
 import { UnifiedModelResponse } from '@/shared/ai/domain/types/unified-response.type';

@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
+import { getMemberEnvValue } from '@/shared/config/env-value';
 
 export interface VoiceDesignResult {
   success: boolean;

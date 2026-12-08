@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Signer } from '@volcengine/openapi';
 import { sanitizeErrorMessage } from '@core/common/utils/sanitize-error.util';
-import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
+import { getMemberEnvValue } from '@/shared/config/env-value';
 
 interface VerifySessionResult {
   bytedToken: string;

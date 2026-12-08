@@ -26,10 +26,7 @@ import {
   writeToLogFile,
   writeLLMLog,
 } from '@/shared/core/utils/log-writer.util';
-import {
-  getMemberEnvValue,
-  isSaasMode,
-} from '@/shared/member-env/member-env.context';
+import { getMemberEnvValue } from '@/shared/config/env-value';
 
 /**
  * 上游 SSE 空闲掐流阈值（毫秒）：超过该时长流上无任何数据，
@@ -715,16 +712,13 @@ export abstract class BaseAdapter implements IModelAdapter {
   }
 
   /**
-   * doInitialize 里的「env 缺 Key 即禁用」判定(SaaS 模式感知)
+   * doInitialize 里的「env 缺 Key 即禁用」判定
    *
-   * - 非 SaaS:与旧行为完全一致——env 无 Key 时 config.enabled=false(全局禁用)
-   * - SaaS 模式:不禁用(model.json 声明为准);可用性在调用时按当前会员上下文
-   *   由 ModelRouter 的凭证闸门拦截(缺 Key 报错引导填写)
+   * env 无 Key 时 config.enabled=false(全局禁用),与旧行为完全一致。
    *
    * @returns 是否执行了禁用(便于调用处保留原有 warn 分支)
    */
   protected disableIfNoEnvApiKey(): boolean {
-    if (isSaasMode()) return false;
     if (!this.getApiKey()) {
       this.config.enabled = false;
       return true;
@@ -733,14 +727,12 @@ export abstract class BaseAdapter implements IModelAdapter {
   }
 
   /**
-   * 健康检查的 Key 判定(SaaS 模式感知)
+   * 健康检查的 Key 判定
    *
-   * 定时健康检查(30s)无会员上下文,读的是 env 口径;SaaS 模式下 env 缺 Key
-   * 不代表模型不可用(会员可能填了自己的 Key),故不因此判 UNHEALTHY——
-   * 模型列表的可用性由 model-router 按会员上下文单独修正。
+   * env 缺 Key 即视为不可用(判 UNHEALTHY),与全局禁用口径一致。
    */
   protected hasApiKeyForHealthCheck(): boolean {
-    return !!this.getApiKey() || isSaasMode();
+    return !!this.getApiKey();
   }
 
   /**

@@ -1,9 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import {
-  getMemberEnvValue,
-  hasMemberEnvContext,
-} from '@/shared/member-env/member-env.context';
+import { getMemberEnvValue } from '@/shared/config/env-value';
 
 /** OSS 存储配置（对外访问用；上传走官方 endpoint 签名） */
 export interface OssStorageConfig {
@@ -109,29 +106,6 @@ export class AppConfigService {
   }
 
   getOSSConfig(): OssStorageConfig {
-    // SaaS 模式感知:有会员上下文时按该会员自备的 OSS 六键组装(严格自备——
-    // 未填的键为空串,enabled=false,上传/转存会得到明确报错引导填写);
-    // 无上下文(后台清理任务/定时器/非 SaaS)回退启动快照(现状口径,零行为变化)。
-    // 上传/转存 client 每次现建(cloud-storage.service),本出口上下文化后全链路生效。
-    if (hasMemberEnvContext()) {
-      const region = getMemberEnvValue('OSS_REGION');
-      const bucket = getMemberEnvValue('OSS_BUCKET');
-      const accessKeyId = getMemberEnvValue('OSS_ACCESS_KEY_ID');
-      const accessKeySecret = getMemberEnvValue('OSS_ACCESS_KEY_SECRET');
-      return {
-        // region 默认值与 configuration.ts 同口径
-        region: region || 'oss-cn-hangzhou',
-        bucket,
-        accessKeyId,
-        accessKeySecret,
-        endpoint: getMemberEnvValue('OSS_ENDPOINT'),
-        customDomain: getMemberEnvValue('OSS_CUSTOM_DOMAIN'),
-        // 系统级键不个人化:导入转存的额外来源白名单保持管理员配置
-        transferSourceOrigins: [],
-        enabled: !!(accessKeyId && accessKeySecret && bucket),
-      };
-    }
-
     // 配置缺失时返回 disabled 的空配置，调用方无需处理 undefined
     return (
       this.configService.get<OssStorageConfig>('storage.oss') ?? {

@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { randomUUID } from 'crypto';
-import { getMemberEnvValue } from '@/shared/member-env/member-env.context';
+import { getMemberEnvValue } from '@/shared/config/env-value';
 import { SunoAdapter } from '@/shared/providers/suno/suno.adapter';
 import { ModelConfigService } from '@/shared/providers/model-config.service';
 import { ModelSDKService } from '@/shared/ai/application/model-sdk.service';

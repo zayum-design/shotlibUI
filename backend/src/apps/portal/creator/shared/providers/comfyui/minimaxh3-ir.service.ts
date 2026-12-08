@@ -7,10 +7,7 @@ import { ModelConfigService } from '../model-config.service';
 import { ModelSDKService } from '@/shared/ai/application/model-sdk.service';
 import { VideoProcessingService } from '@/shared/processing/video/video-processing.service';
 import { loadWorkflowTemplate } from './comfyui-shared';
-import {
-  getMemberEnvValue,
-  hasMemberEnvContext,
-} from '@/shared/member-env/member-env.context';
+import { getMemberEnvValue } from '@/shared/config/env-value';
 import { ModelException } from '@/shared/ai/domain/exceptions/model.exception';
 import {
   inspectH3OutputQuality,
@@ -352,19 +349,13 @@ const IR_SERVICE_CONCURRENCY = (() => {
  *   VL 模型真读参考图 + 编译校验,替代按素材计费的官方云端 IR(实测 ¥5-7/条)。
  * IR 任务流程(预热/专用表/单飞/重试/中止/状态查询)各后端完全一致,
  * 仅在 callContextIrApiLoop 内按本函数路由。云端并发闸门/task_id 续查仅 official 使用。
- *
- * SaaS 模式感知(2026-11-26):每次调用现取——有会员上下文时用该会员自备的
- * MINIMAXH3_IR_BACKEND(严格自备,**未选返回 ''=该会员 IR 不可用**);
- * 无上下文(定时器/非 SaaS)回退 env,env 也未配置时保持默认 official(现状口径)。
- * 为什么从顶层 const 改为函数:const 在 import 时求值一次,进程内所有会员共享
- * 同一后端;函数化后每个请求/任务按自己的上下文路由。
  */
 const resolveIrBackend = (): 'official' | 'skill' | 'openh3' | '' => {
   const raw = getMemberEnvValue('MINIMAXH3_IR_BACKEND').trim().toLowerCase();
   if (raw === 'skill') return 'skill';
   if (raw === 'openh3') return 'openh3';
   if (raw === 'official') return 'official';
-  return hasMemberEnvContext() ? '' : 'official';
+  return 'official';
 };
 /**
  * skill 后端改写用文本模型 id(每次现取;skill 模式必填,缺失时 isH3IrModel 返回 false)
@@ -947,10 +938,10 @@ export class MinimaxH3IrService {
    */
   isH3IrModel(modelId: string): boolean {
     const backend = resolveIrBackend();
-    // SaaS 模式下会员未选 IR 后端 → IR 不可用(适配器侧报错引导填写)
+    // 防御:后端解析异常为空 → IR 不可用(适配器侧用原始提示词)
     if (!backend) return false;
     if (backend === 'official') {
-      // SaaS 模式感知:有会员上下文时判该会员自备的 MINIMAX_API_KEY(严格自备)
+      // official 后端要求 MINIMAX_API_KEY 已配置(env 口径)
       const keyConfigured = !!getMemberEnvValue('MINIMAX_API_KEY').trim();
       if (!keyConfigured) return false;
     } else if (backend === 'openh3') {
@@ -966,36 +957,6 @@ export class MinimaxH3IrService {
     }
     const supports = this.modelConfig.findVariant(modelId)?.supports;
     return supports?.context_ir === true;
-  }
-
-  /**
-   * IR 不可用时的具体缺项提示(SaaS 会员提交 H3 视频的硬报错文案用,2026-11-26)
-   *
-   * - 有会员上下文且缺配置 → 返回引导填写的人类可读文案
-   * - 无会员上下文(管理员部署侧缺配置/定时器)→ 返回 null,调用方走原有
-   *   「静默跳过 IR 用原始提示词」逻辑(不改变既有部署行为,零回归)
-   */
-  getMissingConfigHint(): string | null {
-    if (!hasMemberEnvContext()) return null;
-    const backend = resolveIrBackend();
-    if (!backend) {
-      return '尚未选择 H3 提示词优化(IR)后端,请在右上角「设定」的「ComfyUI 与 IR」分组中选择(MINIMAXH3_IR_BACKEND)';
-    }
-    if (backend === 'official' && !getMemberEnvValue('MINIMAX_API_KEY').trim()) {
-      return 'IR 后端为 official 但未配置 MiniMax API Key,请在右上角「设定」中填写(MINIMAX_API_KEY)';
-    }
-    if (backend === 'skill') {
-      const skillModel = resolveIrSkillModel();
-      if (!skillModel) {
-        return 'IR 后端为 skill 但未配置改写模型 ID,请在右上角「设定」中填写(MINIMAXH3_IR_SKILL_MODEL)';
-      }
-      // 改写模型填了但未注册:管理员侧问题(部署配置),不引导会员,返回 null 走原逻辑
-      if (!this.modelConfig.findVariant(skillModel)) return null;
-    }
-    if (backend === 'openh3' && !resolveIrOpenH3Url()) {
-      return 'IR 后端为 openh3 但未配置服务地址,请在右上角「设定」中填写(MINIMAXH3_IR_OPENH3_URL)';
-    }
-    return null;
   }
 
   /**

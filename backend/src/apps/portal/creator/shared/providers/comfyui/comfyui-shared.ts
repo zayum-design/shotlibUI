@@ -8,11 +8,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { ModelException } from '@/shared/ai/domain/exceptions/model.exception';
 import { UnifiedModelRequest } from '@/shared/ai/domain/types/unified-request.type';
-import {
-  currentMemberId,
-  getMemberEnvValue,
-  isSaasMode,
-} from '@/shared/member-env/member-env.context';
+import { getMemberEnvValue } from '@/shared/config/env-value';
 import type { ComfyWorkflowTemplate } from './comfyui-workflow';
 
 /** 工作流模板缓存(workflow key → {模板, 文件 mtime 指纹}) */
@@ -57,9 +53,6 @@ export function loadWorkflowTemplate(
 /**
  * ComfyUI 服务器地址(开源版唯一配置源:环境变量 COMFYUI_BASE_URL)。
  *
- * SaaS 模式感知:有会员上下文时返回该会员自备的地址(严格自备,未填报错引导);
- * 无上下文(定时健康检查/非 SaaS)回退 process.env。
- *
  * 支持两种形态:
  *   1. 纯基址,如 http://127.0.0.1:8188
  *   2. 携带鉴权 query 的基址,如 http://host:51500?api_key=xxx
@@ -69,11 +62,8 @@ export function loadWorkflowTemplate(
 export function getComfyBaseUrl(): string {
   const raw = getMemberEnvValue('COMFYUI_BASE_URL').trim();
   if (!raw) {
-    const memberScoped = isSaasMode() && currentMemberId() !== null;
     throw new ModelException(
-      memberScoped
-        ? '尚未配置 ComfyUI 服务器地址,请在右上角「设定」中填写(COMFYUI_BASE_URL)'
-        : '请先在 backend/.env 中配置 ComfyUI 服务器地址(COMFYUI_BASE_URL)',
+      '请先在 backend/.env 中配置 ComfyUI 服务器地址(COMFYUI_BASE_URL)',
       'COMFYUI_NO_BASE_URL',
       400,
       false,

@@ -35,7 +35,7 @@
 前置要求：Docker 20.10+。
 
 ```bash
-git clone https://github.com/<your-org>/shotlibUI.git
+git clone https://github.com/zayum-design/shotlibUI.git
 cd shotlibUI
 cp backend/.env.example .env      # 按需填写 AI 供应商 Key
 docker compose up -d --build
