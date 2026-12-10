@@ -71,3 +71,4 @@ tests
 AGENTS.md
 CLAUDE.md
 deploy.sh
+gp.sh
