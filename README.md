@@ -3,11 +3,7 @@
 shotlibUI 是一个独立的开源 AI 创作工具：从剧本到成片的完整链路，无登录、本地即用，模型与成本透明可算。
 
 - 🌐 **项目预览地址**：https://ui-web.shotlib.com/
-- 🎬 **一键成片案例**：
-
-  <video src="https://local-build-shotlibui.shotlib.com/uploads/ai-assets/1/drama/d3e06c3b-7dc6-4f44-846d-cc108a440a8c/video/compose_2543806c-5814-4c04-9655-70656b4e614e.mp4" controls width="480"></video>
-
-  <video src="https://local-dev.shotlib.com/uploads/ai-assets/1/drama/cefca550-367b-4776-9184-91992cfa2040/video/compose_1794220371131.mp4" controls width="480"></video>
+- 🎬 **一键成片案例**：[案例一（build 环境）](https://local-build-shotlibui.shotlib.com/uploads/ai-assets/1/drama/d3e06c3b-7dc6-4f44-846d-cc108a440a8c/video/compose_2543806c-5814-4c04-9655-70656b4e614e.mp4) · [案例二（dev 环境）](https://local-dev.shotlib.com/uploads/ai-assets/1/drama/cefca550-367b-4776-9184-91992cfa2040/video/compose_1794220371131.mp4)
 
 - ✅ **三种创作模式**：付费短剧 `drama`、电影叙事 `cinema`（模式 id `story`）、氛围影像 `atmosphere`（模式 id `mood`），提示词与题材库完全隔离
 - ✅ **创意短视频**：口播/种草/剧情短片/Vlog/测评/教程，5 步工作流复用短剧链路
